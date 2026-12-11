@@ -43,7 +43,7 @@ serves the Lite UI + GOWA API with no extra setup.
 | 0 | Repo created, GOWA base pushed | DONE 2026-12-11 |
 | 1 | Spec (`docs/superpowers/specs/2026-12-11-single-binary-design.md`) | DONE 2026-12-11 |
 | 2 | Plan (`docs/superpowers/plans/2026-12-11-single-binary.md`) | DONE 2026-12-11 |
-| 3 | PR0 repo layout + CI gates | TODO |
+| 3 | PR0 repo layout + CI gates | IN PROGRESS (build coordinator started 2026-12-11) |
 | 4 | PR1 embed Lite frontend + serve at `/` | TODO |
 | 5 | PR2 auth (admin login/sessions, passcode bootstrap) | TODO |
 | 6 | PR3 devices/accounts + gateway connections | TODO |
