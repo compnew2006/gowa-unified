@@ -52,8 +52,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 9 | PR6 send/receive + webhooks | DONE 2026-12-11 (PR #7, merge c39bd08; CI green — Go 2m47s, frontend 16s) |
 | 10 | PR7 schedules | DONE 2026-12-11 (PR #8, merge f54b19d; CI green — Go 2m8s, frontend 21s) |
 | 11 | PR8 canned responses | DONE 2026-12-11 (PR #9, merge fe649cf; CI green — Go 2m1s, frontend 13s) |
-| 12 | PR9 roles/permissions | IN PROGRESS (branch feat/lite-pr9-rbac) |
-| 13 | PR10 analytics | TODO |
+| 12 | PR9 roles/permissions | DONE 2026-12-11 (PR #10, merge 55fa3c3; CI green — Go 2m10s, frontend 17s) |
+| 13 | PR10 analytics | IN PROGRESS (branch feat/lite-pr10-analytics) |
 | 14 | PR11 groups | TODO |
 | 15 | PR12 notes/ratings/chat lifecycle | TODO |
 | 16 | PR13 business hours | TODO |
@@ -323,3 +323,27 @@ serves the Lite UI + GOWA API with no extra setup.
   wiring) + new files under `src/internal/lite/{store,service,handler}`.
   Writes stay open to any authenticated user until PR9 enforces
   settings:write (brief-sanctioned interim, same as PR4–PR7).
+- 2026-12-11 (PR9 merged): PR #10, merge 55fa3c3. Roles/permissions
+  (spec §2.2/§2.3, D7, D13–D20): RequirePermission/RequireAnyPermission
+  middleware, 10-resource/31-key catalog, RoleService, UserService,
+  user/role CRUD handlers, gates applied per inventory to every
+  implemented lite route; migrations 008 (roles.tenant_id) + 009
+  (roles rebuild, per-tenant UNIQUE name/slug). R20: super-admin
+  denied at the gate (403) on tenant routes. R21: role permission
+  sets are the source of truth (no admin short-circuit). C1: Setup
+  counts ACTIVE super-admins only; last-active deactivation refused.
+  C2: chats:revoke bypass. Plan correction: admin has 31 permission
+  keys, not 32 (verified Lite-exact). Review ❌ (2 Critical, 5
+  Important, 3 Minor) → fix round 1/5 (87c47cb: all 10 items fixed
+  incl. the FK-safe migration 009 rebuild) → scoped re-review GO (all
+  10 addressed, no scope creep; 3 non-blocking observations on the
+  FK toggle recorded in the re-review §5). CI green (Go 2m10s,
+  Frontend 17s). Merged main verified locally (build/vet OK, lite+cmd
+  tests pass on rerun — one merged-main run flaked on cmd
+  TestMcpDocumentUpload i/o-timeout + a handler load flake, both pass
+  standalone; sandbox load contention). Worktree removed, branch
+  deleted. Diff surface vs upstream: 1 modified GOWA-owned file
+  (`src/cmd/rest.go`, mount wiring) + inventory.md:140 correction +
+  new files under `src/internal/lite/{store,service,handler}`.
+  Deferred to final triage: M3 bare device ids (no stamping); the
+  re-review's 3 FK-toggle observations.
