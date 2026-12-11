@@ -73,13 +73,23 @@ func TestStoredDocumentsAreAttachmentsAndUIStillServesHTML(t *testing.T) {
 	require.Equal(t, "image/png", imageResp.Header.Get(fiber.HeaderContentType))
 	require.Equal(t, "inline", imageResp.Header.Get(fiber.HeaderContentDisposition))
 
-	uiResp := mustGet(t, app, "/")
+	// gowa-ui moved to /gowa in PR1 (Lite UI serves / now): the fallback
+	// "dashboard has not been downloaded yet" page answers at /gowa.
+	uiResp := mustGet(t, app, "/gowa")
 	require.Equal(t, fiber.StatusOK, uiResp.StatusCode)
 	require.Contains(t, uiResp.Header.Get(fiber.HeaderContentType), "text/html")
 	uiBody, err := io.ReadAll(uiResp.Body)
 	require.NoError(t, err)
 	require.Contains(t, string(uiBody), "gowa")
 	require.Contains(t, string(uiBody), "dashboard has not been downloaded yet")
+
+	// / serves the vendored Lite UI.
+	liteResp := mustGet(t, app, "/")
+	require.Equal(t, fiber.StatusOK, liteResp.StatusCode)
+	require.Contains(t, liteResp.Header.Get(fiber.HeaderContentType), "text/html")
+	liteBody, err := io.ReadAll(liteResp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(liteBody), `<div id="root"></div>`)
 }
 
 func TestStoredStaticEscapedNamesAndConditionalRequests(t *testing.T) {

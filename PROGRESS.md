@@ -88,3 +88,30 @@ serves the Lite UI + GOWA API with no extra setup.
 - 2026-12-11: spec decisions D1–D12 recorded in the spec appendix (serving,
   layout, API base, Lite DB, vendored dist, auth, device scope, gateways,
   dedup, backups, no-removals, gates).
+- 2026-12-11 (PR1): Lite UI embedded + served at `/` (spec D1/D5).
+  Committed locally on `feat/lite-pr1-embed-ui` (see task-1-report.md for
+  SHA); NOT pushed, no PR created — coordinator handles that after review.
+  Diff surface vs upstream: 3 modified files, all minimal wiring —
+  `src/cmd/rest.go` (Lite `Use` mount at `/`, gowa-ui `Get` moved `/`→`/gowa`),
+  `src/cmd/stored_static_test.go` (gowa-ui fallback now asserted at `/gowa`,
+  Lite asserted at `/`), `.github/workflows/lite-ci.yml` (frontend stub job
+  REPLACED by a real check: checkout Gowa-Lite@0814ff8 + rebuild via
+  `scripts/rebuild-lite-ui.sh --check`, fail on diff). New files:
+  `src/internal/lite/ui/{embed.go, embed_test.go, inventory.md,
+  dist/ (index.html + 55 assets, 1.7M)}`, `scripts/rebuild-lite-ui.sh`,
+  `src/cmd/lite_ui_mount_test.go`. Zero other GOWA-owned files touched.
+  Design rulings (see task-1-report.md): reserved-prefix list extended
+  beyond the brief with GOWA REST first segments (`/app`, `/chat`, `/ws`,
+  …) because the Lite mount sits before the device-scoped group (D11);
+  exact `GET /chats` collision (GOWA ListChats API vs Lite landing page)
+  disambiguated by Accept (`text/html` → SPA, else API). Inventory:
+  151 server endpoints (GET 62, POST 65, PUT 9, PATCH 7, DELETE 8).
+  `usecase/TestStickerGIFConversionFailureCleansUp` still fails in this
+  sandbox only — reproduced identically on pristine base 00131ae.
+- 2026-12-11 (PR1 fix round 1/5): 2 Important findings fixed (see
+  task-1-report.md §8). (1) rebuild script guard now also checks
+  `git diff --cached --quiet` — a staged-only change previously passed
+  the guard (proven: old `git diff --quiet` exits 0 on staged-only).
+  (2) Lite mount gated on `AppUIEnabled` (coordinator ruling, spec D11):
+  UI-disabled restores the original `/` disabled JSON and skips the Lite
+  mount; `/gowa` keeps its disabled JSON. New `TestLiteUIMountDisabled`.
