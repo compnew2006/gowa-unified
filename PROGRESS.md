@@ -43,8 +43,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 0 | Repo created, GOWA base pushed | DONE 2026-12-11 |
 | 1 | Spec (`docs/superpowers/specs/2026-12-11-single-binary-design.md`) | DONE 2026-12-11 |
 | 2 | Plan (`docs/superpowers/plans/2026-12-11-single-binary.md`) | DONE 2026-12-11 |
-| 3 | PR0 repo layout + CI gates | IN PROGRESS (build coordinator started 2026-12-11) |
-| 4 | PR1 embed Lite frontend + serve at `/` | TODO |
+| 3 | PR0 repo layout + CI gates | DONE 2026-12-11 (PR #1, merge 2a3f39d; CI green) |
+| 4 | PR1 embed Lite frontend + serve at `/` | IN PROGRESS (build coordinator, 2026-12-11) |
 | 5 | PR2 auth (admin login/sessions, passcode bootstrap) | TODO |
 | 6 | PR3 devices/accounts + gateway connections | TODO |
 | 7 | PR4 unified inbox (read) | TODO |
@@ -76,6 +76,15 @@ serves the Lite UI + GOWA API with no extra setup.
 **Decisions log (continued)**
 - 2026-12-11: SDD ledger = this file (PROGRESS.md). The superpowers
   `.superpowers/sdd/` workspace holds briefs/reports/review packages only.
+- 2026-12-11 (PR0): pre-existing `usecase/TestStickerGIFConversionFailureCleansUp`
+  fails ONLY in this sandbox (ffmpeg group/world-writable); GitHub-runner CI
+  is green (`go test ./...` passed in 2m36s on PR #1). Ruling: sandbox-only,
+  out of scope; CI is the arbiter for `go test ./...`. Do NOT weaken lite-ci.yml.
+- 2026-12-11 (PR0): merged PR #1 (`feat/lite-pr0-layout-ci`, commit 4284997,
+  merge 2a3f39d). Diff surface vs upstream: 6 NEW files only, +50 lines —
+  `src/internal/lite/{store,service,handler,ws,jobs}/doc.go` +
+  `.github/workflows/lite-ci.yml`. Zero modifications to GOWA-owned files.
+  Merged main verified locally (build OK, vet OK). Worktree removed.
 - 2026-12-11: spec decisions D1–D12 recorded in the spec appendix (serving,
   layout, API base, Lite DB, vendored dist, auth, device scope, gateways,
   dedup, backups, no-removals, gates).
