@@ -108,3 +108,10 @@ serves the Lite UI + GOWA API with no extra setup.
   151 server endpoints (GET 62, POST 65, PUT 9, PATCH 7, DELETE 8).
   `usecase/TestStickerGIFConversionFailureCleansUp` still fails in this
   sandbox only — reproduced identically on pristine base 00131ae.
+- 2026-12-11 (PR1 fix round 1/5): 2 Important findings fixed (see
+  task-1-report.md §8). (1) rebuild script guard now also checks
+  `git diff --cached --quiet` — a staged-only change previously passed
+  the guard (proven: old `git diff --quiet` exits 0 on staged-only).
+  (2) Lite mount gated on `AppUIEnabled` (coordinator ruling, spec D11):
+  UI-disabled restores the original `/` disabled JSON and skips the Lite
+  mount; `/gowa` keeps its disabled JSON. New `TestLiteUIMountDisabled`.

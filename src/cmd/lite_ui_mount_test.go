@@ -85,3 +85,51 @@ func TestLiteUIMount(t *testing.T) {
 	require.Equal(t, fiber.StatusNotFound, status)
 	require.NotContains(t, body, `<div id="root"></div>`)
 }
+
+// TestLiteUIMountDisabled pins the UI-disabled behavior (spec D11): with
+// AppUIEnabled=false the Lite UI is not mounted — `/` answers the
+// original disabled JSON (not Lite HTML), `/gowa` answers the same JSON,
+// and no SPA fallback exists for unknown paths.
+func TestLiteUIMountDisabled(t *testing.T) {
+	prevUI := config.AppUIEnabled
+	prevUpdate := config.AppUIAutoUpdate
+	prevBase := config.AppBasePath
+	prevCache := config.PathUICache
+	config.AppUIEnabled = false
+	config.AppUIAutoUpdate = false
+	config.AppBasePath = ""
+	config.PathUICache = t.TempDir()
+	t.Cleanup(func() {
+		config.AppUIEnabled = prevUI
+		config.AppUIAutoUpdate = prevUpdate
+		config.AppBasePath = prevBase
+		config.PathUICache = prevCache
+	})
+
+	app := fiber.New()
+	registerStoredStatic(app)
+	registerUIRoute(app, t.Context())
+
+	get := func(path string) (int, string, string) {
+		t.Helper()
+		resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, path, nil))
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, resp.Header.Get(fiber.HeaderContentType), string(body)
+	}
+
+	for _, path := range []string{"/", "/gowa"} {
+		status, contentType, body := get(path)
+		require.Equal(t, fiber.StatusOK, status, path)
+		require.Contains(t, contentType, "application/json", path)
+		require.Contains(t, body, "UI disabled", path)
+		require.NotContains(t, body, `<div id="root"></div>`, path)
+	}
+
+	// No Lite mount means no SPA fallback for unknown paths.
+	status, _, body := get("/inbox")
+	require.Equal(t, fiber.StatusNotFound, status)
+	require.NotContains(t, body, `<div id="root"></div>`)
+}

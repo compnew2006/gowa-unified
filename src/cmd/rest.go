@@ -283,22 +283,27 @@ func restServer(_ *cobra.Command, _ []string) {
 }
 
 func registerUIRoute(apiGroup fiber.Router, ctx context.Context) {
-	// Lite UI at "/" (vendored dist/, always available — spec D1/D5).
-	// Mounted before the device-scoped group; the handler passes /api,
-	// /health, /gowa, /statics, /mcp and every GOWA REST prefix through
-	// to their owning routes (see liteui.Handler).
-	apiGroup.Use(liteui.Handler(config.AppBasePath))
-
 	if !config.AppUIEnabled {
-		apiGroup.Get("/gowa", func(c fiber.Ctx) error {
+		// UI disabled (spec D11): keep the original behavior — `/`
+		// answers the disabled JSON and the Lite UI is not mounted.
+		// The gowa-ui disabled JSON stays at `/gowa`.
+		disabled := func(c fiber.Ctx) error {
 			return c.JSON(utils.ResponseData{
 				Status:  200,
 				Code:    "SUCCESS",
 				Message: fmt.Sprintf("gowa %s — UI disabled", config.AppVersion),
 			})
-		})
+		}
+		apiGroup.Get("/", disabled)
+		apiGroup.Get("/gowa", disabled)
 		return
 	}
+
+	// Lite UI at "/" (vendored dist/ — spec D1/D5). Mounted before the
+	// device-scoped group; the handler passes /api, /health, /gowa,
+	// /statics, /mcp and every GOWA REST prefix through to their owning
+	// routes (see liteui.Handler).
+	apiGroup.Use(liteui.Handler(config.AppBasePath))
 
 	uiManager := uiasset.New(uiasset.Config{
 		Repo:         config.AppUIRepo,

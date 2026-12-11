@@ -5,7 +5,8 @@
 # output into src/internal/lite/ui/dist/ (vendored for go:embed, spec D5).
 #
 # Safety (coordinator ruling): the script REFUSES to run when the Lite
-# checkout has modified tracked files (git diff --quiet fails) or its HEAD
+# checkout has modified tracked files — staged or unstaged
+# (git diff --quiet or git diff --cached --quiet fails) — or its HEAD
 # is not the pinned commit, unless --force is passed. A forced run is
 # recorded in src/internal/lite/ui/REBUILD-OVERRIDES.md. Untracked files
 # alone do NOT block the build.
@@ -59,9 +60,9 @@ DIRTY_REASON=""
 if [ "$HEAD" != "$PINNED_COMMIT" ]; then
   DIRTY_REASON="HEAD is $HEAD, expected pinned commit $PINNED_COMMIT ($PINNED_SHORT)"
 fi
-if ! git -C "$LITE_DIR" diff --quiet; then
-  DIRTY_FILES="$(git -C "$LITE_DIR" diff --name-only | tr '\n' ' ')"
-  DIRTY_REASON="${DIRTY_REASON:+$DIRTY_REASON; }tracked tree is dirty: $DIRTY_FILES"
+if ! git -C "$LITE_DIR" diff --quiet || ! git -C "$LITE_DIR" diff --cached --quiet; then
+  DIRTY_FILES="$( { git -C "$LITE_DIR" diff --name-only; git -C "$LITE_DIR" diff --cached --name-only; } | sort -u | tr '\n' ' ')"
+  DIRTY_REASON="${DIRTY_REASON:+$DIRTY_REASON; }tracked tree is dirty (staged and/or unstaged changes): $DIRTY_FILES"
 fi
 
 if [ -n "$DIRTY_REASON" ]; then
