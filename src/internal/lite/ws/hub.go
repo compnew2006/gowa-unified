@@ -1,0 +1,568 @@
+// Package ws is the Gowa-Lite WebSocket transport (Lite event protocol).
+//
+// Mirrors Lite server/ws-bridge/client-hub.ts (ClientHub) + src/lib/ws.ts
+// (WsClient) + src/lib/events.ts (batch frames):
+//   - upgrade at /ws with a single-use ?ticket= (consumed by the auth
+//     service's ConsumeWsTicket); a bad ticket is a 401 before upgrade.
+//   - on connect the server sends a BRIDGE_STATUS frame immediately.
+//   - events are batched: a flush holding exactly one event sends it
+//     unwrapped; several events go out as one WS_BATCH frame.
+//     MESSAGE_REACTION bypasses the batch queue (latency-sensitive).
+//   - presence: CHAT_VIEWING / CHAT_VIEWING_HEARTBEAT / CHAT_LEAVING
+//     frames from the client; the server broadcasts CHAT_VIEWERS per
+//     chat to that chat's viewers only.
+//   - every event is tenant-scoped: a client only ever receives events
+//     for its own tenant. The platform super-admin owns no tenant's
+//     devices and receives no tenant events.
+package ws
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"time"
+
+	"github.com/gofiber/contrib/v3/websocket"
+	"github.com/gofiber/fiber/v3"
+)
+
+// WsEvent is one Lite WS frame (Lite src/lib/events.ts WsEvent).
+type WsEvent struct {
+	Code         string `json:"code"`
+	Message      string `json:"message"`
+	Result       any    `json:"result,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
+	ConnectionID string `json:"connection_id,omitempty"`
+}
+
+// WsUser is the authenticated user behind one WS connection.
+type WsUser struct {
+	ID           int64
+	Username     string
+	DisplayName  string
+	TenantID     *string
+	IsSuperAdmin bool
+	IsActive     bool
+}
+
+// BridgeConnection is one upstream connection in a BRIDGE_STATUS frame.
+type BridgeConnection struct {
+	ConnectionID    string   `json:"connection_id"`
+	ConnectionName  string   `json:"connection_name"`
+	Status          string   `json:"status"`
+	UpstreamDevices []string `json:"upstream_devices"`
+}
+
+// BridgeStatus is the BRIDGE_STATUS frame payload (Lite
+// src/lib/bridge-status.ts).
+type BridgeStatus struct {
+	Message     string
+	Connections []BridgeConnection
+}
+
+// TicketConsumer consumes a single-use WS ticket (AuthService.
+// ConsumeWsTicket) and returns the user id it was issued for.
+type TicketConsumer func(ticket string) (userID int64, ok bool)
+
+// UserResolver loads the live user behind a ticket (session revocation
+// is checked here: a revoked session closes the socket).
+type UserResolver func(ctx context.Context, userID int64) (*WsUser, error)
+
+// StatusProvider builds the BRIDGE_STATUS payload for one user.
+type StatusProvider func(ctx context.Context, user *WsUser) (BridgeStatus, error)
+
+// PresenceChecker authorizes a presence frame: the user must be allowed
+// on the device and allowed to read the chat.
+type PresenceChecker func(ctx context.Context, user *WsUser, connectionID, deviceID, chatJID string) bool
+
+// Broadcaster is what services use to fan events out to WS clients.
+type Broadcaster interface {
+	Broadcast(tenantID string, event WsEvent)
+	BroadcastBridgeStatus()
+}
+
+// wsConn is the minimal socket surface the hub needs (same shape as
+// GOWA's ui/websocket hub, so tests can use fakes).
+type wsConn interface {
+	WriteMessage(messageType int, data []byte) error
+	SetWriteDeadline(t time.Time) error
+	Close() error
+}
+
+const (
+	// writeTimeout bounds one socket write (Lite/GOWA hub convention).
+	writeTimeout = 10 * time.Second
+	// defaultFlushInterval matches Lite's WS_BATCH_FLUSH_MS.
+	defaultFlushInterval = 100 * time.Millisecond
+	// defaultBatchMax matches Lite's WS_BATCH_MAX_EVENTS.
+	defaultBatchMax = 50
+	// defaultClientQueueSize matches GOWA's ws hub send buffer.
+	defaultClientQueueSize = 16
+	// defaultViewerTTL matches Lite's VIEWER_TTL_MS (45s).
+	defaultViewerTTL = 45 * time.Second
+	// defaultPresenceSweepInterval matches Lite's 15s presence sweep.
+	defaultPresenceSweepInterval = 15 * time.Second
+)
+
+// Hub is the Lite WS hub: ticket-authenticated, tenant-scoped,
+// batching event fan-out with presence.
+type Hub struct {
+	consume TicketConsumer
+	resolve UserResolver
+	status  StatusProvider
+
+	// Tunables (defaults above; tests shrink them).
+	FlushInterval         time.Duration
+	BatchMax              int
+	ClientQueueSize       int
+	ViewerTTL             time.Duration
+	PresenceSweepInterval time.Duration
+	// PresenceChecker authorizes presence frames; nil denies all.
+	PresenceChecker PresenceChecker
+
+	mu       sync.Mutex
+	clients  map[*client]struct{}
+	viewers  map[presenceKey]map[*client]viewer
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+type presenceKey struct {
+	connectionID string
+	deviceID     string
+	chatJID      string
+}
+
+type viewer struct {
+	userID      int64
+	displayName string
+	lastSeen    time.Time
+}
+
+// NewHub builds a hub. The three funcs decouple the hub from the auth
+// and device services (no service ↔ ws import cycle).
+func NewHub(consume TicketConsumer, resolve UserResolver, status StatusProvider) *Hub {
+	return &Hub{
+		consume:               consume,
+		resolve:               resolve,
+		status:                status,
+		FlushInterval:         defaultFlushInterval,
+		BatchMax:              defaultBatchMax,
+		ClientQueueSize:       defaultClientQueueSize,
+		ViewerTTL:             defaultViewerTTL,
+		PresenceSweepInterval: defaultPresenceSweepInterval,
+		clients:               make(map[*client]struct{}),
+		viewers:               make(map[presenceKey]map[*client]viewer),
+		stopCh:                make(chan struct{}),
+	}
+}
+
+// client is one connected socket.
+type client struct {
+	hub       *Hub
+	conn      wsConn
+	user      *WsUser
+	tenantID  string
+	send      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	pending   []WsEvent
+}
+
+func (h *Hub) tenantOf(user *WsUser) string {
+	if user == nil || user.IsSuperAdmin || user.TenantID == nil {
+		return ""
+	}
+	return *user.TenantID
+}
+
+// Handler is the Fiber handler for GET /ws: ticket auth first (401 on
+// a bad or missing ticket), then the upgrade check (426 when the
+// request is not a WS upgrade), then the serve loop.
+func (h *Hub) Handler() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		userID, ok := h.consume(c.Query("ticket"))
+		if !ok {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"code": "UNAUTHORIZED", "message": "invalid or expired ticket",
+			})
+		}
+		if !websocket.IsWebSocketUpgrade(c) {
+			return fiber.ErrUpgradeRequired
+		}
+		user, err := h.resolve(c.Context(), userID)
+		if err != nil || user == nil || !user.IsActive {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"code": "UNAUTHORIZED", "message": "session revoked",
+			})
+		}
+		return websocket.New(func(conn *websocket.Conn) {
+			h.serveConn(conn, user)
+		})(c)
+	}
+}
+
+// serveConn runs the read loop for one socket; the write/flush pump
+// runs in its own goroutine.
+func (h *Hub) serveConn(conn wsConn, user *WsUser) {
+	cl := &client{
+		hub:      h,
+		conn:     conn,
+		user:     user,
+		tenantID: h.tenantOf(user),
+		send:     make(chan []byte, h.ClientQueueSize),
+		done:     make(chan struct{}),
+	}
+	h.mu.Lock()
+	h.clients[cl] = struct{}{}
+	h.mu.Unlock()
+	defer h.removeClient(cl)
+
+	go cl.pump()
+	// The first frame is always the bridge status (Lite client-hub.ts:
+	// the status frame is sent immediately on connect).
+	cl.sendStatus(h)
+
+	for {
+		_, data, err := readMessage(conn)
+		if err != nil {
+			return
+		}
+		cl.handleIncoming(data)
+	}
+}
+
+// readMessage is a thin wrapper so the conn stays behind the wsConn
+// interface in tests (the real conn is *websocket.Conn).
+func readMessage(conn wsConn) (int, []byte, error) {
+	type reader interface {
+		ReadMessage() (int, []byte, error)
+	}
+	if r, ok := conn.(reader); ok {
+		return r.ReadMessage()
+	}
+	return 0, nil, errNoReader
+}
+
+var errNoReader = &wsError{"connection does not support reads"}
+
+type wsError struct{ msg string }
+
+func (e *wsError) Error() string { return e.msg }
+
+// pump writes queued frames and flushes the batch queue on a ticker.
+func (c *client) pump() {
+	ticker := time.NewTicker(c.hub.FlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case data := <-c.send:
+			if !c.write(data) {
+				return
+			}
+		case <-ticker.C:
+			c.flushPending()
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func (c *client) write(data []byte) bool {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		c.disconnect()
+		return false
+	}
+	if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+		c.disconnect()
+		return false
+	}
+	return true
+}
+
+// enqueue puts a serialized frame on the send channel; a slow client
+// whose buffer is full is disconnected (never blocks the hub).
+func (c *client) enqueue(data []byte) {
+	select {
+	case c.send <- data:
+	default:
+		c.disconnect()
+	}
+}
+
+func (c *client) disconnect() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+// flushPending sends the queued events: one event unwrapped, several
+// as a single WS_BATCH frame (Lite expandWsBatchFrame).
+func (c *client) flushPending() {
+	c.mu.Lock()
+	pending := c.pending
+	c.pending = nil
+	c.mu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	if len(pending) == 1 {
+		c.enqueue(mustMarshal(pending[0]))
+		return
+	}
+	c.enqueue(mustMarshal(WsEvent{
+		Code:    "WS_BATCH",
+		Message: "",
+		Result:  map[string]any{"events": pending},
+	}))
+}
+
+// sendNow flushes any pending events first (so a latency-sensitive
+// frame never overtakes earlier events), then sends the event
+// immediately.
+func (c *client) sendNow(event WsEvent) {
+	c.flushPending()
+	c.enqueue(mustMarshal(event))
+}
+
+// sendStatus recomputes the bridge status for this client and sends
+// it immediately.
+func (c *client) sendStatus(h *Hub) {
+	if h.status == nil {
+		return
+	}
+	st, err := h.status(context.Background(), c.user)
+	if err != nil {
+		return
+	}
+	c.sendNow(WsEvent{
+		Code:    "BRIDGE_STATUS",
+		Message: st.Message,
+		Result: map[string]any{
+			"upstream_connections": statusConnections(st.Connections),
+		},
+	})
+}
+
+func statusConnections(conns []BridgeConnection) []map[string]any {
+	out := make([]map[string]any, 0, len(conns))
+	for _, cn := range conns {
+		devices := cn.UpstreamDevices
+		if devices == nil {
+			devices = []string{}
+		}
+		out = append(out, map[string]any{
+			"connection_id":    cn.ConnectionID,
+			"connection_name":  cn.ConnectionName,
+			"status":           cn.Status,
+			"upstream_devices": devices,
+		})
+	}
+	return out
+}
+
+func mustMarshal(v any) []byte {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return []byte(`{"code":"INTERNAL_ERROR","message":"marshal failed"}`)
+	}
+	return data
+}
+
+// Broadcast delivers an event to every connected client of the owning
+// tenant. MESSAGE_REACTION bypasses the batch queue (Lite: reactions
+// are latency-sensitive); other events accumulate for the flush.
+func (h *Hub) Broadcast(tenantID string, event WsEvent) {
+	h.mu.Lock()
+	targets := make([]*client, 0, len(h.clients))
+	for cl := range h.clients {
+		if cl.tenantID != "" && cl.tenantID == tenantID {
+			targets = append(targets, cl)
+		}
+	}
+	h.mu.Unlock()
+	for _, cl := range targets {
+		if event.Code == "MESSAGE_REACTION" {
+			cl.sendNow(event)
+			continue
+		}
+		cl.mu.Lock()
+		cl.pending = append(cl.pending, event)
+		flush := len(cl.pending) >= h.BatchMax
+		cl.mu.Unlock()
+		if flush {
+			cl.flushPending()
+		}
+	}
+}
+
+// BroadcastBridgeStatus re-sends the bridge status frame to every
+// connected client (e.g. after a connection state transition).
+func (h *Hub) BroadcastBridgeStatus() {
+	h.mu.Lock()
+	targets := make([]*client, 0, len(h.clients))
+	for cl := range h.clients {
+		targets = append(targets, cl)
+	}
+	h.mu.Unlock()
+	for _, cl := range targets {
+		cl.sendStatus(h)
+	}
+}
+
+// ClientCount returns the number of connected sockets.
+func (h *Hub) ClientCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients)
+}
+
+// Stop closes every client socket. The presence sweep runs lazily on
+// each presence change instead of a background goroutine, so there is
+// no sweeper to stop.
+func (h *Hub) Stop() {
+	h.stopOnce.Do(func() { close(h.stopCh) })
+	h.mu.Lock()
+	targets := make([]*client, 0, len(h.clients))
+	for cl := range h.clients {
+		targets = append(targets, cl)
+	}
+	h.mu.Unlock()
+	for _, cl := range targets {
+		cl.disconnect()
+	}
+}
+
+func (h *Hub) removeClient(cl *client) {
+	h.mu.Lock()
+	delete(h.clients, cl)
+	// Drop the client's viewer entries; re-broadcast the affected
+	// chats' viewer lists.
+	var keys []presenceKey
+	for key, set := range h.viewers {
+		if _, ok := set[cl]; ok {
+			delete(set, cl)
+			keys = append(keys, key)
+			if len(set) == 0 {
+				delete(h.viewers, key)
+			}
+		}
+	}
+	h.mu.Unlock()
+	cl.disconnect()
+	for _, key := range keys {
+		h.broadcastViewers(key)
+	}
+}
+
+// --- Presence ---
+
+type presenceFrame struct {
+	Code         string `json:"code"`
+	DeviceID     string `json:"device_id"`
+	ChatJID      string `json:"chat_jid"`
+	ConnectionID string `json:"connection_id"`
+}
+
+// handleIncoming handles one client→server frame. Only the three
+// presence codes are accepted; anything else is silently ignored
+// (Lite client-hub.ts).
+func (c *client) handleIncoming(data []byte) {
+	var frame presenceFrame
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return
+	}
+	switch frame.Code {
+	case "CHAT_VIEWING", "CHAT_VIEWING_HEARTBEAT", "CHAT_LEAVING":
+	default:
+		return
+	}
+	h := c.hub
+	// I1: a nil checker denies the frame (fail closed, matching the
+	// field comment) — presence without a wired checker is never
+	// accepted.
+	if h.PresenceChecker == nil || !h.PresenceChecker(context.Background(), c.user, frame.ConnectionID, frame.DeviceID, frame.ChatJID) {
+		return
+	}
+	key := presenceKey{connectionID: frame.ConnectionID, deviceID: frame.DeviceID, chatJID: frame.ChatJID}
+	h.mu.Lock()
+	if frame.Code == "CHAT_LEAVING" {
+		if set, ok := h.viewers[key]; ok {
+			delete(set, c)
+			if len(set) == 0 {
+				delete(h.viewers, key)
+			}
+		}
+	} else {
+		set, ok := h.viewers[key]
+		if !ok {
+			set = make(map[*client]viewer)
+			h.viewers[key] = set
+		}
+		set[c] = viewer{userID: c.user.ID, displayName: c.user.DisplayName, lastSeen: time.Now()}
+	}
+	h.mu.Unlock()
+	h.sweepViewers(key)
+	h.broadcastViewers(key)
+}
+
+// sweepViewers drops viewers past the TTL for one chat (Lite's 15s
+// presence sweep, done lazily on each presence change).
+func (h *Hub) sweepViewers(key presenceKey) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	set, ok := h.viewers[key]
+	if !ok {
+		return
+	}
+	cutoff := time.Now().Add(-h.ViewerTTL)
+	for cl, v := range set {
+		if v.lastSeen.Before(cutoff) {
+			delete(set, cl)
+		}
+	}
+	if len(set) == 0 {
+		delete(h.viewers, key)
+	}
+}
+
+// broadcastViewers sends the CHAT_VIEWERS frame for one chat to that
+// chat's viewers only.
+func (h *Hub) broadcastViewers(key presenceKey) {
+	h.mu.Lock()
+	set, ok := h.viewers[key]
+	if !ok {
+		// No viewers left: still tell the (now empty) audience — the
+		// only audience is the leaver, who is gone, so nothing to send.
+		h.mu.Unlock()
+		return
+	}
+	viewers := make([]map[string]any, 0, len(set))
+	targets := make([]*client, 0, len(set))
+	for cl, v := range set {
+		viewers = append(viewers, map[string]any{
+			"user_id":      v.userID,
+			"display_name": v.displayName,
+		})
+		targets = append(targets, cl)
+	}
+	h.mu.Unlock()
+	event := WsEvent{
+		Code:     "CHAT_VIEWERS",
+		DeviceID: key.deviceID,
+		Result: map[string]any{
+			"device_id":     key.deviceID,
+			"chat_jid":      key.chatJID,
+			"connection_id": key.connectionID,
+			"viewers":       viewers,
+		},
+	}
+	if key.connectionID != "" {
+		event.ConnectionID = key.connectionID
+	}
+	for _, cl := range targets {
+		cl.sendNow(event)
+	}
+}

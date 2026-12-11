@@ -1,0 +1,261 @@
+package handler_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/gofiber/fiber/v3"
+	"github.com/stretchr/testify/require"
+)
+
+// PR6 (send/WS) webhook tests: the GOWA → Lite webhook receiver
+// (Lite server/routes/gowa-webhook.ts). HMAC-SHA256 over the RAW body
+// against the per-connection stored secret, verified BEFORE parsing;
+// the env secret is never a fallback.
+
+// mustConnection creates a gateway connection without probing the
+// (unreachable) test URL, optionally flipping it to enabled afterwards
+// (the legacy-route lookup only considers enabled connections).
+func mustConnection(t *testing.T, ctx context.Context, st *store.Store, gw *service.GatewayService, name, secret string, enabled bool) string {
+	t.Helper()
+	created, err := gw.CreateConnection(ctx, service.GatewayConnectionInput{
+		Name: name, URL: "http://127.0.0.1:9/", WebhookSecret: secret, Enabled: false,
+	})
+	require.NoError(t, err)
+	if enabled {
+		_, err := st.ExecForTest(ctx, "UPDATE gowa_connections SET enabled = 1 WHERE id = ?", created.ID)
+		require.NoError(t, err)
+	}
+	return created.ID
+}
+
+func signWebhook(t *testing.T, secret string, body []byte) string {
+	t.Helper()
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func webhookApp(t *testing.T, st *store.Store) (*fiber.App, *service.GatewayService, *service.EventIngest, string) {
+	t.Helper()
+	ctx := context.Background()
+	tenants := service.NewTenantService(st)
+	gateways := service.NewGatewayService(st)
+	ingest := service.NewEventIngest(st, tenants, &handlerFakeHub{})
+	auth := service.NewAuthService(st, tenants)
+	app := fiber.New()
+	api := app.Group("/api")
+	handler.RegisterAuthRoutes(api, auth)
+	handler.RegisterWebhookRoutes(api, ingest, gateways)
+	// One tenant owning the embedded device, so ingested events land.
+	token := mustTenantAdmin(t, app, st, 0, "hook")
+	tenantID := tenantIDForToken(t, app, token)
+	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantID, "Line A"))
+	return app, gateways, ingest, tenantID
+}
+
+func postWebhook(t *testing.T, app *fiber.App, path string, body []byte, sig string) int {
+	t.Helper()
+	req := httptest.NewRequest("POST", path, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if sig != "" {
+		req.Header.Set("X-Hub-Signature-256", sig)
+	}
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	return resp.StatusCode
+}
+
+func webhookPayload(t *testing.T, event string) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"event": event, "device_id": hInboxDevA,
+		"payload": map[string]any{
+			"id": "wh1", "chat_id": hInboxChatA1, "from": "999@s.whatsapp.net",
+			"body": "via webhook", "is_from_me": false,
+			"timestamp": "2026-12-11T10:00:00Z",
+		},
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+func TestWebhookPerConnectionHMAC(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+
+	body := webhookPayload(t, "message")
+	path := "/api/webhooks/gowa/" + connID
+
+	// Valid signature → 200 and the message is cached under the
+	// verifying connection's id (M4 stamping).
+	status := postWebhook(t, app, path, body, signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusOK, status)
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+
+	// Wrong secret → 401 INVALID_SIGNATURE.
+	status = postWebhook(t, app, path, body, signWebhook(t, "wrong-secret", body))
+	require.Equal(t, http.StatusUnauthorized, status)
+
+	// Missing signature → 401.
+	status = postWebhook(t, app, path, body, "")
+	require.Equal(t, http.StatusUnauthorized, status)
+
+	// Tampered body with the original signature → 401.
+	tampered := bytes.Replace(body, []byte("via webhook"), []byte("tampered!!"), 1)
+	status = postWebhook(t, app, path, tampered, signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusUnauthorized, status)
+
+	// Unknown connection id → 404 CONNECTION_NOT_FOUND.
+	status = postWebhook(t, app, "/api/webhooks/gowa/does-not-exist", body,
+		signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusNotFound, status)
+}
+
+func TestWebhookNoSecretIsDisabled(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "No Secret", "", false)
+
+	// A connection with no stored secret rejects every webhook with
+	// 401 WEBHOOK_DISABLED — never a misleading 404, never the env
+	// secret as a fallback.
+	status := postWebhook(t, app, "/api/webhooks/gowa/"+connID,
+		webhookPayload(t, "message"), signWebhook(t, "anything", webhookPayload(t, "message")))
+	require.Equal(t, http.StatusUnauthorized, status)
+}
+
+func TestWebhookLegacyRouteUsesFirstEnabledSecret(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Legacy", "legacy-secret", true)
+
+	body := webhookPayload(t, "message")
+	// The legacy route verifies against the first enabled connection's
+	// stored secret — the env var is never consulted.
+	status := postWebhook(t, app, "/api/webhooks/gowa", body, signWebhook(t, "legacy-secret", body))
+	require.Equal(t, http.StatusOK, status)
+
+	status = postWebhook(t, app, "/api/webhooks/gowa", body, signWebhook(t, "env-secret", body))
+	require.Equal(t, http.StatusUnauthorized, status)
+
+	// M4: the legacy route stamps the resolved first-enabled
+	// connection's id on ingest — the message is cached under it,
+	// not under "".
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+	_, err = st.GetCachedMessage(ctx, tenantID, "", hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestWebhookLegacyRouteFirstEnabledWithoutSecretIsDisabled covers the
+// M4 secret half: the legacy route verifies against THE first enabled
+// connection's stored secret — when it stores none, the route is
+// disabled (401 WEBHOOK_DISABLED), even though a later enabled
+// connection has a secret. The created_at values pin the order: the
+// no-secret connection is first.
+func TestWebhookLegacyRouteFirstEnabledWithoutSecretIsDisabled(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	noSecret := mustConnection(t, ctx, st, gateways, "No Secret First", "", true)
+	withSecret := mustConnection(t, ctx, st, gateways, "Has Secret Second", "second-secret", true)
+	_, err := st.ExecForTest(ctx, "UPDATE gowa_connections SET created_at = ? WHERE id = ?", 1000, noSecret)
+	require.NoError(t, err)
+	_, err = st.ExecForTest(ctx, "UPDATE gowa_connections SET created_at = ? WHERE id = ?", 2000, withSecret)
+	require.NoError(t, err)
+
+	body := webhookPayload(t, "message")
+	req := httptest.NewRequest("POST", "/api/webhooks/gowa", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Hub-Signature-256", signWebhook(t, "second-secret", body))
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	var decoded map[string]any
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&decoded))
+	require.Equal(t, "WEBHOOK_DISABLED", decoded["code"])
+}
+
+// TestWebhookCrossTenantIsDropped covers I2 at the HTTP layer, on both
+// routes: a delivery signed with tenant B's connection secret naming
+// tenant A's device is answered 200 (well-formed, never retry it) but
+// ingests nothing — no cached row under either connection key.
+func TestWebhookCrossTenantIsDropped(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctxA := service.WithTenant(context.Background(), tenantID, false)
+	tokenB := mustTenantAdmin(t, app, st, 0, "hook-b")
+	tenantB := tenantIDForToken(t, app, tokenB)
+	ctxB := service.WithTenant(context.Background(), tenantB, false)
+	connB := mustConnection(t, ctxB, st, gateways, "Beta", "beta-secret", true)
+
+	body := webhookPayload(t, "message")
+
+	// Scoped route: verified by B's secret, device belongs to A.
+	status := postWebhook(t, app, "/api/webhooks/gowa/"+connB, body, signWebhook(t, "beta-secret", body))
+	require.Equal(t, http.StatusOK, status)
+
+	// Legacy route: B's is the only enabled connection, so it is the
+	// first enabled — verified by B's secret, device belongs to A.
+	status = postWebhook(t, app, "/api/webhooks/gowa", body, signWebhook(t, "beta-secret", body))
+	require.Equal(t, http.StatusOK, status)
+
+	_, err := st.GetCachedMessage(ctxA, tenantID, connB, hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = st.GetCachedMessage(ctxA, tenantID, "", hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestWebhookUnknownEventIsNoContent(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+
+	// An event code the Lite protocol does not map is acknowledged
+	// with 204, not an error (Lite gowa-webhook.ts).
+	body := webhookPayload(t, "presence")
+	status := postWebhook(t, app, "/api/webhooks/gowa/"+connID, body,
+		signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusNoContent, status)
+}
+
+func TestWebhookMalformedPayloadIs400(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+	path := "/api/webhooks/gowa/" + connID
+
+	// Invalid JSON → 400 (signature is verified over the raw bytes
+	// first, so the HMAC here is over the invalid body itself).
+	body := []byte("{not json")
+	status := postWebhook(t, app, path, body, signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusBadRequest, status)
+
+	// Valid JSON but no device id → 400 INVALID_WEBHOOK_PAYLOAD.
+	body2, err := json.Marshal(map[string]any{"event": "message", "payload": map[string]any{}})
+	require.NoError(t, err)
+	status = postWebhook(t, app, path, body2, signWebhook(t, "hook-secret", body2))
+	require.Equal(t, http.StatusBadRequest, status)
+}

@@ -552,6 +552,57 @@ CREATE INDEX IF NOT EXISTS idx_connection_devices_tenant_device
   ON connection_devices(tenant_id, device_id);
 `,
 	},
+	{
+		version: 5,
+		name:    "005_send_events",
+		sql: `
+-- PR6 send + event tables (Lite server/db/schema.ts shapes + NOT NULL
+-- tenant_id per spec D15). Timestamps in THESE TWO tables are INTEGER
+-- unix MILLISECONDS, matching Lite's ms convention there (unlike the
+-- Go seconds convention elsewhere in this DB).
+CREATE TABLE IF NOT EXISTS sent_message_idempotency (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  connection_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'text',
+  status TEXT NOT NULL DEFAULT 'pending',
+  result_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_sent_message_idempotency_expires
+  ON sent_message_idempotency(expires_at);
+
+CREATE TABLE IF NOT EXISTS processed_gateway_events (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_processed_gateway_events_received
+  ON processed_gateway_events(received_at);
+
+-- Lite's guarded unique-seq upgrade (schema.ts Task 3.9/D12): the seq
+-- index on cached_messages becomes UNIQUE now that PR6 populates the
+-- table with globally assigned seqs. Safe: PR5 never wrote rows here,
+-- so no database that applied 001-004 in order can hold duplicates;
+-- a failure rolls the whole 005 transaction back loudly instead of
+-- silently leaving a plain index.
+DROP INDEX IF EXISTS idx_cached_messages_seq;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cached_messages_seq
+  ON cached_messages(seq);
+
+-- Lite's guarded ALTER (schema.ts:870-875): cached_messages gains the
+-- edit markers used by MESSAGE_EDITED handling.
+ALTER TABLE cached_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE cached_messages ADD COLUMN edited_at TEXT;
+`,
+	},
 }
 
 // applyMigrations applies, in order and each inside its own transaction,

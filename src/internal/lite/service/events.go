@@ -1,0 +1,705 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+// Event ingestion (PR6): the Lite side of inbound WhatsApp events.
+//
+// Two sources feed the same path: the live whatsmeow event sink
+// (HandleWhatsmeowEvent, registered on GOWA's event handler) and the
+// GOWA webhook receiver (IngestWebhook). Both normalize to IngestEvent,
+// then Ingest persists to cached_messages (real seqs) and broadcasts
+// to the owning tenant's WS subscribers.
+//
+// The sink NEVER blocks the whatsmeow event loop: HandleWhatsmeowEvent
+// only normalizes cheaply (protobuf access, no I/O) and enqueues to a
+// bounded channel; a worker goroutine does the store + broadcast work.
+// A full queue drops (logged) instead of stalling dispatch —
+// whatsmeow calls handlers synchronously in the dispatching goroutine
+// (client.go dispatchEvent), so a slow handler would stall the socket.
+//
+// Mirrors Lite server/ws-bridge/upstream-relay.ts (relayScopedEvent +
+// claimGatewayEvent), server/db/messages-repo.ts (upsertCachedMessages,
+// storeMessageReaction, mergeMessageReactions) and
+// server/routes/gowa-webhook.ts.
+
+// IngestEvent is one normalized inbound event.
+type IngestEvent struct {
+	ConnectionID string
+	DeviceID     string
+	Code         string
+	ChatJID      string
+	Message      *store.CachedMessage
+	Reaction     *ReactionChange
+	Revoke       *RevokeChange
+}
+
+// ReactionChange is one reaction (or removal, empty Emoji) on a message.
+type ReactionChange struct {
+	ChatJID           string
+	MessageID         string
+	ActorJID          string
+	Emoji             string
+	SenderDisplayName string
+	IsFromMe          bool
+	Timestamp         time.Time
+}
+
+// RevokeChange is one message revocation.
+type RevokeChange struct {
+	ChatJID   string
+	MessageID string
+	RevokedBy string
+	RevokedAt time.Time
+}
+
+// GowaWebhookEnvelope is the GOWA webhook body (docs/webhook-payload.md).
+type GowaWebhookEnvelope struct {
+	Event     string         `json:"event"`
+	DeviceID  string         `json:"device_id"`
+	SessionID string         `json:"session_id"`
+	Payload   map[string]any `json:"payload"`
+}
+
+// EventIngestOption tunes an EventIngest.
+type EventIngestOption func(*EventIngest)
+
+// WithQueueSize sets the bounded ingest queue depth (default 256).
+func WithQueueSize(n int) EventIngestOption {
+	return func(e *EventIngest) {
+		if n > 0 {
+			e.queueSize = n
+		}
+	}
+}
+
+// EventIngest is the bounded-async inbound event pipeline.
+type EventIngest struct {
+	st      *store.Store
+	tenants *TenantService
+	hub     ws.Broadcaster
+
+	queueSize int
+	queue     chan IngestEvent
+	done      chan struct{}
+	wg        sync.WaitGroup
+	stopOnce  sync.Once
+}
+
+// NewEventIngest builds the ingest pipeline (not started: call Start).
+func NewEventIngest(st *store.Store, tenants *TenantService, hub ws.Broadcaster, opts ...EventIngestOption) *EventIngest {
+	e := &EventIngest{st: st, tenants: tenants, hub: hub, queueSize: 256}
+	for _, opt := range opts {
+		opt(e)
+	}
+	e.queue = make(chan IngestEvent, e.queueSize)
+	e.done = make(chan struct{})
+	return e
+}
+
+// Start launches the worker goroutine.
+func (e *EventIngest) Start() {
+	e.wg.Add(1)
+	go e.run()
+}
+
+// Stop drains nothing (queued events are dropped) and waits for the
+// worker to exit.
+func (e *EventIngest) Stop() {
+	e.stopOnce.Do(func() { close(e.done) })
+	e.wg.Wait()
+}
+
+func (e *EventIngest) run() {
+	defer e.wg.Done()
+	for {
+		select {
+		case evt := <-e.queue:
+			if err := e.Ingest(context.Background(), evt); err != nil {
+				log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
+			}
+		case <-e.done:
+			return
+		}
+	}
+}
+
+// Enqueue offers one event to the worker without blocking. False means
+// the queue is full and the event was dropped (never block the caller
+// — the whatsmeow event loop).
+func (e *EventIngest) Enqueue(evt IngestEvent) bool {
+	select {
+	case e.queue <- evt:
+		return true
+	default:
+		log.Printf("lite events: ingest queue full, dropping %s for device %s", evt.Code, evt.DeviceID)
+		return false
+	}
+}
+
+// Ingest persists one normalized event and broadcasts it to the owning
+// tenant. Unknown devices are dropped silently (no tenant owns them).
+// MESSAGE_RECEIVED claims its gateway fingerprint first (Lite D14);
+// a redelivery is dropped before any side effect.
+func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
+	tenantID, err := e.st.GetDeviceTenant(ctx, evt.DeviceID)
+	if err != nil {
+		log.Printf("lite events: dropping %s for unknown device %s: %v", evt.Code, evt.DeviceID, err)
+		return nil
+	}
+	if evt.Code == "MESSAGE_RECEIVED" && evt.Message != nil && evt.Message.ID != "" {
+		fingerprint := evt.ConnectionID + "::" + evt.DeviceID + "::" + evt.ChatJID + "::" + evt.Message.ID
+		claimed, err := e.st.ClaimGatewayEvent(ctx, tenantID, fingerprint)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return nil
+		}
+	}
+	switch evt.Code {
+	case "MESSAGE_RECEIVED", "MESSAGE_EDITED":
+		if evt.Message == nil {
+			return nil
+		}
+		msg := *evt.Message
+		// The cached row is keyed by the event's connection (M4): a
+		// webhook message lands under the connection that verified
+		// its signature, so enrichment/lookup keys built from the
+		// scoped device (connection, device, chat) find it. The live
+		// sink carries "" (the embedded connection) either way.
+		msg.ConnectionID = evt.ConnectionID
+		if evt.Code == "MESSAGE_EDITED" {
+			msg.IsEdited = true
+			if msg.EditedAt == "" {
+				msg.EditedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+		}
+		stored, err := e.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{msg},
+			store.UpsertCachedOptions{MarkUnreadCandidate: true})
+		if err != nil {
+			return err
+		}
+		e.broadcast(tenantID, evt, messageResult(stored[0]))
+		return nil
+	case "MESSAGE_REVOKED":
+		if evt.Revoke != nil {
+			_, _ = e.st.MarkCachedMessageRevoked(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
+				evt.Revoke.ChatJID, evt.Revoke.MessageID, evt.Revoke.RevokedBy, evt.Revoke.RevokedAt)
+			e.broadcast(tenantID, evt, map[string]any{
+				"chat_jid":   evt.Revoke.ChatJID,
+				"message_id": evt.Revoke.MessageID,
+				"revoked_by": evt.Revoke.RevokedBy,
+			})
+		} else {
+			e.broadcast(tenantID, evt, nil)
+		}
+		return nil
+	case "MESSAGE_REACTION":
+		if evt.Reaction != nil {
+			if err := e.recordReaction(ctx, tenantID, evt); err != nil {
+				return err
+			}
+			e.broadcast(tenantID, evt, map[string]any{
+				"chat_jid":            evt.Reaction.ChatJID,
+				"message_id":          evt.Reaction.MessageID,
+				"emoji":               evt.Reaction.Emoji,
+				"sender_jid":          evt.Reaction.ActorJID,
+				"sender_display_name": evt.Reaction.SenderDisplayName,
+				"is_from_me":          evt.Reaction.IsFromMe,
+				"timestamp":           evt.Reaction.Timestamp.UTC().Format(time.RFC3339),
+			})
+		} else {
+			e.broadcast(tenantID, evt, nil)
+		}
+		return nil
+	default:
+		// Device lifecycle + anything else: broadcast only, no store write.
+		e.broadcast(tenantID, evt, nil)
+		return nil
+	}
+}
+
+func (e *EventIngest) broadcast(tenantID string, evt IngestEvent, result map[string]any) {
+	if e.hub == nil {
+		return
+	}
+	e.hub.Broadcast(tenantID, ws.WsEvent{
+		Code:         evt.Code,
+		DeviceID:     evt.DeviceID,
+		ConnectionID: evt.ConnectionID,
+		Result:       result,
+	})
+}
+
+// messageResult shapes a cached message like Lite's normalized
+// incoming message (extractWsIncomingMessage in src/lib/events.ts).
+func messageResult(m store.CachedMessage) map[string]any {
+	result := map[string]any{
+		"id":                  m.ID,
+		"chat_jid":            m.ChatJID,
+		"sender_jid":          m.SenderJID,
+		"sender_display_name": m.SenderDisplayName,
+		"content":             m.Content,
+		"timestamp":           m.Timestamp,
+		"is_from_me":          m.IsFromMe,
+		"media_type":          m.MediaType,
+		"filename":            m.Filename,
+		"url":                 m.URL,
+		"file_length":         m.FileLength,
+	}
+	if strings.TrimSpace(m.ContextMetadata) != "" {
+		result["context_metadata"] = m.ContextMetadata
+	}
+	return result
+}
+
+// recordReaction stores the change (newer timestamp wins, empty emoji
+// removes) and folds it into the cached message's reactions_json
+// (Lite storeMessageReaction + mergeMessageReactions).
+func (e *EventIngest) recordReaction(ctx context.Context, tenantID string, evt IngestEvent) error {
+	r := evt.Reaction
+	changed, err := e.st.RecordReactionChange(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
+		r.ChatJID, r.MessageID, reactionActor(r.ActorJID, r.IsFromMe), r.Emoji, r.ActorJID,
+		r.SenderDisplayName, r.IsFromMe, r.Timestamp.UnixMilli())
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	cached, err := e.st.GetCachedMessage(ctx, tenantID, evt.ConnectionID, evt.DeviceID, r.ChatJID, r.MessageID)
+	if err != nil {
+		return nil // the message was never cached: the change row is enough
+	}
+	merged, err := mergeReactions(cached.ReactionsJSON, *r)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return err
+	}
+	cached.ReactionsJSON = string(raw)
+	_, err = e.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{*cached}, store.UpsertCachedOptions{})
+	return err
+}
+
+// reactionActor is Lite's reactionActor: 'me' for own reactions, else
+// the normalized sender JID.
+func reactionActor(senderJID string, isFromMe bool) string {
+	if isFromMe {
+		return "me"
+	}
+	return strings.ToLower(senderJID)
+}
+
+// cachedReaction is one entry of a cached message's reactions_json
+// (Lite CachedReactionLike).
+type cachedReaction struct {
+	Emoji             string `json:"emoji"`
+	SenderJID         string `json:"sender_jid"`
+	SenderDisplayName string `json:"sender_display_name,omitempty"`
+	IsFromMe          bool   `json:"is_from_me"`
+	Timestamp         string `json:"timestamp"`
+}
+
+// mergeReactions folds one reaction change into a snapshot, keyed by
+// actor (Lite mergeMessageReactions). An empty emoji removes the
+// actor's reaction.
+func mergeReactions(snapshot string, change ReactionChange) ([]cachedReaction, error) {
+	var reactions []cachedReaction
+	if strings.TrimSpace(snapshot) != "" && snapshot != "[]" {
+		if err := json.Unmarshal([]byte(snapshot), &reactions); err != nil {
+			return nil, err
+		}
+	}
+	actor := reactionActor(change.ActorJID, change.IsFromMe)
+	out := make([]cachedReaction, 0, len(reactions)+1)
+	found := false
+	for _, r := range reactions {
+		if reactionActor(r.SenderJID, r.IsFromMe) == actor {
+			found = true
+			if change.Emoji == "" {
+				continue // removal
+			}
+			out = append(out, cachedReaction{
+				Emoji:             change.Emoji,
+				SenderJID:         change.ActorJID,
+				SenderDisplayName: change.SenderDisplayName,
+				IsFromMe:          change.IsFromMe,
+				Timestamp:         change.Timestamp.UTC().Format(time.RFC3339),
+			})
+			continue
+		}
+		out = append(out, r)
+	}
+	if !found && change.Emoji != "" {
+		out = append(out, cachedReaction{
+			Emoji:             change.Emoji,
+			SenderJID:         change.ActorJID,
+			SenderDisplayName: change.SenderDisplayName,
+			IsFromMe:          change.IsFromMe,
+			Timestamp:         change.Timestamp.UTC().Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+// --- whatsmeow normalization ---
+
+// HandleWhatsmeowEvent normalizes one raw whatsmeow event and enqueues
+// it. Cheap only (protobuf access, no I/O) — it must return
+// immediately so the event loop is never blocked.
+func (e *EventIngest) HandleWhatsmeowEvent(deviceID string, raw any) {
+	evt, ok := e.normalizeWhatsmeowEvent(deviceID, raw)
+	if !ok {
+		return
+	}
+	e.Enqueue(evt)
+}
+
+func (e *EventIngest) normalizeWhatsmeowEvent(deviceID string, raw any) (IngestEvent, bool) {
+	switch evt := raw.(type) {
+	case *events.Message:
+		return e.normalizeWhatsmeowMessage(deviceID, evt)
+	case *events.DeleteForMe:
+		// Own-device deletion of a message (revoke for me).
+		return IngestEvent{
+			DeviceID: deviceID, Code: "MESSAGE_REVOKED", ChatJID: evt.ChatJID.ToNonAD().String(),
+			Revoke: &RevokeChange{
+				ChatJID:   evt.ChatJID.ToNonAD().String(),
+				MessageID: evt.MessageID,
+				RevokedBy: evt.SenderJID.ToNonAD().String(),
+				RevokedAt: evt.Timestamp,
+			},
+		}, true
+	case *events.LoggedOut:
+		return IngestEvent{DeviceID: deviceID, Code: "DEVICE_LOGGED_OUT"}, true
+	case *events.TemporaryBan:
+		return IngestEvent{DeviceID: deviceID, Code: "DEVICE_TEMPORARY_BAN"}, true
+	case *events.StreamReplaced:
+		return IngestEvent{DeviceID: deviceID, Code: "DEVICE_STREAM_REPLACED"}, true
+	case *events.NotifyAccountReachoutTimelock:
+		return IngestEvent{DeviceID: deviceID, Code: "DEVICE_REACHOUT_TIMELOCK"}, true
+	case *events.Connected:
+		// The link came back: refresh every client's bridge status.
+		if e.hub != nil {
+			e.hub.BroadcastBridgeStatus()
+		}
+		return IngestEvent{}, false
+	case *events.GroupInfo:
+		return IngestEvent{
+			DeviceID: deviceID, Code: "CHAT_UPDATED",
+			ChatJID: evt.JID.ToNonAD().String(),
+		}, true
+	default:
+		// Receipts, HistorySync, presence and everything else: the
+		// Lite inbox does not consume them.
+		return IngestEvent{}, false
+	}
+}
+
+func (e *EventIngest) normalizeWhatsmeowMessage(deviceID string, evt *events.Message) (IngestEvent, bool) {
+	chatJID := evt.Info.Chat.ToNonAD().String()
+	// Status broadcasts are not inbox chats.
+	if chatJID == "status@broadcast" {
+		return IngestEvent{}, false
+	}
+	msg := utils.UnwrapMessage(evt.Message)
+	if msg == nil {
+		return IngestEvent{}, false
+	}
+	base := IngestEvent{DeviceID: deviceID, ChatJID: chatJID}
+
+	// Reaction (GOWA event_message.go: reaction check first).
+	if reaction := msg.GetReactionMessage(); reaction != nil {
+		targetID := ""
+		if key := reaction.GetKey(); key != nil {
+			targetID = key.GetID()
+		}
+		base.Code = "MESSAGE_REACTION"
+		base.Reaction = &ReactionChange{
+			ChatJID:           chatJID,
+			MessageID:         targetID,
+			ActorJID:          evt.Info.Sender.ToNonAD().String(),
+			Emoji:             reaction.GetText(),
+			SenderDisplayName: evt.Info.PushName,
+			IsFromMe:          evt.Info.IsFromMe,
+			Timestamp:         evt.Info.Timestamp,
+		}
+		return base, true
+	}
+
+	// Protocol messages: revoke / edit (GOWA event_message.go).
+	if protocol := msg.GetProtocolMessage(); protocol != nil {
+		switch protocol.GetType() {
+		case waE2E.ProtocolMessage_REVOKE:
+			targetID := ""
+			if key := protocol.GetKey(); key != nil {
+				targetID = key.GetID()
+			}
+			base.Code = "MESSAGE_REVOKED"
+			base.Revoke = &RevokeChange{
+				ChatJID:   chatJID,
+				MessageID: targetID,
+				RevokedBy: evt.Info.Sender.ToNonAD().String(),
+				RevokedAt: evt.Info.Timestamp,
+			}
+			return base, true
+		case waE2E.ProtocolMessage_MESSAGE_EDIT:
+			edited := protocol.GetEditedMessage()
+			base.Code = "MESSAGE_EDITED"
+			base.Message = &store.CachedMessage{
+				DeviceID:          deviceID,
+				ChatJID:           chatJID,
+				ID:                evt.Info.ID,
+				SenderJID:         evt.Info.Sender.ToNonAD().String(),
+				SenderDisplayName: evt.Info.PushName,
+				Content:           utils.ExtractMessageTextFromProto(edited),
+				Timestamp:         evt.Info.Timestamp.UTC().Format(time.RFC3339),
+				TimestampMs:       evt.Info.Timestamp.UnixMilli(),
+				IsFromMe:          evt.Info.IsFromMe,
+				IsEdited:          true,
+			}
+			return base, true
+		}
+	}
+
+	// Regular message (IsEdit covers clients that set the flag without
+	// a protocol wrapper).
+	mediaType, filename, mediaURL, _, _, _, _, fileLength := utils.ExtractMediaInfo(evt.Message)
+	base.Code = "MESSAGE_RECEIVED"
+	if evt.IsEdit {
+		base.Code = "MESSAGE_EDITED"
+	}
+	base.Message = &store.CachedMessage{
+		DeviceID:          deviceID,
+		ChatJID:           chatJID,
+		ID:                evt.Info.ID,
+		SenderJID:         evt.Info.Sender.ToNonAD().String(),
+		SenderDisplayName: evt.Info.PushName,
+		Content:           utils.ExtractMessageTextFromProto(evt.Message),
+		Timestamp:         evt.Info.Timestamp.UTC().Format(time.RFC3339),
+		TimestampMs:       evt.Info.Timestamp.UnixMilli(),
+		IsFromMe:          evt.Info.IsFromMe,
+		MediaType:         mediaType,
+		Filename:          filename,
+		URL:               mediaURL,
+		FileLength:        int64(fileLength),
+		ContextMetadata:   utils.ExtractContextMetadata(evt.Message),
+		IsEdited:          evt.IsEdit,
+	}
+	return base, true
+}
+
+// --- Webhook ingestion ---
+
+// IngestWebhook maps one GOWA webhook envelope (docs/webhook-payload.md)
+// onto the normalized path. Unknown event codes are a no-op (the
+// route answers 204).
+func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, env GowaWebhookEnvelope) error {
+	deviceID := strings.TrimSpace(env.DeviceID)
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(env.SessionID)
+	}
+	if deviceID == "" {
+		return fmt.Errorf("lite events: webhook envelope has no device_id or session_id")
+	}
+	// I2: the connection whose secret verified this delivery must own
+	// the device it names — a secret from tenant B never ingests into
+	// tenant A's inbox. Drop + log on mismatch (the route still
+	// answers 200: the delivery was well-formed, never retry it).
+	if strings.TrimSpace(connectionID) != "" && !e.webhookConnectionOwnsDevice(ctx, connectionID, deviceID) {
+		log.Printf("lite events: dropping webhook %s for device %s: connection %s belongs to another tenant",
+			env.Event, deviceID, connectionID)
+		return nil
+	}
+	payload := env.Payload
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	chatJID := webhookString(payload, "chat_id", "chat_jid")
+	switch strings.ToLower(strings.TrimSpace(env.Event)) {
+	case "message":
+		msg := webhookCachedMessage(deviceID, chatJID, payload)
+		if msg == nil {
+			return fmt.Errorf("lite events: message webhook without an id")
+		}
+		return e.Ingest(ctx, IngestEvent{
+			ConnectionID: connectionID, DeviceID: deviceID,
+			Code: "MESSAGE_RECEIVED", ChatJID: chatJID, Message: msg,
+		})
+	case "message.edited":
+		msg := webhookCachedMessage(deviceID, chatJID, payload)
+		if msg == nil {
+			return fmt.Errorf("lite events: edited webhook without an id")
+		}
+		return e.Ingest(ctx, IngestEvent{
+			ConnectionID: connectionID, DeviceID: deviceID,
+			Code: "MESSAGE_EDITED", ChatJID: chatJID, Message: msg,
+		})
+	case "message.deleted", "message.revoked":
+		return e.Ingest(ctx, IngestEvent{
+			ConnectionID: connectionID, DeviceID: deviceID,
+			Code: "MESSAGE_REVOKED", ChatJID: chatJID,
+			Revoke: &RevokeChange{
+				ChatJID:   chatJID,
+				MessageID: webhookString(payload, "id", "message_id"),
+				RevokedBy: webhookString(payload, "from", "sender_jid"),
+				RevokedAt: webhookTime(payload, "timestamp"),
+			},
+		})
+	case "message.reaction":
+		return e.Ingest(ctx, IngestEvent{
+			ConnectionID: connectionID, DeviceID: deviceID,
+			Code: "MESSAGE_REACTION", ChatJID: chatJID,
+			Reaction: &ReactionChange{
+				ChatJID:           chatJID,
+				MessageID:         webhookString(payload, "reacted_message_id", "target_message_id", "message_id"),
+				ActorJID:          webhookString(payload, "from", "sender_jid"),
+				Emoji:             webhookString(payload, "reaction", "emoji"),
+				SenderDisplayName: webhookString(payload, "sender_display_name", "pushname"),
+				IsFromMe:          webhookBool(payload, "is_from_me", "from_me"),
+				Timestamp:         webhookTime(payload, "timestamp"),
+			},
+		})
+	case "device.logged_out":
+		return e.Ingest(ctx, IngestEvent{ConnectionID: connectionID, DeviceID: deviceID, Code: "DEVICE_LOGGED_OUT"})
+	case "device.temporary_ban":
+		return e.Ingest(ctx, IngestEvent{ConnectionID: connectionID, DeviceID: deviceID, Code: "DEVICE_TEMPORARY_BAN"})
+	case "device.reachout_timelock":
+		return e.Ingest(ctx, IngestEvent{ConnectionID: connectionID, DeviceID: deviceID, Code: "DEVICE_REACHOUT_TIMELOCK"})
+	default:
+		return nil
+	}
+}
+
+// webhookConnectionOwnsDevice verifies the connection that verified
+// a webhook signature belongs to the same tenant as the device named
+// in the envelope (fix round 1, I2). Both live in the Lite DB — no
+// live fetch. Unknown connection or device → false (Ingest drops
+// unknown devices anyway).
+func (e *EventIngest) webhookConnectionOwnsDevice(ctx context.Context, connectionID, deviceID string) bool {
+	connTenant, err := e.st.GetConnectionTenant(ctx, connectionID)
+	if err != nil {
+		return false
+	}
+	deviceTenant, err := e.st.GetDeviceTenant(ctx, deviceID)
+	if err != nil {
+		return false
+	}
+	return connTenant == deviceTenant
+}
+
+// webhookCachedMessage maps a webhook message payload onto a cached
+// message (body → content, chat_id → chat_jid, per the payload
+// contract). Returns nil when the payload carries no message id.
+func webhookCachedMessage(deviceID, chatJID string, payload map[string]any) *store.CachedMessage {
+	id := webhookString(payload, "id", "message_id")
+	if id == "" {
+		return nil
+	}
+	ts := webhookTime(payload, "timestamp")
+	content := webhookString(payload, "body", "content")
+	mediaType := webhookString(payload, "media_type")
+	contextMetadata := ""
+	if replyID := webhookString(payload, "replied_to_id", "replied_id"); replyID != "" {
+		raw, err := json.Marshal(map[string]any{"replied_to_id": replyID})
+		if err == nil {
+			contextMetadata = string(raw)
+		}
+	}
+	return &store.CachedMessage{
+		DeviceID:          deviceID,
+		ChatJID:           chatJID,
+		ID:                id,
+		SenderJID:         webhookString(payload, "from", "sender_jid"),
+		SenderDisplayName: webhookString(payload, "sender_display_name", "from_name", "pushname"),
+		Content:           content,
+		Timestamp:         ts.UTC().Format(time.RFC3339),
+		TimestampMs:       ts.UnixMilli(),
+		IsFromMe:          webhookBool(payload, "is_from_me", "from_me"),
+		MediaType:         mediaType,
+		Filename:          webhookString(payload, "filename"),
+		URL:               webhookString(payload, "url"),
+		FileLength:        int64(webhookInt(payload, "file_length")),
+		ContextMetadata:   contextMetadata,
+	}
+}
+
+func webhookString(payload map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := payload[key]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func webhookBool(payload map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if v, ok := payload[key]; ok {
+			if b, ok := v.(bool); ok {
+				return b
+			}
+		}
+	}
+	return false
+}
+
+func webhookInt(payload map[string]any, keys ...string) int64 {
+	for _, key := range keys {
+		if v, ok := payload[key]; ok {
+			switch n := v.(type) {
+			case float64:
+				return int64(n)
+			case int64:
+				return n
+			case json.Number:
+				if i, err := n.Int64(); err == nil {
+					return i
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// webhookTime parses an RFC3339 timestamp string, a unix-seconds
+// number, or a unix-milliseconds number; zero when absent.
+func webhookTime(payload map[string]any, keys ...string) time.Time {
+	for _, key := range keys {
+		v, ok := payload[key]
+		if !ok {
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(t)); err == nil {
+				return parsed
+			}
+		case float64:
+			if t > 1e12 {
+				return time.UnixMilli(int64(t)).UTC()
+			}
+			return time.Unix(int64(t), 0).UTC()
+		}
+	}
+	return time.Time{}
+}

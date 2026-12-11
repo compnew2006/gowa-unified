@@ -1,0 +1,438 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+)
+
+// cached_messages population, seq-based unread counts and last-message
+// previews (PR6).
+//
+// Mirrors Lite server/db/messages-repo.ts (upsertCachedMessages,
+// nextMessageSeq), messages-unread.ts (countUnreadScoped) and
+// messages-previews.ts (getLastMessagePreviews). Seqs are GLOBAL
+// (MAX(seq)+1 across all tenants, Lite semantics) and assigned inside
+// the upsert transaction, which the store serializes (single writer
+// connection); migration 005 also enforces uniqueness with a UNIQUE
+// index as defense-in-depth.
+
+// CachedMessage is one row of cached_messages (Lite's message cache).
+// Timestamp is ISO-8601 text; TimestampMs is the same instant in unix
+// milliseconds; CachedAt/UpdatedAt are unix seconds (Go convention).
+type CachedMessage struct {
+	ConnectionID      string
+	DeviceID          string
+	ChatJID           string
+	ID                string
+	Seq               int64
+	SenderJID         string
+	SenderDisplayName string
+	Content           string
+	Timestamp         string
+	TimestampMs       int64
+	IsFromMe          bool
+	MediaType         string
+	ReactionsJSON     string
+	ContextMetadata   string
+	Filename          string
+	URL               string
+	FileLength        int64
+	IsRevoked         bool
+	RevokedAt         string
+	RevokedBy         string
+	IsEdited          bool
+	EditedAt          string
+	IsUnreadCandidate bool
+	CachedAt          int64
+	UpdatedAt         int64
+}
+
+// UpsertCachedOptions controls the unread marking of newly cached
+// messages.
+type UpsertCachedOptions struct {
+	// MarkUnreadCandidate flags inbound (not from-me) messages as
+	// unread candidates, like Lite's markUnreadCandidate on relay.
+	MarkUnreadCandidate bool
+}
+
+// UpsertCachedMessages inserts or merges messages, assigning a fresh
+// global seq to each new row and keeping the seq of an existing row.
+// Merge rules (Lite upsertCachedMessages): incoming non-blank
+// content/media/filename/url/context/sender wins, else the existing
+// value; is_revoked and is_edited are sticky; a message whose existing
+// row had payload but whose incoming row has none is treated as
+// revoked ("disappeared content"). Returns the stored rows in input
+// order, with their seqs.
+func (s *Store) UpsertCachedMessages(ctx context.Context, tenantID string, msgs []CachedMessage, opts UpsertCachedOptions) ([]CachedMessage, error) {
+	now := time.Now().UTC()
+	stored := make([]CachedMessage, 0, len(msgs))
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		for _, msg := range msgs {
+			row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, opts, now)
+			if err != nil {
+				return err
+			}
+			stored = append(stored, row)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return stored, nil
+}
+
+func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID string, msg CachedMessage, opts UpsertCachedOptions, now time.Time) (CachedMessage, error) {
+	existing, err := s.getCachedMessageTx(ctx, tx, tenantID, msg.ConnectionID, msg.DeviceID, msg.ChatJID, msg.ID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return CachedMessage{}, err
+	}
+	if existing != nil {
+		merged := *existing
+		merged.SenderJID = firstNonBlank(msg.SenderJID, existing.SenderJID)
+		merged.SenderDisplayName = firstNonBlank(msg.SenderDisplayName, existing.SenderDisplayName)
+		merged.Content = firstNonBlank(msg.Content, existing.Content)
+		merged.MediaType = firstNonBlank(msg.MediaType, existing.MediaType)
+		merged.Filename = firstNonBlank(msg.Filename, existing.Filename)
+		merged.URL = firstNonBlank(msg.URL, existing.URL)
+		merged.ContextMetadata = firstNonBlank(msg.ContextMetadata, existing.ContextMetadata)
+		if msg.ReactionsJSON != "" && msg.ReactionsJSON != "[]" {
+			merged.ReactionsJSON = msg.ReactionsJSON
+		}
+		if msg.TimestampMs != 0 {
+			merged.Timestamp = msg.Timestamp
+			merged.TimestampMs = msg.TimestampMs
+		}
+		if msg.FileLength != 0 {
+			merged.FileLength = msg.FileLength
+		}
+		merged.IsFromMe = existing.IsFromMe || msg.IsFromMe
+		merged.IsRevoked = existing.IsRevoked || msg.IsRevoked
+		if msg.IsRevoked {
+			merged.RevokedAt = firstNonBlank(msg.RevokedAt, existing.RevokedAt)
+			merged.RevokedBy = firstNonBlank(msg.RevokedBy, existing.RevokedBy)
+		}
+		merged.IsEdited = existing.IsEdited || msg.IsEdited
+		merged.EditedAt = firstNonBlank(msg.EditedAt, existing.EditedAt)
+		// Disappeared content: the row had payload, the incoming row
+		// has none — the message was deleted elsewhere.
+		if (existing.Content != "" || existing.MediaType != "") && msg.Content == "" && msg.MediaType == "" {
+			merged.IsRevoked = true
+		}
+		if opts.MarkUnreadCandidate && !msg.IsFromMe && !merged.IsRevoked {
+			merged.IsUnreadCandidate = true
+		}
+		merged.UpdatedAt = unix(now)
+		if _, err := tx.ExecContext(ctx, `
+UPDATE cached_messages SET
+  sender_jid = ?, sender_display_name = ?, content = ?, timestamp = ?, timestamp_ms = ?,
+  is_from_me = ?, media_type = ?, reactions_json = ?, context_metadata = ?,
+  filename = ?, url = ?, file_length = ?, is_revoked = ?, revoked_at = ?, revoked_by = ?,
+  is_edited = ?, edited_at = ?, is_unread_candidate = ?, updated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
+			merged.SenderJID, merged.SenderDisplayName, merged.Content, merged.Timestamp, merged.TimestampMs,
+			boolToInt(merged.IsFromMe), merged.MediaType, merged.ReactionsJSON, merged.ContextMetadata,
+			merged.Filename, merged.URL, merged.FileLength, boolToInt(merged.IsRevoked), merged.RevokedAt, merged.RevokedBy,
+			boolToInt(merged.IsEdited), merged.EditedAt, boolToInt(merged.IsUnreadCandidate), merged.UpdatedAt,
+			tenantID, msg.ConnectionID, msg.DeviceID, msg.ChatJID, msg.ID); err != nil {
+			return CachedMessage{}, err
+		}
+		if err := s.touchChatSyncStateTx(ctx, tx, tenantID, msg.ConnectionID, msg.DeviceID, msg.ChatJID, now); err != nil {
+			return CachedMessage{}, err
+		}
+		return merged, nil
+	}
+
+	// New row: the next global seq.
+	var maxSeq sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM cached_messages`).Scan(&maxSeq); err != nil {
+		return CachedMessage{}, err
+	}
+	seq := int64(1)
+	if maxSeq.Valid {
+		seq = maxSeq.Int64 + 1
+	}
+	msg.Seq = seq
+	msg.IsUnreadCandidate = opts.MarkUnreadCandidate && !msg.IsFromMe && !msg.IsRevoked
+	if msg.ReactionsJSON == "" {
+		msg.ReactionsJSON = "[]"
+	}
+	msg.CachedAt = unix(now)
+	msg.UpdatedAt = unix(now)
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO cached_messages
+  (connection_id, device_id, chat_jid, id, seq, sender_jid, sender_display_name,
+   content, timestamp, timestamp_ms, is_from_me, media_type, reactions_json,
+   context_metadata, filename, url, file_length, is_revoked, revoked_at, revoked_by,
+   is_edited, edited_at, is_unread_candidate, cached_at, updated_at, tenant_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ConnectionID, msg.DeviceID, msg.ChatJID, msg.ID, msg.Seq,
+		msg.SenderJID, msg.SenderDisplayName, msg.Content, msg.Timestamp, msg.TimestampMs,
+		boolToInt(msg.IsFromMe), msg.MediaType, msg.ReactionsJSON, msg.ContextMetadata,
+		msg.Filename, msg.URL, msg.FileLength, boolToInt(msg.IsRevoked), msg.RevokedAt, msg.RevokedBy,
+		boolToInt(msg.IsEdited), msg.EditedAt, boolToInt(msg.IsUnreadCandidate),
+		msg.CachedAt, msg.UpdatedAt, tenantID); err != nil {
+		return CachedMessage{}, err
+	}
+	if err := s.touchChatSyncStateTx(ctx, tx, tenantID, msg.ConnectionID, msg.DeviceID, msg.ChatJID, now); err != nil {
+		return CachedMessage{}, err
+	}
+	return msg, nil
+}
+
+// touchChatSyncStateTx marks the chat as having messages (Lite's
+// upsertCachedMessages touches chat_sync_state with has_messages=1).
+func (s *Store) touchChatSyncStateTx(ctx context.Context, tx *sql.Tx, tenantID, connectionID, deviceID, chatJID string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO chat_sync_state
+  (connection_id, device_id, chat_jid, last_message_time, last_message_ms, needs_catchup, catchup_prev_ms, has_messages, updated_at, tenant_id)
+VALUES (?, ?, ?, '', 0, 0, 0, 1, ?, ?)
+ON CONFLICT(connection_id, device_id, chat_jid) DO UPDATE SET has_messages = 1, updated_at = excluded.updated_at`,
+		connectionID, deviceID, chatJID, unix(now), tenantID)
+	return err
+}
+
+func firstNonBlank(incoming, existing string) string {
+	if strings.TrimSpace(incoming) != "" {
+		return incoming
+	}
+	return existing
+}
+
+// MaxCachedSeq returns the highest assigned seq (0 when the cache is
+// empty). MarkChatRead targets this value (Lite markChatReadForUser).
+func (s *Store) MaxCachedSeq(ctx context.Context) (int64, error) {
+	var max sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(seq) FROM cached_messages`).Scan(&max); err != nil {
+		return 0, err
+	}
+	if !max.Valid {
+		return 0, nil
+	}
+	return max.Int64, nil
+}
+
+// GetCachedMessage returns one cached message, or ErrNotFound (also
+// when the row belongs to another tenant).
+func (s *Store) GetCachedMessage(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id string) (*CachedMessage, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return s.getCachedMessageTx(ctx, tx, tenantID, connectionID, deviceID, chatJID, id)
+}
+
+func (s *Store) getCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID, connectionID, deviceID, chatJID, id string) (*CachedMessage, error) {
+	var m CachedMessage
+	var isFromMe, isRevoked, isEdited, isUnread int64
+	var revokedAt, revokedBy, editedAt sql.NullString
+	err := tx.QueryRowContext(ctx, `
+SELECT connection_id, device_id, chat_jid, id, seq, sender_jid, sender_display_name,
+  content, timestamp, timestamp_ms, is_from_me, media_type, reactions_json,
+  context_metadata, filename, url, file_length, is_revoked, revoked_at, revoked_by,
+  is_edited, edited_at, is_unread_candidate, cached_at, updated_at
+FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
+		tenantID, connectionID, deviceID, chatJID, id).Scan(
+		&m.ConnectionID, &m.DeviceID, &m.ChatJID, &m.ID, &m.Seq,
+		&m.SenderJID, &m.SenderDisplayName, &m.Content, &m.Timestamp, &m.TimestampMs,
+		&isFromMe, &m.MediaType, &m.ReactionsJSON, &m.ContextMetadata,
+		&m.Filename, &m.URL, &m.FileLength, &isRevoked, &revokedAt, &revokedBy,
+		&isEdited, &editedAt, &isUnread, &m.CachedAt, &m.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	m.IsFromMe = isFromMe != 0
+	m.IsRevoked = isRevoked != 0
+	m.IsEdited = isEdited != 0
+	m.IsUnreadCandidate = isUnread != 0
+	if revokedAt.Valid {
+		m.RevokedAt = revokedAt.String
+	}
+	if revokedBy.Valid {
+		m.RevokedBy = revokedBy.String
+	}
+	if editedAt.Valid {
+		m.EditedAt = editedAt.String
+	}
+	return &m, nil
+}
+
+// MarkCachedMessageRevoked flags a cached message as revoked. Returns
+// false when the message was never cached (no-op).
+func (s *Store) MarkCachedMessageRevoked(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id, by string, at time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE cached_messages
+SET is_revoked = 1, revoked_at = ?, revoked_by = ?, updated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ? AND is_revoked = 0`,
+		at.UTC().Format(time.RFC3339), by, unix(time.Now().UTC()), tenantID, connectionID, deviceID, chatJID, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// RecordReactionChange stores one reaction change (Lite
+// storeMessageReaction). Newer timestamps win; an equal timestamp with
+// a different emoji also wins; an empty emoji is a removal (the row is
+// kept with an empty emoji so the removal itself is ordered). Returns
+// whether the row changed.
+func (s *Store) RecordReactionChange(ctx context.Context, tenantID, connectionID, deviceID, chatJID, messageID, actor, emoji, senderJID, senderDisplayName string, isFromMe bool, timestampMs int64) (bool, error) {
+	now := time.Now().UTC().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO message_reaction_changes
+  (connection_id, device_id, chat_jid, message_id, actor, emoji, sender_jid,
+   sender_display_name, is_from_me, timestamp_ms, received_at, tenant_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(connection_id, device_id, chat_jid, message_id, actor) DO UPDATE SET
+  emoji = excluded.emoji, sender_jid = excluded.sender_jid,
+  sender_display_name = excluded.sender_display_name, is_from_me = excluded.is_from_me,
+  timestamp_ms = excluded.timestamp_ms, received_at = excluded.received_at
+WHERE excluded.timestamp_ms > message_reaction_changes.timestamp_ms
+   OR (excluded.timestamp_ms = message_reaction_changes.timestamp_ms
+       AND excluded.emoji <> message_reaction_changes.emoji)`,
+		connectionID, deviceID, chatJID, messageID, actor, emoji, senderJID,
+		senderDisplayName, boolToInt(isFromMe), timestampMs, now, tenantID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// CachedChatRef identifies one chat for batched unread/preview queries.
+type CachedChatRef struct {
+	ConnectionID string
+	DeviceID     string
+	ChatJID      string
+}
+
+// CachedChatKey is the map key for a chat ref: connection::device::chat
+// (Lite's scopedChatKey).
+func CachedChatKey(ref CachedChatRef) string {
+	return ref.ConnectionID + "::" + ref.DeviceID + "::" + ref.ChatJID
+}
+
+// GetUnreadCounts returns the exact unread count per chat: unread
+// candidates with seq past the user's read seq (Lite
+// countUnreadScoped). A chat with no read row counts every candidate
+// cached after the user was created; a missing user counts all
+// candidates. A manual-unread flag forces at least 1.
+func (s *Store) GetUnreadCounts(ctx context.Context, tenantID string, userID int64, refs []CachedChatRef) (map[string]int, error) {
+	var userCreated int64
+	err := s.db.QueryRowContext(ctx, `SELECT created_at FROM users WHERE id = ?`, userID).Scan(&userCreated)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	out := make(map[string]int, len(refs))
+	for _, ref := range refs {
+		var lastReadSeq int64
+		var manual int64
+		hasRow := true
+		err := s.db.QueryRowContext(ctx, `
+SELECT last_read_seq, manual_unread FROM user_chat_read_states
+WHERE tenant_id = ? AND user_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
+			tenantID, userID, ref.ConnectionID, ref.DeviceID, ref.ChatJID).Scan(&lastReadSeq, &manual)
+		if errors.Is(err, sql.ErrNoRows) {
+			hasRow = false
+		} else if err != nil {
+			return nil, err
+		}
+		var count int
+		if hasRow {
+			err = s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND is_from_me = 0 AND is_revoked = 0 AND is_unread_candidate = 1 AND seq > ?`,
+				tenantID, ref.ConnectionID, ref.DeviceID, ref.ChatJID, lastReadSeq).Scan(&count)
+		} else {
+			err = s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND is_from_me = 0 AND is_revoked = 0 AND is_unread_candidate = 1 AND seq > 0 AND cached_at >= ?`,
+				tenantID, ref.ConnectionID, ref.DeviceID, ref.ChatJID, userCreated).Scan(&count)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if manual != 0 && count < 1 {
+			count = 1
+		}
+		out[CachedChatKey(ref)] = count
+	}
+	return out, nil
+}
+
+// LastMessagePreview is the inbox list's last-message text + media type
+// for one chat.
+type LastMessagePreview struct {
+	Text      string
+	MediaType string
+}
+
+// GetLastMessagePreviews returns, per chat, the latest non-revoked
+// message that has text or media (Lite getLastMessagePreviews: one
+// batched statement per page, latest by timestamp_ms then seq).
+func (s *Store) GetLastMessagePreviews(ctx context.Context, tenantID string, refs []CachedChatRef) (map[string]LastMessagePreview, error) {
+	out := make(map[string]LastMessagePreview, len(refs))
+	for _, ref := range refs {
+		var text, mediaType string
+		err := s.db.QueryRowContext(ctx, `
+SELECT content, media_type FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND is_revoked = 0 AND (content != '' OR media_type != '')
+ORDER BY timestamp_ms DESC, seq DESC LIMIT 1`,
+			tenantID, ref.ConnectionID, ref.DeviceID, ref.ChatJID).Scan(&text, &mediaType)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[CachedChatKey(ref)] = LastMessagePreview{Text: text, MediaType: mediaType}
+	}
+	return out, nil
+}
+
+// RecordSentMessage caches a just-sent message (from-me) and marks the
+// chat read up to its seq, in one transaction (Lite's send route does
+// upsertCachedMessages + markChatReadForUser in a single transaction).
+// Returns the sent message's seq.
+func (s *Store) RecordSentMessage(ctx context.Context, tenantID string, userID int64, msg CachedMessage) (int64, error) {
+	var seq int64
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, UpsertCachedOptions{}, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		seq = row.Seq
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO user_chat_read_states (connection_id, user_id, device_id, chat_jid, last_read_seq, last_read_at, manual_unread, updated_at, tenant_id)
+VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+ON CONFLICT(connection_id, user_id, device_id, chat_jid) DO UPDATE SET
+  last_read_seq = MAX(user_chat_read_states.last_read_seq, excluded.last_read_seq),
+  last_read_at = excluded.last_read_at,
+  manual_unread = 0,
+  updated_at = excluded.updated_at`,
+			msg.ConnectionID, userID, msg.DeviceID, msg.ChatJID, seq, unix(time.Now().UTC()), unix(time.Now().UTC()), tenantID)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return seq, nil
+}

@@ -99,6 +99,8 @@ type UnifiedChat struct {
 	JID             string  `json:"jid"`
 	Name            string  `json:"name"`
 	LastMessageTime string  `json:"last_message_time,omitempty"`
+	LastMessageText string  `json:"last_message_text,omitempty"`
+	LastMessageType string  `json:"last_message_type,omitempty"`
 	Archived        bool    `json:"archived"`
 	UnreadCount     int     `json:"unread_count"`
 	IsFavourite     bool    `json:"is_favourite"`
@@ -239,8 +241,9 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 			if err != nil {
 				return nil, err
 			}
+			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
 			for _, row := range rows {
-				chats = append(chats, s.enrichEmbeddedChat(ctx, dev, row, e))
+				chats = append(chats, s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews))
 			}
 			continue
 		}
@@ -256,8 +259,9 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
 			continue
 		}
+		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(resp.Data))
 		for _, info := range resp.Data {
-			chats = append(chats, s.enrichRemoteChat(dev, info, e))
+			chats = append(chats, s.enrichRemoteChat(dev, info, e, unread, previews))
 		}
 	}
 
@@ -329,7 +333,37 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 
 // enrichEmbeddedChat applies the Lite-table enrichment to one
 // embedded chat row and computes its unread count.
-func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment) UnifiedChat {
+// cachedEnrichment loads the exact seq-based unread counts and
+// last-message previews for one device's chats in two batched store
+// calls (no N+1). A store error degrades to empty maps (unread 0, no
+// preview) rather than failing the whole list.
+func (s *InboxService) cachedEnrichment(ctx context.Context, tenantID string, userID int64, dev ScopedDevice, jids []string) (map[string]int, map[string]store.LastMessagePreview) {
+	refs := make([]store.CachedChatRef, 0, len(jids))
+	for _, jid := range jids {
+		refs = append(refs, store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: jid})
+	}
+	unread, _ := s.st.GetUnreadCounts(ctx, tenantID, userID, refs)
+	previews, _ := s.st.GetLastMessagePreviews(ctx, tenantID, refs)
+	return unread, previews
+}
+
+func chatJIDs(rows []*domainChatStorage.Chat) []string {
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, row.JID)
+	}
+	return out
+}
+
+func remoteChatJIDs(infos []domainChat.ChatInfo) []string {
+	out := make([]string, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, info.JID)
+	}
+	return out
+}
+
+func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview) UnifiedChat {
 	c := UnifiedChat{
 		DeviceID: dev.StorageID, ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
 		JID: row.JID, Name: row.Name, Archived: row.Archived,
@@ -344,29 +378,24 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 		c.MutedUntilMs = p.MutedUntilMs
 		c.IsMuted = p.MutedUntilMs == -1 || p.MutedUntilMs > time.Now().UnixMilli()
 	}
-	// Unread (interim, PR5): messages after the last read time when a
-	// read-state row exists; no row → 0; manual unread → at least 1.
-	// Exact seq-based unread lands with PR6's cached_messages
-	// population (Lite's unread machinery keys on cached seqs).
-	if rs, ok := e.reads[row.JID]; ok {
-		after := rs.LastReadAt.Add(time.Second)
-		msgs, err := s.chatRepo.GetMessages(&domainChatStorage.MessageFilter{
-			DeviceID: dev.StorageID, ChatJID: row.JID, StartTime: &after, Limit: 1000,
-		})
-		if err == nil {
-			c.UnreadCount = len(msgs)
-		}
-		if rs.ManualUnread && c.UnreadCount < 1 {
-			c.UnreadCount = 1
-		}
+	// Unread (PR6, exact): seq-based counts from cached_messages
+	// (Lite countUnreadScoped); a manual-unread flag forces at least 1
+	// inside GetUnreadCounts. The preview is the latest non-revoked
+	// cached message with text or media.
+	key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: row.JID})
+	c.UnreadCount = unread[key]
+	if p, ok := previews[key]; ok {
+		c.LastMessageText = p.Text
+		c.LastMessageType = p.MediaType
 	}
 	return c
 }
 
 // enrichRemoteChat applies the Lite-table enrichment to one remote
-// chat. Remote unread is 0 in PR5 (no local message rows to count
-// against; the remote gateway owns the read state until PR6).
-func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatInfo, e *chatEnrichment) UnifiedChat {
+// chat. Remote unread counts come from the same cached_messages store
+// (remote messages land there via the webhook/event sink); a chat with
+// no cached rows shows 0, as in PR5.
+func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatInfo, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview) UnifiedChat {
 	c := UnifiedChat{
 		DeviceID: dev.StorageID, ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
 		JID: info.JID, Name: info.Name, Archived: info.Archived,
@@ -381,8 +410,11 @@ func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatIn
 		c.MutedUntilMs = p.MutedUntilMs
 		c.IsMuted = p.MutedUntilMs == -1 || p.MutedUntilMs > time.Now().UnixMilli()
 	}
-	if rs, ok := e.reads[info.JID]; ok && rs.ManualUnread {
-		c.UnreadCount = 1
+	key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: info.JID})
+	c.UnreadCount = unread[key]
+	if p, ok := previews[key]; ok {
+		c.LastMessageText = p.Text
+		c.LastMessageType = p.MediaType
 	}
 	return c
 }
@@ -410,6 +442,30 @@ func (s *InboxService) ListMessages(ctx context.Context, userID int64, deviceID,
 		return s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
 	}
 	return s.listRemoteMessages(ctx, target, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+}
+
+// VerifyEmbeddedChat verifies one chat exists on one embedded device
+// (storage id). It is the send service's R15 check: embedded sends
+// verify chat existence before the gateway call. A missing chat (or a
+// chat on another device) is store.ErrNotFound.
+func (s *InboxService) VerifyEmbeddedChat(ctx context.Context, storageID, chatJID string) error {
+	return s.requireEmbeddedChat(ctx, storageID, chatJID)
+}
+
+// VerifyRemoteChat verifies one chat exists on one remote device: the
+// remote gateway call itself is the verification (R15 — no separate
+// pre-check round-trip exists for remote chats, and the Lite cache
+// cannot prove a chat the gateway knows). A limit-1 message fetch is
+// the cheapest read; any gateway error (unknown chat, down gateway)
+// denies the check. Used by the WS PresenceChecker (fix round 1, I1).
+func (s *InboxService) VerifyRemoteChat(ctx context.Context, target *ResolvedDevice, chatJID string) error {
+	if target == nil || target.Client == nil {
+		return store.ErrNotFound
+	}
+	var resp domainChat.GetChatMessagesResponse
+	return target.Client.FetchForDevice(ctx, http.MethodGet,
+		"/chat/"+url.PathEscape(chatJID)+"/messages",
+		map[string]string{"limit": "1"}, nil, &resp, target.GatewayID)
 }
 
 // requireEmbeddedChat verifies one chat exists on one device.
@@ -573,24 +629,15 @@ func (s *InboxService) MarkChatRead(ctx context.Context, userID int64, deviceID,
 	if err != nil {
 		return 0, err
 	}
-	var seq int64
 	now := time.Now().UTC()
 	if target.Embedded {
 		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
 			return 0, err
 		}
-		seq, err = s.chatRepo.GetChatMessageCountByDevice(target.StorageID, chatJID)
-		if err != nil {
-			return 0, err
-		}
-	} else {
-		// Remote: the total message count is the read seq proxy.
-		var resp domainChat.GetChatMessagesResponse
-		if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/chat/"+url.PathEscape(chatJID)+"/messages",
-			map[string]string{"limit": "1", "offset": "0"}, nil, &resp, target.GatewayID); err != nil {
-			return 0, err
-		}
-		seq = int64(resp.Pagination.Total)
+	}
+	seq, err := s.st.MaxCachedSeq(ctx)
+	if err != nil {
+		return 0, err
 	}
 	if err := s.st.MarkChatRead(ctx, tenantID, userID, target.ConnectionID, target.StorageID, chatJID, seq, now); err != nil {
 		return 0, err
@@ -788,6 +835,13 @@ func (s *InboxService) MediaFile(ctx context.Context, deviceID, chatJID, message
 		return "", "", nil, err
 	}
 	return firstNonEmpty(ct, firstNonEmpty(resp.MIMEType, "application/octet-stream")), firstNonEmpty(msg.Filename, messageID), data, nil
+}
+
+// FindEmbeddedMessage loads one message device-scoped (exported for
+// the send service's revoke ownership fallback: messages that predate
+// the Lite cache are proven in GOWA's chat storage instead).
+func (s *InboxService) FindEmbeddedMessage(ctx context.Context, storageID, chatJID, messageID string) (*domainChatStorage.Message, error) {
+	return s.findEmbeddedMessage(ctx, storageID, chatJID, messageID)
 }
 
 // findEmbeddedMessage loads one message device-scoped, via the

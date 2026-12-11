@@ -54,6 +54,14 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"code": "VALIDATION_ERROR", "message": valErr.Error(),
 		})
+	case errors.Is(err, service.ErrSendInProgress):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "SEND_ALREADY_IN_PROGRESS", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrIdempotencyConflict):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),
+		})
 	default:
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"code": "INTERNAL_ERROR", "message": err.Error(),

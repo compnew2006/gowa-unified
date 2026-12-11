@@ -1,0 +1,333 @@
+package ws
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	fws "github.com/fasthttp/websocket"
+	"github.com/gofiber/fiber/v3"
+	"github.com/stretchr/testify/require"
+)
+
+// PR6 (send/WS) hub tests: Lite WS protocol — ticket auth via
+// /api/auth/ws-ticket, batch frames per Lite src/lib/events.ts:313,
+// device-scoped subscriptions, tenant isolation. Mirrors Lite
+// server/ws-bridge/client-hub.ts (ClientHub) + src/lib/ws.ts (WsClient).
+
+type testUsers struct {
+	mu    sync.Mutex
+	users map[int64]*WsUser
+}
+
+func (u *testUsers) resolve(_ context.Context, id int64) (*WsUser, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if w, ok := u.users[id]; ok {
+		return w, nil
+	}
+	return nil, fmt.Errorf("no such user %d", id)
+}
+
+func testHub(t *testing.T) (*Hub, *testUsers, func(int64) string) {
+	t.Helper()
+	users := &testUsers{users: map[int64]*WsUser{
+		1: {ID: 1, Username: "alice", DisplayName: "Alice", TenantID: strptr("tnt_a"), IsActive: true},
+		2: {ID: 2, Username: "bob", DisplayName: "Bob", TenantID: strptr("tnt_b"), IsActive: true},
+		3: {ID: 3, Username: "root", DisplayName: "Root", TenantID: nil, IsSuperAdmin: true, IsActive: true},
+	}}
+	// Single-use tickets, like the real AuthService.IssueWsTicket /
+	// ConsumeWsTicket (30s TTL, one use).
+	var mu sync.Mutex
+	tickets := map[string]int64{"good-a": 1, "good-b": 2, "good-root": 3}
+	seq := 0
+	issue := func(userID int64) string {
+		mu.Lock()
+		defer mu.Unlock()
+		seq++
+		ticket := fmt.Sprintf("ticket-%d-%d", userID, seq)
+		tickets[ticket] = userID
+		return ticket
+	}
+	hub := NewHub(
+		func(ticket string) (int64, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			id, ok := tickets[ticket]
+			if ok {
+				delete(tickets, ticket)
+			}
+			return id, ok
+		},
+		users.resolve,
+		func(_ context.Context, _ *WsUser) (BridgeStatus, error) {
+			return BridgeStatus{Message: "connected", Connections: []BridgeConnection{
+				{ConnectionID: "", ConnectionName: "Embedded", Status: "connected", UpstreamDevices: []string{"111@s.whatsapp.net"}},
+			}}, nil
+		},
+	)
+	hub.FlushInterval = 20 * time.Millisecond
+	hub.BatchMax = 50
+	hub.ClientQueueSize = 16
+	hub.ViewerTTL = time.Minute
+	hub.PresenceSweepInterval = time.Minute
+	hub.PresenceChecker = func(_ context.Context, _ *WsUser, _, _, _ string) bool { return true }
+	t.Cleanup(func() { hub.Stop() })
+	return hub, users, issue
+}
+
+func strptr(s string) *string { return &s }
+
+func testApp(t *testing.T, hub *Hub) (string, func()) {
+	t.Helper()
+	app := fiber.New()
+	app.Get("/ws", hub.Handler())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln) }()
+	t.Cleanup(func() { _ = app.Shutdown() })
+	// Wait until the listener accepts, so the first dial cannot race it.
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 100*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
+	return "ws://" + ln.Addr().String() + "/ws", func() {}
+}
+
+func dialWS(t *testing.T, url, ticket string) *fws.Conn {
+	t.Helper()
+	dialer := fws.Dialer{HandshakeTimeout: 5 * time.Second}
+	conn, resp, err := dialer.Dial(url+"?ticket="+ticket, nil)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func readFrame(t *testing.T, conn *fws.Conn) WsEvent {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, data, err := conn.ReadMessage()
+	require.NoError(t, err)
+	var frame WsEvent
+	require.NoError(t, json.Unmarshal(data, &frame))
+	return frame
+}
+
+func readRaw(t *testing.T, conn *fws.Conn) map[string]any {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, data, err := conn.ReadMessage()
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(data, &raw))
+	return raw
+}
+
+func TestWsTicketAuth(t *testing.T) {
+	hub, _, _ := testHub(t)
+	app := fiber.New()
+	app.Get("/ws", hub.Handler())
+
+	// Bad ticket, no upgrade: 401 before any upgrade attempt.
+	resp, err := app.Test(newRequest(t, "GET", "/ws?ticket=nope"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+
+	// Missing ticket: 401.
+	resp, err = app.Test(newRequest(t, "GET", "/ws"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+
+	// Valid ticket but no WS upgrade: 426 Upgrade Required.
+	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket=good-a"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
+}
+
+func newRequest(t *testing.T, method, target string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(method, target, nil)
+	require.NoError(t, err)
+	return req
+}
+
+func TestWsConnectReceivesBridgeStatus(t *testing.T) {
+	hub, _, _ := testHub(t)
+	url, _ := testApp(t, hub)
+
+	conn := dialWS(t, url, "good-a")
+	frame := readFrame(t, conn)
+	require.Equal(t, "BRIDGE_STATUS", frame.Code)
+	require.Equal(t, "connected", frame.Message)
+	require.Equal(t, 1, hub.ClientCount())
+}
+
+func TestWsBroadcastSingleAndBatch(t *testing.T) {
+	hub, _, _ := testHub(t)
+	url, _ := testApp(t, hub)
+
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+	connB := dialWS(t, url, "good-b")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connB).Code)
+
+	// A single event arrives unwrapped (today's wire format).
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", Message: "", DeviceID: "111@s.whatsapp.net",
+		Result: map[string]any{"id": "m1"}})
+	frame := readFrame(t, connA)
+	require.Equal(t, "MESSAGE_RECEIVED", frame.Code)
+	require.Equal(t, "111@s.whatsapp.net", frame.DeviceID)
+
+	// Tenant B's client never sees tenant A's event.
+	_ = connB.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err := connB.ReadMessage()
+	require.Error(t, err, "tenant B must not receive tenant A's event")
+
+	// A burst becomes one WS_BATCH frame, in arrival order.
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", Result: map[string]any{"id": "m2"}})
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", Result: map[string]any{"id": "m3"}})
+	raw := readRaw(t, connA)
+	require.Equal(t, "WS_BATCH", raw["code"])
+	result, ok := raw["result"].(map[string]any)
+	require.True(t, ok)
+	events, ok := result["events"].([]any)
+	require.True(t, ok)
+	require.Len(t, events, 2)
+}
+
+func TestWsReconnectWithFreshTicket(t *testing.T) {
+	hub, _, issue := testHub(t)
+	url, _ := testApp(t, hub)
+
+	// First connection: subscribes, receives the status frame.
+	conn := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, conn).Code)
+	require.Equal(t, 1, hub.ClientCount())
+	_ = conn.Close()
+
+	// The old ticket is single-use: reconnecting with it fails.
+	dialer := fws.Dialer{HandshakeTimeout: 5 * time.Second}
+	_, resp, err := dialer.Dial(url+"?ticket=good-a", nil)
+	require.Error(t, err)
+	if resp != nil {
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	}
+
+	// A fresh ticket reconnects (catch-up: the client refetches the
+	// live lists over REST per Lite src/lib/ws-catchup.ts) and live
+	// events flow again.
+	conn2 := dialWS(t, url, issue(1))
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, conn2).Code)
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", Result: map[string]any{"id": "m9"}})
+	require.Equal(t, "MESSAGE_RECEIVED", readFrame(t, conn2).Code)
+}
+
+func TestWsSuperAdminGetsNoTenantEvents(t *testing.T) {
+	hub, _, _ := testHub(t)
+	url, _ := testApp(t, hub)
+
+	conn := dialWS(t, url, "good-root")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, conn).Code)
+
+	// Tenant events never reach the platform super-admin's socket: it
+	// owns no tenant's devices.
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", Result: map[string]any{"id": "m1"}})
+	_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err, "super-admin must not receive tenant events")
+}
+
+func TestWsPresenceNilCheckerDenies(t *testing.T) {
+	hub, _, _ := testHub(t)
+	// I1: a nil PresenceChecker must fail CLOSED (the field comment
+	// says "nil denies all") — a hub without a wired checker accepts
+	// no presence frame at all.
+	hub.PresenceChecker = nil
+	url, _ := testApp(t, hub)
+
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+
+	err := connA.WriteMessage(fws.TextMessage, []byte(
+		`{"code":"CHAT_VIEWING","device_id":"111@s.whatsapp.net","chat_jid":"333@s.whatsapp.net"}`))
+	require.NoError(t, err)
+	// No CHAT_VIEWERS frame: the frame was dropped, the client was
+	// never registered as a viewer.
+	_ = connA.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err = connA.ReadMessage()
+	require.Error(t, err, "nil PresenceChecker must deny the presence frame")
+}
+
+func TestWsPresenceViewers(t *testing.T) {
+	hub, _, _ := testHub(t)
+	url, _ := testApp(t, hub)
+
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+	connB := dialWS(t, url, "good-b")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connB).Code)
+
+	view := func(conn *fws.Conn) {
+		t.Helper()
+		err := conn.WriteMessage(fws.TextMessage, []byte(
+			`{"code":"CHAT_VIEWING","device_id":"111@s.whatsapp.net","chat_jid":"333@s.whatsapp.net"}`))
+		require.NoError(t, err)
+	}
+
+	// Alice views: she gets the viewer list with herself in it.
+	view(connA)
+	raw := readRaw(t, connA)
+	require.Equal(t, "CHAT_VIEWERS", raw["code"])
+	require.Equal(t, "111@s.whatsapp.net", raw["device_id"])
+	require.Len(t, viewersOf(t, raw), 1)
+
+	// Bob views: both viewers get the updated list (Alice + Bob).
+	view(connB)
+	require.Len(t, viewersOf(t, readRaw(t, connA)), 2)
+	require.Len(t, viewersOf(t, readRaw(t, connB)), 2)
+
+	// Alice leaves: Bob gets the updated list (Bob only); Alice gets
+	// nothing — Lite broadcasts to the chat's remaining viewers only.
+	err := connA.WriteMessage(fws.TextMessage, []byte(
+		`{"code":"CHAT_LEAVING","device_id":"111@s.whatsapp.net","chat_jid":"333@s.whatsapp.net"}`))
+	require.NoError(t, err)
+	require.Len(t, viewersOf(t, readRaw(t, connB)), 1)
+	_ = connA.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err = connA.ReadMessage()
+	require.Error(t, err, "the leaver must not receive the viewer list")
+}
+
+// viewersOf extracts the viewers array from a CHAT_VIEWERS frame.
+func viewersOf(t *testing.T, raw map[string]any) []any {
+	t.Helper()
+	result, ok := raw["result"].(map[string]any)
+	require.True(t, ok, "frame: %v", raw)
+	viewers, ok := result["viewers"].([]any)
+	require.True(t, ok, "frame: %v", raw)
+	return viewers
+}
+
+func TestWsReactionBypassesBatchQueue(t *testing.T) {
+	hub, _, _ := testHub(t)
+	url, _ := testApp(t, hub)
+
+	conn := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, conn).Code)
+
+	// A reaction is latency-sensitive: it is sent immediately, never
+	// queued behind the 100ms batch window (Lite client-hub.ts).
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_REACTION", Result: map[string]any{"emoji": "❤️"}})
+	frame := readFrame(t, conn)
+	require.Equal(t, "MESSAGE_REACTION", frame.Code)
+}
