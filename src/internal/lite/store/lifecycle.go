@@ -1260,3 +1260,313 @@ GROUP BY assigned_user_id`, tenantID)
 	}
 	return out, rows.Err()
 }
+
+// --- Close-rating prompt send (PR15, Lite server/db/close-rating-repo.ts) ---
+
+// ratingRetryDelaysMs is Lite's RATING_RETRY_DELAYS_MS (Task 4.10,
+// R13): the delay after failure N+1 is delays[min(N, 3)] — 1m, 5m,
+// 15m, 1h, then hourly.
+var ratingRetryDelaysMs = []int64{60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000}
+
+// ratingRetryDelayMs returns the backoff after the retryIndex-th
+// failure (0-based), capped at the last (hourly) delay.
+func ratingRetryDelayMs(retryIndex int) int64 {
+	if retryIndex < 0 {
+		retryIndex = 0
+	}
+	if retryIndex >= len(ratingRetryDelaysMs) {
+		retryIndex = len(ratingRetryDelaysMs) - 1
+	}
+	return ratingRetryDelaysMs[retryIndex]
+}
+
+// ratingRetryExhausted is Lite's ratingRetryExhausted: true once the
+// delays already spent reach the 24h window.
+func ratingRetryExhausted(retryCount int) bool {
+	var spentMs int64
+	for i := 0; i < retryCount; i++ {
+		spentMs += ratingRetryDelayMs(i)
+	}
+	return spentMs >= 24*60*60*1000
+}
+
+// GetCloseRatingByEvent returns one tenant's rating row by its
+// closed event id, or ErrNotFound.
+func (s *Store) GetCloseRatingByEvent(ctx context.Context, tenantID string, closedEventID int64) (*CloseRating, error) {
+	var r CloseRating
+	var sentAt sql.NullInt64
+	var promptID, replyID sql.NullString
+	var score sql.NullInt64
+	var ratedAt sql.NullInt64
+	var ratedID, closedByID sql.NullInt64
+	var tenantIDCol string
+	err := s.db.QueryRowContext(ctx, `
+SELECT closed_event_id, connection_id, device_id, chat_jid,
+  rated_user_id, rated_user_name, closed_by_user_id, status,
+  expires_at, next_retry_at, retry_count,
+  sent_at, prompt_message_id, reply_message_id, score, rated_at,
+  tenant_id
+FROM chat_close_ratings
+WHERE tenant_id = ? AND closed_event_id = ?`,
+		tenantID, closedEventID).Scan(
+		&r.ClosedEventID, &r.ConnectionID, &r.DeviceID, &r.ChatJID,
+		&ratedID, &r.RatedUserName, &closedByID, &r.Status,
+		&r.ExpiresAtMs, &r.NextRetryAtMs, &r.RetryCount,
+		&sentAt, &promptID, &replyID, &score, &ratedAt, &tenantIDCol)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if ratedID.Valid {
+		r.RatedUserID = &ratedID.Int64
+	}
+	if closedByID.Valid {
+		r.ClosedByUserID = &closedByID.Int64
+	}
+	if sentAt.Valid {
+		r.SentAtMs = &sentAt.Int64
+	}
+	if promptID.Valid {
+		r.PromptMessageID = &promptID.String
+	}
+	if replyID.Valid {
+		r.ReplyMessageID = &replyID.String
+	}
+	if score.Valid {
+		v := int(score.Int64)
+		r.Score = &v
+	}
+	if ratedAt.Valid {
+		t := time.Unix(ratedAt.Int64, 0).UTC()
+		r.RatedAt = &t
+	}
+	return &r, nil
+}
+
+// ClaimQueuedRating claims one queued rating for sending (Lite
+// claimQueuedRating): the row moves queued → sending, only when it
+// is unexpired, its retry is due, and the chat is still closed.
+// It returns ErrNotFound when there is nothing to claim. SQLite has
+// no RETURNING support in the mattn driver path used here, so the
+// claim is an UPDATE followed by a read of the claimed row.
+func (s *Store) ClaimQueuedRating(ctx context.Context, tenantID string, closedEventID int64, nowMs int64) (*CloseRating, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE chat_close_ratings SET status = 'sending'
+WHERE tenant_id = ? AND closed_event_id = ? AND status = 'queued'
+  AND expires_at > ? AND next_retry_at <= ?
+  AND EXISTS (
+    SELECT 1 FROM chat_assignments a
+    WHERE a.tenant_id = chat_close_ratings.tenant_id
+      AND a.connection_id = chat_close_ratings.connection_id
+      AND a.device_id = chat_close_ratings.device_id
+      AND a.chat_jid = chat_close_ratings.chat_jid AND a.status = 'closed'
+  )`,
+		tenantID, closedEventID, nowMs, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetCloseRatingByEvent(ctx, tenantID, closedEventID)
+}
+
+// MarkRatingPromptSent marks a claimed (sending) row as pending
+// with its gateway message id (Lite markRatingPromptSent): the
+// rating window restarts at the send, retries reset.
+func (s *Store) MarkRatingPromptSent(ctx context.Context, tenantID string, closedEventID int64, messageID string, sentAtMs, expiresAtMs int64) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE chat_close_ratings
+SET status = 'pending', prompt_message_id = ?, sent_at = ?, expires_at = ?,
+    retry_count = 0, next_retry_at = 0
+WHERE tenant_id = ? AND closed_event_id = ? AND status = 'sending'`,
+		messageID, sentAtMs, expiresAtMs, tenantID, closedEventID)
+	return err
+}
+
+// FailRatingPrompt re-queues a claimed (sending) row with backoff
+// (Lite failRatingPrompt): retry_count + 1, next_retry_at = now +
+// delay; after 24h of retries the row is terminal 'failed'.
+// Returns "retried", "failed", or "" when the row was not sending.
+func (s *Store) FailRatingPrompt(ctx context.Context, tenantID string, closedEventID int64, nowMs int64) (string, error) {
+	row, err := s.GetCloseRatingByEvent(ctx, tenantID, closedEventID)
+	if err != nil {
+		return "", err
+	}
+	if row.Status != "sending" {
+		return "", nil
+	}
+	retryCount := row.RetryCount + 1
+	if ratingRetryExhausted(retryCount) {
+		_, err := s.db.ExecContext(ctx, `
+UPDATE chat_close_ratings SET status = 'failed', retry_count = ?, next_retry_at = 0
+WHERE tenant_id = ? AND closed_event_id = ? AND status = 'sending'`,
+			retryCount, tenantID, closedEventID)
+		if err != nil {
+			return "", err
+		}
+		return "failed", nil
+	}
+	nextRetryAt := nowMs + ratingRetryDelayMs(retryCount-1)
+	_, err = s.db.ExecContext(ctx, `
+UPDATE chat_close_ratings SET status = 'queued', retry_count = ?, next_retry_at = ?
+WHERE tenant_id = ? AND closed_event_id = ? AND status = 'sending'`,
+		retryCount, nextRetryAt, tenantID, closedEventID)
+	if err != nil {
+		return "", err
+	}
+	return "retried", nil
+}
+
+// ListQueuedRatingEvents returns the closed event ids whose prompt
+// is queued and due (Lite listQueuedRatingEvents), oldest first.
+func (s *Store) ListQueuedRatingEvents(ctx context.Context, tenantID string, nowMs int64) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT closed_event_id FROM chat_close_ratings
+WHERE tenant_id = ? AND status = 'queued' AND expires_at > ? AND next_retry_at <= ?
+ORDER BY closed_event_id`,
+		tenantID, nowMs, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// HasPendingCloseRating reports whether a chat has a live (pending)
+// rating prompt awaiting a reply (Lite hasPendingChatCloseRating).
+func (s *Store) HasPendingCloseRating(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, nowMs int64) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM chat_close_ratings
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND status = 'pending' AND expires_at > ?`,
+		tenantID, connectionID, deviceID, chatJID, nowMs).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// AccountRatingByUser is one user's slice of a device's ratings
+// (Lite getAccountRatingRows byUser).
+type AccountRatingByUser struct {
+	UserID   *int64  `json:"user_id"`
+	UserName string  `json:"user_name"`
+	Count    int     `json:"count"`
+	Average  float64 `json:"average"`
+}
+
+// AccountRatingRecent is one rated close, newest first (Lite
+// getAccountRatingRows recent).
+type AccountRatingRecent struct {
+	ID       int64     `json:"id"`
+	Score    int       `json:"score"`
+	RatedAt  time.Time `json:"rated_at"`
+	ChatJID  string    `json:"chat_jid"`
+	UserID   *int64    `json:"user_id"`
+	UserName string    `json:"user_name"`
+}
+
+// AccountRatingData is one device's rating report (Lite
+// getAccountRatingRows: summary + recent + byUser).
+type AccountRatingData struct {
+	Count   int                   `json:"count"`
+	Average float64               `json:"average"`
+	ByUser  []AccountRatingByUser `json:"by_user"`
+	Recent  []AccountRatingRecent `json:"recent"`
+}
+
+// GetAccountRatingData returns one device's rating report (Lite
+// getAccountRatingRows). The caller resolves the device first — a
+// cross-tenant device is ErrNotFound there, never an empty report
+// here.
+func (s *Store) GetAccountRatingData(ctx context.Context, tenantID, connectionID, deviceID string) (*AccountRatingData, error) {
+	out := &AccountRatingData{ByUser: []AccountRatingByUser{}, Recent: []AccountRatingRecent{}}
+	var avg sql.NullFloat64
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(score), AVG(score) FROM chat_close_ratings
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND status = 'rated'`,
+		tenantID, connectionID, deviceID).Scan(&out.Count, &avg); err != nil {
+		return nil, err
+	}
+	if avg.Valid {
+		out.Average = avg.Float64
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT r.closed_event_id, r.score, r.rated_at, r.chat_jid,
+       r.rated_user_id, COALESCE(u.display_name, NULLIF(r.rated_user_name, ''), '') AS user_name
+FROM chat_close_ratings r
+LEFT JOIN users u ON u.id = r.rated_user_id
+WHERE r.tenant_id = ? AND r.connection_id = ? AND r.device_id = ? AND r.status = 'rated'
+ORDER BY r.rated_at DESC, r.closed_event_id DESC LIMIT 10`,
+		tenantID, connectionID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var r AccountRatingRecent
+		var ratedAt sql.NullInt64
+		var userID sql.NullInt64
+		if err := rows.Scan(&r.ID, &r.Score, &ratedAt, &r.ChatJID, &userID, &r.UserName); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if ratedAt.Valid {
+			r.RatedAt = time.Unix(ratedAt.Int64, 0).UTC()
+		}
+		if userID.Valid {
+			r.UserID = &userID.Int64
+		}
+		out.Recent = append(out.Recent, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	byRows, err := s.db.QueryContext(ctx, `
+SELECT r.rated_user_id,
+       COALESCE(u.display_name, NULLIF(r.rated_user_name, ''), '') AS user_name,
+       COUNT(r.score) AS count, AVG(r.score) AS average
+FROM chat_close_ratings r
+LEFT JOIN users u ON u.id = r.rated_user_id
+WHERE r.tenant_id = ? AND r.connection_id = ? AND r.device_id = ? AND r.status = 'rated'
+GROUP BY r.rated_user_id, user_name
+ORDER BY count DESC, average DESC`,
+		tenantID, connectionID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = byRows.Close() }()
+	for byRows.Next() {
+		var b AccountRatingByUser
+		var bAvg sql.NullFloat64
+		var userID sql.NullInt64
+		if err := byRows.Scan(&userID, &b.UserName, &b.Count, &bAvg); err != nil {
+			return nil, err
+		}
+		if userID.Valid {
+			b.UserID = &userID.Int64
+		}
+		if bAvg.Valid {
+			b.Average = bAvg.Float64
+		}
+		out.ByUser = append(out.ByUser, b)
+	}
+	return out, byRows.Err()
+}

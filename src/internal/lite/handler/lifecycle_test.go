@@ -112,6 +112,13 @@ func TestLifecycleHTTPFlow(t *testing.T) {
 	tenantA := tenantIDForToken(t, app, tokenA)
 	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
 
+	// PR15: a close queues a rating only when the close-rating
+	// setting is enabled for the device (Lite queueChatCloseRating)
+	// — enable it, or rating_queued below is false. The key is the
+	// Lite scopedDeviceKey pair with the empty (embedded)
+	// connection: "close_rating_enabled:" + "" + "::" + device.
+	require.NoError(t, st.SetSetting(service.WithTenant(ctx, tenantA, false), tenantA, "close_rating_enabled:::"+hLifeDevA, "true"))
+
 	chatPath := "/api/unified/chats/" + hLifeDevA + "/" + hLifeChatA1
 
 	// Claim → open; assignable-agents lists the admin.

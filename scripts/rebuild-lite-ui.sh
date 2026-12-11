@@ -3,6 +3,12 @@
 #
 # Builds the Lite UI from the pinned Lite commit and copies its dist/
 # output into src/internal/lite/ui/dist/ (vendored for go:embed, spec D5).
+# It also copies the Lite license text ($LITE_DIR/LICENSE) into
+# src/internal/lite/ui/LICENSE-GOWA-LITE (PR15): the vendored UI is
+# Proprietary (evaluation only — see NOTICE.md), so the vendored copy
+# of the license must never go stale. --check fails when the vendored
+# copy differs from the source; a missing source license fails the
+# script (it never invents license text).
 #
 # Safety (coordinator ruling): the script REFUSES to run when the Lite
 # checkout has modified tracked files — staged or unstaged
@@ -30,6 +36,7 @@ PINNED_SHORT="0814ff8"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_DIR="$REPO_ROOT/src/internal/lite/ui/dist"
+LICENSE_DST="$REPO_ROOT/src/internal/lite/ui/LICENSE-GOWA-LITE"
 OVERRIDES_FILE="$REPO_ROOT/src/internal/lite/ui/REBUILD-OVERRIDES.md"
 
 LITE_DIR="${LITE_DIR:-$HOME/workspace/Gowa-Lite}"
@@ -98,6 +105,12 @@ fi
 
 [ -f "$LITE_DIR/dist/index.html" ] || { echo "rebuild-lite-ui.sh: build produced no dist/index.html" >&2; exit 1; }
 
+# PR15: the vendored UI license. The source must exist — a missing
+# LICENSE in the Lite checkout fails the rebuild instead of the
+# script inventing license text.
+LICENSE_SRC="$LITE_DIR/LICENSE"
+[ -f "$LICENSE_SRC" ] || { echo "rebuild-lite-ui.sh: no LICENSE in Lite checkout at $LICENSE_SRC — refusing to rebuild (license text must come from the Lite checkout, never invented)" >&2; exit 1; }
+
 if [ "$CHECK" -eq 1 ]; then
   if [ ! -d "$TARGET_DIR" ]; then
     echo "rebuild-lite-ui.sh: --check FAILED: vendored dist/ is missing at $TARGET_DIR" >&2
@@ -111,6 +124,13 @@ if [ "$CHECK" -eq 1 ]; then
     echo "rebuild-lite-ui.sh: run scripts/rebuild-lite-ui.sh to re-vendor." >&2
     exit 1
   fi
+  if ! cmp -s "$LICENSE_SRC" "$LICENSE_DST"; then
+    echo "rebuild-lite-ui.sh: --check FAILED: vendored LICENSE-GOWA-LITE differs from $LICENSE_SRC (Lite@$PINNED_SHORT):" >&2
+    diff "$LICENSE_SRC" "$LICENSE_DST" >&2 || true
+    echo "rebuild-lite-ui.sh: run scripts/rebuild-lite-ui.sh to re-vendor." >&2
+    exit 1
+  fi
+  echo "rebuild-lite-ui.sh: --check OK: vendored LICENSE-GOWA-LITE matches Lite@$PINNED_SHORT."
   exit 0
 fi
 
@@ -122,3 +142,5 @@ else
   cp -r "$LITE_DIR/dist" "$TARGET_DIR"
 fi
 echo "rebuild-lite-ui.sh: vendored dist/ updated at $TARGET_DIR (Lite@$PINNED_SHORT)."
+cp "$LICENSE_SRC" "$LICENSE_DST"
+echo "rebuild-lite-ui.sh: vendored LICENSE-GOWA-LITE updated from $LICENSE_SRC (Lite@$PINNED_SHORT)."

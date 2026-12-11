@@ -400,3 +400,48 @@ SELECT 1 FROM cached_messages
 	}
 	return true, nil
 }
+
+// --- Call auto-reject logs (PR15: the settings live in the PR15
+// settings KV; this table only holds the recent log rows the
+// settings GET returns — Lite server/db/call-reject-repo.ts
+// listRecentCallRejections, LIMIT 15, newest first). ---
+
+// CallRejectLogEntry is one call_auto_reject_logs row (Lite
+// CallAutoRejectLogEntry).
+type CallRejectLogEntry struct {
+	DeviceID     string `json:"device_id"`
+	CallID       string `json:"call_id"`
+	CallerJID    string `json:"caller_jid"`
+	CallerName   string `json:"caller_name"`
+	RejectStatus string `json:"reject_status"`
+	ReplyStatus  string `json:"reply_status"`
+	ReplyMessage string `json:"reply_message"`
+	CreatedAt    string `json:"created_at"`
+}
+
+// ListRecentCallRejections returns the newest call-reject log rows
+// for one device (Lite listRecentCallRejections, LIMIT 15).
+func (s *Store) ListRecentCallRejections(ctx context.Context, tenantID, connectionID, deviceID string) ([]CallRejectLogEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT device_id, call_id, caller_jid, caller_name,
+       reject_status, reply_status, reply_message, created_at
+FROM call_auto_reject_logs
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ?
+ORDER BY created_at_ms DESC
+LIMIT 15`,
+		tenantID, connectionID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []CallRejectLogEntry{}
+	for rows.Next() {
+		var e CallRejectLogEntry
+		if err := rows.Scan(&e.DeviceID, &e.CallID, &e.CallerJID, &e.CallerName,
+			&e.RejectStatus, &e.ReplyStatus, &e.ReplyMessage, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}

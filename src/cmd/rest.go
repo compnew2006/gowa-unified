@@ -311,6 +311,12 @@ func restServer(_ *cobra.Command, _ []string) {
 		if liteDedupStop != nil {
 			liteDedupStop()
 		}
+		if liteBackupStop != nil {
+			liteBackupStop()
+		}
+		if liteCloseRatingStop != nil {
+			liteCloseRatingStop()
+		}
 		if liteEventIngest != nil {
 			liteEventIngest.Stop()
 		}
@@ -340,6 +346,17 @@ var liteBusinessHoursStop func()
 // registerLiteAPI, called on shutdown before the ingest pipeline
 // stops.
 var liteDedupStop func()
+
+// liteBackupStop disarms the Lite DB backup timer (PR15: 6h
+// periodic backup + prune). Set by registerLiteAPI, called on
+// shutdown before the ingest pipeline stops.
+var liteBackupStop func()
+
+// liteCloseRatingStop disarms the close-rating prompt retry ticker
+// (PR15: 60s resume of queued rating prompts). Set by
+// registerLiteAPI, called on shutdown before the ingest pipeline
+// stops.
+var liteCloseRatingStop func()
 
 // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
 // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
@@ -392,11 +409,24 @@ var liteDedupStop func()
 //	device-scoped group must stay last in restServer). Any route
 //	mounted after the admin group would silently require super-admin.
 func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
+	// PR15: every migration run is preceded by a pre-migration
+	// backup (Lite makeBackup in migrate-multi-gateway.ts) — the
+	// hook is set before the store opens, so even the first boot's
+	// migrations are covered, and a hook failure aborts the open
+	// before any migration applies.
+	litestore.MigrationBackupHook = litejobs.BackupBeforeMigration
 	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
 	if err != nil {
 		return nil, err
 	}
 	liteStore = st
+
+	// Lite DB backups (PR15, Lite scripts/backup-db.ts +
+	// DB_MAINTENANCE_INTERVAL_MS 6h in server.ts): a backup at boot
+	// then every 6h, plus retention prune. Non-fatal — a failed
+	// backup logs an ALERT and retries next tick, never stops the
+	// server.
+	liteBackupStop = startLiteBackupJob()
 	tenants := liteservice.NewTenantService(st)
 	plans := liteservice.NewPlanService(st)
 	auth := liteservice.NewAuthService(st, tenants)
@@ -508,6 +538,29 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	lifecycle := liteservice.NewLifecycleService(st, devices, chatUsecase, liteEmbeddedDeviceContext, hub)
 	litehandler.RegisterLifecycleRoutes(authed, lifecycle)
 
+	// Settings + backups (PR15): GOWA server settings, inbox policy,
+	// close-rating and call auto-reject settings (PR12/PR13
+	// carry-overs), plus the send-path inbox-policy enforcement and
+	// the close-rating prompt send + retry + ingest capture.
+	// Mounted on the shared authed group, BEFORE the admin group
+	// (which stays last).
+	settings := liteservice.NewSettingsService(st, gateways, devices)
+	litehandler.RegisterSettingsRoutes(authed, settings)
+	// The policy enforcer runs on user sends (after target
+	// resolution, before the gateway call); the rating prompt is a
+	// system send and bypasses it (SendSystemText).
+	sendSvc.SetPolicyEnforcer(lifecycle.EnforceSendPolicy)
+	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message string) (string, error) {
+		tctx := liteservice.WithTenant(ctx, tenantID, false)
+		res, err := sendSvc.SendSystemText(tctx, userID, deviceID, chatJID, connectionID, message, "")
+		if err != nil {
+			return "", err
+		}
+		return res.MessageID, nil
+	})
+	ingest.CloseRatingHook = lifecycle.HandleCloseRatingIngest
+	liteCloseRatingStop = lifecycle.StartRatingRetry(context.Background())
+
 	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
 	// events. Wiring only — the sink enqueues to a bounded channel and
 	// never blocks the event loop. The device id is the storage
@@ -557,6 +610,18 @@ func startLiteDedupJob(st *litestore.Store) func() {
 	}
 	job := litejobs.NewDedupJob(st, tenants[0].ID, dir, litejobs.WithDedupDryRun(dryRun))
 	logrus.Infof("media dedup enabled for tenant %s over %s (dry-run=%v)", tenants[0].ID, dir, dryRun)
+	return job.Start(context.Background())
+}
+
+// startLiteBackupJob starts the Lite DB backup job (PR15, Lite
+// scripts/backup-db.ts + runDatabaseMaintenance in server.ts): a
+// VACUUM INTO backup at boot then every 6h, with retention prune
+// (periodic 7d, pre-migration 30d). The job never throws — a failed
+// backup logs an ALERT and retries next tick — so startup never
+// blocks on it.
+func startLiteBackupJob() func() {
+	job := litejobs.NewBackupJob(litestore.DefaultLiteDBPath())
+	logrus.Info("lite db backup enabled: 6h periodic + pre-migration")
 	return job.Start(context.Background())
 }
 

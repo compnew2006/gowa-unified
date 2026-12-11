@@ -1,0 +1,395 @@
+// Lifecycle PR15 additions: inbox-policy send-path enforcement,
+// close-rating prompt send, rating capture on ingest, and the
+// prompt retry ticker.
+//
+// Behaviour oracle: Gowa-Lite @ 0814ff8,
+// server/services/chat-lifecycle-policy.ts
+// (enforceInboxPolicyBeforeSend),
+// server/services/chat-close-rating.ts (sendChatCloseRatingPrompt,
+// resumeQueuedChatCloseRatings, captureChatCloseRating),
+// server/services/chat-sync.ts (the capture call site),
+// server.ts (the 60s rating retry timer).
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+)
+
+// PolicyError is a Lite-coded policy refusal (chat-lifecycle-policy.ts
+// GowaError): the code + HTTP status travel to the client, so a
+// blocked send reports CHAT_CLOSED / CLAIM_REQUIRED /
+// CHAT_ASSIGNED_TO_OTHER instead of a generic 400.
+type PolicyError struct {
+	Code   string
+	Msg    string
+	Status int
+}
+
+func (e *PolicyError) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return e.Code
+}
+
+// RatingPromptSender sends one rating prompt over the gateway and
+// returns its message id. Injected from cmd/rest.go (SendService
+// SendSystemText — the prompt is a system message to a closed chat,
+// which the inbox policy would otherwise block, so it bypasses
+// policy enforcement by construction). userID attributes the send
+// (the closer, or the rated user on resume); 0 means "resolve from
+// the rating row".
+type RatingPromptSender func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message string) (string, error)
+
+// SetRatingPromptSender wires the prompt sender (nil = no prompt
+// goes out; queued rows stay dormant, PR12 behaviour).
+func (s *LifecycleService) SetRatingPromptSender(sender RatingPromptSender) {
+	s.ratingPromptSender = sender
+}
+
+// sendQueuedRatingPrompt sends the prompt for one queued rating
+// (Lite sendChatCloseRatingPrompt): claim the row (queued →
+// sending), re-check the setting + the block, send, mark sent — or
+// re-queue with backoff on failure. Best-effort: it never fails its
+// caller (CloseChat / the resume tick); failures are logged and the
+// row carries the retry state.
+func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID string, closedEventID, userID int64) {
+	if s.ratingPromptSender == nil {
+		// No sender wired: the row stays queued (dormant, PR12
+		// behaviour) until a sender exists.
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	row, err := s.st.ClaimQueuedRating(ctx, tenantID, closedEventID, nowMs)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("[close-rating] claim queued rating %d failed: %v", closedEventID, err)
+		}
+		return
+	}
+	enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
+	if err != nil {
+		log.Printf("[close-rating] read setting for %d failed: %v", closedEventID, err)
+		return
+	}
+	blocked, err := s.st.IsChatBlocked(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID)
+	if err != nil {
+		log.Printf("[close-rating] block check for %d failed: %v", closedEventID, err)
+		return
+	}
+	if !enabled || blocked {
+		// The setting was switched off (or the chat blocked) after
+		// the queue: expire, never send (Lite: the prompt is
+		// dropped, the row expires).
+		if err := s.st.ExpireCloseRatings(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID); err != nil {
+			log.Printf("[close-rating] expire rating %d failed: %v", closedEventID, err)
+		}
+		return
+	}
+	prompt, _, err := closeRatingPrompt(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
+	if err != nil {
+		log.Printf("[close-rating] read prompt for %d failed: %v", closedEventID, err)
+		return
+	}
+	if s.ratingPromptSender == nil {
+		return
+	}
+	senderUserID := userID
+	if senderUserID == 0 && row.RatedUserID != nil {
+		senderUserID = *row.RatedUserID
+	}
+	if senderUserID == 0 && row.ClosedByUserID != nil {
+		senderUserID = *row.ClosedByUserID
+	}
+	sentAt := time.Now()
+	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt)
+	if err != nil {
+		outcome, failErr := s.st.FailRatingPrompt(ctx, tenantID, closedEventID, sentAt.UnixMilli())
+		if failErr != nil {
+			log.Printf("[close-rating] fail rating %d failed: %v", closedEventID, failErr)
+		} else if outcome == "failed" {
+			log.Printf("[close-rating] rating prompt for closed event %d needs intervention — gateway send failed over 24h of retries; the row stays 'failed' for manual follow-up", closedEventID)
+		}
+		return
+	}
+	if messageID == "" {
+		// A sender that reports no message id is a failed send
+		// (Lite: "Missing gateway message ID").
+		if _, failErr := s.st.FailRatingPrompt(ctx, tenantID, closedEventID, sentAt.UnixMilli()); failErr != nil {
+			log.Printf("[close-rating] fail rating %d failed: %v", closedEventID, failErr)
+		}
+		return
+	}
+	if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, messageID, sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
+		log.Printf("[close-rating] mark rating %d sent failed: %v", closedEventID, err)
+	}
+}
+
+// ResumeQueuedRatings sends every queued prompt that is due for one
+// tenant (Lite resumeQueuedChatCloseRatings).
+func (s *LifecycleService) ResumeQueuedRatings(ctx context.Context, tenantID string) {
+	nowMs := time.Now().UnixMilli()
+	ids, err := s.st.ListQueuedRatingEvents(ctx, tenantID, nowMs)
+	if err != nil {
+		log.Printf("[close-rating] list queued ratings failed: %v", err)
+		return
+	}
+	for _, id := range ids {
+		s.sendQueuedRatingPrompt(ctx, tenantID, id, 0)
+	}
+}
+
+// StartRatingRetry re-arms the prompt retry loop (Lite server.ts
+// ratingRetryTimer, 60s): an immediate resume (rows queued before
+// boot drain at startup) plus a tick every minute. It returns a stop
+// function; Stop disarms it. Safe to call repeatedly.
+func (s *LifecycleService) StartRatingRetry(ctx context.Context) func() {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.resumeAllTenants(ctx)
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				s.resumeAllTenants(ctx)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+	}
+}
+
+func (s *LifecycleService) resumeAllTenants(ctx context.Context) {
+	tenants, err := s.st.ListTenants(ctx)
+	if err != nil {
+		log.Printf("[close-rating] list tenants for resume failed: %v", err)
+		return
+	}
+	for _, tenant := range tenants {
+		s.ResumeQueuedRatings(WithTenant(ctx, tenant.ID, false), tenant.ID)
+	}
+}
+
+// EnforceInboxPolicyBeforeSend enforces the inbox policy on a send
+// (Lite enforceInboxPolicyBeforeSend, called from
+// sendTextMessage/sendMediaMessage before the gateway call). Groups
+// are exempt (Lite returns the default assignment). It returns nil
+// when the send may proceed, or a *PolicyError when it must not —
+// and, as a side effect, auto-claims / reopens the chat when the
+// policy says so (broadcasting the lifecycle event, like Lite).
+func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) error {
+	// Groups/channels/status skip enforcement entirely (Lite's
+	// isGroupJid early return).
+	lowerJID := strings.ToLower(strings.TrimSpace(chatJID))
+	if strings.HasSuffix(lowerJID, "@g.us") || strings.HasSuffix(lowerJID, "@newsletter") || lowerJID == "status@broadcast" {
+		return nil
+	}
+	tenantID, err := s.tenantForLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	deviceID, chatJID, err = normalizeLifecycleTarget(deviceID, chatJID)
+	if err != nil {
+		return err
+	}
+	target, err := s.resolveLifecycleDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	connID, storageID := target.ConnectionID, target.StorageID
+	policy, err := readInboxPolicy(ctx, s.st, tenantID)
+	if err != nil {
+		return err
+	}
+	supervisor := hasSupervisorView(user)
+	canAssign := HasPermission(user, "chats:assign")
+	canClose := HasPermission(user, "chats:close")
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+
+	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
+	if err != nil {
+		return err
+	}
+	activityMs := existing.LastActivityMs
+	if activityMs < nowMs {
+		activityMs = nowMs
+	}
+	actorID := int64(0)
+	actorName := ""
+	if user != nil && user.User != nil {
+		actorID = user.User.ID
+		actorName = user.User.DisplayName
+	}
+
+	switch existing.Status {
+	case "closed":
+		if policy.ClosedReplyPolicy == "block" {
+			return &PolicyError{Code: "CHAT_CLOSED", Status: 409,
+				Msg: "هذه المحادثة مغلقة حاليًا؛ يرجى إعادة فتحها قبل إرسال الرد"}
+		}
+		if !canClose && !supervisor {
+			return &PolicyError{Code: "FORBIDDEN", Status: 403,
+				Msg: "ليس لديك صلاحية إعادة فتح المحادثات المغلقة"}
+		}
+		// reopen_and_claim: reopen, claimed by the sender when
+		// they may assign, else pending.
+		status := "pending"
+		var assignedID *int64
+		var assignedAt, claimedAt *time.Time
+		var targetID *int64
+		targetName := ""
+		if canAssign {
+			status = "open"
+			assignedID = &actorID
+			assignedAt, claimedAt = &now, &now
+			targetID = &actorID
+			targetName = actorName
+		}
+		assignment := &store.ChatAssignment{
+			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+			Status:         status,
+			AssignedUserID: assignedID,
+			AssignedAt:     assignedAt,
+			ClaimedAt:      claimedAt,
+			CachedTitle:    existing.CachedTitle,
+			LastActivityMs: activityMs,
+			UpdatedAt:      now,
+		}
+		saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
+			lifecycleEvent(now, "reopened", user, targetID, targetName, ""))
+		if err != nil {
+			return err
+		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		return nil
+	case "open":
+		if existing.AssignedUserID != nil && *existing.AssignedUserID != actorID && !supervisor {
+			ownerName := "وكيل آخر"
+			if existing.AssignedUserName != nil && *existing.AssignedUserName != "" {
+				ownerName = *existing.AssignedUserName
+			}
+			return &PolicyError{Code: "CHAT_ASSIGNED_TO_OTHER", Status: 403,
+				Msg: fmt.Sprintf("هذه المحادثة مسندة حاليًا إلى %s", ownerName)}
+		}
+		return nil
+	default: // pending
+		if policy.UnassignedReplyPolicy == "require_claim" {
+			return &PolicyError{Code: "CLAIM_REQUIRED", Status: 409,
+				Msg: "سياسة العمل تتطلب استلام المحادثة أولًا قبل الرد عليها"}
+		}
+		if policy.UnassignedReplyPolicy == "auto_claim" && canAssign {
+			assignment := &store.ChatAssignment{
+				ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+				Status: "open", AssignedUserID: &actorID, AssignedAt: &now, ClaimedAt: &now,
+				CachedTitle: existing.CachedTitle, LastActivityMs: activityMs, UpdatedAt: now,
+			}
+			saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
+				lifecycleEvent(now, "auto_claimed", user, &actorID, actorName, ""))
+			if err != nil {
+				return err
+			}
+			s.broadcastLifecycle(tenantID, saved, event)
+		}
+		return nil
+	}
+}
+
+// EnforceSendPolicy is the SendService hook: load the sender's
+// session user and enforce the inbox policy for their send.
+func (s *LifecycleService) EnforceSendPolicy(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
+	u, err := s.st.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	su, err := s.st.SessionUserForUser(ctx, u)
+	if err != nil {
+		return err
+	}
+	return s.EnforceInboxPolicyBeforeSend(ctx, su, deviceID, chatJID, connectionID)
+}
+
+// arabicDigitReplacer converts Arabic-Indic digits to ASCII (Lite
+// normalizeArabicDigits, shared/whatsapp-identity.ts).
+var arabicDigitReplacer = strings.NewReplacer(
+	"٠", "0", "١", "1", "٢", "2", "٣", "3", "٤", "4",
+	"٥", "5", "٦", "6", "٧", "7", "٨", "8", "٩", "9",
+	"۰", "0", "۱", "1", "۲", "2", "۳", "3", "۴", "4",
+	"۵", "5", "۶", "6", "۷", "7", "۸", "8", "۹", "9",
+)
+
+var ratingScoreRe = regexp.MustCompile(`^([1-5])(?:\s*/\s*5)?$`)
+
+// ratingScoreFromText parses a "1"–"5" (or "n / 5") rating reply,
+// or 0 when the text is not a rating (Lite captureChatCloseRating).
+func ratingScoreFromText(text string) int {
+	m := ratingScoreRe.FindStringSubmatch(arabicDigitReplacer.Replace(strings.TrimSpace(text)))
+	if m == nil {
+		return 0
+	}
+	return int(m[1][0] - '0')
+}
+
+// HandleCloseRatingIngest is the EventIngest hook (Lite
+// captureChatCloseRating via chat-sync.ts): a customer's 1–5 reply
+// to a sent prompt records the rating. Fail-silent by contract —
+// ingestion never blocks on ratings. Only MESSAGE_RECEIVED, only
+// 1:1 chats, never from-me, never media, never blocked, only when a
+// pending rating exists for the chat.
+func (s *LifecycleService) HandleCloseRatingIngest(ctx context.Context, tenantID string, evt IngestEvent) {
+	if evt.Code != "MESSAGE_RECEIVED" || evt.Message == nil {
+		return
+	}
+	msg := evt.Message
+	if msg.IsFromMe || strings.TrimSpace(msg.MediaType) != "" {
+		return
+	}
+	if !isIndividualChat(evt.ChatJID) {
+		return
+	}
+	score := ratingScoreFromText(msg.Content)
+	if score == 0 {
+		return
+	}
+	nowMs := messageTimestampMs(msg)
+	blocked, err := s.st.IsChatBlocked(ctx, tenantID, evt.ConnectionID, evt.DeviceID, evt.ChatJID)
+	if err != nil {
+		log.Printf("[close-rating] ingest block check failed: %v", err)
+		return
+	}
+	if blocked {
+		return
+	}
+	pending, err := s.st.HasPendingCloseRating(ctx, tenantID, evt.ConnectionID, evt.DeviceID, evt.ChatJID, nowMs)
+	if err != nil {
+		log.Printf("[close-rating] ingest pending check failed: %v", err)
+		return
+	}
+	if !pending {
+		return
+	}
+	tctx := WithTenant(ctx, tenantID, false)
+	outcome, err := s.RecordRating(tctx, evt.DeviceID, evt.ChatJID, evt.ConnectionID, score, msg.ID, time.UnixMilli(nowMs))
+	if err != nil {
+		log.Printf("[close-rating] ingest record failed: %v", err)
+		return
+	}
+	if outcome == "recorded" {
+		log.Printf("[close-rating] recorded %d/5 for %s", score, evt.ChatJID)
+	}
+}
