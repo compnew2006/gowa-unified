@@ -1,0 +1,40 @@
+name: Lite CI
+
+# Gates per PR (spec D12): go build, go vet, go test ./... from src/.
+# The frontend job is a stub until PR1 vendors the Lite UI
+# under src/internal/lite/ui/ (then: npm run build + tsc --noEmit).
+on:
+  pull_request:
+
+jobs:
+  go:
+    name: Go (build, vet, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.0"
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  frontend:
+    name: Frontend (stub)
+    runs-on: ubuntu-latest
+    steps:
+      # TODO (PR1): run `npm run build` + `tsc --noEmit` from
+      # src/internal/lite/ui once the Lite UI is vendored there.
+      - name: Frontend checks (not yet wired)
+        run: 'echo "TODO (PR1): npm run build + tsc --noEmit from src/internal/lite/ui"'
