@@ -1115,3 +1115,16 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   fix round 1 done (e72076d), re-review dispatched; (3) PR1 merge
   time 05:32 → 05:34 EET (git log). All other table times verified
   exact in EET; no other contradictions found.
+- D31 — standing upstream-merge workflow (owner-confirmed 2026-12-11
+  ~23:11 EET): HANDOFF.md is INSIDE the repo (b914877, owner
+  explicit). Merge upstream regularly — weekly check + each upstream
+  release; merge upstream/main, parent/coordinator owns conflict
+  resolution, CI green after each merge, never drift far. Recorded in
+  spec D31, plan Global Constraints, HANDOFF.md. Owner's question
+  answered: merging fixes conflicts/build breaks (loud) but NOT a
+  silent bypass (upstream reroutes the download past the hook: clean
+  merge, green CI, dead quota). PR19 MUST include a regression test
+  proving the guard is consulted — over-quota download through the
+  REAL download path skipped; end-to-end through the hooked call
+  site, NOT a guard-only unit test (spec D22 R-S3 + plan Task 19
+  Step 1 now state this explicitly).

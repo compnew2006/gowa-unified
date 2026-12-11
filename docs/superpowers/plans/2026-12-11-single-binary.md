@@ -14,6 +14,7 @@
 
 - Go commands run from `src/`; module `github.com/aldinokemal/go-whatsapp-web-multidevice`.
 - STANDING RULE (owner restatement 2026-12-11, spec D30; governs PR16 onward): NO touching the original GOWA project. All UI work in the Gowa-Lite SOURCE only (never vendored dist JS, never GOWA's own UI). All new Go code only in `src/internal/lite/*` as separate files. If a PR needs to touch a GOWA-owned file, flag it in that PR's spec as an exception needing the owner's decision and record it in the ledger — never silently. (PR0–PR14 merged history + PR15 in flight are grandfathered under the old minimal-wiring rule; no new GOWA-owned wiring from PR16 on without a flagged exception.)
+- STANDING WORKFLOW (owner-confirmed 2026-12-11, spec D31): merge upstream regularly — check weekly AND on each upstream release; merge `upstream/main`, resolve conflicts (parent/coordinator owns conflict resolution), CI must stay green after each merge; never let upstream drift far. Merging fixes conflicts/build breaks but NOT silent bypasses — the PR19 regression test (D22 R-S3) is the tripwire for those.
 - From Gowa-Lite take ONLY the UI (frontend). No Lite server code moves over; Lite backend features are reimplemented in Go.
 - Lite UI source is Lite `main@0814ff8` only; admin-assign cross-device is OUT of scope.
 - Device scope uses `client.Store.ID.ToNonAD().String()`, never the user-facing alias.
@@ -450,7 +451,7 @@
 - Tenancy: the media inventory is tenant-scoped (`tenant_id` NOT NULL); the guard resolves the tenant from the device and checks only that tenant's usage/quota; one tenant's overage never blocks another tenant. Cross-tenant test: tenant A over quota → A's download skipped, B's download proceeds; A's inventory rows invisible to B.
 
 **Steps:**
-- [ ] Step 1: Verify the GOWA media-download call sites from code (do not guess) + the size information available at each site + the existing quota machinery to reuse. Write failing tests: over-quota download skipped (message still stored); other tenant unaffected; deleting a file lowers usage after reconciliation; pre-existing (grandfathered) files uncounted; 0 = unlimited unaffected. Include the cross-tenant test.
+- [ ] Step 1: Verify the GOWA media-download call sites from code (do not guess) + the size information available at each site + the existing quota machinery to reuse. Write failing tests: over-quota download skipped (message still stored); other tenant unaffected; deleting a file lowers usage after reconciliation; pre-existing (grandfathered) files uncounted; 0 = unlimited unaffected. Include the cross-tenant test. The over-quota test MUST exercise the real download path through the hooked call site end-to-end (not the Lite guard function in isolation) — it is the tripwire against a silent upstream bypass (spec D22 R-S3 + D31): if upstream moves the download to a new path that skips the hook, this test goes red; a guard-only unit test does NOT satisfy this requirement.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass — Ponytail-full; no automatic deletion of existing media; no rebuild of the vendored Lite UI).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.

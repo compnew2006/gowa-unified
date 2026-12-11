@@ -429,6 +429,15 @@ on every material claim in the plan and in review findings.
   One tenant's overage never blocks another: the guard resolves the
   tenant from the device and checks only that tenant's usage/quota;
   the skip applies only to that tenant's devices.
+  **REGRESSION TEST (owner order 2026-12-11 ~23:11 EET):** PR19 MUST
+  include a regression test proving the download guard is consulted —
+  an over-quota download through the REAL download path is skipped.
+  The test must exercise the hooked call site end-to-end, not the
+  Lite guard function in isolation: if upstream later moves the
+  download to a new path that skips the hook, a guard-only unit test
+  stays green while the quota is silently dead — this test goes RED,
+  and that is what turns a silent bypass into a red CI. A guard-only
+  unit test does NOT satisfy this requirement.
   (R-S4) 0 = unlimited preserved (same convention as PR2: 0 =
   unlimited for max_devices, max_users, storage quota). The new field
   defaults to 0.
@@ -636,6 +645,20 @@ on every material claim in the plan and in review findings.
   this rule; the reviewer flags any GOWA-owned touch that is not a
   recorded exception; the coordinator records each exception in the
   spec + ledger before the PR starts.
+- **D31 — Standing workflow: merge upstream regularly
+  (owner-confirmed 2026-12-11 ~23:11 EET).** Merge upstream
+  (`aldinokemal/go-whatsapp-web-multidevice`) into gowa-unified
+  REGULARLY — check weekly AND on each upstream release; merge
+  `upstream/main`, resolve any conflicts (the parent/coordinator owns
+  conflict resolution), CI must stay green after each merge; never
+  let upstream drift far.
+  Owner's question, answered and recorded: does merging + resolving
+  conflicts solve the hook-breaking problem? YES for conflicts and
+  build breaks (loud, visible, fixable) — but NOT by itself for a
+  silent bypass (upstream moving the download to a new path that
+  skips the hook: merge clean, CI green, quota silently dead).
+  Therefore PR19 MUST include the regression test in D22 R-S3 — the
+  test is what turns a silent bypass into a red CI.
 - **D24 — Embedded/local account creatable + listed from the UI
   (owner defect D1, TOP PRIORITY, local test report 2026-12-11 ~22:48
   EET on main @915de0f; PR16, parent rulings R-E1–R-E4).** The bug: in
