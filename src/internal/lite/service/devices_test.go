@@ -201,7 +201,7 @@ func TestDeviceListReturnsStorageIDs(t *testing.T) {
 	require.NoError(t, st.MapDevice(ctx, "spare", tenant.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	list, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx)
 	require.NoError(t, err)
 	require.Len(t, list, 2)
 	byID := map[string]service.DeviceInfo{}
@@ -231,16 +231,16 @@ func TestDeviceListIsTenantScoped(t *testing.T) {
 	require.NoError(t, st.MapDevice(context.Background(), "966561853319@s.whatsapp.net", tenantA.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	listA, err := svc.ListDevices(ctxA)
+	listA, _, err := svc.ListDevices(ctxA)
 	require.NoError(t, err)
 	require.Len(t, listA, 1)
 	// Tenant B must not see tenant A's device at all.
-	listB, err := svc.ListDevices(ctxB)
+	listB, _, err := svc.ListDevices(ctxB)
 	require.NoError(t, err)
 	require.Empty(t, listB)
 	// The platform super-admin sees every device (D20).
 	superCtx := service.WithTenant(context.Background(), "", true)
-	listS, err := svc.ListDevices(superCtx)
+	listS, _, err := svc.ListDevices(superCtx)
 	require.NoError(t, err)
 	require.Len(t, listS, 1)
 }
@@ -306,11 +306,11 @@ func TestDeviceCreateMapsTenantAndAlias(t *testing.T) {
 	require.Equal(t, "Display", created.Alias)
 
 	// Alias update by slot id, then read back via the list.
-	gotID, gotAlias, err := svc.SetAlias(ctx, created.ID, "Renamed")
+	gotID, gotAlias, err := svc.SetAlias(ctx, created.ID, "Renamed", "")
 	require.NoError(t, err)
 	require.Equal(t, created.ID, gotID)
 	require.Equal(t, "Renamed", gotAlias)
-	list, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "Renamed", list[0].Alias)
@@ -324,7 +324,7 @@ func TestDeviceDeleteUnmaps(t *testing.T) {
 
 	created, err := svc.CreateDevice(ctx, "gone", "", "")
 	require.NoError(t, err)
-	require.NoError(t, svc.DeleteDevice(ctx, created.ID))
+	require.NoError(t, svc.DeleteDevice(ctx, created.ID, ""))
 	_, err = st.GetDeviceTenant(context.Background(), created.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = fake.GetDevice(context.Background(), "gone")
@@ -392,4 +392,188 @@ func TestDeviceLoginCode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "1234-5678", code.PairCode)
 	require.Equal(t, "main", code.DeviceID)
+}
+
+// mustRemoteConnection creates an enabled mock-gateway connection for
+// the tenant and returns its id (the probe runs against the mock).
+func mustRemoteConnection(t *testing.T, st *store.Store, ctx context.Context, mock *mockGowaServer, name string) string {
+	t.Helper()
+	gw := service.NewGatewayService(st)
+	created, err := gw.CreateConnection(ctx, service.GatewayConnectionInput{
+		Name: name, URL: mock.srv.URL, Username: mock.username, Password: mock.password,
+		Enabled: true,
+	})
+	require.NoError(t, err)
+	return created.ID
+}
+
+func TestDeviceAliasMigrationDoesNotDoubleCount(t *testing.T) {
+	// Fix round 1, C2: pairing moves the mapping from the slot alias
+	// to the storage id — the stale alias row must go, or one device
+	// counts twice against max_devices and appears twice in
+	// assignable-accounts.
+	st := openTestStore(t)
+	ctx, tenant := testTenantCtx(t, st, 2)
+	fake := newFakeDeviceUsecase()
+	dev, err := fake.AddDevice(context.Background(), "main", nil)
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, "Main line"))
+	fake.setLoggedIn(dev.ID, "966561853319@s.whatsapp.net", "966561853319")
+
+	svc := testDeviceService(t, st, fake)
+	list, _, err := svc.ListDevices(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, "966561853319@s.whatsapp.net", list[0].ID)
+	require.Equal(t, "Main line", list[0].Alias)
+
+	n, err := st.CountDevicesByTenant(context.Background(), tenant.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "one paired device must count once against max_devices")
+
+	catalog, err := svc.ListAssignableAccounts(ctx)
+	require.NoError(t, err)
+	require.Len(t, catalog.Accounts, 1, "no duplicate account from the stale alias row")
+	require.Equal(t, "966561853319@s.whatsapp.net", catalog.Accounts[0].ID)
+
+	// A second device still fits under max_devices=2.
+	second, err := svc.CreateDevice(ctx, "spare", "Spare", "")
+	require.NoError(t, err)
+	require.Equal(t, "spare", second.ID)
+	n, err = st.CountDevicesByTenant(context.Background(), tenant.ID)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+}
+
+func TestRemoteDevicesAreTenantFiltered(t *testing.T) {
+	// Fix round 1, I1: two tenants sharing one remote GOWA must not
+	// see each other's devices — a remote device is visible iff the
+	// tenant has a mapping for it.
+	mock := newMockGowaServer(t)
+	st := openTestStore(t)
+	ctxA, tenantA := testTenantCtx(t, st, 0)
+	ctxB, _ := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	svc := testDeviceService(t, st, fake)
+	connID := mustRemoteConnection(t, st, ctxA, mock, "Remote")
+	jid := "966500000001@s.whatsapp.net"
+	require.NoError(t, st.MapDevice(context.Background(), jid, tenantA.ID, "Remote line"))
+
+	// Tenant A sees the remote device in every listing…
+	listA, _, err := svc.ListDevices(ctxA)
+	require.NoError(t, err)
+	require.Len(t, listA, 1)
+	require.Equal(t, jid, listA[0].ID)
+	require.Equal(t, connID, listA[0].ConnectionID)
+	require.Equal(t, "Remote line", listA[0].Alias)
+	accountsA, err := svc.ListUnifiedAccounts(ctxA)
+	require.NoError(t, err)
+	require.Len(t, accountsA, 1)
+	catalogA, err := svc.ListAssignableAccounts(ctxA)
+	require.NoError(t, err)
+	require.Len(t, catalogA.Accounts, 1)
+
+	// …tenant B sees it in none of them.
+	listB, _, err := svc.ListDevices(ctxB)
+	require.NoError(t, err)
+	require.Empty(t, listB)
+	accountsB, err := svc.ListUnifiedAccounts(ctxB)
+	require.NoError(t, err)
+	require.Empty(t, accountsB)
+	catalogB, err := svc.ListAssignableAccounts(ctxB)
+	require.NoError(t, err)
+	require.Empty(t, catalogB.Accounts)
+}
+
+func TestRemoteOpsResolveConnectionServerSide(t *testing.T) {
+	// Fix round 1, I2: remote login/status/logout/reconnect/alias/
+	// delete/QR work without the caller sending connection_id — the
+	// service resolves the connection from the live device lists.
+	mock := newMockGowaServer(t)
+	st := openTestStore(t)
+	ctxA, tenantA := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	svc := testDeviceService(t, st, fake)
+	connID := mustRemoteConnection(t, st, ctxA, mock, "Remote")
+	jid := "966500000001@s.whatsapp.net"
+	require.NoError(t, st.MapDevice(context.Background(), jid, tenantA.ID, "Remote line"))
+
+	status, err := svc.Status(ctxA, jid, "")
+	require.NoError(t, err)
+	require.True(t, status.IsLoggedIn)
+
+	code, err := svc.LoginCode(ctxA, jid, "", "966500000001")
+	require.NoError(t, err)
+	require.Equal(t, "8765-4321", code.PairCode)
+	require.NoError(t, svc.Logout(ctxA, jid, ""))
+	require.NoError(t, svc.Reconnect(ctxA, jid, ""))
+
+	gotID, gotAlias, err := svc.SetAlias(ctxA, jid, "Renamed remote", "")
+	require.NoError(t, err)
+	require.Equal(t, jid, gotID)
+	require.Equal(t, "Renamed remote", gotAlias)
+
+	qr, err := svc.LoginQR(ctxA, jid, "")
+	require.NoError(t, err)
+	require.Equal(t, "remote-1", qr.DeviceID)
+	ct, data, err := svc.QRImage(ctxA, jid, "")
+	require.NoError(t, err)
+	require.Equal(t, "image/png", ct)
+	require.Equal(t, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, data)
+
+	require.NoError(t, svc.DeleteDevice(ctxA, jid, ""))
+	_, err = st.GetDeviceTenant(context.Background(), jid)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_ = connID
+}
+
+func TestRemoteResolutionAmbiguous(t *testing.T) {
+	// Lite's resolveDeviceConnection: a device known on more than one
+	// connection without an explicit connection_id is a 400, never a
+	// silent pick of the first one.
+	mock := newMockGowaServer(t)
+	st := openTestStore(t)
+	ctxA, tenantA := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	svc := testDeviceService(t, st, fake)
+	mustRemoteConnection(t, st, ctxA, mock, "One")
+	mustRemoteConnection(t, st, ctxA, mock, "Two")
+	jid := "966500000001@s.whatsapp.net"
+	require.NoError(t, st.MapDevice(context.Background(), jid, tenantA.ID, ""))
+
+	_, err := svc.Status(ctxA, jid, "")
+	require.Error(t, err)
+	var gwErr *service.GatewayError
+	require.ErrorAs(t, err, &gwErr)
+	require.Equal(t, "DEVICE_CONNECTION_AMBIGUOUS", gwErr.Code)
+	require.Equal(t, 400, gwErr.Status)
+}
+
+func TestDeviceStatusAndQRImageSuperAdmin(t *testing.T) {
+	// Fix round 1, I4: status and QR image are reads — the super-admin
+	// gets 200 (previously a 400 ValidationError via tenantForWrite).
+	// Mutations stay tenant-only (LoginQR here runs as the tenant).
+	st := openTestStore(t)
+	ctx, tenant := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	png := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
+	qrPath := filepath.Join(t.TempDir(), "scan-qr-test.png")
+	require.NoError(t, os.WriteFile(qrPath, png, 0o600))
+	fake.loginResp = domainApp.LoginResponse{ImagePath: qrPath, Duration: 30}
+	_, err := fake.AddDevice(context.Background(), "main", nil)
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
+
+	svc := testDeviceService(t, st, fake)
+	_, err = svc.LoginQR(ctx, "main", "")
+	require.NoError(t, err)
+
+	superCtx := service.WithTenant(context.Background(), "", true)
+	status, err := svc.Status(superCtx, "main", "")
+	require.NoError(t, err)
+	require.False(t, status.IsConnected)
+	ct, data, err := svc.QRImage(superCtx, "main", "")
+	require.NoError(t, err)
+	require.Equal(t, "image/png", ct)
+	require.Equal(t, png, data)
 }

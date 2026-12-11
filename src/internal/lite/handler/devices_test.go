@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -366,4 +367,94 @@ func TestDeviceHTTPQuotaIs409(t *testing.T) {
 	require.Equal(t, http.StatusConflict, status, "body: %v", body)
 	require.Equal(t, "QUOTA_EXCEEDED", body["code"])
 	require.Contains(t, body["message"], "limit 1")
+}
+
+func TestDeviceHTTPRemoteDevicesEndToEnd(t *testing.T) {
+	// Fix round 1, I1+I2+I4 over HTTP: a remote device appears in
+	// GET /devices, its status/logout/delete work without connection_id,
+	// tenant B sees nothing, and the super-admin status read is 200.
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		remote := map[string]any{"id": "remote-1", "phone_number": "966500000001",
+			"state": "logged_in", "jid": "966500000001@s.whatsapp.net", "created_at": "2026-12-11T00:00:00Z"}
+		writeEnv := func(results any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "SUCCESS", "message": "ok", "results": results})
+		}
+		switch {
+		case r.URL.Path == "/devices" && r.Method == http.MethodPost:
+			writeEnv(remote)
+		case r.URL.Path == "/devices":
+			writeEnv([]map[string]any{remote})
+		case r.URL.Path == "/app/info":
+			writeEnv(map[string]any{"version": "1.0.0", "os": "linux"})
+		case r.URL.Path == "/devices/remote-1/status":
+			writeEnv(map[string]any{"device_id": "remote-1", "is_connected": true, "is_logged_in": true})
+		case r.URL.Path == "/devices/remote-1/logout":
+			writeEnv(map[string]any{})
+		case r.URL.Path == "/devices/remote-1" && r.Method == http.MethodDelete:
+			writeEnv(map[string]any{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(mock.Close)
+
+	st := openTestStore(t)
+	app := testDevicesApp(st, newHandlerFakeDevices())
+	tokenA := mustTenantAdmin(t, app, st, 0, "ra")
+	tokenB := mustTenantAdmin(t, app, st, 0, "rb")
+	superToken := setupSuperAdmin(t, app, "bootstrap-passcode")
+
+	// Tenant A registers the remote gateway (probe runs against the mock).
+	status, body, _ := doReq(t, app, "POST", "/api/settings/gateways",
+		map[string]any{"name": "Remote", "url": mock.URL, "enabled": true}, tokenA)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+	created, _ := body["results"].(map[string]any)
+	connID, _ := created["id"].(string)
+	require.NotEmpty(t, connID)
+
+	// Tenant A creates the remote device through the API (maps it to A).
+	status, body, _ = doReq(t, app, "POST", "/api/devices",
+		map[string]any{"device_id": "remote-1", "connection_id": connID}, tokenA)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+	createdDev, _ := body["results"].(map[string]any)
+	jid, _ := createdDev["id"].(string)
+	require.Equal(t, "966500000001@s.whatsapp.net", jid)
+
+	// GET /devices shows the remote device for A (I2) and nothing for B (I1).
+	status, body, _ = doReq(t, app, "GET", "/api/devices", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].([]any)
+	require.Len(t, results, 1)
+	row, _ := results[0].(map[string]any)
+	require.Equal(t, jid, row["id"])
+	require.Equal(t, connID, row["connection_id"])
+	status, body, _ = doReq(t, app, "GET", "/api/devices", nil, tokenB)
+	require.Equal(t, http.StatusOK, status)
+	results, _ = body["results"].([]any)
+	require.Empty(t, results)
+
+	// Status + logout without connection_id resolve server-side (I2).
+	status, body, _ = doReq(t, app, "GET", "/api/devices/"+jid+"/status", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	statusRes, _ := body["results"].(map[string]any)
+	require.Equal(t, true, statusRes["is_logged_in"])
+	status, body, _ = doReq(t, app, "POST", "/api/devices/"+jid+"/logout", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	// Super-admin status read is 200 (I4).
+	status, body, _ = doReq(t, app, "GET", "/api/devices/"+jid+"/status", nil, superToken)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	// Tenant B still gets 404 for the device (cross-tenant, R-T4).
+	status, body, _ = doReq(t, app, "GET", "/api/devices/"+jid+"/status", nil, tokenB)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+
+	// Delete without connection_id removes the remote device + mapping.
+	status, body, _ = doReq(t, app, "DELETE", "/api/devices/"+jid, nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "GET", "/api/devices", nil, tokenA)
+	require.Equal(t, http.StatusOK, status)
+	results, _ = body["results"].([]any)
+	require.Empty(t, results)
 }

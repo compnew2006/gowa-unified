@@ -67,6 +67,17 @@ func newMockGowaServer(t *testing.T) *mockGowaServer {
 	mux.HandleFunc("/devices/remote-1/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		writeGowaEnvelope(w, map[string]any{})
 	})
+	mux.HandleFunc("/devices/remote-1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			writeGowaEnvelope(w, map[string]any{})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/statics/qrcode/scan-qr-x.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+	})
 	m.srv = httptest.NewServer(mux)
 	t.Cleanup(m.srv.Close)
 	return m
@@ -181,8 +192,18 @@ func TestValidateGowaURL(t *testing.T) {
 	// Non-http(s) schemes are rejected.
 	_, err = service.ValidateGowaURL("ftp://example.com/")
 	require.Error(t, err)
+	// Public DNS hostnames validate (fix round 1, C1 — Lite's
+	// isMetadataOrLinkLocalHost returns false for non-IP names).
+	_, err = service.ValidateGowaURL("https://gowa.example.com/")
+	require.NoError(t, err)
+	_, err = service.ValidateGowaURL("http://gateway.example.org:8080/")
+	require.NoError(t, err)
 	// Cloud metadata hosts are always blocked.
 	_, err = service.ValidateGowaURL("http://169.254.169.254/")
+	require.Error(t, err)
+	_, err = service.ValidateGowaURL("http://169.254.10.20/")
+	require.Error(t, err)
+	_, err = service.ValidateGowaURL("http://metadata.google.internal/")
 	require.Error(t, err)
 	// Private LAN hosts are blocked by default (Lite S6 decision هـ).
 	_, err = service.ValidateGowaURL("http://192.168.1.5:3000/")
@@ -356,6 +377,70 @@ func TestGatewayServiceRemoteDeviceOps(t *testing.T) {
 	_, err = gw.ClientFor(ctx, "no-such-connection")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	require.NoError(t, gw.DeleteConnection(ctx, created.ID))
+	_ = tenant
+}
+
+func TestGowaClientFetchBinaryDoesNotFollowRedirects(t *testing.T) {
+	// The redirect target is a second server (a stand-in for a
+	// metadata/internal URL): a gateway-controlled redirect must never
+	// be fetched, even though the initial URL is on-origin (fix round
+	// 1, I3 — Lite's gowaFetchBinary uses redirect: 'error').
+	var secretHits int
+	secret := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHits++
+		_, _ = w.Write([]byte("top-secret"))
+	}))
+	t.Cleanup(secret.Close)
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/qr.png":
+			http.Redirect(w, r, secret.URL+"/secret", http.StatusFound)
+		case "/real.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte{0x89, 0x50, 0x4e, 0x47})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gateway.Close)
+
+	client, err := service.NewGowaClient(service.GowaConfig{URL: gateway.URL})
+	require.NoError(t, err)
+
+	_, _, err = client.FetchBinary(context.Background(), gateway.URL+"/qr.png")
+	require.Error(t, err, "a redirecting asset URL must fail, not be followed")
+	require.Equal(t, 0, secretHits, "the redirect target must never be fetched")
+
+	// Control: a non-redirecting asset still fetches fine.
+	ct, data, err := client.FetchBinary(context.Background(), "/real.png")
+	require.NoError(t, err)
+	require.Equal(t, "image/png", ct)
+	require.Equal(t, []byte{0x89, 0x50, 0x4e, 0x47}, data)
+}
+
+func TestGatewayServiceTestConnectionSuperAdmin(t *testing.T) {
+	mock := newMockGowaServer(t)
+	st := openTestStore(t)
+	ctx, tenant := testTenantCtx(t, st, 0)
+	gw := service.NewGatewayService(st)
+	created, err := gw.CreateConnection(ctx, service.GatewayConnectionInput{
+		Name: "Live", URL: mock.srv.URL, Username: mock.username, Password: mock.password,
+		Enabled: false,
+	})
+	require.NoError(t, err)
+
+	// The super-admin may probe any tenant's connection (R9 read
+	// visibility — fix round 1, I4): previously this was a 400
+	// ValidationError via tenantForWrite.
+	superCtx := service.WithTenant(context.Background(), "", true)
+	probe, err := gw.TestConnection(superCtx, created.ID, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, probe.OK)
+	// The stored status is updated under the owning tenant.
+	after, err := gw.GetConnection(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, "connected", after.Status)
 	_ = tenant
 }
 

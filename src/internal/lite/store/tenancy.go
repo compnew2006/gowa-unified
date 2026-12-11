@@ -533,6 +533,46 @@ ON CONFLICT(device_id) DO UPDATE SET tenant_id = excluded.tenant_id, alias = exc
 	})
 }
 
+// MigrateDeviceMapping moves a device mapping from one id to another
+// for the same tenant — the alias→JID migration when a slot pairs
+// (spec D7: the API id becomes the storage id once the device logs in).
+// It is one transaction: the new row is upserted (refusing a move to
+// another tenant, like MapDevice) and the stale old row is deleted, so
+// one paired device never counts twice against max_devices and never
+// appears twice in assignable-accounts (fix round 1, C2). When the ids
+// are equal it behaves exactly like MapDevice.
+func (s *Store) MigrateDeviceMapping(ctx context.Context, oldDeviceID, newDeviceID, tenantID, alias string) error {
+	if oldDeviceID == newDeviceID {
+		return s.MapDevice(ctx, newDeviceID, tenantID, alias)
+	}
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var owner string
+		err := tx.QueryRowContext(ctx,
+			"SELECT tenant_id FROM tenant_devices WHERE device_id = ?", newDeviceID).Scan(&owner)
+		switch {
+		case err == nil && owner != tenantID:
+			return fmt.Errorf("lite store: device %s already belongs to another tenant", newDeviceID)
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO tenant_devices (device_id, tenant_id, alias, created_at)
+VALUES (?, ?, ?, strftime('%s','now'))
+ON CONFLICT(device_id) DO UPDATE SET tenant_id = excluded.tenant_id, alias = excluded.alias`,
+			newDeviceID, tenantID, alias); err != nil {
+			return err
+		}
+		// Drop the stale alias row: without this the tenant holds two
+		// rows for one device (quota double-count + duplicate account).
+		if _, err := tx.ExecContext(ctx,
+			"DELETE FROM tenant_devices WHERE device_id = ? AND tenant_id = ?",
+			oldDeviceID, tenantID); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
 // UnmapDevice removes a device→tenant mapping. Unknown devices are
 // ErrNotFound.
 func (s *Store) UnmapDevice(ctx context.Context, deviceID string) error {

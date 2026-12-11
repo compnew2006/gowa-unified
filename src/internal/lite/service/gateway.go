@@ -107,7 +107,10 @@ func isMetadataOrLinkLocalHost(hostname string) bool {
 		}
 		return false
 	}
-	return true // unparseable hostname: refuse (matches Lite's parts check)
+	// Not an IP literal: a DNS hostname. Lite returns false here — only
+	// IP literals can be metadata/link-local; a hostname is judged by
+	// the private-host rules in ValidateGowaURL (fix round 1, C1).
+	return false
 }
 
 func isLoopbackHost(hostname string) bool {
@@ -393,6 +396,12 @@ type GowaClient struct {
 	username string
 	password string
 	http     *http.Client
+	// httpNoRedirect is the FetchBinary client: Lite's gowaFetchBinary
+	// passes redirect: 'error', so a gateway-controlled redirect to a
+	// metadata/internal URL is never followed (fix round 1, I3). The
+	// JSON client above keeps the default redirect behaviour, like
+	// Lite's gowaFetch.
+	httpNoRedirect *http.Client
 }
 
 // NewGowaClient validates the base URL (ValidateGowaURL) and builds a
@@ -407,6 +416,12 @@ func NewGowaClient(cfg GowaConfig) (*GowaClient, error) {
 		username: strings.TrimSpace(cfg.Username),
 		password: cfg.Password,
 		http:     &http.Client{Timeout: defaultGowaTimeout},
+		httpNoRedirect: &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}, nil
 }
 
@@ -585,7 +600,11 @@ func (c *GowaClient) FetchBinary(ctx context.Context, rawURL string) (string, []
 	if auth := c.authHeader(); auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
-	resp, err := c.http.Do(req)
+	// Never follow redirects (Lite: redirect: 'error'): a 3xx is
+	// returned as-is and rejected below as a non-2xx, so a
+	// gateway-controlled redirect to a metadata/internal URL is never
+	// fetched (fix round 1, I3).
+	resp, err := c.httpNoRedirect.Do(req)
 	if err != nil {
 		return "", nil, gatewayError(502, "GOWA_UNREACHABLE", "could not reach the gowa server")
 	}
@@ -1023,15 +1042,36 @@ func (s *GatewayService) TestCandidate(ctx context.Context, in GatewayConnection
 
 // TestConnection probes a saved connection, merging body overrides over
 // the saved values (Lite: an omitted field reuses the saved value), and
-// stores the probe outcome as the connection status.
+// stores the probe outcome as the connection status. Probing is a read:
+// the super-admin may probe any tenant's connection (R9 read visibility
+// — fix round 1, I4), so this resolves through TenantFromSession, not
+// tenantForWrite; the stored status is written under the connection's
+// owning tenant.
 func (s *GatewayService) TestConnection(ctx context.Context, id string, urlOverride, usernameOverride, passwordOverride *string) (ProbeResult, error) {
-	tenantID, err := s.tenantForWrite(ctx)
+	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	row, err := s.store.GetGatewayConnection(ctx, tenantID, id)
-	if err != nil {
-		return ProbeResult{}, err
+	var row *store.GatewayConnection
+	if isSuper {
+		rows, err := s.store.ListAllGatewayConnections(ctx)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		for _, r := range rows {
+			if r.ID == id {
+				row = r
+				break
+			}
+		}
+		if row == nil {
+			return ProbeResult{}, store.ErrNotFound
+		}
+	} else {
+		row, err = s.store.GetGatewayConnection(ctx, tenantID, id)
+		if err != nil {
+			return ProbeResult{}, err
+		}
 	}
 	password, err := decryptSecret(row.PasswordEnc, s.keyPath)
 	if err != nil {
@@ -1062,7 +1102,7 @@ func (s *GatewayService) TestConnection(ctx context.Context, id string, urlOverr
 			status = "auth_failed"
 		}
 	}
-	if _, err := s.store.SetGatewayConnectionStatus(ctx, tenantID, id, status, probe.Error); err != nil {
+	if _, err := s.store.SetGatewayConnectionStatus(ctx, row.TenantID, id, status, probe.Error); err != nil {
 		return ProbeResult{}, err
 	}
 	return probe, nil

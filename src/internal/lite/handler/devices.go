@@ -17,7 +17,9 @@ import (
 // Connection routing mirrors Lite's readRequestConnectionId: an
 // explicit ?connection_id= (or body connection_id) routes a call to a
 // remote gateway; without one the embedded device manager (the default
-// connection, spec D8) answers.
+// connection, spec D8) answers first and the service resolves a remote
+// device's connection server-side (fix round 1, I2) — the vendored UI
+// never sends connection_id.
 
 // requestConnectionID returns the routed connection for a call: the
 // ?connection_id= query param first, then a connection_id field in a
@@ -67,7 +69,7 @@ func toAccountResponse(a service.AccountSummary) fiber.Map {
 // Lite /api group (r).
 func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	r.Get("/devices", func(c fiber.Ctx) error {
-		devices, err := svc.ListDevices(c.Context())
+		devices, connErrs, err := svc.ListDevices(c.Context())
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -75,9 +77,12 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		for _, d := range devices {
 			results = append(results, toDeviceResponse(d))
 		}
+		if connErrs == nil {
+			connErrs = []service.ConnectionError{}
+		}
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "ok", "results": results,
-			"connection_errors": []service.ConnectionError{},
+			"connection_errors": connErrs,
 		})
 	})
 
@@ -105,7 +110,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		deviceID, alias, err := svc.SetAlias(c.Context(), c.Params("id"), body.Alias)
+		deviceID, alias, err := svc.SetAlias(c.Context(), c.Params("id"), body.Alias, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -116,7 +121,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	})
 
 	r.Delete("/devices/:id", func(c fiber.Ctx) error {
-		if err := svc.DeleteDevice(c.Context(), c.Params("id")); err != nil {
+		if err := svc.DeleteDevice(c.Context(), c.Params("id"), requestConnectionID(c)); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "device deleted"})
