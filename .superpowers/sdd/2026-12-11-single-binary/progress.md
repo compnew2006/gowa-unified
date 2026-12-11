@@ -902,3 +902,29 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   storages/ coverage gap as a deferred design decision (sweeping
   storages/ wholesale is NOT the fix). M-1 untouched per the
   fix-loop rule.
+- Task 14: fix round 1/5 DONE (report-only, no code change): both
+  reviewer claims verified against the code and CONFIRMED by the
+  implementer — (1a) scheduled sends live in storages/scheduled/
+  (schedule.go:193 joins s.mediaRoot; root.go:860 passes
+  PathStorages; deleted after dispatch via cleanupAssets at :288,
+  :310, :495, :581, :606, :645; orphan GC at :404); (1b) incoming
+  images also downloaded to storages/ flat files by handleImageMessage
+  (event_message_handler.go:150, gated only by
+  shouldIgnoreImageDownload, auto-download default true) with NO
+  cleanup anywhere. §3 corrected (scheduled row fixed, new
+  "writers that do not land in statics/media" table, §3 now states
+  exhaustiveness for the swept tree); §5 parenthetical corrected;
+  §10 records the storages/ flat-image coverage gap as a deferred
+  design decision (sweeping storages/ wholesale is NOT the fix — it
+  holds whatsapp.db, gowa-lite.db, history JSONs, UI cache; needs an
+  owner decision on media layout; no owning PR yet). M-1 untouched.
+  Proof: git diff --stat in main checkout = 1 file, +137/−4, only
+  task-14-report.md. Commit note: implementer correctly did NOT commit
+  — the report lives in the main checkout, not the worktree (clean at
+  b00203a); per the PR13 precedent the coordinator commits the report
+  with the ledger entry.
+- Task 14: scoped re-review dispatched (brief
+  task-14-re-review-brief.md, package
+  review-report-only-b00203a..fix1.diff) — report-only verification
+  of both claims + exhaustiveness + deferred decision + report-only
+  proof.

@@ -1,0 +1,182 @@
+diff --git a/.superpowers/sdd/2026-12-11-single-binary/task-14-report.md b/.superpowers/sdd/2026-12-11-single-binary/task-14-report.md
+index c36db3e..e5a6deb 100644
+--- a/.superpowers/sdd/2026-12-11-single-binary/task-14-report.md
++++ b/.superpowers/sdd/2026-12-11-single-binary/task-14-report.md
+@@ -133,21 +133,46 @@ Under the lite run dir the same relative resolution applies — the smoke
+ run (§7) ran with cwd = its temp run dir and `LITE_DEDUP_DIR` pointing at
+ a temp media dir, never at real media.
+ 
+-Verified from the code that writes media there (no guessing):
++Verified from the code that writes media into `statics/media` (no guessing):
+ 
+ | Writer | Path shape | Citation |
+ | --- | --- | --- |
+ | Incoming media download | flat `<unix>-<uuid>-<displayname>` directly in `statics/media` | `src/pkg/utils/whatsapp.go:1088` `ExtractMedia`, `:1271` `MediaPath` format; called with `config.PathMedia` from `src/infrastructure/whatsapp/event_message.go:480,498,517,536,554,573,637,644,651` |
+ | Message re-download | `statics/media/<phone>/<date>/` | `src/usecase/message.go:793-794` |
+-| Scheduled sends | `statics/media/scheduled/<jobID>/` | `src/usecase/schedule.go:193` (+ `src/internal/lite/jobs/scheduler.go:23`) |
+ | Newsletters | `statics/media/<newsletterDir>/<date>/` | `src/usecase/newsletter.go:303` |
+ 
++Writers that do **not** land in `statics/media` — outside the sweep's tree
++(corrected in fix round 1/5; the original report wrongly placed scheduled
++sends in `statics/media` and missed the incoming-image writer entirely):
++
++| Writer | Path shape | Citation |
++| --- | --- | --- |
++| Scheduled sends | `storages/scheduled/<jobID>/` (transient — deleted after dispatch) | `src/usecase/schedule.go:193` `filepath.Join(s.mediaRoot, "scheduled", jobID)`; `mediaRoot` is `config.PathStorages` (`"storages"`, `src/config/settings.go:54`), passed at the only production construction site `src/cmd/root.go:860`. Cleanup: `cleanupAssets` (`schedule.go:665-667`, `os.RemoveAll`), called at `:288, :310, :495, :581, :606, :645`; orphan dirs GC'd by `garbageCollectAssets` (`:404`); create-failure cleanup at `:87`. The `src/internal/lite/jobs/scheduler.go:23` comment cited originally only repeats this construction — it is not a writer. |
++| Incoming images (live event path) | flat `<unix>-<uuid>-<displayname>` directly in `storages/` — **durable, no cleanup** | `src/infrastructure/whatsapp/event_message_handler.go:142` `handleImageMessage`, `:150` `extract(ctx, client, config.PathStorages, img)`; called from `handleMessage` (`:55`), invoked by the live event handler on every `*events.Message` (`src/infrastructure/whatsapp/event_handler.go:60`). Gated only by `shouldIgnoreImageDownload` (`:125-137`): `WhatsappAutoDownloadMedia` (default `true`, `src/config/settings.go:62`) + optional status-media ignore. Same `ExtractMedia` flat-name format as the `statics/media` path (`src/pkg/utils/whatsapp.go:1271`). No code anywhere removes these files (the `os.Remove` sites in `usecase/` clean `senditems` forwards and `os.MkdirTemp` working dirs only). An incoming image can therefore exist as two identical copies in two trees — `statics/media/…` via the webhook-payload path in `event_message.go`, `storages/…` via `handleImageMessage` — and this job never touches the `storages/` copy. |
++| Chatwoot REST staging (sent documents) | `storages/<unix>-<uuid>-<name>` (transient) | `src/infrastructure/whatsapp/chatwoot_rest_send.go:137` `StoreMediaBytes(config.PathStorages, …)`; removed after send via `removeStagedRESTDocument` (`:149, :161, :169, :183`) |
++| History-sync dumps | `storages/history-<startup>-<device>-<id>-<syncType>.json` (not media) | `src/infrastructure/whatsapp/history_sync.go:30` |
++
++No other writer into `statics/media` was found: a grep for `config.PathMedia`
++across `src/` (fix round 1/5) returns only the three writers above plus
++read-only uses (`ui/mcp/message.go:152-156` reads, `ui/rest/app.go:48`
++advertises the path, `cmd/rest.go:539-546` resolves the dedup dir) — the
++§3 table above is now exhaustive for writes into the swept tree.
++
+ The sweep therefore walks the **whole `statics/media` tree recursively**
+ (Lite walks recursively too, `media-dedup.ts` readdir `recursive: true`).
+ Out of scope, deliberately: `statics/senditems` (transient working files
+ for sends/forwards) and `statics/qrcode` — same rationale as Lite's
+ design-doc non-goal excluding "the gateway's `statics/` dir (short-lived
+-cache, pruned daily)". The job's directory defaults to `config.PathMedia`
++cache, pruned daily)". `storages/scheduled/<jobID>/` is excluded on the
++same transient rationale (deleted after dispatch, §3 table above) — the
++exclusion stands; only the path and citation were wrong in the original
++report. The durable `storages/` flat images from `handleImageMessage`
++are a different matter: they are real duplicates the sweep cannot reach,
++and covering them is a deferred design decision, not a same-rationale
++exclusion — see §10. Sweeping `storages/` wholesale is NOT the fix: it
++also holds `storages/whatsapp.db` (`src/config/settings.go:57`),
++`storages/gowa-lite.db` (`src/internal/lite/store/store.go:35`) and the
++history-sync JSONs.
+ and is overridable via `LITE_DEDUP_DIR` (mirrors Lite's `MEDIA_DEDUP_DIR`,
+ `media-dedup.ts:435`).
+ 
+@@ -206,7 +231,7 @@ Design doc: `docs/superpowers/specs/2026-12-07-media-dedup-design.md`.
+ 
+ Verified exhaustively: no writer embeds a device or tenant in a media
+ path (§3 — flat `<unix>-<uuid>-<name>`, `<phone>/<date>`,
+-`scheduled/<jobID>`, newsletter `<dir>/<date>`); Lite is single-tenant and
++`storages/scheduled/<jobID>`, newsletter `<dir>/<date>`); Lite is single-tenant and
+ its dedup has no tenant concept at all (no `tenant_id` in `media_dedup`,
+ `schema.ts:663-672`); and the inbox cache cannot attribute a file either —
+ `cached_messages.url` is a *remote gateway* media URL
+@@ -386,6 +411,19 @@ upstream/main` stays possible.
+   already supports one job per `(tenant, dir)`; the wiring fan-out waits
+   on per-tenant media directories. No owning PR yet — it needs an owner
+   decision on the media layout, not a code change in this PR.
++- **`storages/` media coverage gap (fix round 1/5, deferred design
++  decision):** durable incoming images downloaded to `storages/` flat
++  files by `handleImageMessage` (§3) sit outside the sweep's
++  `statics/media` tree, so an incoming image can exist as two identical
++  copies in two trees and this job collapses only the `statics/media`
++  one. Sweeping `storages/` wholesale is NOT the fix — it holds
++  `whatsapp.db`, `gowa-lite.db`, history-sync JSONs and the UI cache —
++  so covering it needs a design/owner decision on the media layout,
++  alongside the per-tenant media roots above. No owning PR yet;
++  candidate: the per-tenant media-roots work or a follow-up
++  dedup-scope PR. The sweep tree itself (`statics/media`) is the
++  defensible reading of the plan's "GOWA's media directory", so no code
++  change is demanded in this PR.
+ - **Pre-migration backup hook for 012:** none — PR15 owns
+   backup-before-migration, and 012 creates a brand-new table (no data
+   to lose), same as PR13's 011.
+@@ -395,3 +433,98 @@ upstream/main` stays possible.
+ - **No dedup of `statics/senditems` / `statics/qrcode`:** transient
+   working files / QR codes, out of scope by the same rationale as
+   Lite's design-doc non-goal (§3).
++
++## Appendix — Fix round 1/5 (report-only fix for review finding I-1)
++
++- **Scope:** fix I-1 only. No code touched, no build/test gates required.
++  Minor M-1 left untouched per the brief (recorded in the review for
++  final whole-branch triage).
++
++### Verification outcome — both reviewer claims CONFIRMED against the code
++
++**Claim 1(a) — scheduled sends do NOT write under
++`statics/media/scheduled/<jobID>/`. CONFIRMED.**
++`src/usecase/schedule.go:193` is `dir := filepath.Join(s.mediaRoot,
++"scheduled", jobID)` inside `persistAssets`, and `mediaRoot` is the
++4th constructor argument (`schedule.go:67-68`). A grep for
++`NewScheduleService` (production code) finds exactly one construction
++site for the GOWA usecase: `src/cmd/root.go:860`, which passes
++`config.PathStorages` (`"storages"`, `src/config/settings.go:54`).
++(The other hits are the unrelated Lite `NewScheduleService` in
++`src/internal/lite/service/schedules.go:122` and a comment in
++`src/internal/lite/jobs/scheduler.go:13-14` that itself records the
++`PathStorages` construction.) Scheduled assets therefore live at
++`storages/scheduled/<jobID>/`. They are transient: `cleanupAssets`
++(`schedule.go:665-667`, `os.RemoveAll`) is called at exactly the
++reviewer's lines `:288, :310, :495, :581, :606, :645`; orphan dirs are
++GC'd by `garbageCollectAssets` (`:404`); create-failure cleanup at
++`:87`. The sweep never sees them.
++
++**Claim 1(b) — incoming images are also downloaded to `storages/`,
++missed by the original §3. CONFIRMED.**
++`src/infrastructure/whatsapp/event_message_handler.go:142`
++`handleImageMessage` calls `extract(ctx, client,
++config.PathStorages, img)` at `:150` (the `extract` argument is
++`utils.ExtractMedia`, passed at `:55` from `handleMessage`, invoked by
++the live event handler on every `*events.Message` at
++`src/infrastructure/whatsapp/event_handler.go:60`). Gating is
++`shouldIgnoreImageDownload` (`:125-137`): `WhatsappAutoDownloadMedia`
++(default `true`, `src/config/settings.go:62`) plus the optional
++status-media ignore — no other gate. `ExtractMedia` writes the flat
++`<unix>-<uuid>-<displayname>` name directly under the passed root
++(`src/pkg/utils/whatsapp.go:1271`), so the file lands at
++`storages/<unix>-<uuid>-<name>`. No cleanup exists for these files:
++the `os.Remove` sites in `usecase/` clean `senditems` forwards
++(`forward.go:136`) and `os.MkdirTemp` working dirs (`send.go:1051,
++1878`) only. The Chatwoot staging writer the reviewer also named is
++confirmed transient (`chatwoot_rest_send.go:137`
++`StoreMediaBytes(config.PathStorages, …)`, removed via
++`removeStagedRESTDocument` at `:149, :161, :169, :183`), and the
++history-sync JSONs (`history_sync.go:30`) are not media.
++
++**Further sweep for missed writers (brief step 4):** a grep for
++`config.PathMedia` across `src/` returns only the three writers now
++in §3 (`event_message.go` 9 call sites, `message.go:793-794`,
++`newsletter.go:303`) plus read-only uses (`ui/mcp/message.go:152-156`
++reads, `ui/rest/app.go:48`, `cmd/rest.go:539-546`). No further writer
++into `statics/media` was missed, and no writer into `statics/media`
++was found that the sweep should not cover.
++
++### What §3 now says
++
++- Scheduled-sends row corrected to `storages/scheduled/<jobID>/`,
++  transient, deleted after dispatch (full citation chain above).
++- New "writers that do not land in `statics/media`" table:
++  scheduled assets, the durable `storages/` incoming images
++  (`handleImageMessage`), transient Chatwoot staging, history-sync
++  JSONs (not media).
++- §3 now states explicitly that its `statics/media` table is
++  exhaustive for writes into the swept tree (verified by the
++  `PathMedia` grep above).
++- §5's path-shape parenthetical corrected (`storages/scheduled/<jobID>`).
++- The `storages/scheduled` exclusion stands on the same transient
++  rationale — only the path and citation were wrong.
++
++### Deferred coverage-gap decision as recorded (§10)
++
++Media that lives in `storages/` (scheduled assets + incoming images
++downloaded there) is outside the sweep's `statics/media` tree. The
++durable `storages/` flat images are a real coverage gap: an incoming
++image can exist as two identical copies in two trees and this job
++collapses only the `statics/media` one. Sweeping `storages/` wholesale
++is NOT the fix — it holds `storages/whatsapp.db`
++(`src/config/settings.go:57`), `storages/gowa-lite.db`
++(`src/internal/lite/store/store.go:35`), history-sync JSONs and the UI
++cache — so covering it needs a design/owner decision on the media
++layout, alongside the already-deferred per-tenant media roots. No
++owning PR yet; candidate: the per-tenant media-roots work or a
++follow-up dedup-scope PR. The sweep tree itself (`statics/media`) is
++the defensible reading of the plan's "GOWA's media directory", so no
++code change is demanded — stated explicitly in §10.
++
++### Proof of report-only change
++
++`git diff --stat` in worktree `~/workspace/gowa-unified-pr14`
++(branch `feat/lite-pr14-dedup`): only
++`.superpowers/sdd/2026-12-11-single-binary/task-14-report.md` modified.
++No code touched, no push, no PR created.
