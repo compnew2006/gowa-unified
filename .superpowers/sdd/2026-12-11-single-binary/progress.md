@@ -964,3 +964,22 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   renumbered to Task 17; PROGRESS.md PR16 row TODO. Runs after PR15
   merges, before Final. PR15 implementer unaffected (branch off
   5a9d125; docs-only change on main).
+- PR17 queued (owner order 2026-12-11 ~22:37 EET, main @ 5bbcc24):
+  real per-tenant storage limit (disk quota). Gap verified in code
+  before briefing: CheckStorageQuota (tenancy.go:259) counter only
+  incremented on send (send.go:216 check, :261 AddStorageUsage) and
+  never decremented (helper supports negative deltas, zero callers);
+  storage_quota_bytes counts outbound sent media only, inbound
+  downloads entirely uncounted. Spec §2 criterion 10 + §5 checklist
+  + decision D22 (R-S1–R-S5): separate plans.disk_quota_bytes field
+  (storage_quota_bytes keeps its meaning); computed usage from a
+  per-tenant media inventory reconciled against disk (no manual
+  counter); enforcement primary at download time via a minimal
+  Lite-registered guard hook (PR6 client_events.go precedent) +
+  periodic re-measurement/logging, no auto-deletion, one tenant's
+  overage never blocks another; 0 = unlimited preserved, field
+  defaults to 0; no existing tenant instantly flagged (inventory
+  starts empty, pre-existing files grandfathered — backfill-by-scan
+  impossible per PR14). Plan Task 17 inserted, Final renumbered to
+  Task 18; PROGRESS.md PR17 row TODO; migration 014. Runs after PR16,
+  before Final. PR15 implementer unaffected (docs-only change on main).
