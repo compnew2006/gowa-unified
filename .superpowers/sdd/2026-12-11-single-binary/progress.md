@@ -954,3 +954,13 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   auto-reject settings/routes, PR14 pre-migration hook, and the
   LICENSE-GOWA-LITE rebuild freshness item. Daily-reset routes
   explicitly NOT PR15 (later account-routes PR).
+- PR16 queued (owner order 2026-12-11 ~22:35 EET, main @ eed1d83):
+  English-only device/account names on creation — rule
+  ^[A-Za-z][A-Za-z0-9 _-]*$, 400 naming the rule, creation endpoints
+  for devices and accounts (all tenants, no per-tenant override),
+  existing non-English names grandfathered, server-side enforcement
+  only (no UI rebuild), Ponytail-full. Spec §2 criterion 9 + §5
+  checklist + decision D21 (R-N1–R-N5); plan Task 16 inserted, Final
+  renumbered to Task 17; PROGRESS.md PR16 row TODO. Runs after PR15
+  merges, before Final. PR15 implementer unaffected (branch off
+  5a9d125; docs-only change on main).
