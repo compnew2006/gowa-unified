@@ -30,14 +30,16 @@ func TestMigrationsApplyOnce(t *testing.T) {
 
 	// Second open on the same file must not re-apply the migrations
 	// (001 tenancy + 002 auth + 003 devices/gateways + 004 inbox read
-	// + 005 send/events + 006 schedules).
+	// + 005 send/events + 006 schedules + 007 canned responses
+	// + 008 roles tenant_id + 009 roles per-tenant unique
+	// + 010 lifecycle + 011 business hours + 012 dedup).
 	second, err := store.OpenLiteDB(path)
 	require.NoError(t, err)
 	defer func() { _ = second.Close() }()
 
 	version, err := second.SchemaVersion(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 11, version)
+	require.Equal(t, 12, version)
 }
 
 func TestOpenLiteDBRejectsCorruptFile(t *testing.T) {
