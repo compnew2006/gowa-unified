@@ -139,3 +139,7 @@ serves the Lite UI + GOWA API with no extra setup.
   PR2; PR1 finished unaffected (PR #2, merge b3ebab1). Renumbering: new
   PR2 tenancy inserted first; old PR2–PR14 → new PR3–PR15; Final is now
   Task 16.
+
+**Stall 2026-12-11 (recorded by parent)**
+- PR2 idle 08:02→12:26 EET (~4.5h): implementation + review round 1 done (4522f79, 8e169a5), then the build coordinator went silent — no push, no PR, no blocker recorded. Cause: coordinator stall, not a technical blocker. Owner caught it by asking «ليه» after repeated «مفيش جديد» reports.
+- FIX (owner order 12:30 EET): (1) hourly report now has a mandatory stall check — «متوقف» after 60 min without activity, never «مفيش جديد» when stalled; (2) new 30-min stall watchdog cron (gowa-unified-stall-watchdog) reports stalls to the parent; (3) takeover rule: if a stall is confirmed twice, the parent takes over the pending mechanical step itself (gates, push, PR) instead of nudging again.
