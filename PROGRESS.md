@@ -49,8 +49,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 6 | PR3 auth (admin login/sessions, passcode bootstrap) | DONE 2026-12-11 (PR #4, merge 3eb38f6; CI green — Go 2m39s, frontend 23s) |
 | 7 | PR4 devices/accounts + gateway connections | DONE 2026-12-11 (PR #5, merge 6d536bd; CI green — Go 2m20s, frontend 15s) |
 | 8 | PR5 unified inbox (read) | DONE 2026-12-11 (PR #6, merge 3c0a8c4; CI green — Go 1m58s, frontend 18s; branch feat/lite-pr5-inbox-read) |
-| 9 | PR6 send/receive + webhooks | IN PROGRESS (branch feat/lite-pr6-send-ws) |
-| 10 | PR7 schedules | TODO |
+| 9 | PR6 send/receive + webhooks | DONE 2026-12-11 (PR #7, merge c39bd08; CI green — Go 2m47s, frontend 16s) |
+| 10 | PR7 schedules | IN PROGRESS (branch feat/lite-pr7-schedules) |
 | 11 | PR8 canned responses | TODO |
 | 12 | PR9 roles/permissions | TODO |
 | 13 | PR10 analytics | TODO |
@@ -260,3 +260,24 @@ serves the Lite UI + GOWA API with no extra setup.
   review minors deferred to final triage. PR6 carry-overs: exact
   seq-based unread + last-message enrichment from cached_messages
   population; remote-mutation existence verification decision.
+- 2026-12-11 (PR6 merged): PR #7, merge c39bd08. Send/receive + webhooks + live WS
+  (spec §2.2/§2.3, D7, D13–D20): SendService (text/media/reaction/revoke/forward/
+  history, Lite idempotency), EventIngest (bounded-async whatsmeow sink + GOWA
+  webhook receiver, HMAC per-connection stored secret), ws.Hub (ticket auth,
+  BRIDGE_STATUS, batching, presence, tenant-scoped broadcast), migration 005
+  (sent_message_idempotency, processed_gateway_events, unique seq index).
+  PR5 carry-overs DONE: exact seq-based unread + last-message previews from
+  cached_messages; R15 decided — VERIFY embedded, remote gateway call is itself
+  the verification. Review ❌ → fix round 1/5 (f75fb8d: I1 presence fail-closed
+  + wired checker, I2 webhook connection↔device tenant check, M4 legacy route
+  stamps first-enabled connection id) → scoped re-review GO (all 3 addressed,
+  no scope creep; re-reviewer noted two full-gate flakes under load — handler
+  once, cmd TestMcpDocumentUpload i/o-timeout once — both pass standalone,
+  consistent with sandbox load contention, not the fix). CI green (Go 2m47s,
+  Frontend 16s). Merged main verified locally (build/vet OK, lite+cmd tests
+  pass). Worktree removed, branch deleted. Diff surface vs upstream: 2 modified
+  GOWA-owned files (`src/cmd/rest.go` wiring + `src/infrastructure/whatsapp/
+  client_events.go` hook registry) + new files under `src/internal/lite/
+  {store,service,handler,ws}` + tests. Deferred to final triage: D1–D4 + M1–M11
+  (incl. M6 super-admin tenant-"" sends, M7 media quota re-checked on replay).
+  Live pairing-flow check of presence still open (no pairing performed).
