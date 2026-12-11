@@ -305,6 +305,9 @@ func restServer(_ *cobra.Command, _ []string) {
 				logrus.Warnf("Chat storage close: %v", err)
 			}
 		}
+		if liteBusinessHoursStop != nil {
+			liteBusinessHoursStop()
+		}
 		if liteEventIngest != nil {
 			liteEventIngest.Stop()
 		}
@@ -324,6 +327,11 @@ var liteStore *litestore.Store
 // registerLiteAPI and stopped on shutdown.
 var liteWSHub *litews.Hub
 var liteEventIngest *liteservice.EventIngest
+
+// liteBusinessHoursStop disarms the business-hours away-reply timers
+// (PR13). Set by registerLiteAPI, called on shutdown before the
+// ingest pipeline stops.
+var liteBusinessHoursStop func()
 
 // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
 // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
@@ -363,6 +371,12 @@ var liteEventIngest *liteservice.EventIngest
 // Exact mount (PR11 — added below): RegisterGroupRoutes(authed,
 // groups) joins the shared authed group, before the admin group
 // (which stays last).
+//
+// Exact mount (PR13 — added below): RegisterBusinessHoursRoutes(authed,
+// businessHours) joins the shared authed group, before the admin group
+// (which stays last). The ingest worker starts after the
+// business-hours hook is wired, so the first ingested event already
+// reaches the away-reply hook.
 //
 //	— the admin group LAST: Fiber v3 registers group middleware as a
 //	USE route at the group's prefix, and it runs for every route
@@ -411,14 +425,28 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
 	// device + chat); a hub without a checker denies everything.
 	hub.PresenceChecker = liteservice.NewPresenceChecker(devices, inbox)
+	// The worker starts after the business-hours hook is wired below
+	// (PR13): the hook must be set before the first event is ingested.
 	ingest := liteservice.NewEventIngest(st, tenants, hub)
-	ingest.Start()
 	liteWSHub = hub
 	liteEventIngest = ingest
 	sendSvc := liteservice.NewSendService(st, tenants, devices, gateways, inbox,
 		sendUsecase, messageUsecase, chatUsecase, hub, liteEmbeddedDeviceContext)
 	litehandler.RegisterSendRoutes(authed, sendSvc)
 	litehandler.RegisterWebhookRoutes(api, ingest, gateways)
+
+	// Business hours (PR13): settings CRUD + the delayed away reply.
+	// The hook is the enforcement point (Lite upstream-relay.ts:591):
+	// every 1:1 inbound message persisted by the ingest pipeline is
+	// offered to it. Start() re-arms pending rows from before the
+	// restart. Mounted on the shared authed group, BEFORE the admin
+	// group (which stays last).
+	businessHours := liteservice.NewBusinessHoursService(st, devices,
+		liteservice.SendServiceAwayReplySender{Send: sendSvc}, hub)
+	litehandler.RegisterBusinessHoursRoutes(authed, businessHours)
+	ingest.BusinessHoursHook = businessHours.HandleIngestEvent
+	liteBusinessHoursStop = businessHours.Start(context.Background())
+	ingest.Start()
 
 	// Schedules (PR7): the durable worker is GOWA's ScheduleService,
 	// started by cmd/root.go at boot; the lite adapter only maps Lite

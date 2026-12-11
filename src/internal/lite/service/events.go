@@ -94,6 +94,15 @@ type EventIngest struct {
 	tenants *TenantService
 	hub     ws.Broadcaster
 
+	// BusinessHoursHook, when set, is called after a MESSAGE_RECEIVED
+	// is persisted and broadcast (Lite upstream-relay.ts
+	// maybeScheduleBusinessHoursReply — the business-hours enforcement
+	// point). It runs on the ingest worker goroutine, never on the
+	// whatsmeow event loop, and must not block ingestion: the hook is
+	// fail-silent (see BusinessHoursService.HandleIngestEvent). Set
+	// once at boot, before the worker starts.
+	BusinessHoursHook func(ctx context.Context, tenantID string, evt IngestEvent)
+
 	queueSize int
 	queue     chan IngestEvent
 	done      chan struct{}
@@ -209,6 +218,13 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			return err
 		}
 		e.broadcast(tenantID, evt, messageResult(stored[0]))
+		// PR13: the business-hours away-reply hook runs after the
+		// message was persisted (Lite upstream-relay.ts:591 — WS and
+		// webhook alike flow through Ingest). The hook itself only
+		// acts on MESSAGE_RECEIVED, and is fail-silent by contract.
+		if e.BusinessHoursHook != nil {
+			e.BusinessHoursHook(ctx, tenantID, evt)
+		}
 		return nil
 	case "MESSAGE_REVOKED":
 		if evt.Revoke != nil {
