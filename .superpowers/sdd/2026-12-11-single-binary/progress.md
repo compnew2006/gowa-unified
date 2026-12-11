@@ -761,3 +761,19 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   tests for non-trivial logic. PROGRESS.md adoption entry done by
   parent. PR12 implementer notified mid-flight; the PR12 reviewer
   brief (when written) must carry the Ponytail rules.
+- Task 12: implementer DONE (commit 6bda258, worktree
+  ~/workspace/gowa-unified-pr12, 20 files +4839/−33): LifecycleService
+  + 21 routes + migration 010 (7 tables); PR5 deferrals, PR7
+  CHAT_DELETED (KEEP ruling), PR10 DG-1 (all 5 fields wired), GET
+  /api/me/ratings closed. Two smoke-found bugs fixed + regression
+  tested (archive-on-disconnected 401 → synced_remote:false; %40 JID
+  mangling → decodeRouteParam). Ponytail trim applied before commit
+  (dead wrappers removed, duplicate chatContentAccess merged,
+  isSupervisor inlined). Gates green except the known sandbox-only
+  usecase failure + one handler load flake (passes standalone).
+  Coordinator flags: pre-existing %40 gap in inbox/schedules/groups
+  handlers (follow-up PR); MarkChatRead redacted reply deferred (TBD);
+  supervisor correction (hasSupervisorView includes admin role).
+- Task 12: reviewer dispatched (brief task-12-review-brief.md,
+  package review-ed2dfda..6bda258.diff). Ponytail rules in the brief:
+  reviewer must flag unnecessary new code.
