@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Ship one binary that serves the Gowa-Lite UI at `/` plus the full GOWA API, with Lite's backend features reimplemented in Go under `src/internal/lite/`, zero-config, no GOWA feature removed, `git merge upstream/main` always possible.
+**Goal:** Ship one binary that serves the Gowa-Lite UI at `/` plus the full GOWA API, with Lite's backend features reimplemented in Go under `src/internal/lite/`, zero-config, multi-tenant from the start (tenant_id scoping on all Lite tables, super-admin + plans), no GOWA feature removed, `git merge upstream/main` always possible.
 
-**Architecture:** New Go packages `src/internal/lite/{store,service,handler,ws,jobs}` follow GOWA's layered contracts (transport in `handler`, orchestration in `service`, DTOs local to lite packages). The Lite frontend is vendored as built `dist/` and embedded with `go:embed`. Wiring only in `src/cmd/rest.go` (+ env/flags in `src/cmd/root.go` if needed). Lite data lives in a separate `gowa-lite.db` with append-only migrations.
+**Architecture:** New Go packages `src/internal/lite/{store,service,handler,ws,jobs}` follow GOWA's layered contracts (transport in `handler`, orchestration in `service`, DTOs local to lite packages). The Lite frontend is vendored as built `dist/` and embedded with `go:embed`. Wiring only in `src/cmd/rest.go` (+ env/flags in `src/cmd/root.go` if needed). Lite data lives in a separate `gowa-lite.db` with append-only migrations. Tenancy is built in from the start: every Lite tenant-owned table carries a non-null `tenant_id`, the tenant is resolved from the logged-in user's session, and super-admin routes live under `/api/admin`.
 
 **Tech Stack:** Go 1.26, Fiber v3, whatsmeow (pinned in `src/go.mod`), SQLite (`node:sqlite` is Lite-only; Go side uses GOWA's existing SQLite stack), React+Vite+Tailwind frontend (built, not edited), `gh` for PRs.
 
@@ -17,6 +17,8 @@
 - From Gowa-Lite take ONLY the UI (frontend). No Lite server code moves over; Lite backend features are reimplemented in Go.
 - Lite UI source is Lite `main@0814ff8` only; admin-assign cross-device is OUT of scope.
 - Device scope uses `client.Store.ID.ToNonAD().String()`, never the user-facing alias.
+- Tenancy (spec D13–D20 / R-T1–R-T8): `tenant_id` NOT NULL on all Lite tenant-owned tables; every Lite query filters by `tenant_id` through tenant-scoped repository helpers — no unscoped queries on tenant-owned tables; cross-tenant object access returns 404 (not 403); tenant resolved from the session; quotas enforced at device creation (`max_devices`), user creation (`max_users`), media upload/ingest (storage quota); expired tenant login blocked with `TENANT_EXPIRED`, data retained; super-admin is platform-scoped (tenant_id NULL) and manages tenants + plans under `/api/admin`; GOWA's own `whatsapp.db` is NOT tenant-scoped — the Lite layer maps GOWA device storage IDs to tenants.
+- Every PR after PR2 carries a cross-tenant leak test (tenant B's data invisible to tenant A → 404).
 - No secrets, `.env`, SQLite DBs, sessions, QR codes, or media in commits. Public repo.
 - NEVER deploy to any live server. No live changes of any kind.
 - Gates per task: `go build`, `go vet`, `go test ./...` (from `src/`), frontend `npm run build` + `tsc --noEmit` (when the frontend is touched), smoke boot (binary starts, `/` + `/health` answer, no pairing).
@@ -26,11 +28,14 @@
 
 ## Review Focus
 
-- A request without a valid Lite session reaching `/api` must get 401 — test in PR2 (auth), re-checked by PR8 (RBAC).
-- A user reading another device's chats must get nothing (device-scoped queries everywhere) — test in PR4 (inbox read).
-- Inbound WhatsApp events must not block the event loop (bounded async ingest + broadcast) — test in PR5 (live WS).
-- A scheduled send must fire exactly once per occurrence across restarts (pinned message id + lease recovery, mirroring GOWA's `schedule.go` discipline) — test in PR6.
-- A Lite DB migration must never apply twice or corrupt on upgrade (append-only migrations + integrity check at boot) — test in PR2, re-checked in PR14.
+- A request without a valid Lite session reaching `/api` must get 401 — test in PR3 (auth), re-checked by PR9 (RBAC).
+- A user reading another device's chats must get nothing (device-scoped queries everywhere) — test in PR5 (inbox read).
+- Inbound WhatsApp events must not block the event loop (bounded async ingest + broadcast) — test in PR6 (live WS).
+- A scheduled send must fire exactly once per occurrence across restarts (pinned message id + lease recovery, mirroring GOWA's `schedule.go` discipline) — test in PR7.
+- A Lite DB migration must never apply twice or corrupt on upgrade (append-only migrations + integrity check at boot) — test in PR3, re-checked in PR15.
+- Tenancy isolation: a user of tenant A reading tenant B's data, devices, or users must get 404 — leak test in every PR after PR2 (spec R-T4, U6).
+- Quotas must be enforced at the three points (device creation, user creation, media upload/ingest) with an error naming the limit — test in PR4 (devices), PR9 (users), PR6 (media).
+- An expired tenant's login must be blocked with `TENANT_EXPIRED` + renewal notice, data retained — test in PR3.
 
 ---
 
@@ -58,7 +63,7 @@
 - Create: `src/internal/lite/ui/embed.go` (go:embed `dist/*`, Fiber static handler + SPA fallback for non-`/api` paths)
 - Create: `src/internal/lite/ui/dist/` (vendored built output of Lite@0814ff8 — build with `npm run build` in `~/workspace/Gowa-Lite` at commit `0814ff8`, copy `dist/`)
 - Create: `scripts/rebuild-lite-ui.sh` (rebuilds `dist/` from the pinned Lite commit; refuses to run with a dirty Lite tree or a different commit unless `--force` is passed and the override is recorded)
-- Create: `src/internal/lite/ui/inventory.md` (full endpoint inventory: every route in Lite `server/routes/*.ts` + every call in `src/api/requests/*.ts`, method + path + auth/permission; this inventory is the contract oracle for PR2–PR14)
+- Create: `src/internal/lite/ui/inventory.md` (full endpoint inventory: every route in Lite `server/routes/*.ts` + every call in `src/api/requests/*.ts`, method + path + auth/permission; this inventory is the contract oracle for PR3–PR15)
 - Modify: `src/cmd/rest.go` (mount Lite UI at `/`, move gowa-ui to `/gowa`; keep `/health` public and `/api` unshadowed)
 - Test: `src/internal/lite/ui/embed_test.go` (Fiber `app.Test`: `/` returns Lite `index.html`, unknown SPA path returns `index.html`, `/gowa` returns gowa-ui, `/api/__lite_missing__` returns 404 not the SPA)
 
@@ -77,31 +82,56 @@
 - [ ] Step 8: Write `inventory.md` (method + path + permission for every Lite route; count the endpoints and record the total).
 - [ ] Step 9: Commit on branch `feat/lite-pr1-embed-ui`, push, `gh pr create`, merge when gates are green. Record the diff surface vs upstream in PROGRESS.md.
 
-### Task 2: PR2 — auth (admin login/sessions, passcode bootstrap) + Lite store
+### Task 2: PR2 — tenant/plan model + super-admin
 
 **Files:**
 - Create: `src/internal/lite/store/store.go` (open `gowa-lite.db`, default `storages/gowa-lite.db`, env `LITE_DB_PATH`; integrity check at boot)
-- Create: `src/internal/lite/store/migrations.go` (append-only migrations; first migration creates Lite's auth tables: users, sessions, roles, permissions — schema inventoried from Lite `server/db.ts` + `server/db/`; record the inventoried tables in the task report)
-- Create: `src/internal/lite/store/auth.go` (user/session repository: create user, verify password with bcrypt, create/revoke session tokens)
-- Create: `src/internal/lite/service/auth.go` (login, logout, logout-everywhere, me, preferences, ws-ticket issue, auth status; passcode bootstrap only when no admin exists; production boot refuses `ADMIN_PASSCODE` with an active admin — same guard as Lite Task 1.4/S7)
-- Create: `src/internal/lite/handler/auth.go` (Fiber routes per inventory: `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/logout-everywhere`, `GET /api/auth/me`, `GET /api/auth/status`, `POST /api/auth/setup`, `PUT /api/me/preferences`, `POST /api/auth/ws-ticket`, `GET /api/me/ratings`)
-- Test: `src/internal/lite/service/auth_test.go`, `src/internal/lite/handler/auth_test.go` (temp SQLite DBs; login success/failure, session required → 401, passcode bootstrap once, boot-refusal guard)
+- Create: `src/internal/lite/store/migrations.go` (append-only migrations; first migration creates the tenancy tables: `tenants` (`plan_id`, `expires_at`), `plans` (`max_devices`, `max_users`, storage quota, duration), device→tenant mapping — schema per spec D13–D20 / R-T2–R-T3; record the inventoried table list in the task report)
+- Create: `src/internal/lite/store/tenancy.go` (tenant/plan/device-mapping repository: tenant CRUD, plan CRUD, map/unmap device to tenant, quota reads; every query tenant-scoped)
+- Create: `src/internal/lite/service/tenancy.go` (`TenantService`, `PlanService`: create tenant + its admin, assign plan/expiry, extend expiry, quota checks)
+- Create: `src/internal/lite/service/tenant_context.go` (tenant resolution from session: `TenantFromSession` / `RequireTenant` middleware; super-admin bypass — platform scope, tenant_id NULL)
+- Create: `src/internal/lite/handler/tenancy.go` (tenant-scoped tenancy routes), `src/internal/lite/handler/admin.go` (super-admin routes under `/api/admin`: tenant CRUD, plan CRUD, assign plan/expiry)
+- Test: `src/internal/lite/store/tenancy_test.go`, `src/internal/lite/service/tenancy_test.go` (temp SQLite DBs; tenant isolation, plan CRUD, quota model, super-admin bootstrap via passcode, expired-tenant login block as a service-level test)
 - Modify: `src/cmd/rest.go` (mount the lite `/api` group — one mount point all later PRs extend; record the exact mount in the report)
 
 **Interfaces:**
-- Consumes: spec D4 (Lite DB), D6 (auth), inventory.md (auth routes)
-- Produces: `store.OpenLiteDB(path string) (*Store, error)`; `service.AuthService` with `Login/Login/Logout/Me/IssueWsTicket` (exact signatures in the report); `handler.RegisterAuthRoutes(r fiber.Router, svc)`; session middleware `RequireAuth` usable by all later PRs
+- Consumes: PR0 skeleton, PR1 inventory (mount conventions; `/api/admin` routes are new and NOT in the inventory)
+- Produces: `store.OpenLiteDB(path string) (*Store, error)`; `service.TenantService` with `CreateTenant(ctx, name, planID, expiresAt)`, `AssignPlan(ctx, tenantID, planID)`, `ExtendExpiry(ctx, tenantID, expiresAt)`, `CheckDeviceQuota(ctx, tenantID) error`, `CheckUserQuota(ctx, tenantID) error`, `CheckStorageQuota(ctx, tenantID, bytes) error`; `service.PlanService` with `CreatePlan`, `GetPlan`, `ListPlans` (exact signatures in the report); `service.RequireTenant` middleware + `service.TenantFromSession(ctx) (tenantID string, isSuperAdmin bool, err error)`; `handler.RegisterTenancyRoutes(r fiber.Router, svc)`, `handler.RegisterAdminRoutes(r fiber.Router, svc)`; tenant-scoped repository helpers usable by all later PRs
 
 **Steps:**
-- [ ] Step 1: Inventory Lite's auth tables + session mechanism from `server/db.ts`, `server/db/`, `server/middleware/auth.ts`, `server/services/session*` — write the inventory as a comment block at the top of `migrations.go`.
-- [ ] Step 2: Write failing tests: login with correct password → 200 + session; wrong password → 401; `/api/auth/me` without session → 401; passcode setup with existing admin → refused.
+- [ ] Step 1: Inventory Lite's tenant-owned tables from `server/db.ts` + `server/db/` (users, devices mapping, schedules, canned responses, notes, ratings, business hours, gateway connections, dedup index, settings, etc.) — the exact list is this PR's implementer inventory; write it as a comment block at the top of `migrations.go`. Every listed table gets a NOT NULL `tenant_id` (spec R-T3).
+- [ ] Step 2: Write failing tests: tenant A cannot read tenant B's data (store-level isolation); plan CRUD round-trip; quota model (device/user/storage limits read from the tenant's plan); super-admin bootstrap via passcode (service-level: creating the platform super-admin when no admin exists — the HTTP setup route lands in PR3); expired-tenant login block as a service-level test (session validation against `tenants.expires_at` — the login route lands in PR3).
 - [ ] Step 3: Run tests — expect FAIL.
 - [ ] Step 4: Implement store + migrations + service + handler (minimal code to pass).
 - [ ] Step 5: Run tests + `go vet` — expect PASS.
-- [ ] Step 6: Smoke boot: create admin via passcode, log in through the served Lite UI login page flow (`curl` the login endpoint), then `GET /api/auth/me` with the session → 200.
-- [ ] Step 7: Commit on branch `feat/lite-pr2-auth`, push, `gh pr create`, merge when gates are green. Record diff surface in PROGRESS.md.
+- [ ] Step 6: Smoke boot: bootstrap the super-admin via passcode, create a tenant + its admin + a plan via `/api/admin`, verify the tenant admin's session resolves to the tenant.
+- [ ] Step 7: Commit on branch `feat/lite-pr2-tenancy`, push, `gh pr create`, merge when gates are green. Record diff surface in PROGRESS.md.
 
-### Task 3: PR3 — devices/accounts + gateway connections
+### Task 3: PR3 — auth (admin login/sessions, passcode bootstrap) + Lite store
+
+**Files:**
+- Modify: `src/internal/lite/store/migrations.go` (append a second migration creating Lite's auth tables: users, sessions, roles, permissions — schema inventoried from Lite `server/db.ts` + `server/db/`; record the inventoried tables in the task report; users/sessions carry a NOT NULL `tenant_id`, spec R-T3)
+- Create: `src/internal/lite/store/auth.go` (user/session repository: create user, verify password with bcrypt, create/revoke session tokens; all queries tenant-scoped via the PR2 repository helpers)
+- Create: `src/internal/lite/service/auth.go` (login, logout, logout-everywhere, me, preferences, ws-ticket issue, auth status; passcode bootstrap creates the PLATFORM super-admin (spec R-T1) only when no admin exists; production boot refuses `ADMIN_PASSCODE` with an active admin — same guard as Lite Task 1.4/S7; login resolves the tenant from the user and blocks an expired tenant with error code `TENANT_EXPIRED` + renewal notice, data retained — spec R-T6; super-admin login is platform-scoped, tenant_id NULL)
+- Create: `src/internal/lite/handler/auth.go` (Fiber routes per inventory: `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/logout-everywhere`, `GET /api/auth/me`, `GET /api/auth/status`, `POST /api/auth/setup`, `PUT /api/me/preferences`, `POST /api/auth/ws-ticket`. EXCLUDED by preflight ruling: `GET /api/me/ratings` is NOT implemented here — it is owned by the lifecycle PR (PR12).)
+- Test: `src/internal/lite/service/auth_test.go`, `src/internal/lite/handler/auth_test.go` (temp SQLite DBs; login success/failure, session required → 401, passcode bootstrap once, boot-refusal guard, expired-tenant login → `TENANT_EXPIRED`, super-admin login is platform-scoped)
+- Modify: `src/cmd/rest.go` (extend the lite `/api` mount from PR2 with the auth routes; record the exact mount in the report)
+
+**Interfaces:**
+- Consumes: PR2 tenancy (`RequireTenant` / `TenantFromSession`, tenant-scoped repository helpers); spec D4 (Lite DB), D6 (auth), D13–D20 (tenancy); inventory.md (auth routes)
+- Produces: `service.AuthService` with `Login/Login/Logout/Me/IssueWsTicket` (exact signatures in the report); `handler.RegisterAuthRoutes(r fiber.Router, svc)`; session middleware `RequireAuth` usable by all later PRs; users/sessions carry `tenant_id` — every session resolves its tenant via PR2
+- Tenancy: users/sessions are tenant-scoped (NOT NULL `tenant_id`); login resolves the tenant from the user; expired tenant → `TENANT_EXPIRED` login block (spec R-T6); super-admin login is platform-scoped (tenant_id NULL, spec R-T1/R-T8)
+
+**Steps:**
+- [ ] Step 1: Inventory Lite's auth tables + session mechanism from `server/db.ts`, `server/db/`, `server/middleware/auth.ts`, `server/services/session*` — write the inventory as a comment block at the top of `migrations.go` (appended after the PR2 tenancy inventory).
+- [ ] Step 2: Write failing tests: login with correct password → 200 + session; wrong password → 401; `/api/auth/me` without session → 401; passcode setup with existing admin → refused; expired-tenant login → `TENANT_EXPIRED` + renewal notice; super-admin login carries no tenant.
+- [ ] Step 3: Run tests — expect FAIL.
+- [ ] Step 4: Implement store + migrations + service + handler (minimal code to pass).
+- [ ] Step 5: Run tests + `go vet` — expect PASS.
+- [ ] Step 6: Smoke boot: create admin via passcode (platform super-admin), create a tenant + tenant admin via `/api/admin`, log in as the tenant admin through the served Lite UI login page flow (`curl` the login endpoint), then `GET /api/auth/me` with the session → 200 with the tenant resolved; log in as an expired tenant's user → `TENANT_EXPIRED`.
+- [ ] Step 7: Commit on branch `feat/lite-pr3-auth`, push, `gh pr create`, merge when gates are green. Record diff surface in PROGRESS.md.
+
+### Task 4: PR4 — devices/accounts + gateway connections
 
 **Files:**
 - Create: `src/internal/lite/service/devices.go` (list devices, alias, status, QR image, login/code/logout/reconnect — delegating lifecycle to GOWA's `DeviceManager`; storage identity via `Store.ID.ToNonAD().String()`)
@@ -111,18 +141,19 @@
 - Test: `src/internal/lite/service/devices_test.go` (fake device manager; scope uses `ToNonAD`, never alias), `src/internal/lite/service/gateway_test.go` (mock remote GOWA HTTP server)
 
 **Interfaces:**
-- Consumes: PR2 `RequireAuth` + session; GOWA `whatsapp.GetDeviceManager()`; spec D7 (device scope), D8 (gateways)
+- Consumes: PR3 `RequireAuth` + session; GOWA `whatsapp.GetDeviceManager()`; spec D7 (device scope), D8 (gateways)
 - Produces: `service.DeviceService`, `service.GatewayService`, `handler.RegisterDeviceRoutes`, `handler.RegisterGatewayRoutes`
+- Tenancy: devices are tenant-scoped via the PR2 device→tenant mapping; device list/QR/status filter by the caller's tenant; device creation enforces `plans.max_devices` (quota error naming the limit, spec R-T5); gateway connections are tenant-owned
 
 **Steps:**
-- [ ] Step 1: Write failing tests: device list returns the embedded manager's devices with storage IDs; QR endpoint returns an image for a logged-out device; remote client GETs the mock server with Basic Auth.
+- [ ] Step 1: Write failing tests: device list returns the embedded manager's devices with storage IDs; QR endpoint returns an image for a logged-out device; remote client GETs the mock server with Basic Auth; cross-tenant device access → 404; device creation beyond `max_devices` → quota error naming the limit.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement service + handler (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
 - [ ] Step 5: Smoke boot + UI check: devices page lists the (zero) devices; no pairing performed.
-- [ ] Step 6: Commit on branch `feat/lite-pr3-devices`, push, `gh pr create`, merge when gates are green. Record diff surface. (If the remote client proves too big, split: PR3a embedded devices, PR3b remote client — record the split as a ruling.)
+- [ ] Step 6: Commit on branch `feat/lite-pr4-devices`, push, `gh pr create`, merge when gates are green. Record diff surface. (If the remote client proves too big, split: PR4a embedded devices, PR4b remote client — record the split as a ruling.)
 
-### Task 4: PR4 — unified inbox (read)
+### Task 5: PR5 — unified inbox (read)
 
 **Files:**
 - Create: `src/internal/lite/service/inbox.go` (chats, messages, search, lists, media, thumbnail; device-scoped queries against GOWA's chat storage via the `IChatStorageRepository` interface — never global lookups)
@@ -130,18 +161,19 @@
 - Test: `src/internal/lite/service/inbox_test.go` (seeded temp chat-storage DB: device A sees only device A's chats; thumbnail returns a valid image for a seeded media row)
 
 **Interfaces:**
-- Consumes: PR2 auth, PR3 devices, GOWA `domains/chatstorage.IChatStorageRepository`
+- Consumes: PR3 auth, PR4 devices, GOWA `domains/chatstorage.IChatStorageRepository`
 - Produces: `service.InboxService`, `handler.RegisterInboxRoutes`
+- Tenancy: inbox queries filter by `tenant_id` AND device scope; a cross-tenant chat read → 404; leak test required in `inbox_test.go`
 
 **Steps:**
 - [ ] Step 1: Decide the thumbnail implementation (Go image dependency — prefer `golang.org/x/image/draw`; record the choice + why in the task report; run `go mod tidy` if a dependency is added).
-- [ ] Step 2: Write failing tests: cross-device leak test (device B chat invisible to device A scope), message list pagination, thumbnail content-type.
+- [ ] Step 2: Write failing tests: cross-device leak test (device B chat invisible to device A scope), message list pagination, thumbnail content-type; cross-tenant leak test (tenant B chat invisible to tenant A scope → 404).
 - [ ] Step 3: Run tests — expect FAIL.
 - [ ] Step 4: Implement service + handler (minimal code to pass).
 - [ ] Step 5: Run tests + `go vet` — expect PASS.
-- [ ] Step 6: Commit on branch `feat/lite-pr4-inbox-read`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 6: Commit on branch `feat/lite-pr5-inbox-read`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 5: PR5 — send/receive + webhooks + live WebSocket
+### Task 6: PR6 — send/receive + webhooks + live WebSocket
 
 **Files:**
 - Create: `src/internal/lite/service/send.go` (send text/media via GOWA's send usecase — delegate, do not reimplement whatsmeow sending; idempotency per Lite semantics)
@@ -151,18 +183,19 @@
 - Test: `src/internal/lite/ws/hub_test.go` (ticket auth, subscribe → broadcast on event, catch-up after reconnect), `src/internal/lite/service/send_test.go` (fake send usecase; idempotent re-send returns the same result)
 
 **Interfaces:**
-- Consumes: PR2–PR4, GOWA `usecase` send/chat/message services, GOWA event handler registration (wiring only — register the lite event sink in `src/cmd/rest.go` or the existing event registration point, minimal diff)
+- Consumes: PR3–PR5, GOWA `usecase` send/chat/message services, GOWA event handler registration (wiring only — register the lite event sink in `src/cmd/rest.go` or the existing event registration point, minimal diff)
 - Produces: `service.SendService`, `service.EventIngest`, `ws.Hub`, `handler.RegisterSendRoutes`, `handler.RegisterWebhookRoutes`
+- Tenancy: sends and WS subscriptions are tenant-scoped; events broadcast only to the owning tenant's subscribers; media ingest counts against the tenant's storage quota (spec R-T5)
 
 **Steps:**
-- [ ] Step 1: Write failing tests: WS connect with bad ticket → rejected; with valid ticket → subscribed; event ingest → broadcast frame received; send twice with same idempotency key → one stored message.
+- [ ] Step 1: Write failing tests: WS connect with bad ticket → rejected; with valid ticket → subscribed; event ingest → broadcast frame received; send twice with same idempotency key → one stored message; an event for tenant B never reaches tenant A's WS subscription; media upload beyond the storage quota → quota error.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement service + ws + handler (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
 - [ ] Step 5: Smoke boot: open the Lite UI inbox page flow (no pairing); verify WS connects with a ticket and no errors in logs.
-- [ ] Step 6: Commit on branch `feat/lite-pr5-send-ws`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 6: Commit on branch `feat/lite-pr6-send-ws`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 6: PR6 — schedules
+### Task 7: PR7 — schedules
 
 **Files:**
 - Create: `src/internal/lite/service/schedules.go` (CRUD + pause/resume/cancel; Lite-specific fields — owner, permissions — in lite store)
@@ -171,18 +204,19 @@
 - Test: `src/internal/lite/service/schedules_test.go` (create → fires at time; restart → still fires once; cancel → never fires; pinned message id reused on retry)
 
 **Interfaces:**
-- Consumes: PR2–PR5, GOWA `ScheduleService` (adapter, not a copy)
+- Consumes: PR3–PR6, GOWA `ScheduleService` (adapter, not a copy)
 - Produces: `service.ScheduleService`, `handler.RegisterScheduleRoutes`, `jobs.Scheduler`
+- Tenancy: schedules are tenant-owned (`tenant_id` NOT NULL); the worker only fires a tenant's schedules for that tenant's devices; cross-tenant schedule read → 404
 
 **Steps:**
 - [ ] Step 1: Inventory GOWA's schedule usecase (worker, leases, `pending_message_id`, `recoverInterrupted`) — write the reuse plan as a comment in `jobs/scheduler.go`.
-- [ ] Step 2: Write failing tests: schedule fires once; after simulated restart the occurrence still fires once (not zero, not twice).
+- [ ] Step 2: Write failing tests: schedule fires once; after simulated restart the occurrence still fires once (not zero, not twice); a schedule of tenant B is invisible to tenant A (404).
 - [ ] Step 3: Run tests — expect FAIL.
 - [ ] Step 4: Implement service + handler + adapter (minimal code to pass).
 - [ ] Step 5: Run tests + `go vet` — expect PASS.
-- [ ] Step 6: Commit on branch `feat/lite-pr6-schedules`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 6: Commit on branch `feat/lite-pr7-schedules`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 7: PR7 — canned responses
+### Task 8: PR8 — canned responses
 
 **Files:**
 - Create: `src/internal/lite/service/canned.go` (CRUD, owner-scoped)
@@ -190,36 +224,38 @@
 - Test: `src/internal/lite/service/canned_test.go` (CRUD round-trip; another user's canned response not visible without permission)
 
 **Interfaces:**
-- Consumes: PR2 auth + lite store
+- Consumes: PR3 auth + lite store
 - Produces: `service.CannedService`, `handler.RegisterCannedRoutes`
+- Tenancy: canned responses are tenant-owned (`tenant_id` NOT NULL); owner-scoping applies within the tenant; cross-tenant access → 404
 
 **Steps:**
-- [ ] Step 1: Write failing tests for CRUD + scoping.
+- [ ] Step 1: Write failing tests for CRUD + scoping (tenant scoping: another tenant's canned response → 404).
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr7-canned`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr8-canned`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 8: PR8 — roles/permissions
+### Task 9: PR9 — roles/permissions
 
 **Files:**
 - Create: `src/internal/lite/service/rbac.go` (`RequirePermission(resource, action)` middleware + role/permission store; permission model inventoried from Lite `server/middleware/auth.ts` + `server/routes/*.ts` `requirePermission(...)` calls)
-- Create: `src/internal/lite/handler/users.go` (user CRUD per inventory incl. ratings endpoints), `src/internal/lite/handler/roles.go` (role CRUD per inventory)
+- Create: `src/internal/lite/handler/users.go` (user CRUD per inventory; ratings endpoints EXCLUDED — owned by the lifecycle PR, PR12), `src/internal/lite/handler/roles.go` (role CRUD per inventory)
 - Modify: all lite handlers (apply `RequirePermission` per the inventory — one commit touching the handlers, no behavior change beyond enforcement)
 - Test: `src/internal/lite/service/rbac_test.go` (plain agent → 403 on admin-only route; admin → 200; supervisor view where Lite grants it), `src/internal/lite/handler/users_test.go`
 
 **Interfaces:**
-- Consumes: PR2 auth + session, inventory.md permission column
+- Consumes: PR3 auth + session, inventory.md permission column
 - Produces: `service.RequirePermission(resource, action)` middleware; `handler.RegisterUserRoutes`, `handler.RegisterRoleRoutes`
+- Tenancy: roles/permissions are tenant-scoped; tenant admins manage only their own tenant's users; the super-admin (platform scope) bypasses tenant scoping via the `/api/admin` routes (PR2, spec R-T8); user creation enforces `plans.max_users` (spec R-T5)
 
 **Steps:**
-- [ ] Step 1: Write failing tests: agent without `users:write` POSTs `/api/users` → 403; admin → 201.
+- [ ] Step 1: Write failing tests: agent without `users:write` POSTs `/api/users` → 403; admin → 201; tenant A's admin POSTs to tenant B's user → 404 (not 403 — never reveal another tenant's existence, spec R-T4); user creation beyond `max_users` → quota error.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement rbac + users + roles handlers; apply permission checks to every lite route per inventory.
 - [ ] Step 4: Run tests + `go vet` + full suite — expect PASS (no earlier PR's tests break).
-- [ ] Step 5: Commit on branch `feat/lite-pr8-rbac`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr9-rbac`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 9: PR9 — analytics
+### Task 10: PR10 — analytics
 
 **Files:**
 - Create: `src/internal/lite/service/analytics.go` (counters + aggregations over lite store + GOWA chat storage, device-scoped)
@@ -227,17 +263,18 @@
 - Test: `src/internal/lite/service/analytics_test.go` (seeded data → figures match hand-computed values)
 
 **Interfaces:**
-- Consumes: PR2–PR4, lite store, chat storage
+- Consumes: PR3–PR5, lite store, chat storage
 - Produces: `service.AnalyticsService`, `handler.RegisterAnalyticsRoutes`
+- Tenancy: analytics aggregate only the caller's tenant data; cross-tenant figures never leak
 
 **Steps:**
-- [ ] Step 1: Write failing tests with hand-computed expected figures on seeded data.
+- [ ] Step 1: Write failing tests with hand-computed expected figures on seeded data. Seed two tenants; figures for tenant A exclude tenant B's data.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr9-analytics`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr10-analytics`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 10: PR10 — groups
+### Task 11: PR11 — groups
 
 **Files:**
 - Create: `src/internal/lite/service/groups.go` (delegate to GOWA's group usecase; Lite-specific scoping in lite store)
@@ -245,17 +282,18 @@
 - Test: `src/internal/lite/service/groups_test.go` (fake group usecase; participant add/remove; request approve/deny)
 
 **Interfaces:**
-- Consumes: PR2–PR4, GOWA group usecase
+- Consumes: PR3–PR5, GOWA group usecase
 - Produces: `service.GroupService`, `handler.RegisterGroupRoutes`
+- Tenancy: group operations are tenant-scoped via the device→tenant mapping (PR2); a group on another tenant's device → 404
 
 **Steps:**
-- [ ] Step 1: Write failing tests for list/create/participants/requests.
+- [ ] Step 1: Write failing tests for list/create/participants/requests. Include a cross-tenant test: a group on tenant B's device is invisible to tenant A.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr10-groups`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr11-groups`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 11: PR11 — notes / ratings / chat lifecycle
+### Task 12: PR12 — notes / ratings / chat lifecycle
 
 **Files:**
 - Create: `src/internal/lite/service/lifecycle.go` (close/reopen/release/archive; access revokes on close/release per Lite semantics; notes CRUD; ratings read/write)
@@ -263,17 +301,18 @@
 - Test: `src/internal/lite/service/lifecycle_test.go` (close → assigned agent loses access; reopen → access returns; note CRUD; rating recorded once)
 
 **Interfaces:**
-- Consumes: PR2–PR5, PR8 RBAC
+- Consumes: PR3–PR6, PR9 RBAC
 - Produces: `service.LifecycleService`, `handler.RegisterLifecycleRoutes`
+- Tenancy: notes/ratings/lifecycle rows carry `tenant_id` (NOT NULL); cross-tenant access → 404. Owns `GET /api/me/ratings` (excluded from auth PR3 by preflight ruling).
 
 **Steps:**
-- [ ] Step 1: Write failing tests for close/revoke, reopen/restore, notes, ratings.
+- [ ] Step 1: Write failing tests for close/revoke, reopen/restore, notes, ratings. Include a cross-tenant test: tenant B's note/rating → 404 for tenant A.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr11-lifecycle`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr12-lifecycle`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 12: PR12 — business hours
+### Task 13: PR13 — business hours
 
 **Files:**
 - Create: `src/internal/lite/service/businesshours.go` (CRUD + enforcement: outside-hours behavior per Lite semantics — inventoried from Lite `server/routes/business-hours.ts` + its service)
@@ -281,17 +320,18 @@
 - Test: `src/internal/lite/service/businesshours_test.go` (in-hours → allowed; out-of-hours → Lite's defined behavior; CRUD round-trip)
 
 **Interfaces:**
-- Consumes: PR2 auth + lite store
+- Consumes: PR3 auth + lite store
 - Produces: `service.BusinessHoursService`, `handler.RegisterBusinessHoursRoutes`
+- Tenancy: business-hours rules are tenant-owned (`tenant_id` NOT NULL); cross-tenant access → 404
 
 **Steps:**
-- [ ] Step 1: Write failing tests for CRUD + enforcement.
+- [ ] Step 1: Write failing tests for CRUD + enforcement. Include a cross-tenant test: tenant B's rules → 404 for tenant A.
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr12-business-hours`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr13-business-hours`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 13: PR13 — dedup job
+### Task 14: PR14 — dedup job
 
 **Files:**
 - Create: `src/internal/lite/jobs/dedup.go` (SHA-256 sweep over GOWA's media directory — exact path verified from code in this task; hardlink duplicates; never delete the last copy; skip files modified < 60s; 15-minute sweep; first run 5 min after boot; dry-run flag `LITE_DEDUP_DRY_RUN`)
@@ -301,16 +341,17 @@
 **Interfaces:**
 - Consumes: lite store (dedup index table, same design as Lite's `media_dedup` table), GOWA media dir
 - Produces: `jobs.DedupJob` with `Start/Stop/Sweep` (exact signatures in the report)
+- Tenancy: the dedup index is tenant-scoped (`tenant_id` NOT NULL); a sweep only links files within the same tenant's storage; quota accounting stays per tenant
 
 **Steps:**
 - [ ] Step 1: Verify GOWA's media directory path from code (do not guess) + inventory Lite's dedup semantics from the Lite dedup design doc + `media_dedup` table.
-- [ ] Step 2: Write failing tests: duplicates link, last copy kept, dry-run is a no-op.
+- [ ] Step 2: Write failing tests: duplicates link, last copy kept, dry-run is a no-op. Include a cross-tenant test: identical bytes owned by two tenants are never linked together.
 - [ ] Step 3: Run tests — expect FAIL.
 - [ ] Step 4: Implement (minimal code to pass).
 - [ ] Step 5: Run tests + `go vet` — expect PASS.
-- [ ] Step 6: Commit on branch `feat/lite-pr13-dedup`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 6: Commit on branch `feat/lite-pr14-dedup`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 14: PR14 — backups + settings
+### Task 15: PR15 — backups + settings
 
 **Files:**
 - Create: `src/internal/lite/jobs/backup.go` (scheduled backup of `gowa-lite.db` every 6h + before migrations; retention per Lite semantics — inventoried in this task)
@@ -318,17 +359,18 @@
 - Test: `src/internal/lite/jobs/backup_test.go` (backup file appears; content restores to an equal DB; pre-migration backup runs before a migration applies)
 
 **Interfaces:**
-- Consumes: PR2 store/migrations, PR3 gateway client (for the settings test endpoint)
+- Consumes: PR3 store/migrations, PR4 gateway client (for the settings test endpoint)
 - Produces: `jobs.BackupJob`, `handler.RegisterSettingsRoutes`
+- Tenancy: the backup covers the whole tenant-scoped Lite DB (all tenants in one file); settings are per-tenant, except platform settings under `/api/admin` (PR2)
 
 **Steps:**
-- [ ] Step 1: Write failing tests: backup appears on schedule tick; restore equality.
+- [ ] Step 1: Write failing tests: backup appears on schedule tick; restore equality. Restore keeps tenant boundaries intact (tenant A's data still invisible to tenant B).
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr14-backups-settings`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr15-backups-settings`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 15: Final — whole-branch verify + converge + archive
+### Task 16: Final — whole-branch verify + converge + archive
 
 **Files:**
 - Modify: `PROGRESS.md` (all items DONE, final diff surface, upstream merge result)
@@ -344,12 +386,13 @@
 - [ ] Step 3: Run full gates on merged main: `go build`, `go vet`, `go test ./...`, frontend `npm run build` + `tsc --noEmit`.
 - [ ] Step 4: Upstream merge dry run: `git fetch upstream && git merge --no-commit --no-ff upstream/main` — expect clean; abort the merge after verification.
 - [ ] Step 5: Smoke boot on merged main: `/` → Lite UI, `/gowa` → gowa-ui, `/health` → OK, login flow works, no pairing.
-- [ ] Step 6: Append the converge note to the spec; mark all PROGRESS.md items DONE; commit on main.
+- [ ] Step 6: Tenancy smoke: seed two tenants; verify cross-tenant reads return 404, quotas are enforced at all three points, and an expired tenant's login is blocked with `TENANT_EXPIRED` while its data is retained.
+- [ ] Step 7: Append the converge note to the spec; mark all PROGRESS.md items DONE; commit on main.
 
 ## Self-Review (plan vs spec)
 
-- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR2 + PR8. §2.3 (inbox live) → PR4 + PR5. §2.4 (send) → PR5. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR6, PR7, PR9, PR10, PR11, PR12. §2.6 (upstream merge) → per-PR diff surface + Task 15 step 4. §2.7 (gates) → per-PR gates + Task 15 step 3.
-- Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; no single-process multi-tenancy; no live deploy.
+- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 16 step 4. §2.7 (gates) → per-PR gates + Task 16 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 16 step 6.
+- Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; billing/payment collection (super-admin assigns plans manually); no live deploy. The silo model is a deployment option, not the product model.
 - Type/signature consistency: every task's Produces block names the exact symbols the next task Consumes; the implementer's report must record the actual signatures, and the next task's brief carries them verbatim.
-- Review Focus: all five failure modes have owning tasks with tests (PR2, PR4, PR5, PR6, PR2/PR14).
-- Proportion: the plan is longer than the spec because 15 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
+- Review Focus: all eight failure modes have owning tasks with tests (PR3, PR5, PR6, PR7, PR3/PR15, tenancy leak per PR, quotas in PR4/PR9/PR6, expiry in PR3).
+- Proportion: the plan is longer than the spec because 16 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.

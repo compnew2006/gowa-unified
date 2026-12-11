@@ -44,21 +44,22 @@ serves the Lite UI + GOWA API with no extra setup.
 | 1 | Spec (`docs/superpowers/specs/2026-12-11-single-binary-design.md`) | DONE 2026-12-11 |
 | 2 | Plan (`docs/superpowers/plans/2026-12-11-single-binary.md`) | DONE 2026-12-11 |
 | 3 | PR0 repo layout + CI gates | DONE 2026-12-11 (PR #1, merge 2a3f39d; CI green) |
-| 4 | PR1 embed Lite frontend + serve at `/` | IN PROGRESS (build coordinator, 2026-12-11) |
-| 5 | PR2 auth (admin login/sessions, passcode bootstrap) | TODO |
-| 6 | PR3 devices/accounts + gateway connections | TODO |
-| 7 | PR4 unified inbox (read) | TODO |
-| 8 | PR5 send/receive + webhooks | TODO |
-| 9 | PR6 schedules | TODO |
-| 10 | PR7 canned responses | TODO |
-| 11 | PR8 roles/permissions | TODO |
-| 12 | PR9 analytics | TODO |
-| 13 | PR10 groups | TODO |
-| 14 | PR11 notes/ratings/chat lifecycle | TODO |
-| 15 | PR12 business hours | TODO |
-| 16 | PR13 dedup job | TODO |
-| 17 | PR14 backups + settings | TODO |
-| 18 | Final verify + converge + archive | TODO |
+| 4 | PR1 embed Lite frontend + serve at `/` | DONE 2026-12-11 (PR #2, merge b3ebab1; CI green — Go 1m46s, frontend 18s) |
+| 5 | PR2 tenant/plan model + super-admin | IN PROGRESS (spec/plan update, 2026-12-11) |
+| 6 | PR3 auth (admin login/sessions, passcode bootstrap) | TODO |
+| 7 | PR4 devices/accounts + gateway connections | TODO |
+| 8 | PR5 unified inbox (read) | TODO |
+| 9 | PR6 send/receive + webhooks | TODO |
+| 10 | PR7 schedules | TODO |
+| 11 | PR8 canned responses | TODO |
+| 12 | PR9 roles/permissions | TODO |
+| 13 | PR10 analytics | TODO |
+| 14 | PR11 groups | TODO |
+| 15 | PR12 notes/ratings/chat lifecycle | TODO |
+| 16 | PR13 business hours | TODO |
+| 17 | PR14 dedup job | TODO |
+| 18 | PR15 backups + settings | TODO |
+| 19 | Final verify + converge + archive | TODO |
 
 **Decisions log**
 - 2026-12-11: repo name `gowa-unified`, public (both parents public/MIT). Fresh repo
@@ -115,3 +116,26 @@ serves the Lite UI + GOWA API with no extra setup.
   (2) Lite mount gated on `AppUIEnabled` (coordinator ruling, spec D11):
   UI-disabled restores the original `/` disabled JSON and skips the Lite
   mount; `/gowa` keeps its disabled JSON. New `TestLiteUIMountDisabled`.
+- 2026-12-11 (scope change, owner order ~05:30 EET): multi-tenancy is
+  REQUIRED from the start — TRUE multi-tenancy in ONE process (shared
+  binary, `tenant_id` scoping on all Lite tables, devices mapped to
+  tenants). The silo model (one binary per tenant) is demoted to a
+  deployment option, NOT the product model. Owner's knobs per tenant:
+  storage quota, number of accounts (WhatsApp devices), subscription end
+  date, plans (packages). Rulings R-T1–R-T8 recorded in the spec appendix
+  as D13–D20: R-T1 passcode bootstrap creates the platform super-admin
+  (tenant_id NULL), who then creates tenants + tenant admins; R-T2
+  "number of accounts" = `plans.max_devices`, `max_users` = max Lite
+  users, storage quota = bytes; R-T3 `tenant_id` NOT NULL on all Lite
+  tenant-owned tables; R-T4 every query tenant-scoped, cross-tenant
+  access → 404 (not 403); R-T5 quota enforcement at device creation /
+  user creation / media upload-ingest; R-T6 expired tenant login blocked
+  with `TENANT_EXPIRED` + renewal notice, data retained, super-admin
+  extends expiry to restore access; R-T7 GOWA's `whatsapp.db` NOT
+  tenant-scoped, device→tenant mapping in the Lite DB; R-T8 super-admin
+  routes under `/api/admin` (platform scope), tenant admins scoped to
+  their tenant. Billing/payment collection is OUT of scope — super-admin
+  assigns plans/expiry manually. Sequencing: spec + plan updated before
+  PR2; PR1 finished unaffected (PR #2, merge b3ebab1). Renumbering: new
+  PR2 tenancy inserted first; old PR2–PR14 → new PR3–PR15; Final is now
+  Task 16.

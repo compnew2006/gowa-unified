@@ -31,6 +31,11 @@ rollout a single artifact.
 7. When the gates run (`go build`, `go vet`, `go test ./...` from `src/`,
    frontend `npm run build` + `tsc --noEmit`, live smoke boot), all are
    green.
+8. When two tenants exist, tenant A sees nothing of tenant B — no data,
+   devices, or users; quotas are enforced at device creation
+   (`max_devices`), user creation (`max_users`), and media upload/ingest
+   (storage quota); an expired tenant's login is blocked with a renewal
+   notice and its data is retained.
 
 ## 3. Out of scope (what we will NOT do)
 
@@ -40,7 +45,11 @@ rollout a single artifact.
   `fix/admin-assign-cross-device`) is out of scope.
 - No change to GOWA's REST / MCP / webhook / scheduling contracts; the
   gowa-ui dashboard is not removed (it moves to `/gowa`).
-- No multi-tenancy inside one process (silo model: one binary per tenant).
+- Multi-tenancy in one process is REQUIRED (see §4): `tenant_id` scoping
+  on all Lite tables. The silo model (one binary per tenant) remains a
+  deployment option, not the product model.
+- Billing/payment collection is out of scope — the super-admin assigns
+  plans and expiry dates manually.
 - No live deploy, no live changes of any kind.
 
 ## 4. How (short paragraph)
@@ -58,6 +67,15 @@ migrations, never touching GOWA's `whatsapp.db`. The frontend's axios
 baseURL is `/api` (same-origin, unchanged); the Go backend adapts to the
 frontend's `/api` + WebSocket contracts, never the reverse.
 
+Tenancy is built in from the start: every Lite tenant-owned table carries
+a non-null `tenant_id`; the tenant is resolved from the logged-in user's
+session (login-scoped; subdomain routing is a later option); a platform
+super-admin (tenant_id NULL, created by the passcode bootstrap) manages
+tenants and plans (`plans` table: max_devices, max_users, storage quota,
+duration; `tenants` table: `plan_id`, `expires_at`); each tenant has its
+own admin. GOWA's own `whatsapp.db` is not tenant-scoped; the Lite layer
+maps GOWA device storage IDs to tenants in the Lite DB.
+
 ## 5. Tasks (checklist)
 
 - [ ] PR0 — repo layout + CI gates (lite package skeleton, embed stub,
@@ -67,47 +85,58 @@ frontend's `/api` + WebSocket contracts, never the reverse.
   Lite@0814ff8, rebuild script, gowa-ui moved to `/gowa`) — verify: binary
   boots, `/` returns the Lite `index.html`, `/gowa` returns gowa-ui,
   `/health` OK.
-- [ ] PR2 — auth (admin login/sessions, passcode bootstrap, session
+- [ ] PR2 — tenant/plan model + super-admin (tenants + plans tables,
+  device→tenant mapping, super-admin bootstrap via passcode, super-admin
+  routes under `/api/admin`) — verify: two-tenant isolation holds at the
+  store level; super-admin can create a tenant + its admin; plan CRUD
+  works; quotas modeled; expired-tenant login block passes at service
+  level.
+- [ ] PR3 — auth (admin login/sessions, passcode bootstrap, session
   store in `gowa-lite.db`) — verify: login/logout/me/status flow works
   against the Go backend; passcode works only with no admin; production
-  boot refuses `ADMIN_PASSCODE` with an active admin.
-- [ ] PR3 — devices/accounts + gateway connections (embedded device
+  boot refuses `ADMIN_PASSCODE` with an active admin; login resolves the
+  tenant from the user; expired tenant → `TENANT_EXPIRED` login block.
+- [ ] PR4 — devices/accounts + gateway connections (embedded device
   manager as default connection, remote-GOWA HTTP client for extra
-  connections) — verify: device list/pair/status/QR flows work in the UI.
-- [ ] PR4 — unified inbox (read): chats, messages, media, thumbnail,
+  connections) — verify: device list/pair/status/QR flows work in the UI;
+  device creation enforces `max_devices`.
+- [ ] PR5 — unified inbox (read): chats, messages, media, thumbnail,
   search, lists — verify: seeded device data renders in the UI with
-  correct device scope.
-- [ ] PR5 — send/receive + webhooks + live WebSocket (Lite WS protocol:
+  correct device scope; cross-tenant reads return 404.
+- [ ] PR6 — send/receive + webhooks + live WebSocket (Lite WS protocol:
   ticket auth, batch frames, catch-up) — verify: send text/media from the
-  UI delivers; inbound messages arrive live without refresh.
-- [ ] PR6 — schedules (create/list/pause/resume/cancel, durable worker) —
+  UI delivers; inbound messages arrive live without refresh; events never
+  cross tenants.
+- [ ] PR7 — schedules (create/list/pause/resume/cancel, durable worker) —
   verify: a scheduled send fires at its time and survives a restart.
-- [ ] PR7 — canned responses (CRUD) — verify: full CRUD from the UI.
-- [ ] PR8 — roles/permissions (users, roles, permission checks on every
-  route) — verify: a plain agent gets 403 on admin-only routes.
-- [ ] PR9 — analytics — verify: UI analytics match the Go-computed
+- [ ] PR8 — canned responses (CRUD) — verify: full CRUD from the UI.
+- [ ] PR9 — roles/permissions (users, roles, permission checks on every
+  route) — verify: a plain agent gets 403 on admin-only routes; user
+  creation enforces `max_users`.
+- [ ] PR10 — analytics — verify: UI analytics match the Go-computed
   figures on seeded data.
-- [ ] PR10 — groups (list/create/manage/participants/requests) — verify:
+- [ ] PR11 — groups (list/create/manage/participants/requests) — verify:
   group flows work in the UI against a paired device.
-- [ ] PR11 — notes / ratings / chat lifecycle (close/reopen/release,
+- [ ] PR12 — notes / ratings / chat lifecycle (close/reopen/release,
   archive) — verify: lifecycle transitions work and access revokes on
   close/release as Lite specified.
-- [ ] PR12 — business hours — verify: CRUD + enforcement matches Lite
+- [ ] PR13 — business hours — verify: CRUD + enforcement matches Lite
   semantics.
-- [ ] PR13 — dedup job (SHA-256 sweep, hardlink, same semantics as Lite)
+- [ ] PR14 — dedup job (SHA-256 sweep, hardlink, same semantics as Lite)
   — verify: duplicate media links to one copy, last copy never deleted,
   dry-run reports without linking.
-- [ ] PR14 — backups + settings (6h scheduled backup of `gowa-lite.db`,
+- [ ] PR15 — backups + settings (6h scheduled backup of `gowa-lite.db`,
   settings API) — verify: backup file appears on schedule and restores.
 - [ ] Final — whole-branch verify + converge + archive: full gates,
-  upstream-merge dry run, smoke boot, spec archive.
+  upstream-merge dry run, smoke boot, tenancy smoke, spec archive.
 
 ## 6. Done when
 
 All PRs merged with green gates; smoke boot passes (login page + API
 health, no pairing); `git merge upstream/main` dry-run is clean; no GOWA
-feature removed; no Lite UI feature broken against the Go backend; the
-spec delta is archived.
+feature removed; no Lite UI feature broken against the Go backend; tenancy
+smoke passes (two-tenant isolation check: cross-tenant reads return 404,
+quotas enforced, expired login blocked); the spec delta is archived.
 
 ## 7. Evidence (implicit in every field)
 
@@ -154,14 +183,14 @@ on every material claim in the plan and in review findings.
   `src/infrastructure/chatstorage/AGENTS.md`).
 - **D8 — Gateways:** the embedded device manager is the default
   connection; extra (remote) GOWA connections are served by a Go HTTP
-  client mirroring Lite's `gowa-client.ts` semantics (PR3; split PR3a/3b
+  client mirroring Lite's `gowa-client.ts` semantics (PR4; split PR4a/4b
   if it proves too big).
 - **D9 — Dedup:** reimplemented in Go against GOWA's media directory
-  (exact path verified in PR13); same semantics as Lite: exact SHA-256,
+  (exact path verified in PR14); same semantics as Lite: exact SHA-256,
   hardlink, never delete the last copy, skip files modified < 60s,
   15-minute sweep, first run 5 min after boot, dry-run flag.
 - **D10 — Backups:** scheduled backup of `gowa-lite.db` every 6h and
-  before migrations, reimplemented in Go (PR14); GOWA's own backup
+  before migrations, reimplemented in Go (PR15); GOWA's own backup
   behavior untouched.
 - **D11 — No removals:** GOWA REST/MCP/webhooks/scheduling stay; every
   Lite UI feature stays functional. Any API contract that cannot be kept
@@ -169,6 +198,50 @@ on every material claim in the plan and in review findings.
 - **D12 — Gates per PR:** `go build`, `go vet`, `go test ./...` (from
   `src/`), frontend `npm run build` + `tsc --noEmit`, smoke boot
   (binary starts, `/` + `/health` answer, no pairing).
+- **D13 — Bootstrap (R-T1):** the passcode bootstrap creates the
+  PLATFORM super-admin (platform scope, tenant_id NULL). The super-admin
+  then creates tenants and each tenant's admin. Why: clean separation —
+  no tenant exists before the first one is created.
+- **D14 — Plans (R-T2):** "number of accounts" = max WhatsApp
+  devices/accounts per tenant (`plans.max_devices`); `max_users` = max
+  Lite users per tenant; storage quota = bytes of tenant media/storage.
+  Plans table: max_devices, max_users, storage quota, duration; tenant
+  has `plan_id` + `expires_at`. Why: the owner's four knobs (quota,
+  accounts, expiry, plans) map one-to-one onto the plan/tenant tables.
+- **D15 — Tenant scoping (R-T3):** `tenant_id` is NOT NULL on all Lite
+  tenant-owned tables (users, devices mapping, schedules, canned
+  responses, notes, ratings, business hours, gateway connections, dedup
+  index, settings, etc. — the exact table list is PR2's implementer
+  inventory from Lite `server/db.ts`; the spec states the RULE, not the
+  full list). Why: a nullable tenant_id would let a row belong to no
+  tenant and leak by default.
+- **D16 — Isolation (R-T4):** every Lite query filters by `tenant_id`
+  through tenant-scoped repository helpers; no unscoped queries on
+  tenant-owned tables. Cross-tenant object access returns 404 (not 403
+  — never reveal another tenant's existence). Why: a single missed scope
+  leaks data across tenants; 404 keeps tenant existence private.
+- **D17 — Quotas (R-T5):** enforcement points are device creation
+  (`max_devices`), user creation (`max_users`), media upload/ingest
+  (storage quota). Enforcement returns a clear quota error naming the
+  limit. Why: quotas only work if they bite exactly where the resource
+  is created, with an error the user can act on.
+- **D18 — Expiry (R-T6):** tenant sessions are validated against
+  `tenant.expires_at` on each request; expired tenant login is blocked
+  with a renewal notice (error code `TENANT_EXPIRED`); data is retained,
+  nothing is deleted; the super-admin can extend expiry to restore
+  access. Why: expiry must block access without destroying the tenant's
+  data or requiring a rebuild to renew.
+- **D19 — GOWA DB untouched (R-T7):** GOWA's own `whatsapp.db` is NOT
+  tenant-scoped (upstream, untouched). The Lite layer maps GOWA device
+  storage IDs to tenants in the Lite DB (device → tenant mapping table);
+  device scope (`Store.ID.ToNonAD`) stays as specified (D7). Why:
+  scoping upstream storage would break the upstream merge; the mapping
+  table gives tenancy without touching GOWA.
+- **D20 — Super-admin routes (R-T8):** super-admin routes live under
+  `/api/admin` (platform scope), separate from tenant admin routes. The
+  super-admin bypasses tenant scoping; tenant admins are scoped to
+  their tenant. Why: platform administration and tenant administration
+  are different authorities and must not share a route space.
 
 ## Appendix — Uncomfortable truths (Expert Council)
 
@@ -181,7 +254,7 @@ on every material claim in the plan and in review findings.
 - **U2 — Media handling needs Go equivalents.** Lite used `multer`
   (multipart) and `sharp` (thumbnails, `/api/unified/media/thumbnail`).
   The Go backend needs a thumbnail implementation (new image dependency,
-  decided in PR4) — not a line-for-line port. [مرجح]
+  decided in PR5) — not a line-for-line port. [مرجح]
 - **U3 — The vendored `dist/` is a build artifact in git.** Accepted
   deliberately (D5) because `go:embed` needs the files at build time;
   the rebuild script + pinned commit keep it reproducible. [مؤكد]
@@ -193,3 +266,7 @@ on every material claim in the plan and in review findings.
   the frontend and Go disagree, the Go backend adapts (D5); if a behavior
   cannot be adapted, the PR records a ruling instead of silently
   changing the UI. [مرجح]
+- **U6 — Tenancy is cross-cutting: every query must be scoped; a single
+  missed scope leaks data across tenants.** Mitigation: tenant-scoped
+  repository helpers (D16) + a cross-tenant leak test in EVERY later PR.
+  [مؤكد]
