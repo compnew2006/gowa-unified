@@ -184,6 +184,34 @@ func TestAuthSetupWrongPasscode(t *testing.T) {
 	require.Equal(t, "INVALID_PASSCODE", body["code"])
 }
 
+func TestAuthStatusEndpoint(t *testing.T) {
+	st := openTestStore(t)
+	app := testAuthApp(st)
+	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
+
+	statusResults := func(t *testing.T) map[string]any {
+		t.Helper()
+		status, body, _ := doReq(t, app, "GET", "/api/auth/status", nil, "")
+		require.Equal(t, http.StatusOK, status, "status body: %v", body)
+		results, _ := body["results"].(map[string]any)
+		require.NotNil(t, results)
+		return results
+	}
+
+	// D2: virgin DB + passcode set → setup offered, NOT initialized.
+	results := statusResults(t)
+	require.Equal(t, false, results["initialized"])
+	require.Equal(t, true, results["setup_available"])
+	require.Equal(t, false, results["authenticated"])
+
+	// Once the super-admin exists, the status flips to login.
+	setupSuperAdmin(t, app, "bootstrap-passcode")
+	results = statusResults(t)
+	require.Equal(t, true, results["initialized"])
+	require.Equal(t, false, results["setup_available"])
+	require.Equal(t, false, results["authenticated"])
+}
+
 func TestAuthExpiredTenantLogin(t *testing.T) {
 	st := openTestStore(t)
 	app := testAuthApp(st)
@@ -279,13 +307,18 @@ func TestAuthStatus(t *testing.T) {
 	status, body, _ := doReq(t, app, "GET", "/api/auth/status", nil, "")
 	require.Equal(t, http.StatusOK, status)
 	results, _ := body["results"].(map[string]any)
+	// Virgin DB, no passcode: setup offered, not initialized (D25).
 	require.Equal(t, false, results["initialized"])
+	require.Equal(t, true, results["setup_available"])
 	require.Equal(t, false, results["authenticated"])
 
 	mustTenantAdminHTTP(t, st, "Status Co", "status-admin", nil)
 	_, body, _ = doReq(t, app, "GET", "/api/auth/status", nil, "")
 	results, _ = body["results"].(map[string]any)
-	require.Equal(t, true, results["initialized"])
+	// A tenant admin is not a super-admin: still not initialized,
+	// and setup is refused while users exist and no passcode is set.
+	require.Equal(t, false, results["initialized"])
+	require.Equal(t, false, results["setup_available"])
 
 	token := loginAs(t, app, "status-admin", "password123")
 	_, body, _ = doReq(t, app, "GET", "/api/auth/status", nil, token)

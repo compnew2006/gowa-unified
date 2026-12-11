@@ -175,36 +175,85 @@ func TestLogoutAndLogoutEverywhere(t *testing.T) {
 }
 
 func TestAuthStatus(t *testing.T) {
-	st, auth := openAuthService(t)
 	ctx := context.Background()
-	t.Setenv("ADMIN_PASSCODE", "")
 
-	initialized, user, err := auth.AuthStatus(ctx, "")
-	require.NoError(t, err)
-	require.False(t, initialized)
-	require.Nil(t, user)
+	// Spec D25 truth table (PR17, owner defect D2): initialized means
+	// a super-admin exists; setup_available means Setup would accept
+	// a bootstrap attempt (no super-admin AND (ADMIN_PASSCODE is set
+	// OR zero users exist)). Each row gets a fresh store.
+	t.Run("virgin no passcode", func(t *testing.T) {
+		_, auth := openAuthService(t)
+		t.Setenv("ADMIN_PASSCODE", "")
+		initialized, setupAvailable, user, err := auth.AuthStatus(ctx, "")
+		require.NoError(t, err)
+		require.False(t, initialized)
+		require.True(t, setupAvailable)
+		require.Nil(t, user)
+	})
 
-	mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
-	initialized, user, err = auth.AuthStatus(ctx, "")
-	require.NoError(t, err)
-	require.True(t, initialized)
-	require.Nil(t, user)
+	t.Run("virgin with passcode", func(t *testing.T) {
+		// D2: this row used to report initialized=true (passcode
+		// set), so the UI showed login instead of first-admin setup.
+		_, auth := openAuthService(t)
+		t.Setenv("ADMIN_PASSCODE", "some-passcode")
+		initialized, setupAvailable, user, err := auth.AuthStatus(ctx, "")
+		require.NoError(t, err)
+		require.False(t, initialized)
+		require.True(t, setupAvailable)
+		require.Nil(t, user)
+	})
 
-	token, _, err := auth.Login(ctx, "status-admin", "password123")
-	require.NoError(t, err)
-	initialized, user, err = auth.AuthStatus(ctx, token)
-	require.NoError(t, err)
-	require.True(t, initialized)
-	require.NotNil(t, user)
-	require.Equal(t, "status-admin", user.User.Username)
+	t.Run("super-admin exists", func(t *testing.T) {
+		_, auth := openAuthService(t)
+		t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
+		token, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root")
+		require.NoError(t, err)
+		initialized, setupAvailable, user, err := auth.AuthStatus(ctx, "")
+		require.NoError(t, err)
+		require.True(t, initialized)
+		require.False(t, setupAvailable)
+		require.Nil(t, user)
 
-	// A passcode in the environment counts as "initialized" (Lite
-	// getAuthStatus: hasAnyUsers() || ADMIN_PASSCODE set).
-	t.Setenv("ADMIN_PASSCODE", "some-passcode")
-	_, auth2 := openAuthService(t)
-	initialized, _, err = auth2.AuthStatus(ctx, "")
-	require.NoError(t, err)
-	require.True(t, initialized)
+		// An authenticated super-admin session still resolves.
+		initialized, setupAvailable, user, err = auth.AuthStatus(ctx, token)
+		require.NoError(t, err)
+		require.True(t, initialized)
+		require.False(t, setupAvailable)
+		require.NotNil(t, user)
+		require.Equal(t, "root", user.User.Username)
+	})
+
+	t.Run("tenant users no super-admin no passcode", func(t *testing.T) {
+		st, auth := openAuthService(t)
+		t.Setenv("ADMIN_PASSCODE", "")
+		mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
+		initialized, setupAvailable, user, err := auth.AuthStatus(ctx, "")
+		require.NoError(t, err)
+		require.False(t, initialized)
+		require.False(t, setupAvailable)
+		require.Nil(t, user)
+
+		// The tenant admin can still log in and resolves.
+		token, _, err := auth.Login(ctx, "status-admin", "password123")
+		require.NoError(t, err)
+		initialized, setupAvailable, user, err = auth.AuthStatus(ctx, token)
+		require.NoError(t, err)
+		require.False(t, initialized)
+		require.False(t, setupAvailable)
+		require.NotNil(t, user)
+		require.Equal(t, "status-admin", user.User.Username)
+	})
+
+	t.Run("tenant users no super-admin with passcode", func(t *testing.T) {
+		st, auth := openAuthService(t)
+		t.Setenv("ADMIN_PASSCODE", "some-passcode")
+		mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
+		initialized, setupAvailable, user, err := auth.AuthStatus(ctx, "")
+		require.NoError(t, err)
+		require.False(t, initialized)
+		require.True(t, setupAvailable)
+		require.Nil(t, user)
+	})
 }
 
 func TestUpdatePreferences(t *testing.T) {
