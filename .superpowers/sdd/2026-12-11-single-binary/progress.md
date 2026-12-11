@@ -1230,3 +1230,14 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   next device removal in that tenant; deferred follow-up = D30
   exception for a periodic sweep in a follow-up PR and/or a one-off
   manual prune against the production Lite DB with a backup first.
+
+- Task 18: PR18 DONE (PR #19, merge 8fcd94b, 2026-12-12 ~01:56 EET;
+  CI green Go 2m22s, Frontend 14s). Review GO (0 Critical, 0
+  Important, 2 deferred minors). Diff 5 files +200/−0, all
+  `src/internal/lite/*`; no GOWA touch, no migration. Coordinator
+  gates: build/vet OK, full suite green except the known sandbox-only
+  sticker failure. Deferred follow-up (reviewer verdict (a)): the
+  owner's own stale "1" is cleaned only on the next device removal
+  in that tenant — periodic sweep needs a D30 exception in a
+  follow-up PR and/or a one-off manual prune on the production Lite
+  DB after a backup. PR19 IN PROGRESS next (D34).

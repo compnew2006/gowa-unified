@@ -1,0 +1,277 @@
+diff --git a/src/internal/lite/service/devices.go b/src/internal/lite/service/devices.go
+index e8ca13d..509fdbf 100644
+--- a/src/internal/lite/service/devices.go
++++ b/src/internal/lite/service/devices.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"log"
+ 	"os"
+ 	"strings"
+ 	"sync"
+@@ -1121,6 +1122,7 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
+ 		}
+ 		_ = s.store.UnmapDevice(ctx, id)
+ 		_ = s.store.DeleteConnectionDevice(ctx, tenantID, rt.connID, id)
++		s.pruneRemovedDeviceCache(ctx, tenantID)
+ 		return nil
+ 	}
+ 	dev, slotID, err := s.resolveEmbedded(ctx, id)
+@@ -1133,6 +1135,7 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
+ 				_ = s.store.UnmapDevice(ctx, key)
+ 			}
+ 		}
++		s.pruneRemovedDeviceCache(ctx, tenantID)
+ 		return nil
+ 	}
+ 	if !errors.Is(err, store.ErrNotFound) {
+@@ -1156,9 +1159,28 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
+ 			_ = s.store.UnmapDevice(ctx, key)
+ 		}
+ 	}
++	s.pruneRemovedDeviceCache(ctx, tenantID)
+ 	return nil
+ }
+ 
++// pruneRemovedDeviceCache deletes the tenant's cached_messages rows
++// for devices that no longer exist (PR18, spec D32: the removal hook
++// — every removal path funnels through DeleteDevice, and the prune is
++// tenant-wide, so it also cleans rows orphaned before this PR). It is
++// fail-silent like the UnmapDevice calls around it: a failed prune
++// must never fail a device delete. The pruned count is logged
++// (dedup-job precedent).
++func (s *DeviceService) pruneRemovedDeviceCache(ctx context.Context, tenantID string) {
++	n, err := s.store.PruneCachedMessagesForRemovedDevices(ctx, tenantID)
++	if err != nil {
++		log.Printf("lite devices: prune cached messages for tenant %s failed: %v", tenantID, err)
++		return
++	}
++	if n > 0 {
++		log.Printf("lite devices: pruned %d stale cached messages for tenant %s", n, tenantID)
++	}
++}
++
+ // dedupeKeys returns the keys in order with duplicates and empties
+ // removed.
+ func dedupeKeys(keys ...string) []string {
+diff --git a/src/internal/lite/service/devices_test.go b/src/internal/lite/service/devices_test.go
+index a6d7bb4..c00bd74 100644
+--- a/src/internal/lite/service/devices_test.go
++++ b/src/internal/lite/service/devices_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"sort"
+ 	"sync"
+ 	"testing"
++	"time"
+ 
+ 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
+ 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+@@ -577,3 +578,40 @@ func TestDeviceStatusAndQRImageSuperAdmin(t *testing.T) {
+ 	require.Equal(t, "image/png", ct)
+ 	require.Equal(t, png, data)
+ }
++
++// TestDeviceDeletePrunesCachedMessages (PR18, spec D32 R-B2/R-B4):
++// deleting a device prunes its cached_messages rows (the delete hook),
++// while another live device's rows survive.
++func TestDeviceDeletePrunesCachedMessages(t *testing.T) {
++	st := openTestStore(t)
++	ctx, tenant := testTenantCtx(t, st, 0)
++	fake := newFakeDeviceUsecase()
++	svc := testDeviceService(t, st, fake)
++	bg := context.Background()
++	now := time.Now()
++
++	created, err := svc.CreateDevice(ctx, "gone", "", "")
++	require.NoError(t, err)
++	require.NoError(t, st.MapDevice(bg, "kept", tenant.ID, ""))
++
++	seed := func(device, chat, id string) {
++		_, err := st.UpsertCachedMessages(bg, tenant.ID, []store.CachedMessage{
++			{ConnectionID: "", DeviceID: device, ChatJID: chat, ID: id,
++				Content: "hi", TimestampMs: now.UnixMilli()},
++		}, store.UpsertCachedOptions{MarkUnreadCandidate: true})
++		require.NoError(t, err)
++	}
++	seed(created.ID, "111111111111-1111111111@g.us", "gone-group")
++	seed(created.ID, "333@s.whatsapp.net", "gone-dm")
++	seed("kept", "111111111111-1111111111@g.us", "kept-group")
++
++	require.NoError(t, svc.DeleteDevice(ctx, created.ID, ""))
++
++	_, err = st.GetCachedMessage(bg, tenant.ID, "", created.ID, "111111111111-1111111111@g.us", "gone-group")
++	require.ErrorIs(t, err, store.ErrNotFound)
++	_, err = st.GetCachedMessage(bg, tenant.ID, "", created.ID, "333@s.whatsapp.net", "gone-dm")
++	require.ErrorIs(t, err, store.ErrNotFound)
++	kept, err := st.GetCachedMessage(bg, tenant.ID, "", "kept", "111111111111-1111111111@g.us", "kept-group")
++	require.NoError(t, err)
++	require.Equal(t, "hi", kept.Content)
++}
+diff --git a/src/internal/lite/service/groups_test.go b/src/internal/lite/service/groups_test.go
+index 6ab6427..506238b 100644
+--- a/src/internal/lite/service/groups_test.go
++++ b/src/internal/lite/service/groups_test.go
+@@ -1086,3 +1086,51 @@ func newStubGowaServer(t *testing.T, handle http.HandlerFunc) *httptest.Server {
+ 	t.Cleanup(srv.Close)
+ 	return srv
+ }
++
++// TestGroupsUnreadLiveDevicesOnlyAfterPrune (PR18, spec D32 R-B5):
++// after pruning, GroupsUnread counts only messages from devices that
++// still exist for the tenant; another tenant's stale rows are
++// untouched by the prune.
++func TestGroupsUnreadLiveDevicesOnlyAfterPrune(t *testing.T) {
++	st := openTestStore(t)
++	svc, ctxA, ctxB, adminA, tenantA, tenantB := groupsFixture(t, st)
++	ctx := context.Background()
++	now := time.Now()
++
++	// The cached rows are keyed by the storage JID (spec D7, live sink
++	// cmd/rest.go) — map that id for tenant A, like production ingest
++	// requires (GetDeviceTenant must resolve it).
++	require.NoError(t, st.MapDevice(ctx, groupDevAJID, tenantA.ID, ""))
++
++	seed := func(tenant, device, chat, id string) {
++		_, err := st.UpsertCachedMessages(ctx, tenant, []store.CachedMessage{
++			{ConnectionID: "", DeviceID: device, ChatJID: chat, ID: id,
++				Content: "hi", TimestampMs: now.UnixMilli()},
++		}, store.UpsertCachedOptions{MarkUnreadCandidate: true})
++		require.NoError(t, err)
++	}
++	// Tenant A: 2 unread from the live device, 1 from a removed one.
++	seed(tenantA.ID, groupDevAJID, groupAlphaJID, "live-1")
++	seed(tenantA.ID, groupDevAJID, groupAlphaJID, "live-2")
++	seed(tenantA.ID, "gone-dev", groupBetaJID, "gone-1")
++	// Tenant B: 1 unread from a removed device (must survive A's prune).
++	seed(tenantB.ID, "gone-dev-b", groupGammaJID, "gone-b-1")
++
++	total, err := svc.GroupsUnread(ctxA, sessionUserFor(t, adminA))
++	require.NoError(t, err)
++	require.Equal(t, 3, total) // stale row still counted before pruning
++
++	pruned, err := st.PruneCachedMessagesForRemovedDevices(ctx, tenantA.ID)
++	require.NoError(t, err)
++	require.Equal(t, int64(1), pruned)
++
++	total, err = svc.GroupsUnread(ctxA, sessionUserFor(t, adminA))
++	require.NoError(t, err)
++	require.Equal(t, 2, total) // live devices only
++
++	adminB, err := st.GetUserByUsername(ctx, "groups-admin-b")
++	require.NoError(t, err)
++	total, err = svc.GroupsUnread(ctxB, sessionUserFor(t, adminB))
++	require.NoError(t, err)
++	require.Equal(t, 1, total) // tenant B untouched by tenant A's prune
++}
+diff --git a/src/internal/lite/store/events.go b/src/internal/lite/store/events.go
+index 902b471..61d6a92 100644
+--- a/src/internal/lite/store/events.go
++++ b/src/internal/lite/store/events.go
+@@ -263,6 +263,29 @@ ORDER BY connection_id, device_id, chat_jid`, args...)
+ 	return out, nil
+ }
+ 
++// PruneCachedMessagesForRemovedDevices deletes, for one tenant,
++// every cached_messages row whose device_id no longer has a
++// tenant_devices row for that tenant — the device was removed (PR18,
++// spec D32 R-B2). Existence is by device_id only: tenant_devices has
++// no connection_id column, and the device_id is the storage identity
++// (spec D7) — the same id ingest resolves through GetDeviceTenant, so
++// a cached row can only exist while that mapping exists. Returns the
++// pruned row count. Single statement, tenant-scoped by construction.
++func (s *Store) PruneCachedMessagesForRemovedDevices(ctx context.Context, tenantID string) (int64, error) {
++	res, err := s.db.ExecContext(ctx, `
++DELETE FROM cached_messages
++WHERE tenant_id = ?
++  AND NOT EXISTS (
++    SELECT 1 FROM tenant_devices
++    WHERE tenant_devices.tenant_id = cached_messages.tenant_id
++      AND tenant_devices.device_id = cached_messages.device_id
++  )`, tenantID)
++	if err != nil {
++		return 0, err
++	}
++	return res.RowsAffected()
++}
++
+ // CountCachedMessagesByDay counts cached messages in one direction
+ // inside a [startMs, endMs) window (PR10 analytics, Lite
+ // countMessagesToday in server/db/analytics-repo.ts): tenant-scoped,
+diff --git a/src/internal/lite/store/events_test.go b/src/internal/lite/store/events_test.go
+index 4aa1c06..309ba00 100644
+--- a/src/internal/lite/store/events_test.go
++++ b/src/internal/lite/store/events_test.go
+@@ -251,3 +251,72 @@ func TestRecordSentMessageMarksRead(t *testing.T) {
+ 	require.True(t, got.IsFromMe)
+ 	require.Equal(t, "reply", got.Content)
+ }
++
++// TestPruneCachedMessagesForRemovedDevices (PR18, spec D32 R-B5):
++// rows whose device_id has no tenant_devices row for the tenant are
++// pruned; rows for a mapped (live) device are kept; another tenant's
++// rows are never touched.
++func TestPruneCachedMessagesForRemovedDevices(t *testing.T) {
++	st := openTestStore(t)
++	ctx := context.Background()
++	now := time.Now()
++
++	const (
++		liveA  = "live-dev-a"
++		goneA  = "gone-dev-a"
++		liveB  = "live-dev-b"
++		goneB  = "gone-dev-b"
++		groupA = "111111111111-1111111111@g.us"
++		groupB = "222222222222-2222222222@g.us"
++		chatA  = "333@s.whatsapp.net"
++	)
++	require.NoError(t, st.MapDevice(ctx, liveA, evTenantA, ""))
++	require.NoError(t, st.MapDevice(ctx, liveB, evTenantB, ""))
++
++	seed := func(tenant, device, chat, id string) {
++		_, err := st.UpsertCachedMessages(ctx, tenant, []store.CachedMessage{
++			{ConnectionID: "", DeviceID: device, ChatJID: chat, ID: id,
++				Content: "hi", TimestampMs: now.UnixMilli()},
++		}, store.UpsertCachedOptions{MarkUnreadCandidate: true})
++		require.NoError(t, err)
++	}
++	// Tenant A: live group + live 1:1, stale group + stale 1:1.
++	seed(evTenantA, liveA, groupA, "a-live-group")
++	seed(evTenantA, liveA, chatA, "a-live-dm")
++	seed(evTenantA, goneA, groupA, "a-gone-group")
++	seed(evTenantA, goneA, chatA, "a-gone-dm")
++	// Tenant B: live group + stale group (must survive A's prune).
++	seed(evTenantB, liveB, groupB, "b-live-group")
++	seed(evTenantB, goneB, groupB, "b-gone-group")
++
++	refsA, err := st.ListCachedGroupChatRefs(ctx, evTenantA, nil)
++	require.NoError(t, err)
++	require.Len(t, refsA, 2) // live + stale group refs before pruning
++
++	pruned, err := st.PruneCachedMessagesForRemovedDevices(ctx, evTenantA)
++	require.NoError(t, err)
++	require.Equal(t, int64(2), pruned) // the stale device's 2 rows
++
++	// Stale rows gone, live rows kept (group ref + direct read).
++	refsA, err = st.ListCachedGroupChatRefs(ctx, evTenantA, nil)
++	require.NoError(t, err)
++	require.Len(t, refsA, 1)
++	require.Equal(t, liveA, refsA[0].DeviceID)
++	_, err = st.GetCachedMessage(ctx, evTenantA, "", goneA, groupA, "a-gone-group")
++	require.ErrorIs(t, err, store.ErrNotFound)
++	_, err = st.GetCachedMessage(ctx, evTenantA, "", goneA, chatA, "a-gone-dm")
++	require.ErrorIs(t, err, store.ErrNotFound)
++	kept, err := st.GetCachedMessage(ctx, evTenantA, "", liveA, chatA, "a-live-dm")
++	require.NoError(t, err)
++	require.Equal(t, "hi", kept.Content)
++
++	// Tenant B untouched: its stale group ref is still there.
++	refsB, err := st.ListCachedGroupChatRefs(ctx, evTenantB, nil)
++	require.NoError(t, err)
++	require.Len(t, refsB, 2)
++
++	// Second run is a no-op (idempotent).
++	pruned, err = st.PruneCachedMessagesForRemovedDevices(ctx, evTenantA)
++	require.NoError(t, err)
++	require.Equal(t, int64(0), pruned)
++}
