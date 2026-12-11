@@ -206,21 +206,22 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   nav badge counts only live devices — verify: seeded stale rows are
   pruned, live-device rows are kept, the badge count is correct after
   cleanup, and another tenant's rows are untouched.
-- [ ] PR19 — Misc Statuses & Channels unavailable state (Instinct
+- [ ] PR19 — Setup shows a «رمز الإعداد» field when ADMIN_PASSCODE is set (Instinct PR17 evaluation, D34): empty DB + passcode set → the field shows, the correct passcode creates the first super-admin from the browser, a wrong passcode is rejected with a clear Arabic message; passcode unset → no field, setup as before — verify: field present iff the server says a passcode is required; correct passcode → admin created + session; wrong passcode → 403 INVALID_PASSCODE with an Arabic message and no admin created; unset passcode → setup works unchanged.
+- [ ] PR20 — Misc Statuses & Channels unavailable state (Instinct
   local test 2026-12-12, D33): the Statuses + Channels tabs render
   «غير متاح في الإصدار ده» instead of the English `super-admin only`
   error and fire no request to the unimplemented routes; the Calls tab
   still works — verify: as a tenant admin the page shows the Arabic
   unavailable state, zero requests to `/api/misc/statuses` or
   `/api/devices/*/newsletters*`, and no 403 on opening the page.
-- [ ] PR20 — English-only device/account names on creation (owner order
+- [ ] PR21 — English-only device/account names on creation (owner order
   2026-12-11): name must match `^[A-Za-z][A-Za-z0-9 _-]*$`; anything
   else → 400 naming the rule; existing non-English names
   grandfathered; server-side enforcement only, no UI rebuild — verify:
   Arabic/other-script/symbol/empty/leading-digit names are rejected
   with 400; valid English names create fine; an existing Arabic-named
   device still works untouched.
-- [ ] PR21 — real per-tenant storage limit (owner order 2026-12-11):
+- [ ] PR22 — real per-tenant storage limit (owner order 2026-12-11):
   separate `disk_quota_bytes` caps downloaded media per tenant;
   over-quota downloads are skipped at download time; usage is
   computed from a per-tenant media inventory reconciled against disk
@@ -229,7 +230,7 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   another tenant's download proceeds; deleting a file lowers the
   tenant's usage after reconciliation; a tenant with no quota set
   (0 = unlimited) is unaffected.
-- [ ] PR22 — super-admin first-run landing (owner bug report 2026-12-11):
+- [ ] PR23 — super-admin first-run landing (owner bug report 2026-12-11):
   after Setup/login the super-admin lands on the platform admin area
   (tenants/plans), never on a tenant screen whose numbers 403 for it;
   R20 stands — verify: the super-admin still gets 403 on
@@ -238,20 +239,20 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   (`tenant_id` null); the `/api/admin` surface the landing needs is
   reachable by the super-admin session; the Lite redirect is covered
   by a Lite frontend test + the re-vendor check.
-- [ ] PR23 — navigation labels + settings by task/permission (UI item
+- [ ] PR24 — navigation labels + settings by task/permission (UI item
   4, P1): sidebar expandable with Arabic page names and a clear
   current item (name on hover/focus when collapsed; openable menu on
   mobile); canned replies and inbox policy OUT of "GOWA connection",
   arranged by task; one primary button per screen; settings page
   centred on desktop, one column on mobile — verify per the file's
   acceptance (verbatim in D26).
-- [ ] PR24 — inbox empty states + mobile two screens (UI item 5, P1):
+- [ ] PR25 — inbox empty states + mobile two screens (UI item 5, P1):
   distinct states (no linked account / no chats yet / no search
   results), each with its next step; loading vs error distinguished;
   status filters in one clear row; account name clear in list and
   header when more than one number is in the inbox — verify per the
   file's acceptance (verbatim in D27).
-- [ ] PR25 — users table + roles screen (UI item 6, P2): name, role,
+- [ ] PR26 — users table + roles screen (UI item 6, P2): name, role,
   status primary on mobile; named actions; delete confirmed with the
   user's name; system roles clearly read-only with "نسخ لدور مخصص"
   as the clear action; Arabic description prominent, permission keys
@@ -378,7 +379,7 @@ on every material claim in the plan and in review findings.
   their tenant. Why: platform administration and tenant administration
   are different authorities and must not share a route space.
 - **D21 — English-only device/account names on creation (owner order
-  2026-12-11 ~22:35 EET; PR20, parent rulings R-N1–R-N5):** (R-N1) Rule:
+  2026-12-11 ~22:35 EET; PR21, parent rulings R-N1–R-N5):** (R-N1) Rule:
   the name must match `^[A-Za-z][A-Za-z0-9 _-]*$` — starts with an
   English letter, then English letters, digits, space, hyphen or
   underscore. Anything else (Arabic/other scripts, other symbols,
@@ -396,7 +397,7 @@ on every material claim in the plan and in review findings.
   Why: the owner ordered English-only names for new devices/accounts;
   server-side enforcement keeps the rule true regardless of client.
 - **D22 — Real per-tenant storage limit (owner order 2026-12-11 ~22:37
-  EET; PR21, parent rulings R-S1–R-S5).** The gap, verified in code
+  EET; PR22, parent rulings R-S1–R-S5).** The gap, verified in code
   2026-12-11 [مؤكد]: `CheckStorageQuota`
   (`src/internal/lite/service/tenancy.go:259`) refuses when
   used+bytes > `plan.StorageQuotaBytes` and 0 = UNLIMITED — but the
@@ -451,7 +452,7 @@ on every material claim in the plan and in review findings.
   One tenant's overage never blocks another: the guard resolves the
   tenant from the device and checks only that tenant's usage/quota;
   the skip applies only to that tenant's devices.
-  **REGRESSION TEST (owner order 2026-12-11 ~23:11 EET):** PR21 MUST
+  **REGRESSION TEST (owner order 2026-12-11 ~23:11 EET):** PR22 MUST
   include a regression test proving the download guard is consulted —
   an over-quota download through the REAL download path is skipped.
   The test must exercise the hooked call site end-to-end, not the
@@ -465,14 +466,14 @@ on every material claim in the plan and in review findings.
   defaults to 0.
   (R-S5) No existing tenant is instantly flagged: the new field
   defaults to 0 = unlimited, so no tenant is affected until the
-  super-admin sets a quota; the media inventory starts empty at PR21
-  and is populated only by downloads after PR21 — pre-existing files
+  super-admin sets a quota; the media inventory starts empty at PR22
+  and is populated only by downloads after PR22 — pre-existing files
   are grandfathered/uncounted (attribution from disk is impossible
   per PR14's ruling, so backfill-by-scan is not attempted). When a
   quota is first set for a tenant, enforcement applies to new
   downloads only; existing usage is not retroactively counted.
 - **D23 — Super-admin first-run landing (owner bug report 2026-12-11
-  ~22:47 EET, found in local testing on main @915de0f; PR22, parent
+  ~22:47 EET, found in local testing on main @915de0f; PR23, parent
   rulings R-L1–R-L5).** The bug: after Setup the UI reports the
   super-admin account created successfully, then opens a dashboard
   whose numbers 403 — the same dashboard loads fine for a trial
@@ -514,7 +515,7 @@ on every material claim in the plan and in review findings.
   fix is the landing/UX, not the gate. No tenant endpoint is widened
   and no platform analytics endpoint is smuggled into the tenant
   dashboard.
-  (R-L4) Regression tests (Go side, PR22): (i) keep the existing R20
+  (R-L4) Regression tests (Go side, PR23): (i) keep the existing R20
   403 tests (`analytics_test.go:122-127` + any other
   super-admin-denied tests) — they must still pass; (ii) new tests
   asserting the first-run contract the landing relies on: Setup
@@ -548,7 +549,7 @@ on every material claim in the plan and in review findings.
   «مسؤول المنصة» و«مسؤول العميل» بدل تسمية واحدة مبهمة.» (Item 1
   acceptance is recorded under D25 and applies to this PR too.)
 - **D26 — Navigation labels + settings by task/permission (UI item
-  4, P1; PR23).** Owner file, verbatim — authoritative: «الشريط
+  4, P1; PR24).** Owner file, verbatim — authoritative: «الشريط
   الجانبي في الصور أيقونات فقط. في العرض الواسع خلّيه قابل للتوسيع
   وفيه اسم كل صفحة بالعربي والعنصر الحالي واضح. لو اتطوى، اظهر الاسم
   عند المرور والتركيز. على الموبايل استخدم قائمة قابلة للفتح بدل ضغط
@@ -567,9 +568,9 @@ on every material claim in the plan and in review findings.
   Provenance (Instinct screenshot answers, 2026-12-11 23:01:34 EET,
   msg 03FED521F02860F1E3): the mobile two-screens suggestion in this
   item is a PROPOSED improvement, NOT a mobile-tested defect — keep
-  it in PR24 as planned; do not treat it as a confirmed bug.
+  it in PR25 as planned; do not treat it as a confirmed bug.
 - **D27 — Inbox empty states + mobile two screens (UI item 5, P1;
-  PR24).** Owner file, verbatim — authoritative: «في الصورة بيقول
+  PR25).** Owner file, verbatim — authoritative: «في الصورة بيقول
   «لا توجد محادثات مطابقة للبحث الحالي» رغم إن البحث فاضي، وفي اللوح
   التاني «اختر محادثة» مع عدم وجود محادثات. اعمل حالات مختلفة:
   «مفيش حساب مرتبط» مع «ربط واتساب» للمخوّل، «مفيش محادثات لسه» مع
@@ -588,7 +589,7 @@ on every material claim in the plan and in review findings.
   Ponytail-full; one PR, gates green, CI green, merge when green.
   No live deploy. Baseline rule (D29): verify the item on the target
   branch before modifying.
-- **D28 — Users table + roles screen (UI item 6, P2; PR25).** Owner
+- **D28 — Users table + roles screen (UI item 6, P2; PR26).** Owner
   file, verbatim — authoritative: «جدول المستخدمين في الصورة واسع،
   وإجراءات الحساب أيقونات غير مكتوب عليها. اعرض الاسم والدور والحالة
   أساسيين على الموبايل، وسيب التفاصيل الإضافية في عرض المستخدم. سمِّ
@@ -670,7 +671,7 @@ on every material claim in the plan and in review findings.
   re-litigated). From PR16 on, no NEW GOWA-owned wiring is added
   without a flagged exception.
   Known exception already flagged — now GRANTED (owner 2026-12-11
-  ~23:13 EET): PR21 (storage, D22 R-S3) — the download-time guard
+  ~23:13 EET): PR22 (storage, D22 R-S3) — the download-time guard
   hook requires a call site in GOWA's media-download path
   (GOWA-owned code). The owner approved it; implement per R-S3 with
   the mandatory end-to-end regression test (D22 R-S3 + D31). Any
@@ -692,7 +693,7 @@ on every material claim in the plan and in review findings.
   build breaks (loud, visible, fixable) — but NOT by itself for a
   silent bypass (upstream moving the download to a new path that
   skips the hook: merge clean, CI green, quota silently dead).
-  Therefore PR21 MUST include the regression test in D22 R-S3 — the
+  Therefore PR22 MUST include the regression test in D22 R-S3 — the
   test is what turns a silent bypass into a red CI.
 - **D32 — Groups unread badge: prune `cached_messages` of removed
   devices (owner decision 2026-12-12 00:24 EET, chose «أصلح الشارة —
@@ -746,7 +747,7 @@ on every material claim in the plan and in review findings.
   needed, take the next number and record why.
 - **D33 — Misc Statuses & Channels section shows English
   `super-admin only` to the tenant admin (Instinct local test
-  2026-12-12 00:55 EET; PR19, parent rulings R-M1–R-M5).** The defect:
+  2026-12-12 00:55 EET; PR20, parent rulings R-M1–R-M5).** The defect:
   the «الحالات والقنوات» section shows the backend's English
   permission message to the tenant admin, and the statuses download
   path is not implemented in this version. Verified in code + live
@@ -814,6 +815,71 @@ on every material claim in the plan and in review findings.
   GOWA-owned file touched (Lite source + re-vendor only, PR16/PR17
   mechanism); if the implementer finds a Go change is needed, it stops
   and flags it.
+- **D34 — Setup form has no passcode field when ADMIN_PASSCODE is set
+  (Instinct PR17 evaluation, case 1 FAILED 2026-12-12 01:08 EET on
+  merged 1cf16dc; PR19, parent rulings R-SP1–R-SP5).** The defect:
+  empty DB + ADMIN_PASSCODE set → the Setup screen shows with NO field
+  for the setup passcode, and saving returns 403 INVALID_PASSCODE — so
+  first-admin setup is impossible from the browser in exactly the
+  configuration the owner uses. The other 5 of Instinct's 6 cases
+  passed (setup offered without a passcode, login with an existing
+  super-admin, role routing correct). Verified in code [مؤكد]: the
+  server REQUIRES the passcode — `Setup`
+  (`service/auth.go:173-189`): env set → the request passcode must
+  equal it, else `ErrInvalidPasscode` → handler 403
+  `{"code":"INVALID_PASSCODE","message":"invalid admin passcode"}`
+  (`handler/auth.go:82-85`); `/auth/setup` already accepts a
+  `passcode` field (`handler/auth.go:176-185`). The UI CANNOT supply
+  it — Lite @758002f `src/pages/setup.tsx` has fields for display
+  name / username / password / confirm + optional GOWA connection and
+  NO passcode field; `submitInitialSetup` (`src/api/requests/auth.ts:
+  13-25`) sends no `passcode`; the `AuthStatus` contract
+  (`src/api/contracts/auth.ts:78-89`) and `/auth/status` carry no
+  passcode-required signal (`initialized` / `setup_available` only);
+  `App.tsx` `needs_setup` boot state carries no flag; `SetupPage`
+  takes no props. Error path: a wrong/missing passcode →
+  `toApiError(err).message` rendered verbatim → English "invalid admin
+  passcode" on the setup page; no i18n key for it exists in Lite src/.
+  (R-SP1) The fix: show a «رمز الإعداد» field on the Setup page WHEN
+  required — required exactly when Setup would demand it: no active
+  super-admin AND ADMIN_PASSCODE is set. Go: `AuthStatus` gains a
+  third signal `passcode_required` (mirrors Setup's own gate exactly);
+  `/auth/status` returns it. NO change to server verification — the
+  `Setup` logic itself is untouched.
+  (R-SP2) Lite: the `AuthStatus` contract gains `passcode_required`;
+  `App.tsx` carries it through the `needs_setup` boot state into
+  `<SetupPage passcodeRequired={...} />`; the form shows the field
+  (password type, required) only when true; `submitInitialSetup`
+  payload gains optional `passcode`, sent when the field is shown.
+  When ADMIN_PASSCODE is unset the field stays hidden and setup works
+  as before. (Note: when the env var is unset, `Setup` ignores any
+  supplied passcode — the unset branch only checks the user count — so
+  sending it would be harmless; the conditional display is a UX rule
+  (parent order), not a security one.)
+  (R-SP3) A wrong passcode is rejected with a CLEAR ARABIC message:
+  map `INVALID_PASSCODE` to a new i18n key in BOTH ar + en (kept
+  aligned per Lite AGENTS.md); do NOT show the backend's English
+  message verbatim. The API message itself stays English.
+  (R-SP4) Acceptance: (i) empty DB + ADMIN_PASSCODE set → the Setup
+  screen shows the «رمز الإعداد» field; submit with the correct
+  passcode → the first super-admin is created and a session starts;
+  (ii) a wrong passcode → rejected with a clear Arabic message and NO
+  admin created; (iii) ADMIN_PASSCODE unset + virgin DB → no field,
+  setup works as before (regression); (iv) server verification
+  unchanged — Setup still 403s a wrong/missing passcode (test-pinned
+  at the Go level). Regression tests: Go — `AuthStatus`
+  `passcode_required` true/false rows; Lite — jsdom test, field
+  shown/hidden per flag, payload includes `passcode` when shown.
+  Screenshots (D29): the setup page with + without the field, 390 +
+  1280px, AR RTL + EN LTR, dark + light — pixels change, so
+  screenshots are REQUIRED here (not waivable like the no-pixel
+  PR16/PR17 cases).
+  (R-SP5) Ponytail-full; one PR; gates green; CI green; merge when
+  green. No live deploy. Migration: none expected — verify; if one is
+  needed, take the next number and record why. No GOWA-owned file
+  touched (Lite source + re-vendor + Lite-side Go in
+  `src/internal/lite/*`); if the implementer finds a GOWA-owned touch
+  is needed, it stops and flags it.
 - **D24 — Embedded/local account creatable + listed from the UI
   (owner defect D1, TOP PRIORITY, local test report 2026-12-11 ~22:48
   EET on main @915de0f; PR16, parent rulings R-E1–R-E4).** The bug: in

@@ -1197,3 +1197,36 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   pre-existing stale rows in a tenant that never removes another
   device are not cleaned — periodic sweep needs a D30 exception or a
   one-off manual prune; judge against D32 R-B4/R-B5.
+
+- D34 QUEUED AS PR19 — Setup passcode field (Instinct PR17 evaluation,
+  case 1 FAILED 2026-12-12 01:08 EET on merged 1cf16dc): empty DB +
+  ADMIN_PASSCODE set → Setup screen has NO passcode field, save
+  returns 403 INVALID_PASSCODE. Verified in code [مؤكد] before
+  speccing: server requires it (`Setup`, service/auth.go:173-189;
+  handler 403 INVALID_PASSCODE); UI cannot supply it (no field in
+  setup.tsx, no `passcode` in submitInitialSetup, no
+  `passcode_required` signal in AuthStatus). Fix: `AuthStatus` gains
+  `passcode_required` (no server-verification change); UI shows a
+  «رمز الإعداد» field when required; wrong passcode → clear Arabic
+  message (new i18n keys ar+en). Screenshots REQUIRED (D29). Spec D34
+  (R-SP1–R-SP5) + §2.12; plan Task 19
+  (`feat/lite-pr19-setup-passcode-field`). RENUMBER: PR19–PR25 →
+  PR20–PR26, Final Task 26 → Task 27; decision IDs
+  D21/D22/D23/D26/D27/D28/D29/D32/D33 STABLE (only PR refs changed:
+  D21→PR21, D22→PR22, D23→PR23, D26→PR24, D27→PR25, D28→PR26,
+  D33→PR20). Historical entries NOT rewritten. PR19 is the first fix
+  after PR18.
+
+- Task 18: PR18 REVIEW GO (reviewer report 2026-12-12 01:32 EET,
+  task-18-review.md). 0 Critical, 0 Important, 2 deferred Minors.
+  D32 R-B1–R-B6 all met; diff 5 files +200/−0, all
+  `src/internal/lite/*`; reviewer gates green (serial full suite: 21
+  ok, only the known sandbox-only sticker failure; 4 parallel-run
+  flakes, each passing standalone). Open-item adjudication (a):
+  removal-only satisfies D32 as written (R-B4 "and/or", R-B5
+  conditional); D30 claim verified — no Lite-side periodic trigger
+  exists without new `rest.go` wiring. STATED PLAINLY: the owner's
+  own stale "1" is NOT fixed by this PR alone — cleaned only on the
+  next device removal in that tenant; deferred follow-up = D30
+  exception for a periodic sweep in a follow-up PR and/or a one-off
+  manual prune against the production Lite DB with a backup first.
