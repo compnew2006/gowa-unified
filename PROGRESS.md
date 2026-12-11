@@ -62,13 +62,14 @@ serves the Lite UI + GOWA API with no extra setup.
 | 19 | PR16 embedded/local account from the UI (D1, TOP PRIORITY) | DONE 2026-12-12 (PR #17, merge 2a13335; CI green — Go 2m29s, Frontend 16s; screenshots waived) |
 | 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | DONE 2026-12-12 (PR #18, merge 1cf16dc; CI green — Go 2m6s, Frontend 19s) |
 | 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | IN PROGRESS (after PR17 — owner decision 2026-12-12 00:24 EET; spec D32) |
-| 22 | PR19 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
-| 23 | PR20 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
-| 24 | PR21 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
-| 25 | PR22 navigation labels + settings by task (UI item 4, P1) | TODO (queued after PR21, before Final — owner UI file 2026-12-11 ~22:55 EET) |
-| 26 | PR23 inbox empty states + mobile two screens (UI item 5, P1) | TODO (after PR22 — owner UI file 2026-12-11 ~22:55 EET) |
-| 27 | PR24 users table + roles screen (UI item 6, P2) | TODO (after PR23 — owner UI file 2026-12-11 ~22:55 EET) |
-| 28 | Final verify + converge + archive | TODO |
+| 22 | PR19 Misc Statuses & Channels unavailable state (D33 fix) | TODO (first fix after PR18 — Instinct local test 2026-12-12 00:55 EET; spec D33) |
+| 23 | PR20 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
+| 24 | PR21 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
+| 25 | PR22 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
+| 26 | PR23 navigation labels + settings by task (UI item 4, P1) | TODO (queued after PR22, before Final — owner UI file 2026-12-11 ~22:55 EET) |
+| 27 | PR24 inbox empty states + mobile two screens (UI item 5, P1) | TODO (after PR23 — owner UI file 2026-12-11 ~22:55 EET) |
+| 28 | PR25 users table + roles screen (UI item 6, P2) | TODO (after PR24 — owner UI file 2026-12-11 ~22:55 EET) |
+| 29 | Final verify + converge + archive | TODO |
 
 **Decisions log**
 - 2026-12-11: repo name `gowa-unified`, public (GOWA MIT; Gowa-Lite Proprietary — see NOTICE.md; corrected 2026-12-11, was wrongly "both parents public/MIT"). Fresh repo
@@ -587,3 +588,17 @@ serves the Lite UI + GOWA API with no extra setup.
 - Coordinator smoke boot (port 3143, temp DB): /health OK, / 200, virgin+passcode → `setup_available:true, initialized:false`; after setup → `initialized:true, setup_available:false`.
 - Diff surface vs upstream: 6 non-dist files (2 pin spots + Go auth service/handler + tests) + vendored dist/ hash cascade; no GOWA-owned file touched (D30); no migration; no secrets.
 - PR18 IN PROGRESS next (R-E3 badge fix, spec D32, plan Task 18).
+
+**D33 QUEUED AS PR19 — Misc Statuses & Channels unavailable state (Instinct local test 2026-12-12 00:55 EET, parent-verified in code)**
+- Defect [مؤكد]: section «الحالات والقنوات» shows English `super-admin only` to the tenant admin; the statuses download path is not implemented in this build. `GET /api/misc/statuses` and `GET /api/devices/:id/newsletters*` have NO Go implementation (no misc handler/service; plan never assigned misc routes; only call auto-reject settings exist, PR15, `handler/settings.go:123,135`). UI calls them anyway (`listMiscStatuses`, Lite `src/api/requests/statuses.ts:4-6`; newsletters in `src/api/requests/misc.ts:31-141`); misc page (`src/pages/misc.tsx`) gates tabs on `misc:status.read` / `misc:channels.manage`, which the tenant admin HAS — tabs show, queries fire, each fails; UI displays the backend message verbatim (`toast.error(toApiError(err).message)`, `misc.tsx:162,183`, inline `:356-358`).
+- Mechanism [مؤكد behavior; Fiber explanation مرجح]: `RequireSuperAdmin` (`service/auth.go:424-438`, the ONLY place returning `{"code":"FORBIDDEN","message":"super-admin only"}`) is registered last inside `registerLiteAPI` (`src/cmd/rest.go:579`); registered tenant routes answer first; ANY unregistered `/api/*` path falls through to it — proven live: tenant `GET /api/__missing__` → 403 same message; super-admin same path → 400 `DEVICE_ID_REQUIRED`; no-auth → 401.
+- Fix (UI-file rule item 3 + Instinct's suggestion): Lite UI shows «غير متاح في الإصدار ده» for Statuses + Channels tabs (hide branch does NOT apply — the role grants the permissions, so the user has reason to know the feature exists), fires no requests to those routes; Calls tab keeps working. Do NOT expand permissions; do NOT implement the misc backend in this PR (future PR; note GOWA already exposes newsletter routes, `rest.InitRestNewsletter`, `src/cmd/rest.go:189`).
+- Known follow-up, NOT this PR: the unregistered-path 403 fall-through itself — fixing it touches `src/cmd/rest.go` (GOWA-owned), needs its own flagged D30 exception + owner decision. The known super-admin-landing-on-tenant-inbox issue is a different queued PR (landing, now PR22), not this fix.
+- Spec first: new decision D33 (R-C1–R-C5) + spec §2 criterion 12 + §5 checklist row; plan Task 19 (`feat/lite-pr19-misc-unavailable`); spec §2.12 + §5 row. Lite change + re-vendor, no Go change expected, no migration.
+- Queue: PR19 is the first fix after PR18 merges (one PR at a time). Renumbering: PR19–PR24 → PR20–PR25, Final Task 25 → Task 26 (spec §2 criteria 12–17 → 13–18, §5 rows, plan Tasks 19–25 → 20–26 + branch names + mapping line, ledger table, HANDOFF.md §4/§10/§11). Decision IDs D21/D22/D23/D26/D27/D28/D29/D32 are STABLE content labels — NOT renumbered (same rule as the 2026-12-11 ~22:48 resequencing and the PR18 insert); only their PR refs changed (D21→PR20, D22→PR21, D23→PR22, D26→PR23, D27→PR24, D28→PR25). Historical ledger entries are NOT rewritten — they record the numbering as it was at the time.
+- No live deploy. PR18 (D32) continues unaffected (Task 18 + brief unchanged).
+
+**PR18 IMPLEMENTED — awaiting review (implementer report 2026-12-12 01:08 EET)**
+- Branch `feat/lite-pr18-badge-cleanup`, commit `ca8740e` (committed, NOT pushed, no PR opened): `Store.PruneCachedMessagesForRemovedDevices(ctx, tenantID)` — one tenant-scoped DELETE removing `cached_messages` rows whose `device_id` has no `tenant_devices` row for that tenant — hooked into `DeviceService.DeleteDevice` at all three success paths (explicit-connection, embedded, remote fallback). Fail-silent, logs the pruned count. 5 files, +200/−0, all in `src/internal/lite/*` (no GOWA-owned file touched, no D30 exception used, no migration). Report: `.superpowers/sdd/2026-12-11-single-binary/task-18-report.md` (uncommitted).
+- TDD RED→GREEN: 3 new tests (store prune, GroupsUnread 3→2 live-only, DeleteDevice hook) failed to build first (undefined), then passed. Gates: `go vet` clean, `go build` clean, `go test ./...` 21 packages ok except the known sandbox-only sticker failure; no load flakes. Smoke boot (port 3101, temp dir): /health 200, / 200, Lite DB 40 tables, 0 cached rows, 0 devices.
+- Open item for the reviewer to adjudicate: prune-on-removal only — pre-existing stale rows in a tenant that never removes another device are NOT cleaned by any hook; a periodic sweep would need a D30 exception to wire a `jobs/` tick in GOWA-owned `cmd/rest.go`, or a one-off manual prune. Reviewer must judge whether this satisfies D32 R-B4/R-B5 (badge correct after cleanup) for that tenant.

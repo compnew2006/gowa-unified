@@ -1170,3 +1170,30 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
 - R-E3 FIX APPROVED + QUEUED AS PR18 (owner decision 2026-12-12 00:24 EET, chose «أصلح الشارة — نظّف الرسايل القديمة»). Spec D32 (R-B1–R-B6) + spec §2 criterion 11 + §5 row; plan Task 18 (`feat/lite-pr18-badge-cleanup`); D24 R-E3 annotated with the resolution. `cached_messages` verified in code [مؤكد]: Lite DB (`gowa-lite.db`, migration 004), NOT GOWA's `whatsapp.db`; zero GOWA-owned files reference it — NO D30 exception needed. PR18 runs after PR17 merges (one PR at a time; no implementation started while PR17 is in flight). RENUMBER (same rule as 2026-12-11 ~22:48): PR18–PR23 → PR19–PR24, Final Task 24 → Task 25; decision IDs D21/D22/D23/D26/D27/D28/D29 STABLE (only PR refs changed: D21→PR19, D22→PR20, D23→PR21, D26→PR22, D27→PR23, D28→PR24). Historical entries in this ledger and in PROGRESS.md are NOT rewritten. Also fixed in this pass: ledger status table was stale (PR15/PR16 DONE only in the log — table synced); spec D24 R-E2 pre-existing error (Lite re-vendor mechanism cited PR18 — corrected to PR1); HANDOFF.md §11 duplicate PR17 checkbox removed.
 
 - Task 17: PR17 DONE (PR #18, merge 1cf16dc, 2026-12-12 ~00:55 EET; CI green Go 2m6s, Frontend 19s). Review GO (0 Critical, 0 Important, 3 deferred minors). `initialized` redefinition adjudicated spec-faithful (D25 R-P1 explicit + R-P2 together-with satisfied). Lite pin now 758002f. Screenshots judged not a blocker (no pixel changed). PR18 IN PROGRESS next (R-E3 badge fix, D32).
+
+- D33 QUEUED AS PR19 — Misc Statuses & Channels unavailable state
+  (Instinct local test 2026-12-12 00:55 EET, parent-verified in code):
+  `GET /api/misc/statuses` + `GET /api/devices/:id/newsletters*` have
+  NO Go implementation; the UI calls them anyway and displays the
+  backend's `super-admin only` (RequireSuperAdmin fall-through for any
+  unregistered /api/* path — proven live) verbatim. Fix per UI-file
+  rule item 3: Statuses + Channels tabs show «غير متاح في الإصدار ده»
+  and fire no requests; Calls tab keeps working. No permission
+  expansion, no misc backend in this PR. Spec D33 (R-C1–R-C5) + §2.12;
+  plan Task 19 (`feat/lite-pr19-misc-unavailable`). RENUMBER: PR19–
+  PR24 → PR20–PR25, Final Task 25 → Task 26; decision IDs
+  D21/D22/D23/D26/D27/D28/D29/D32 STABLE (only PR refs changed:
+  D21→PR20, D22→PR21, D23→PR22, D26→PR23, D27→PR24, D28→PR25).
+  Historical entries NOT rewritten. PR19 is the first fix after PR18.
+
+- Task 18: PR18 IMPLEMENTED — awaiting review (implementer report
+  2026-12-12 01:08 EET). Branch `feat/lite-pr18-badge-cleanup`,
+  commit `ca8740e` (not pushed, no PR). Prune-on-removal:
+  `Store.PruneCachedMessagesForRemovedDevices` (tenant-scoped DELETE)
+  hooked into `DeleteDevice` at all three success paths. 5 files
+  +200/−0, all `src/internal/lite/*`; no GOWA touch, no D30
+  exception, no migration. Gates green except the known sandbox-only
+  sticker failure; smoke boot OK. Open item for the reviewer:
+  pre-existing stale rows in a tenant that never removes another
+  device are not cleaned — periodic sweep needs a D30 exception or a
+  one-off manual prune; judge against D32 R-B4/R-B5.

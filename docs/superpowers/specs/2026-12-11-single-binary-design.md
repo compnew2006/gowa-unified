@@ -49,34 +49,39 @@ rollout a single artifact.
     still exist for the tenant: after cleanup, stale `cached_messages`
     rows for removed devices are gone and the badge shows the correct
     unread count; messages for existing devices are never deleted.
-12. When a device or account is created, its name is English-only: it
+12. The misc Statuses & Channels tabs never show the backend's English
+    permission message to a tenant user: unimplemented sections render
+    «غير متاح في الإصدار ده» in Arabic and fire no request to their
+    routes; the Calls tab keeps working; no request returns 403 just
+    for opening the page.
+13. When a device or account is created, its name is English-only: it
     matches `^[A-Za-z][A-Za-z0-9 _-]*$` (starts with an English letter,
     then English letters, digits, space, hyphen or underscore); anything
     else is rejected with 400 and a clear error naming the rule. Existing
     devices/accounts with non-English names are grandfathered — never
     renamed, never blocked.
-13. When inbound WhatsApp media is downloaded for a tenant's devices,
+14. When inbound WhatsApp media is downloaded for a tenant's devices,
     that tenant's real disk footprint is capped: a separate
     `disk_quota_bytes` per plan (0 = unlimited) limits the tenant's
     downloaded media; over-quota downloads are skipped (the message
     itself is still delivered) and one tenant's overage never blocks
     another tenant. Existing tenants are never instantly flagged
     over-quota by the new cap.
-14. After Setup (and on login), the platform super-admin lands on the
+15. After Setup (and on login), the platform super-admin lands on the
     platform admin area (tenants/plans) — never on a tenant screen
     whose numbers 403 for it. R20 stands: the super-admin is never let
     through tenant gates and never implicitly reads tenant data; the
     fix is the landing, not the gate.
-15. Navigation shows page names (Arabic) with the current item clear,
+16. Navigation shows page names (Arabic) with the current item clear,
     and settings are arranged by task/permission — canned replies and
     inbox policy are OUT of "GOWA connection" — under "اتصالات
     الخوادم", "الردود الجاهزة", "ساعات العمل والرد التلقائي",
     "الصندوق" (if available), "الفريق والصلاحيات".
-16. The inbox explains why it is empty and what to do next, with a
+17. The inbox explains why it is empty and what to do next, with a
     distinct state for each case (no linked account / no chats yet /
     no search results), and on mobile the list and the conversation
     are two screens (back returns the filters and list position).
-17. The users table shows name, role, and status as primary on mobile
+18. The users table shows name, role, and status as primary on mobile
     with named actions (not icon-only), and the roles screen makes
     system roles clearly read-only ("دور نظامي • للقراءة فقط") with
     "نسخ لدور مخصص" as the clear action.
@@ -201,14 +206,21 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   nav badge counts only live devices — verify: seeded stale rows are
   pruned, live-device rows are kept, the badge count is correct after
   cleanup, and another tenant's rows are untouched.
-- [ ] PR19 — English-only device/account names on creation (owner order
+- [ ] PR19 — Misc Statuses & Channels unavailable state (Instinct
+  local test 2026-12-12, D33): the Statuses + Channels tabs render
+  «غير متاح في الإصدار ده» instead of the English `super-admin only`
+  error and fire no request to the unimplemented routes; the Calls tab
+  still works — verify: as a tenant admin the page shows the Arabic
+  unavailable state, zero requests to `/api/misc/statuses` or
+  `/api/devices/*/newsletters*`, and no 403 on opening the page.
+- [ ] PR20 — English-only device/account names on creation (owner order
   2026-12-11): name must match `^[A-Za-z][A-Za-z0-9 _-]*$`; anything
   else → 400 naming the rule; existing non-English names
   grandfathered; server-side enforcement only, no UI rebuild — verify:
   Arabic/other-script/symbol/empty/leading-digit names are rejected
   with 400; valid English names create fine; an existing Arabic-named
   device still works untouched.
-- [ ] PR20 — real per-tenant storage limit (owner order 2026-12-11):
+- [ ] PR21 — real per-tenant storage limit (owner order 2026-12-11):
   separate `disk_quota_bytes` caps downloaded media per tenant;
   over-quota downloads are skipped at download time; usage is
   computed from a per-tenant media inventory reconciled against disk
@@ -217,7 +229,7 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   another tenant's download proceeds; deleting a file lowers the
   tenant's usage after reconciliation; a tenant with no quota set
   (0 = unlimited) is unaffected.
-- [ ] PR21 — super-admin first-run landing (owner bug report 2026-12-11):
+- [ ] PR22 — super-admin first-run landing (owner bug report 2026-12-11):
   after Setup/login the super-admin lands on the platform admin area
   (tenants/plans), never on a tenant screen whose numbers 403 for it;
   R20 stands — verify: the super-admin still gets 403 on
@@ -226,20 +238,20 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   (`tenant_id` null); the `/api/admin` surface the landing needs is
   reachable by the super-admin session; the Lite redirect is covered
   by a Lite frontend test + the re-vendor check.
-- [ ] PR22 — navigation labels + settings by task/permission (UI item
+- [ ] PR23 — navigation labels + settings by task/permission (UI item
   4, P1): sidebar expandable with Arabic page names and a clear
   current item (name on hover/focus when collapsed; openable menu on
   mobile); canned replies and inbox policy OUT of "GOWA connection",
   arranged by task; one primary button per screen; settings page
   centred on desktop, one column on mobile — verify per the file's
   acceptance (verbatim in D26).
-- [ ] PR23 — inbox empty states + mobile two screens (UI item 5, P1):
+- [ ] PR24 — inbox empty states + mobile two screens (UI item 5, P1):
   distinct states (no linked account / no chats yet / no search
   results), each with its next step; loading vs error distinguished;
   status filters in one clear row; account name clear in list and
   header when more than one number is in the inbox — verify per the
   file's acceptance (verbatim in D27).
-- [ ] PR24 — users table + roles screen (UI item 6, P2): name, role,
+- [ ] PR25 — users table + roles screen (UI item 6, P2): name, role,
   status primary on mobile; named actions; delete confirmed with the
   user's name; system roles clearly read-only with "نسخ لدور مخصص"
   as the clear action; Arabic description prominent, permission keys
@@ -366,7 +378,7 @@ on every material claim in the plan and in review findings.
   their tenant. Why: platform administration and tenant administration
   are different authorities and must not share a route space.
 - **D21 — English-only device/account names on creation (owner order
-  2026-12-11 ~22:35 EET; PR19, parent rulings R-N1–R-N5):** (R-N1) Rule:
+  2026-12-11 ~22:35 EET; PR20, parent rulings R-N1–R-N5):** (R-N1) Rule:
   the name must match `^[A-Za-z][A-Za-z0-9 _-]*$` — starts with an
   English letter, then English letters, digits, space, hyphen or
   underscore. Anything else (Arabic/other scripts, other symbols,
@@ -384,7 +396,7 @@ on every material claim in the plan and in review findings.
   Why: the owner ordered English-only names for new devices/accounts;
   server-side enforcement keeps the rule true regardless of client.
 - **D22 — Real per-tenant storage limit (owner order 2026-12-11 ~22:37
-  EET; PR20, parent rulings R-S1–R-S5).** The gap, verified in code
+  EET; PR21, parent rulings R-S1–R-S5).** The gap, verified in code
   2026-12-11 [مؤكد]: `CheckStorageQuota`
   (`src/internal/lite/service/tenancy.go:259`) refuses when
   used+bytes > `plan.StorageQuotaBytes` and 0 = UNLIMITED — but the
@@ -429,7 +441,7 @@ on every material claim in the plan and in review findings.
   the hook requires a call site in GOWA's media-download path, which
   is GOWA-owned code. The owner approved it; implement per R-S3
   (minimal call site, decision logic in Lite) + the mandatory
-  end-to-end regression test. See D30 + D31 + plan Task 20. Consulted
+  end-to-end regression test. See D30 + D31 + plan Task 21. Consulted
   before bytes are written; when the tenant's computed usage +
   incoming size would exceed `disk_quota_bytes`, the download is
   skipped (the message text is still stored/delivered; the media is
@@ -439,7 +451,7 @@ on every material claim in the plan and in review findings.
   One tenant's overage never blocks another: the guard resolves the
   tenant from the device and checks only that tenant's usage/quota;
   the skip applies only to that tenant's devices.
-  **REGRESSION TEST (owner order 2026-12-11 ~23:11 EET):** PR20 MUST
+  **REGRESSION TEST (owner order 2026-12-11 ~23:11 EET):** PR21 MUST
   include a regression test proving the download guard is consulted —
   an over-quota download through the REAL download path is skipped.
   The test must exercise the hooked call site end-to-end, not the
@@ -453,14 +465,14 @@ on every material claim in the plan and in review findings.
   defaults to 0.
   (R-S5) No existing tenant is instantly flagged: the new field
   defaults to 0 = unlimited, so no tenant is affected until the
-  super-admin sets a quota; the media inventory starts empty at PR20
-  and is populated only by downloads after PR20 — pre-existing files
+  super-admin sets a quota; the media inventory starts empty at PR21
+  and is populated only by downloads after PR21 — pre-existing files
   are grandfathered/uncounted (attribution from disk is impossible
   per PR14's ruling, so backfill-by-scan is not attempted). When a
   quota is first set for a tenant, enforcement applies to new
   downloads only; existing usage is not retroactively counted.
 - **D23 — Super-admin first-run landing (owner bug report 2026-12-11
-  ~22:47 EET, found in local testing on main @915de0f; PR21, parent
+  ~22:47 EET, found in local testing on main @915de0f; PR22, parent
   rulings R-L1–R-L5).** The bug: after Setup the UI reports the
   super-admin account created successfully, then opens a dashboard
   whose numbers 403 — the same dashboard loads fine for a trial
@@ -502,7 +514,7 @@ on every material claim in the plan and in review findings.
   fix is the landing/UX, not the gate. No tenant endpoint is widened
   and no platform analytics endpoint is smuggled into the tenant
   dashboard.
-  (R-L4) Regression tests (Go side, PR21): (i) keep the existing R20
+  (R-L4) Regression tests (Go side, PR22): (i) keep the existing R20
   403 tests (`analytics_test.go:122-127` + any other
   super-admin-denied tests) — they must still pass; (ii) new tests
   asserting the first-run contract the landing relies on: Setup
@@ -536,7 +548,7 @@ on every material claim in the plan and in review findings.
   «مسؤول المنصة» و«مسؤول العميل» بدل تسمية واحدة مبهمة.» (Item 1
   acceptance is recorded under D25 and applies to this PR too.)
 - **D26 — Navigation labels + settings by task/permission (UI item
-  4, P1; PR22).** Owner file, verbatim — authoritative: «الشريط
+  4, P1; PR23).** Owner file, verbatim — authoritative: «الشريط
   الجانبي في الصور أيقونات فقط. في العرض الواسع خلّيه قابل للتوسيع
   وفيه اسم كل صفحة بالعربي والعنصر الحالي واضح. لو اتطوى، اظهر الاسم
   عند المرور والتركيز. على الموبايل استخدم قائمة قابلة للفتح بدل ضغط
@@ -555,9 +567,9 @@ on every material claim in the plan and in review findings.
   Provenance (Instinct screenshot answers, 2026-12-11 23:01:34 EET,
   msg 03FED521F02860F1E3): the mobile two-screens suggestion in this
   item is a PROPOSED improvement, NOT a mobile-tested defect — keep
-  it in PR23 as planned; do not treat it as a confirmed bug.
+  it in PR24 as planned; do not treat it as a confirmed bug.
 - **D27 — Inbox empty states + mobile two screens (UI item 5, P1;
-  PR23).** Owner file, verbatim — authoritative: «في الصورة بيقول
+  PR24).** Owner file, verbatim — authoritative: «في الصورة بيقول
   «لا توجد محادثات مطابقة للبحث الحالي» رغم إن البحث فاضي، وفي اللوح
   التاني «اختر محادثة» مع عدم وجود محادثات. اعمل حالات مختلفة:
   «مفيش حساب مرتبط» مع «ربط واتساب» للمخوّل، «مفيش محادثات لسه» مع
@@ -576,7 +588,7 @@ on every material claim in the plan and in review findings.
   Ponytail-full; one PR, gates green, CI green, merge when green.
   No live deploy. Baseline rule (D29): verify the item on the target
   branch before modifying.
-- **D28 — Users table + roles screen (UI item 6, P2; PR24).** Owner
+- **D28 — Users table + roles screen (UI item 6, P2; PR25).** Owner
   file, verbatim — authoritative: «جدول المستخدمين في الصورة واسع،
   وإجراءات الحساب أيقونات غير مكتوب عليها. اعرض الاسم والدور والحالة
   أساسيين على الموبايل، وسيب التفاصيل الإضافية في عرض المستخدم. سمِّ
@@ -658,7 +670,7 @@ on every material claim in the plan and in review findings.
   re-litigated). From PR16 on, no NEW GOWA-owned wiring is added
   without a flagged exception.
   Known exception already flagged — now GRANTED (owner 2026-12-11
-  ~23:13 EET): PR20 (storage, D22 R-S3) — the download-time guard
+  ~23:13 EET): PR21 (storage, D22 R-S3) — the download-time guard
   hook requires a call site in GOWA's media-download path
   (GOWA-owned code). The owner approved it; implement per R-S3 with
   the mandatory end-to-end regression test (D22 R-S3 + D31). Any
@@ -680,7 +692,7 @@ on every material claim in the plan and in review findings.
   build breaks (loud, visible, fixable) — but NOT by itself for a
   silent bypass (upstream moving the download to a new path that
   skips the hook: merge clean, CI green, quota silently dead).
-  Therefore PR20 MUST include the regression test in D22 R-S3 — the
+  Therefore PR21 MUST include the regression test in D22 R-S3 — the
   test is what turns a silent bypass into a red CI.
 - **D32 — Groups unread badge: prune `cached_messages` of removed
   devices (owner decision 2026-12-12 00:24 EET, chose «أصلح الشارة —
@@ -732,6 +744,76 @@ on every material claim in the plan and in review findings.
   (R-B6) Ponytail-full; one PR; gates green; CI green; merge when
   green. No live deploy. Migration: none expected — verify; if one is
   needed, take the next number and record why.
+- **D33 — Misc Statuses & Channels section shows English
+  `super-admin only` to the tenant admin (Instinct local test
+  2026-12-12 00:55 EET; PR19, parent rulings R-M1–R-M5).** The defect:
+  the «الحالات والقنوات» section shows the backend's English
+  permission message to the tenant admin, and the statuses download
+  path is not implemented in this version. Verified in code + live
+  smoke [مؤكد]: `GET /api/misc/statuses` and
+  `GET /api/devices/:deviceId/newsletters*` have NO Go implementation
+  — no misc handler/service exists (`src/internal/lite/handler/` and
+  `src/internal/lite/service/` contain no misc file) and the plan never
+  assigned the misc routes to any PR (the only misc bits implemented
+  are call auto-reject settings, PR15,
+  `handler/settings.go:123,135`). The UI calls them anyway:
+  `listMiscStatuses` (Lite `src/api/requests/statuses.ts:4-6` →
+  `GET /misc/statuses`) and the newsletters calls (Lite
+  `src/api/requests/misc.ts:31-141`); the misc page (Lite
+  `src/pages/misc.tsx`) gates its tabs client-side on
+  `misc:status.read` / `misc:channels.manage`, which the tenant admin
+  role HAS — so the tabs show, the queries fire, and each fails. The
+  UI displays the backend message verbatim
+  (`toast.error(toApiError(err).message)`, `misc.tsx:162,183`, and
+  inline at `:356-358`).
+  The 403's mechanism [مؤكد behavior; Fiber routing explanation
+  مرجح]: `RequireSuperAdmin` (`service/auth.go:424-438`) is the ONLY
+  place returning `{"code":"FORBIDDEN","message":"super-admin only"}`.
+  It is registered last inside `registerLiteAPI`
+  (`src/cmd/rest.go:579`, `api.Group("", auth.RequireAuth,
+  auth.RequireSuperAdmin)`) — after all tenant routes. Registered
+  tenant routes answer first; ANY unregistered `/api/*` path falls
+  through to it — proven live: tenant admin
+  `GET /api/__missing__` → 403 with the same message; super-admin on
+  the same path → 400 `DEVICE_ID_REQUIRED` (falls to
+  DeviceMiddleware); no-auth → 401. So every unimplemented misc route
+  403s for tenant users with a message that reads as a permission
+  problem.
+  (R-M1) The fix (UI-file rule item 3 + Instinct's suggestion): in
+  the Lite UI, the Statuses + Channels tabs must NOT fire requests to
+  unimplemented routes and must NOT show the backend's English
+  permission message. Show «غير متاح في الإصدار ده» for those tabs
+  (the tenant admin's role grants the permissions, so they have reason
+  to know the feature exists — the rule's "hide" branch does not
+  apply; the "unavailable" branch does). Keep the Calls tab working
+  (call auto-reject IS implemented). The implementer verifies the exact
+  tab components + query gates from `misc.tsx` before changing.
+  (R-M2) Do NOT expand permissions to hide the error (UI-file rule,
+  verbatim). Do NOT implement the misc backend in this PR — that is a
+  separate future PR (note: GOWA already exposes newsletter routes,
+  `rest.InitRestNewsletter`, `src/cmd/rest.go:189` — a future backend
+  PR can delegate to them; the statuses list would need its own
+  design). This PR changes no API behavior.
+  (R-M3) Known follow-up, NOT this PR: ANY unregistered `/api/*`
+  path 403s "super-admin only" for tenant users (misleading — it reads
+  as a permission denial for a route that does not exist). Fixing the
+  fall-through would touch `src/cmd/rest.go` (GOWA-owned) — needs its
+  own flagged D30 exception + owner decision. Recorded here so the next
+  unimplemented-section report doesn't re-litigate it.
+  (R-M4) Acceptance: as a tenant admin, the misc page shows Statuses
+  + Channels as «غير متاح في الإصدار ده» (Arabic, understandable) and
+  fires NO request to `/api/misc/statuses` or
+  `/api/devices/*/newsletters*`; the Calls tab still loads and works;
+  no request returns 403 just for opening the page; server
+  access-denial stays (super-admin-only routes still 403). Regression
+  test: Lite UI test (tabs render the unavailable state; queries not
+  fired) + Go smoke (the unimplemented routes still 403/400/401 as
+  before — behavior unchanged).
+  (R-M5) Ponytail-full; one PR; gates green; CI green; merge when
+  green. No live deploy. Migration: none (UI-only change). No
+  GOWA-owned file touched (Lite source + re-vendor only, PR16/PR17
+  mechanism); if the implementer finds a Go change is needed, it stops
+  and flags it.
 - **D24 — Embedded/local account creatable + listed from the UI
   (owner defect D1, TOP PRIORITY, local test report 2026-12-11 ~22:48
   EET on main @915de0f; PR16, parent rulings R-E1–R-E4).** The bug: in
