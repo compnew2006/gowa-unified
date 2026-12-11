@@ -1,0 +1,2273 @@
+diff --git a/src/cmd/rest.go b/src/cmd/rest.go
+index 0da77c3..d5f1812 100644
+--- a/src/cmd/rest.go
++++ b/src/cmd/rest.go
+@@ -305,6 +305,9 @@ func restServer(_ *cobra.Command, _ []string) {
+ 				logrus.Warnf("Chat storage close: %v", err)
+ 			}
+ 		}
++		if liteBusinessHoursStop != nil {
++			liteBusinessHoursStop()
++		}
+ 		if liteEventIngest != nil {
+ 			liteEventIngest.Stop()
+ 		}
+@@ -325,6 +328,11 @@ var liteStore *litestore.Store
+ var liteWSHub *litews.Hub
+ var liteEventIngest *liteservice.EventIngest
+ 
++// liteBusinessHoursStop disarms the business-hours away-reply timers
++// (PR13). Set by registerLiteAPI, called on shutdown before the
++// ingest pipeline stops.
++var liteBusinessHoursStop func()
++
+ // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
+ // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
+ // and mounts the Lite /api group on apiGroup. PR2 mounts the tenancy and
+@@ -364,6 +372,12 @@ var liteEventIngest *liteservice.EventIngest
+ // groups) joins the shared authed group, before the admin group
+ // (which stays last).
+ //
++// Exact mount (PR13 — added below): RegisterBusinessHoursRoutes(authed,
++// businessHours) joins the shared authed group, before the admin group
++// (which stays last). The ingest worker starts after the
++// business-hours hook is wired, so the first ingested event already
++// reaches the away-reply hook.
++//
+ //	— the admin group LAST: Fiber v3 registers group middleware as a
+ //	USE route at the group's prefix, and it runs for every route
+ //	registered AFTER it on the same parent (same reason the
+@@ -411,8 +425,9 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
+ 	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
+ 	// device + chat); a hub without a checker denies everything.
+ 	hub.PresenceChecker = liteservice.NewPresenceChecker(devices, inbox)
++	// The worker starts after the business-hours hook is wired below
++	// (PR13): the hook must be set before the first event is ingested.
+ 	ingest := liteservice.NewEventIngest(st, tenants, hub)
+-	ingest.Start()
+ 	liteWSHub = hub
+ 	liteEventIngest = ingest
+ 	sendSvc := liteservice.NewSendService(st, tenants, devices, gateways, inbox,
+@@ -420,6 +435,19 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
+ 	litehandler.RegisterSendRoutes(authed, sendSvc)
+ 	litehandler.RegisterWebhookRoutes(api, ingest, gateways)
+ 
++	// Business hours (PR13): settings CRUD + the delayed away reply.
++	// The hook is the enforcement point (Lite upstream-relay.ts:591):
++	// every 1:1 inbound message persisted by the ingest pipeline is
++	// offered to it. Start() re-arms pending rows from before the
++	// restart. Mounted on the shared authed group, BEFORE the admin
++	// group (which stays last).
++	businessHours := liteservice.NewBusinessHoursService(st, devices,
++		liteservice.SendServiceAwayReplySender{Send: sendSvc}, hub)
++	litehandler.RegisterBusinessHoursRoutes(authed, businessHours)
++	ingest.BusinessHoursHook = businessHours.HandleIngestEvent
++	liteBusinessHoursStop = businessHours.Start(context.Background())
++	ingest.Start()
++
+ 	// Schedules (PR7): the durable worker is GOWA's ScheduleService,
+ 	// started by cmd/root.go at boot; the lite adapter only maps Lite
+ 	// schedule rows to GOWA scheduled sends (no worker/lease logic
+diff --git a/src/internal/lite/handler/businesshours.go b/src/internal/lite/handler/businesshours.go
+new file mode 100644
+index 0000000..88892d2
+--- /dev/null
++++ b/src/internal/lite/handler/businesshours.go
+@@ -0,0 +1,51 @@
++// Business-hours routes (PR13): the Lite business-hours routes, over
++// the business-hours service. Mounted on the shared authed group behind
++// RequireAuth (see registerLiteAPI in cmd/rest.go) — every route is
++// tenant-scoped by the session, and cross-tenant reads are 404, never
++// 403. Permission gates per the inventory (Lite
++// server/routes/business-hours.ts): GET accounts:read, PUT
++// accounts:write.
++package handler
++
++import (
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/gofiber/fiber/v3"
++)
++
++// RegisterBusinessHoursRoutes mounts the 2 PR13 routes.
++func RegisterBusinessHoursRoutes(r fiber.Router, svc *service.BusinessHoursService) {
++	// GET /api/accounts/:deviceId/business-hours (Lite
++	// business-hours.ts — accounts:read). Returns the library
++	// defaults for a device with no saved row.
++	r.Get("/accounts/:deviceId/business-hours", service.RequirePermission("accounts", "read"), func(c fiber.Ctx) error {
++		deviceID, err := decodeRouteParam(c, "deviceId")
++		if err != nil {
++			return writeError(c, err)
++		}
++		res, err := svc.GetSettings(c.Context(), deviceID, requestConnectionID(c))
++		if err != nil {
++			return writeError(c, err)
++		}
++		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
++	})
++
++	// PUT /api/accounts/:deviceId/business-hours (Lite
++	// business-hours.ts — accounts:write).
++	r.Put("/accounts/:deviceId/business-hours", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
++		deviceID, err := decodeRouteParam(c, "deviceId")
++		if err != nil {
++			return writeError(c, err)
++		}
++		var body store.BusinessHoursSettingsInput
++		if err := decodeJSON(c, &body); err != nil {
++			return err
++		}
++		res, err := svc.UpdateSettings(c.Context(), deviceID, requestConnectionID(c), body)
++		if err != nil {
++			return writeError(c, err)
++		}
++		return c.JSON(fiber.Map{"code": "SUCCESS",
++			"message": "تم حفظ إعدادات ساعات العمل والرد التلقائي", "results": res})
++	})
++}
+diff --git a/src/internal/lite/handler/businesshours_test.go b/src/internal/lite/handler/businesshours_test.go
+new file mode 100644
+index 0000000..1ef1e26
+--- /dev/null
++++ b/src/internal/lite/handler/businesshours_test.go
+@@ -0,0 +1,110 @@
++// PR13 handler tests: HTTP-level auth + tenancy + error codes on the
++// business-hours routes.
++package handler_test
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/gofiber/fiber/v3"
++	"github.com/stretchr/testify/require"
++)
++
++func testBusinessHoursApp(t *testing.T, st *store.Store, fake *handlerFakeDevices) *fiber.App {
++	t.Helper()
++	tenants := service.NewTenantService(st)
++	plans := service.NewPlanService(st)
++	auth := service.NewAuthService(st, tenants)
++	gateways := service.NewGatewayService(st)
++	devices := service.NewDeviceService(st, tenants, fake, gateways)
++	businessHours := service.NewBusinessHoursService(st, devices, nil, nil)
++	app := fiber.New()
++	api := app.Group("/api")
++	handler.RegisterAuthRoutes(api, auth)
++	authed := api.Group("", auth.RequireAuth)
++	handler.RegisterBusinessHoursRoutes(authed, businessHours)
++	handler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
++	return app
++}
++
++func TestBusinessHoursRoutesRequireAuth(t *testing.T) {
++	st := openTestStore(t)
++	app := testBusinessHoursApp(t, st, newHandlerFakeDevices())
++	path := "/api/accounts/" + hLifeDevA + "/business-hours"
++	for _, tc := range []struct{ method string }{{"GET"}, {"PUT"}} {
++		status, _, _ := doReq(t, app, tc.method, path, nil, "")
++		require.Equal(t, http.StatusUnauthorized, status, "%s %s", tc.method, path)
++	}
++}
++
++func TestBusinessHoursHTTPFlow(t *testing.T) {
++	st := openTestStore(t)
++	ctx := context.Background()
++	fake := newHandlerFakeDevices()
++	dev, err := fake.AddDevice(ctx, "main-a", nil)
++	require.NoError(t, err)
++	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
++
++	app := testBusinessHoursApp(t, st, fake)
++	tokenA := mustTenantAdmin(t, app, st, 0, "bh-a")
++	tokenB := mustTenantAdmin(t, app, st, 0, "bh-b")
++	tenantA := tenantIDForToken(t, app, tokenA)
++	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
++	path := "/api/accounts/" + hLifeDevA + "/business-hours"
++
++	// GET defaults: disabled, Riyadh offset, library windows.
++	status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
++	require.Equal(t, http.StatusOK, status, "body: %v", body)
++	results, _ := body["results"].(map[string]any)
++	require.Equal(t, false, results["enabled"])
++	require.Equal(t, float64(180), results["utc_offset_min"])
++	windows, _ := results["windows"].([]any)
++	require.Len(t, windows, 3)
++
++	// PUT round-trip, Lite's Arabic success message.
++	status, body, _ = doReq(t, app, "PUT", path, map[string]any{
++		"enabled": true, "utc_offset_min": 180,
++		"away_messages": []string{"Away, back {open_time}"},
++		"min_delay_min": 2, "max_delay_min": 5,
++		"windows": []map[string]any{
++			{"days": []int{1}, "start_time": "08:00", "end_time": "15:00"},
++		},
++	}, tokenA)
++	require.Equal(t, http.StatusOK, status, "body: %v", body)
++	require.Equal(t, "تم حفظ إعدادات ساعات العمل والرد التلقائي", body["message"])
++	results, _ = body["results"].(map[string]any)
++	require.Equal(t, true, results["enabled"])
++	windows, _ = results["windows"].([]any)
++	require.Len(t, windows, 1)
++
++	// GET reads the saved row back.
++	status, body, _ = doReq(t, app, "GET", path, nil, tokenA)
++	require.Equal(t, http.StatusOK, status, "body: %v", body)
++	results, _ = body["results"].(map[string]any)
++	require.Equal(t, true, results["enabled"])
++
++	// PUT with an invalid body → 400 VALIDATION_ERROR.
++	status, body, _ = doReq(t, app, "PUT", path, map[string]any{
++		"enabled": true, "utc_offset_min": 900,
++		"away_messages": []string{"x"},
++		"min_delay_min": 0, "max_delay_min": 5,
++		"windows": []any{},
++	}, tokenA)
++	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
++	require.Equal(t, "VALIDATION_ERROR", body["code"])
++
++	// Cross-tenant: tenant B reads tenant A's device → 404, never 403.
++	status, body, _ = doReq(t, app, "GET", path, nil, tokenB)
++	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
++	status, body, _ = doReq(t, app, "PUT", path, map[string]any{
++		"enabled": true, "utc_offset_min": 180,
++		"away_messages": []string{"x"},
++		"min_delay_min": 0, "max_delay_min": 5,
++		"windows": []any{},
++	}, tokenB)
++	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
++}
+diff --git a/src/internal/lite/service/businesshours.go b/src/internal/lite/service/businesshours.go
+new file mode 100644
+index 0000000..7f10985
+--- /dev/null
++++ b/src/internal/lite/service/businesshours.go
+@@ -0,0 +1,805 @@
++// Business hours + away replies (PR13): Lite's per-device business
++// hours, windows CRUD and the delayed away reply (Gowa-Lite @ 0814ff8,
++// server/routes/business-hours.ts + server/services/business-hours-service.ts
++// + server/db/business-hours-repo.ts + shared/business-hours.ts).
++//
++// Enforcement point (Lite server/ws-bridge/upstream-relay.ts:591,
++// maybeScheduleBusinessHoursReply): the hook runs for every 1:1
++// inbound MESSAGE frame AFTER the message was persisted (WS and
++// webhook alike). The Go equivalent is EventIngest.Ingest
++// (service/events.go), which both the whatsmeow sink and the webhook
++// receiver flow through — see HandleIngestEvent below; registerLiteAPI
++// wires it as ingest.BusinessHoursHook. The service itself never
++// blocks a send: outside hours it only schedules a delayed away
++// reply, exactly like Lite.
++//
++// Timezone: windows are evaluated in the device's utc_offset_min
++// (Lite shared/business-hours.ts toLocalParts — a fixed minute
++// offset from UTC, NOT a named zone; DEFAULT_UTC_OFFSET_MIN is 180,
++// Riyadh). No server-timezone or device-timezone reading exists in
++// Lite, and none is added here.
++//
++// Fail-silent rule (Lite shared/business-hours.ts): a broken config
++// — empty windows, or any invalid window — reads as INSIDE hours, so
++// a bad config can never spam every customer. The same rule applies
++// at fire time: a reply whose world changed (disabled, back inside
++// hours, agent replied since) is cancelled, never sent.
++//
++// Tenancy (spec D15/R-T4): settings are tenant-owned; the device is
++// resolved first (DeviceService.ResolveDevice — cross-tenant → 404),
++// and rows are keyed by the RESOLVED connection, never by the raw
++// request value. The away-reply tables carry tenant_id NOT NULL
++// (migration 011); the pending row's own tenant scopes the fire path.
++package service
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"log"
++	"math"
++	"math/rand"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++	"unicode/utf8"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
++)
++
++// Defaults (Lite shared/business-hours.ts).
++const (
++	// DefaultUTCOffsetMin is Lite's DEFAULT_UTC_OFFSET_MIN (Riyadh).
++	DefaultUTCOffsetMin = 180
++	// DefaultMinDelayMin / DefaultMaxDelayMin are Lite's
++	// DEFAULT_MIN_DELAY_MIN / DEFAULT_MAX_DELAY_MIN.
++	DefaultMinDelayMin = 2
++	DefaultMaxDelayMin = 5
++	// DefaultAwayMessage is Lite's DEFAULT_AWAY_MESSAGE ({open_time}
++	// is rendered at send time).
++	DefaultAwayMessage = "أهلاً بيك في مكتبة الأركان المثالية، إحنا حاليًا خارج مواعيد العمل، وهنفتح {open_time} وهنرد عليك أول ما نفتح."
++	// MaxAwayMessages is Lite's away-messages cap (1-4 variants).
++	MaxAwayMessages = 4
++	// MaxAwayMessageRunes is Lite's per-variant cap (1000 chars).
++	MaxAwayMessageRunes = 1000
++	// MaxBusinessHourWindows is Lite's windows cap (14).
++	MaxBusinessHourWindows = 14
++	// MinUTCOffsetMin / MaxUTCOffsetMin bound utc_offset_min (Lite
++	// businessHoursUpdateSchema: -720..840).
++	MinUTCOffsetMin = -720
++	MaxUTCOffsetMin = 840
++	// MaxDelayMin bounds min/max_delay_min (Lite: 0..60 minutes).
++	MaxDelayMin = 60
++)
++
++// DefaultBusinessHoursWindows is the library's real hours (Lite
++// DEFAULT_BUSINESS_WINDOWS): Sat–Thu 08:00–15:00 and 16:00–24:00,
++// Friday 16:00–24:00 — the 15:00–16:00 break stays closed. The
++// negative ids are Lite's defaultBusinessHoursSettings marker for
++// never-saved rows (-(index+1)).
++func DefaultBusinessHoursWindows() []store.BusinessHourWindow {
++	return []store.BusinessHourWindow{
++		{ID: -1, Days: []int{6, 0, 1, 2, 3, 4}, StartTime: "08:00", EndTime: "15:00"},
++		{ID: -2, Days: []int{6, 0, 1, 2, 3, 4}, StartTime: "16:00", EndTime: "24:00"},
++		{ID: -3, Days: []int{5}, StartTime: "16:00", EndTime: "24:00"},
++	}
++}
++
++// --- pure rules (Lite shared/business-hours.ts) ---
++
++var hhmmRe = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
++
++// parseHHMM parses "HH:MM" to minutes since midnight. "24:00" parses
++// to 1440 (valid only as a window end). Anything else is -1, ok=false.
++func parseHHMM(value string) (int, bool) {
++	if value == "24:00" {
++		return 1440, true
++	}
++	m := hhmmRe.FindStringSubmatch(strings.TrimSpace(value))
++	if m == nil {
++		return -1, false
++	}
++	h, _ := strconv.Atoi(m[1])
++	min, _ := strconv.Atoi(value[strings.Index(value, ":")+1:])
++	return h*60 + min, true
++}
++
++// isValidBusinessWindow is Lite's isValidBusinessWindow: non-empty
++// unique days 0..6, start HH:MM (never 24:00), end HH:MM or 24:00,
++// start != end.
++func isValidBusinessWindow(w store.BusinessHourWindow) bool {
++	if len(w.Days) == 0 {
++		return false
++	}
++	seen := map[int]bool{}
++	for _, d := range w.Days {
++		if d < 0 || d > 6 || seen[d] {
++			return false
++		}
++		seen[d] = true
++	}
++	start, ok := parseHHMM(w.StartTime)
++	if !ok || start < 0 || start > 1439 {
++		return false
++	}
++	end, ok := parseHHMM(w.EndTime)
++	if !ok || end < 1 || end > 1440 {
++		return false
++	}
++	return start != end
++}
++
++func toLocalParts(nowMs int64, utcOffsetMin int) (day int, minutes int) {
++	local := time.UnixMilli(nowMs + int64(utcOffsetMin)*60_000).UTC()
++	return int(local.Weekday()), local.Hour()*60 + local.Minute()
++}
++
++// IsWithinBusinessHours is Lite's isWithinBusinessHours: empty or
++// broken windows read as inside hours (fail-silent). Days use JS
++// getDay() numbering (0 = Sunday). Overnight windows (start > end)
++// cover [start, 24:00) on their days and [00:00, end) the next day.
++func IsWithinBusinessHours(windows []store.BusinessHourWindow, now time.Time, utcOffsetMin int) bool {
++	if len(windows) == 0 {
++		return true
++	}
++	nowMs := now.UnixMilli()
++	day, minutes := toLocalParts(nowMs, utcOffsetMin)
++	prevDay := (day + 6) % 7
++	for _, w := range windows {
++		if !isValidBusinessWindow(w) {
++			return true
++		}
++		start, _ := parseHHMM(w.StartTime)
++		end, _ := parseHHMM(w.EndTime)
++		if start < end {
++			if containsDay(w.Days, day) && minutes >= start && minutes < end {
++				return true
++			}
++		} else {
++			if containsDay(w.Days, day) && minutes >= start {
++				return true
++			}
++			if containsDay(w.Days, prevDay) && minutes < end {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func containsDay(days []int, day int) bool {
++	for _, d := range days {
++		if d == day {
++			return true
++		}
++	}
++	return false
++}
++
++var arabicWeekdays = []string{"الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"}
++
++// formatOpenTimeLabel renders an opening time the way Lite's
++// formatOpenTimeLabel does (ar-EG, latin digits, 12-hour): "4:00 م"
++// today, "السبت 4:00 م" on another day.
++func formatOpenTimeLabel(atMs int64, utcOffsetMin int, nowMs int64) string {
++	open := time.UnixMilli(atMs + int64(utcOffsetMin)*60_000).UTC()
++	now := time.UnixMilli(nowMs + int64(utcOffsetMin)*60_000).UTC()
++	h := open.Hour()
++	suffix := "ص"
++	if h >= 12 {
++		suffix = "م"
++	}
++	h12 := h % 12
++	if h12 == 0 {
++		h12 = 12
++	}
++	t := fmt.Sprintf("%d:%02d %s", h12, open.Minute(), suffix)
++	if open.Year() == now.Year() && open.YearDay() == now.YearDay() {
++		return t
++	}
++	return arabicWeekdays[open.Weekday()] + " " + t
++}
++
++// NextOpeningTime is Lite's nextOpeningTime: the next window start
++// after now, with its label. No valid window → ok=false.
++func NextOpeningTime(windows []store.BusinessHourWindow, now time.Time, utcOffsetMin int) (atMs int64, label string, ok bool) {
++	if len(windows) == 0 {
++		return 0, "", false
++	}
++	nowMs := now.UnixMilli()
++	for _, w := range windows {
++		if !isValidBusinessWindow(w) {
++			return 0, "", false
++		}
++	}
++	localMs := nowMs + int64(utcOffsetMin)*60_000
++	local := time.UnixMilli(localMs).UTC()
++	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).UnixMilli()
++	var best *int64
++	for dayOffset := 0; dayOffset < 8; dayOffset++ {
++		dayMidnight := midnight + int64(dayOffset)*86_400_000
++		dayOfWeek := int(time.UnixMilli(dayMidnight).UTC().Weekday())
++		for _, w := range windows {
++			if !containsDay(w.Days, dayOfWeek) {
++				continue
++			}
++			start, _ := parseHHMM(w.StartTime)
++			candidate := dayMidnight + int64(start)*60_000 - int64(utcOffsetMin)*60_000
++			if candidate > nowMs && (best == nil || candidate < *best) {
++				c := candidate
++				best = &c
++			}
++		}
++	}
++	if best == nil {
++		return 0, "", false
++	}
++	return *best, formatOpenTimeLabel(*best, utcOffsetMin, nowMs), true
++}
++
++type dayInterval struct{ start, end int }
++
++func dayIntervals(w store.BusinessHourWindow) map[int][]dayInterval {
++	out := map[int][]dayInterval{}
++	add := func(day int, iv dayInterval) { out[day] = append(out[day], iv) }
++	start, _ := parseHHMM(w.StartTime)
++	end, _ := parseHHMM(w.EndTime)
++	for _, day := range w.Days {
++		if start < end {
++			add(day, dayInterval{start, end})
++		} else {
++			add(day, dayInterval{start, 1440})
++			add((day+1)%7, dayInterval{0, end})
++		}
++	}
++	return out
++}
++
++// windowsOverlap is Lite's windowsOverlap: true when two (individually
++// valid) windows cover a common minute.
++func windowsOverlap(a, b store.BusinessHourWindow) bool {
++	if !isValidBusinessWindow(a) || !isValidBusinessWindow(b) {
++		return false
++	}
++	aDays, bDays := dayIntervals(a), dayIntervals(b)
++	for day, aList := range aDays {
++		bList, ok := bDays[day]
++		if !ok {
++			continue
++		}
++		for _, x := range aList {
++			for _, y := range bList {
++				if x.start < y.end && y.start < x.end {
++					return true
++				}
++			}
++		}
++	}
++	return false
++}
++
++// pickVariantIndex is Lite's pickVariantIndex: uniform pick that never
++// repeats the last variant sent to the same customer (when more than
++// one variant exists). lastVariantIdx -1 means nothing sent yet.
++func pickVariantIndex(variantCount, lastVariantIdx int, random func() float64) int {
++	if variantCount <= 1 {
++		return 0
++	}
++	if lastVariantIdx < 0 || lastVariantIdx >= variantCount {
++		return int(random() * float64(variantCount))
++	}
++	picked := int(random() * float64(variantCount-1))
++	if picked >= lastVariantIdx {
++		return picked + 1
++	}
++	return picked
++}
++
++// sampleDelayMs is Lite's sampleDelayMs: uniform random delay in
++// [minDelayMin, maxDelayMin] minutes, in ms.
++func sampleDelayMs(minDelayMin, maxDelayMin int, random func() float64) int64 {
++	min := minDelayMin
++	if min < 0 {
++		min = 0
++	}
++	max := maxDelayMin
++	if max < min {
++		max = min
++	}
++	return int64(math.Round((float64(min) + random()*float64(max-min)) * 60_000))
++}
++
++// renderAwayMessage renders {open_time} into an away-message variant.
++func renderAwayMessage(template, openTimeLabel string) string {
++	return strings.ReplaceAll(template, "{open_time}", openTimeLabel)
++}
++
++// --- service ---
++
++// AwayReplyOutcome is FirePendingAwayReply's result (Lite
++// AwayReplyOutcome).
++type AwayReplyOutcome string
++
++const (
++	// AwayReplySent: the reply went out.
++	AwayReplySent AwayReplyOutcome = "sent"
++	// AwayReplyCancelled: the world changed (disabled / inside hours /
++	// agent replied) — the pending row was dropped, nothing sent.
++	AwayReplyCancelled AwayReplyOutcome = "cancelled"
++	// AwayReplyFailed: the send (or the persist after it) failed —
++	// the pending row was dropped with no retry queue, like Lite.
++	AwayReplyFailed AwayReplyOutcome = "failed"
++	// AwayReplyGone: the pending row was already gone.
++	AwayReplyGone AwayReplyOutcome = "gone"
++)
++
++// AwayReplySender sends one away reply. The sender persists the sent
++// message as a from-me cached message (SendService.SendText does this
++// in cacheSentText); the service does not cache again. The
++// idempotency key is "away-reply-<pending id>", so a retried fire
++// never double-sends.
++type AwayReplySender interface {
++	SendAwayReply(ctx context.Context, tenantID, connectionID, deviceID, jid, text, idempotencyKey string) (messageID string, err error)
++}
++
++// SendServiceAwayReplySender adapts *SendService to AwayReplySender.
++// The send runs under the owning tenant (no session exists on the
++// fire path) with user id 0 — the system sender: Lite's server-side
++// send has no user either, and sent_message_idempotency.user_id
++// carries no foreign key.
++type SendServiceAwayReplySender struct{ Send *SendService }
++
++// SendAwayReply implements AwayReplySender.
++func (a SendServiceAwayReplySender) SendAwayReply(ctx context.Context, tenantID, connectionID, deviceID, jid, text, idempotencyKey string) (string, error) {
++	res, err := a.Send.SendText(WithTenant(ctx, tenantID, false), 0, deviceID, jid, connectionID, text, "", idempotencyKey)
++	if err != nil {
++		return "", err
++	}
++	return res.MessageID, nil
++}
++
++// InboundAwayReply is one inbound 1:1 message offered to the
++// away-reply hook (Lite InboundMessageInput, minus the fields the Go
++// ingest path already owns: internal JIDs are resolved from the
++// device mapping, the device's own JID from the sink's is_from_me).
++type InboundAwayReply struct {
++	DeviceID     string
++	ChatJID      string
++	SenderJID    string
++	ConnectionID string
++	// DeviceOwnJID, when known, is compared against the sender.
++	DeviceOwnJID string
++	// IsFromMe is the sink-derived flag (Lite gatewayIsFromMe).
++	IsFromMe bool
++	// EventTimestampMs is the inbound event's timestamp (Lite
++	// eventTimestampMs): a late event for a deleted chat is dropped
++	// before any write; an absent one reads as 0, i.e. late.
++	EventTimestampMs int64
++}
++
++// BusinessHoursService serves Lite business hours + away replies for
++// one tenant (HTTP path) and for the ingest hook (system path, where
++// the tenant comes from the device mapping, not a session).
++type BusinessHoursService struct {
++	st      *store.Store
++	devices *DeviceService
++	sender  AwayReplySender
++	hub     ws.Broadcaster
++
++	now  func() time.Time
++	rand func() float64
++
++	mu     sync.Mutex
++	timers map[int64]*time.Timer
++}
++
++// BusinessHoursOption tunes a BusinessHoursService.
++type BusinessHoursOption func(*BusinessHoursService)
++
++// WithBusinessHoursNow injects the clock (tests; defaults to time.Now).
++func WithBusinessHoursNow(now func() time.Time) BusinessHoursOption {
++	return func(s *BusinessHoursService) { s.now = now }
++}
++
++// WithBusinessHoursRand injects the random source (tests; defaults to
++// math/rand's global source via time-seeded rand.Float64 — see
++// NewBusinessHoursService).
++func WithBusinessHoursRand(rand func() float64) BusinessHoursOption {
++	return func(s *BusinessHoursService) { s.rand = rand }
++}
++
++// NewBusinessHoursService builds the service. sender may be nil only
++// in tests that never fire; hub may be nil (no WS broadcast).
++func NewBusinessHoursService(st *store.Store, devices *DeviceService, sender AwayReplySender, hub ws.Broadcaster, opts ...BusinessHoursOption) *BusinessHoursService {
++	s := &BusinessHoursService{
++		st: st, devices: devices, sender: sender, hub: hub,
++		now:    time.Now,
++		rand:   defaultBusinessHoursRand,
++		timers: map[int64]*time.Timer{},
++	}
++	for _, opt := range opts {
++		opt(s)
++	}
++	return s
++}
++
++// defaultBusinessHoursRand is the production random source (Go 1.20+
++// auto-seeds the global source).
++func defaultBusinessHoursRand() float64 { return rand.Float64() }
++
++// tenantForBusinessHours resolves the caller's tenant. The platform
++// super-admin owns no tenant and is denied here (fail closed, like
++// LifecycleService — over HTTP the RequirePermission gate denies it
++// first anyway).
++func (s *BusinessHoursService) tenantForBusinessHours(ctx context.Context) (string, error) {
++	tenantID, isSuper, err := TenantFromSession(ctx)
++	if err != nil {
++		return "", err
++	}
++	if isSuper {
++		return "", store.ErrNotFound
++	}
++	return tenantID, nil
++}
++
++// resolveBusinessHoursDevice resolves the device for a settings call:
++// tenant-scoped (cross-tenant → 404) and returns the RESOLVED
++// connection id the rows must be keyed by.
++func (s *BusinessHoursService) resolveBusinessHoursDevice(ctx context.Context, deviceID, connectionID string) (connID, storageID string, err error) {
++	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
++	if err != nil {
++		return "", "", err
++	}
++	return target.ConnectionID, target.StorageID, nil
++}
++
++func defaultBusinessHoursSettings(deviceID string) *store.BusinessHoursSettings {
++	return &store.BusinessHoursSettings{
++		DeviceID: deviceID, Enabled: false,
++		UTCOffsetMin: DefaultUTCOffsetMin,
++		AwayMessages: []string{DefaultAwayMessage},
++		MinDelayMin:  DefaultMinDelayMin, MaxDelayMin: DefaultMaxDelayMin,
++		Windows: DefaultBusinessHoursWindows(),
++	}
++}
++
++// GetSettings returns one device's settings (Lite
++// getBusinessHoursSettings): the library defaults for a device with
++// no saved row.
++func (s *BusinessHoursService) GetSettings(ctx context.Context, deviceID, connectionID string) (*store.BusinessHoursSettings, error) {
++	tenantID, err := s.tenantForBusinessHours(ctx)
++	if err != nil {
++		return nil, err
++	}
++	connID, storageID, err := s.resolveBusinessHoursDevice(ctx, deviceID, connectionID)
++	if err != nil {
++		return nil, err
++	}
++	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, storageID)
++	if errors.Is(err, store.ErrNotFound) {
++		return defaultBusinessHoursSettings(storageID), nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	return settings, nil
++}
++
++// validateBusinessHoursInput applies Lite's businessHoursUpdateSchema
++// (validation/schemas.ts:282-326): offset -720..840; 1-4 variants of
++// 1..1000 chars; delays 0..60, min <= max; at most 14 windows, each
++// valid, no two overlapping (windowsOverlap).
++func validateBusinessHoursInput(in store.BusinessHoursSettingsInput) (store.BusinessHoursSettingsInput, error) {
++	if in.UTCOffsetMin < MinUTCOffsetMin || in.UTCOffsetMin > MaxUTCOffsetMin {
++		return in, &ValidationError{Msg: "utc_offset_min must be between -720 and 840 minutes"}
++	}
++	if len(in.AwayMessages) < 1 || len(in.AwayMessages) > MaxAwayMessages {
++		return in, &ValidationError{Msg: "at least 1 and at most 4 away message variants are required"}
++	}
++	clean := make([]string, 0, len(in.AwayMessages))
++	for _, v := range in.AwayMessages {
++		v = strings.TrimSpace(v)
++		if v == "" || utf8.RuneCountInString(v) > MaxAwayMessageRunes {
++			return in, &ValidationError{Msg: "away message variants must be 1..1000 characters"}
++		}
++		clean = append(clean, v)
++	}
++	in.AwayMessages = clean
++	if in.MinDelayMin < 0 || in.MinDelayMin > MaxDelayMin ||
++		in.MaxDelayMin < 0 || in.MaxDelayMin > MaxDelayMin {
++		return in, &ValidationError{Msg: "delays must be between 0 and 60 minutes"}
++	}
++	if in.MinDelayMin > in.MaxDelayMin {
++		return in, &ValidationError{Msg: "min_delay_min must not exceed max_delay_min"}
++	}
++	if len(in.Windows) > MaxBusinessHourWindows {
++		return in, &ValidationError{Msg: "at most 14 windows are allowed"}
++	}
++	for _, w := range in.Windows {
++		if !isValidBusinessWindow(w) {
++			return in, &ValidationError{Msg: "invalid business hour window"}
++		}
++	}
++	for i := 0; i < len(in.Windows); i++ {
++		for j := i + 1; j < len(in.Windows); j++ {
++			if windowsOverlap(in.Windows[i], in.Windows[j]) {
++				return in, &ValidationError{Msg: "business hour windows must not overlap"}
++			}
++		}
++	}
++	return in, nil
++}
++
++// UpdateSettings saves the full settings object (Lite
++// upsertBusinessHoursSettings): the window list is replaced.
++func (s *BusinessHoursService) UpdateSettings(ctx context.Context, deviceID, connectionID string, in store.BusinessHoursSettingsInput) (*store.BusinessHoursSettings, error) {
++	tenantID, err := s.tenantForBusinessHours(ctx)
++	if err != nil {
++		return nil, err
++	}
++	connID, storageID, err := s.resolveBusinessHoursDevice(ctx, deviceID, connectionID)
++	if err != nil {
++		return nil, err
++	}
++	in, err = validateBusinessHoursInput(in)
++	if err != nil {
++		return nil, err
++	}
++	return s.st.UpsertBusinessHoursSettings(ctx, tenantID, connID, storageID, in)
++}
++
++// --- enforcement (Lite business-hours-service.ts) ---
++
++// MaybeScheduleAwayReply is Lite's maybeScheduleAwayReply: the inbound
++// hook. It schedules one delayed away reply when ALL of these hold:
++// 1:1 inbound (not a group/newsletter/status, not from the device
++// itself, not an internal library number, not a blocked chat), the
++// device has business hours enabled, the message arrived outside
++// every window, and no reply was sent/scheduled for this customer in
++// the last 12h. Anything else returns (nil, nil) — fail-silent, like
++// Lite: an unexpected error only logs, it never blocks ingestion.
++func (s *BusinessHoursService) MaybeScheduleAwayReply(ctx context.Context, tenantID string, in InboundAwayReply) (*store.PendingAwayReply, error) {
++	deviceID := strings.TrimSpace(in.DeviceID)
++	chatJID := normalizeWhatsAppJID(strings.TrimSpace(in.ChatJID))
++	senderJID := normalizeWhatsAppJID(strings.TrimSpace(in.SenderJID))
++	if deviceID == "" || chatJID == "" || senderJID == "" {
++		return nil, nil
++	}
++	if !isLifecycleChat(chatJID) {
++		return nil, nil
++	}
++	if in.IsFromMe {
++		return nil, nil
++	}
++	if own := normalizeWhatsAppJID(strings.TrimSpace(in.DeviceOwnJID)); own != "" && own == senderJID {
++		return nil, nil
++	}
++	// An internal library number never gets a reply: the sender JID
++	// resolves to a mapped device (any tenant — the mapping is the
++	// library's own device list).
++	if _, err := s.st.GetDeviceTenant(ctx, senderJID); err == nil {
++		return nil, nil
++	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
++		return nil, err
++	}
++	connID := strings.TrimSpace(in.ConnectionID)
++	// A late inbound message for a deleted chat must not schedule an
++	// away reply (Lite re-review round 3, fix 1) — the guard runs
++	// before claimPendingAwayReply, i.e. before any write.
++	deleted, err := s.st.GetDeletedChat(ctx, tenantID, connID, deviceID, chatJID)
++	if err == nil {
++		if in.EventTimestampMs <= deleted.DeletedAtMs {
++			return nil, nil
++		}
++	} else if !errors.Is(err, store.ErrNotFound) {
++		return nil, err
++	}
++	blocked, err := s.st.IsChatBlocked(ctx, tenantID, connID, deviceID, chatJID)
++	if err != nil {
++		return nil, err
++	}
++	if blocked {
++		return nil, nil
++	}
++	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, deviceID)
++	if errors.Is(err, store.ErrNotFound) {
++		settings = defaultBusinessHoursSettings(deviceID)
++	} else if err != nil {
++		return nil, err
++	}
++	if !settings.Enabled {
++		return nil, nil
++	}
++	now := s.now()
++	nowMs := now.UnixMilli()
++	// Broken config (incl. an empty windows list) reads as inside
++	// hours, so it schedules nothing.
++	if IsWithinBusinessHours(settings.Windows, now, settings.UTCOffsetMin) {
++		return nil, nil
++	}
++	delayMs := sampleDelayMs(settings.MinDelayMin, settings.MaxDelayMin, s.rand)
++	pending, err := s.st.ClaimPendingAwayReply(ctx, tenantID, connID, deviceID, chatJID, nowMs+delayMs, nowMs)
++	if err != nil {
++		return nil, err
++	}
++	if pending == nil {
++		return nil, nil
++	}
++	s.armPending(pending, delayMs)
++	return pending, nil
++}
++
++func (s *BusinessHoursService) armPending(pending *store.PendingAwayReply, delayMs int64) {
++	if delayMs < 0 {
++		delayMs = 0
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if old, ok := s.timers[pending.ID]; ok {
++		old.Stop()
++	}
++	id := pending.ID
++	s.timers[id] = time.AfterFunc(time.Duration(delayMs)*time.Millisecond, func() {
++		_, _ = s.FirePendingAwayReply(context.Background(), id)
++	})
++}
++
++func (s *BusinessHoursService) disarmPending(pendingID int64) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if t, ok := s.timers[pendingID]; ok {
++		t.Stop()
++		delete(s.timers, pendingID)
++	}
++}
++
++// Stop disarms every armed away-reply timer (server shutdown).
++func (s *BusinessHoursService) Stop() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for id, t := range s.timers {
++		t.Stop()
++		delete(s.timers, id)
++	}
++}
++
++// cancelPending drops a pending row and reports it cancelled.
++func (s *BusinessHoursService) cancelPending(ctx context.Context, tenantID string, pendingID int64) (AwayReplyOutcome, error) {
++	_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
++	return AwayReplyCancelled, nil
++}
++
++// FirePendingAwayReply is Lite's firePendingAwayReply: re-check the
++// world at send time (settings still enabled, still outside hours, no
++// agent reply since scheduling), render {open_time} fresh, pick a
++// variant that is not the last one sent to this customer, send via
++// the gateway, update the log and delete the pending row. Any failure
++// deletes the pending row with no retry queue.
++func (s *BusinessHoursService) FirePendingAwayReply(ctx context.Context, pendingID int64) (AwayReplyOutcome, error) {
++	s.disarmPending(pendingID) // the timer already fired; a no-op then
++	pending, err := s.st.GetPendingAwayReply(ctx, pendingID)
++	if errors.Is(err, store.ErrNotFound) {
++		return AwayReplyGone, nil
++	}
++	if err != nil {
++		return AwayReplyFailed, err
++	}
++	tenantID, connID := pending.TenantID, pending.ConnectionID
++	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, pending.DeviceID)
++	if errors.Is(err, store.ErrNotFound) {
++		settings = defaultBusinessHoursSettings(pending.DeviceID)
++	} else if err != nil {
++		return AwayReplyFailed, err
++	}
++	if !settings.Enabled {
++		return s.cancelPending(ctx, tenantID, pendingID)
++	}
++	now := s.now()
++	nowMs := now.UnixMilli()
++	if IsWithinBusinessHours(settings.Windows, now, settings.UTCOffsetMin) {
++		return s.cancelPending(ctx, tenantID, pendingID)
++	}
++	replied, err := s.st.HasOutgoingMessageSince(ctx, tenantID, connID, pending.DeviceID, pending.JID, pending.CreatedAt)
++	if err != nil {
++		return AwayReplyFailed, err
++	}
++	if replied {
++		return s.cancelPending(ctx, tenantID, pendingID)
++	}
++	_, label, ok := NextOpeningTime(settings.Windows, now, settings.UTCOffsetMin)
++	if !ok {
++		return s.cancelPending(ctx, tenantID, pendingID)
++	}
++	lastVariant := -1
++	if log, err := s.st.GetAwayReplyLog(ctx, tenantID, connID, pending.DeviceID, pending.JID); err == nil {
++		lastVariant = log.LastVariantIdx
++	} else if !errors.Is(err, store.ErrNotFound) {
++		return AwayReplyFailed, err
++	}
++	variantIdx := pickVariantIndex(len(settings.AwayMessages), lastVariant, s.rand)
++	text := renderAwayMessage(settings.AwayMessages[variantIdx], label)
++	if s.sender == nil {
++		log.Printf("[business-hours] no sender wired, dropping pending reply %d", pendingID)
++		_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
++		return AwayReplyFailed, nil
++	}
++	messageID, err := s.sender.SendAwayReply(ctx, tenantID, connID, pending.DeviceID, pending.JID, text,
++		"away-reply-"+strconv.FormatInt(pending.ID, 10))
++	if err != nil {
++		log.Printf("[business-hours] send failed, dropping pending reply %d: %v", pendingID, err)
++		_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
++		return AwayReplyFailed, nil
++	}
++	if strings.TrimSpace(messageID) == "" {
++		messageID = "away-reply-" + strconv.FormatInt(pending.ID, 10)
++	}
++	// Persist the log before broadcasting (AGENTS.md): the open chat
++	// updates live only after the row is durable.
++	if err := s.st.UpdateAwayReplyLog(ctx, tenantID, connID, pending.DeviceID, pending.JID, nowMs, variantIdx); err != nil {
++		log.Printf("[business-hours] persist after send failed: %v", err)
++		_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
++		return AwayReplyFailed, nil
++	}
++	_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
++	if s.hub != nil {
++		s.hub.Broadcast(tenantID, ws.WsEvent{
++			Code: "MESSAGE", Message: "",
++			DeviceID: pending.DeviceID, ConnectionID: connID,
++			Result: map[string]any{
++				"id": messageID, "chat_jid": pending.JID, "sender_jid": "me",
++				"content": text, "timestamp": now.UTC().Format(time.RFC3339),
++				"is_from_me": true, "media_type": "",
++			},
++		})
++	}
++	return AwayReplySent, nil
++}
++
++// RearmPendingAwayReplies re-arms every pending row (server start):
++// overdue rows fire immediately, future rows keep their remaining
++// delay. Returns the armed count (Lite rearmPendingAwayReplies).
++func (s *BusinessHoursService) RearmPendingAwayReplies(ctx context.Context) (int, error) {
++	pending, err := s.st.ListPendingAwayReplies(ctx)
++	if err != nil {
++		return 0, err
++	}
++	nowMs := s.now().UnixMilli()
++	for _, p := range pending {
++		delay := p.ScheduledAt - nowMs
++		if delay < 0 {
++			delay = 0
++		}
++		s.armPending(p, delay)
++	}
++	return len(pending), nil
++}
++
++// Start re-arms pending rows now and returns a stop function that
++// disarms every timer (called on server shutdown — Lite
++// startBusinessHoursProcessor).
++func (s *BusinessHoursService) Start(ctx context.Context) func() {
++	_, _ = s.RearmPendingAwayReplies(ctx)
++	return s.Stop
++}
++
++// HandleIngestEvent is the EventIngest hook (Lite
++// maybeScheduleBusinessHoursReply in upstream-relay.ts): called after
++// a MESSAGE_RECEIVED was persisted. Fail-silent: any unexpected error
++// only logs — ingestion never blocks on business hours.
++func (s *BusinessHoursService) HandleIngestEvent(ctx context.Context, tenantID string, evt IngestEvent) {
++	if evt.Code != "MESSAGE_RECEIVED" || evt.Message == nil {
++		return
++	}
++	msg := evt.Message
++	_, err := s.MaybeScheduleAwayReply(ctx, tenantID, InboundAwayReply{
++		DeviceID: evt.DeviceID, ChatJID: evt.ChatJID, SenderJID: msg.SenderJID,
++		ConnectionID: evt.ConnectionID, IsFromMe: msg.IsFromMe,
++		EventTimestampMs: messageTimestampMs(msg),
++	})
++	if err != nil {
++		log.Printf("[business-hours] schedule failed: %v", err)
++	}
++}
+diff --git a/src/internal/lite/service/businesshours_test.go b/src/internal/lite/service/businesshours_test.go
+new file mode 100644
+index 0000000..63cdc80
+--- /dev/null
++++ b/src/internal/lite/service/businesshours_test.go
+@@ -0,0 +1,483 @@
++// PR13 (business hours) service tests — RED first: BusinessHoursService,
++// the migration-011 tables and the store methods do not exist yet.
++//
++// Behaviour oracle: Gowa-Lite @ 0814ff8,
++// server/routes/business-hours.ts, server/services/business-hours-service.ts,
++// server/db/business-hours-repo.ts, shared/business-hours.ts,
++// server/ws-bridge/upstream-relay.ts (enforcement point),
++// server/db/schema.ts:494-657 (the six migration-011 tables).
++package service_test
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/stretchr/testify/require"
++)
++
++var errFakeSend = errors.New("fake send failure")
++
++// bhMonday is Monday 2026-12-07 12:30 UTC = 15:30 Riyadh (the 15:00–16:00
++// break: outside the default Sat–Thu windows).
++var bhMondayMs = time.Date(2026, 12, 7, 12, 30, 0, 0, time.UTC).UnixMilli()
++
++// bhMondayInHours is Monday 2026-12-07 10:00 UTC = 13:00 Riyadh, inside
++// the default 08:00–15:00 window.
++var bhMondayInHoursMs = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC).UnixMilli()
++
++// bhFridayMidday is Friday 2026-12-11 10:00 UTC = 13:00 Riyadh: outside
++// the default Friday window (16:00–24:00 only).
++var bhFridayMiddayMs = time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC).UnixMilli()
++
++type fakeAwaySender struct {
++	sends []awaySend
++	fail  error
++}
++
++type awaySend struct {
++	tenantID, connectionID, deviceID, jid, text, key string
++}
++
++func (f *fakeAwaySender) SendAwayReply(_ context.Context, tenantID, connectionID, deviceID, jid, text, key string) (string, error) {
++	if f.fail != nil {
++		return "", f.fail
++	}
++	f.sends = append(f.sends, awaySend{tenantID, connectionID, deviceID, jid, text, key})
++	return "away-msg-1", nil
++}
++
++type bhEnv struct {
++	*lifeEnv
++	sender *fakeAwaySender
++	svc    *service.BusinessHoursService
++	nowMs  *int64
++}
++
++func newBHEnv(t *testing.T) *bhEnv {
++	t.Helper()
++	life := newLifeEnv(t)
++	nowMs := bhMondayMs
++	sender := &fakeAwaySender{}
++	svc := service.NewBusinessHoursService(life.st, life.devices, sender, nil,
++		service.WithBusinessHoursNow(func() time.Time { return time.UnixMilli(nowMs) }),
++		service.WithBusinessHoursRand(func() float64 { return 0 }),
++	)
++	return &bhEnv{lifeEnv: life, sender: sender, svc: svc, nowMs: &nowMs}
++}
++
++// bhInput is an enabled Monday-only 08:00–15:00 setting with a 5-minute
++// delay: long enough that the timer armed by MaybeScheduleAwayReply
++// never fires during the test (the test fires explicitly), short
++// enough to keep the assertions readable.
++func bhInput() store.BusinessHoursSettingsInput {
++	return store.BusinessHoursSettingsInput{
++		Enabled:      true,
++		UTCOffsetMin: 180,
++		AwayMessages: []string{"Away, back {open_time}"},
++		MinDelayMin:  5,
++		MaxDelayMin:  5,
++		Windows: []store.BusinessHourWindow{
++			{Days: []int{1}, StartTime: "08:00", EndTime: "15:00"},
++		},
++	}
++}
++
++func TestBusinessHoursDefaults(t *testing.T) {
++	env := newBHEnv(t)
++	s, err := env.svc.GetSettings(env.ctxA, lifeDevA, "")
++	require.NoError(t, err)
++	require.False(t, s.Enabled)
++	require.Equal(t, 180, s.UTCOffsetMin)
++	require.Len(t, s.AwayMessages, 1)
++	require.Contains(t, s.AwayMessages[0], "{open_time}")
++	require.Equal(t, 2, s.MinDelayMin)
++	require.Equal(t, 5, s.MaxDelayMin)
++	// Lite's library defaults (shared/business-hours.ts): Sat–Thu
++	// 08:00–15:00 + 16:00–24:00, Friday 16:00–24:00.
++	require.Len(t, s.Windows, 3)
++	require.Equal(t, []int{6, 0, 1, 2, 3, 4}, s.Windows[0].Days)
++	require.Equal(t, "08:00", s.Windows[0].StartTime)
++	require.Equal(t, "15:00", s.Windows[0].EndTime)
++	require.Equal(t, []int{5}, s.Windows[2].Days)
++}
++
++func TestBusinessHoursCRUDRoundTrip(t *testing.T) {
++	env := newBHEnv(t)
++	saved, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	require.True(t, saved.Enabled)
++	require.Equal(t, []string{"Away, back {open_time}"}, saved.AwayMessages)
++	require.Len(t, saved.Windows, 1)
++	require.Equal(t, "08:00", saved.Windows[0].StartTime)
++
++	got, err := env.svc.GetSettings(env.ctxA, lifeDevA, "")
++	require.NoError(t, err)
++	require.Equal(t, saved, got)
++
++	// A second PUT replaces the windows entirely (Lite deletes +
++	// re-inserts on every PUT).
++	in := bhInput()
++	in.Windows = []store.BusinessHourWindow{
++		{Days: []int{1, 2}, StartTime: "09:00", EndTime: "12:00"},
++		{Days: []int{1, 2}, StartTime: "13:00", EndTime: "17:00"},
++	}
++	saved, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
++	require.NoError(t, err)
++	require.Len(t, saved.Windows, 2)
++	require.Equal(t, []int{1, 2}, saved.Windows[0].Days)
++}
++
++func TestBusinessHoursValidation(t *testing.T) {
++	env := newBHEnv(t)
++	cases := map[string]func(*store.BusinessHoursSettingsInput){
++		"offset too large":   func(in *store.BusinessHoursSettingsInput) { in.UTCOffsetMin = 900 },
++		"offset too small":   func(in *store.BusinessHoursSettingsInput) { in.UTCOffsetMin = -721 },
++		"no away messages":   func(in *store.BusinessHoursSettingsInput) { in.AwayMessages = nil },
++		"too many variants":  func(in *store.BusinessHoursSettingsInput) { in.AwayMessages = []string{"a", "b", "c", "d", "e"} },
++		"empty variant":      func(in *store.BusinessHoursSettingsInput) { in.AwayMessages = []string{"  "} },
++		"min delay over max": func(in *store.BusinessHoursSettingsInput) { in.MinDelayMin = 10; in.MaxDelayMin = 5 },
++		"delay over 60":      func(in *store.BusinessHoursSettingsInput) { in.MaxDelayMin = 61 },
++		"too many windows": func(in *store.BusinessHoursSettingsInput) {
++			in.Windows = make([]store.BusinessHourWindow, 15)
++			for i := range in.Windows {
++				in.Windows[i] = store.BusinessHourWindow{Days: []int{1}, StartTime: "08:00", EndTime: "09:00"}
++			}
++		},
++		"bad start time":       func(in *store.BusinessHoursSettingsInput) { in.Windows[0].StartTime = "25:00" },
++		"end 24:00 start only": func(in *store.BusinessHoursSettingsInput) { in.Windows[0].StartTime = "24:00" },
++		"empty days":           func(in *store.BusinessHoursSettingsInput) { in.Windows[0].Days = nil },
++		"day out of range":     func(in *store.BusinessHoursSettingsInput) { in.Windows[0].Days = []int{7} },
++		"duplicate day":        func(in *store.BusinessHoursSettingsInput) { in.Windows[0].Days = []int{1, 1} },
++		"overlapping windows": func(in *store.BusinessHoursSettingsInput) {
++			in.Windows = append(in.Windows, store.BusinessHourWindow{Days: []int{1}, StartTime: "14:00", EndTime: "16:00"})
++		},
++		"duplicate window": func(in *store.BusinessHoursSettingsInput) {
++			in.Windows = append(in.Windows, store.BusinessHourWindow{Days: []int{1}, StartTime: "08:00", EndTime: "15:00"})
++		},
++	}
++	for name, mutate := range cases {
++		t.Run(name, func(t *testing.T) {
++			in := bhInput()
++			mutate(&in)
++			_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
++			require.Error(t, err)
++			var valErr *service.ValidationError
++			require.ErrorAs(t, err, &valErr)
++		})
++	}
++	// A 24:00 end and an overnight window are valid in Lite.
++	in := bhInput()
++	in.Windows = []store.BusinessHourWindow{{Days: []int{1}, StartTime: "16:00", EndTime: "24:00"}}
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
++	require.NoError(t, err)
++	in.Windows = []store.BusinessHourWindow{{Days: []int{1}, StartTime: "22:00", EndTime: "02:00"}}
++	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
++	require.NoError(t, err)
++}
++
++func TestBusinessHoursCrossTenant404(t *testing.T) {
++	env := newBHEnv(t)
++	// Tenant B's device (lifeDevB) through tenant A's session.
++	_, err := env.svc.GetSettings(env.ctxA, lifeDevB, "")
++	require.ErrorIs(t, err, store.ErrNotFound)
++	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevB, "", bhInput())
++	require.ErrorIs(t, err, store.ErrNotFound)
++	// Tenant B's own session sees its own (default) settings.
++	_, err = env.svc.GetSettings(env.ctxB, lifeDevB, "")
++	require.NoError(t, err)
++}
++
++func TestBusinessHoursInHoursAllowed(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	*env.nowMs = bhMondayInHoursMs // Monday 13:00 Riyadh, inside 08:00–15:00.
++	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++	})
++	require.NoError(t, err)
++	require.Nil(t, pending)
++	require.Empty(t, env.sender.sends)
++}
++
++func TestBusinessHoursOutOfHoursSchedules(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	// Monday 15:30 Riyadh: outside the Monday-only 08:00–15:00 window.
++	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, pending)
++	require.Equal(t, lifeDevA, pending.DeviceID)
++	require.Equal(t, lifeChat1, pending.JID)
++	require.Equal(t, bhMondayMs+5*60*1000, pending.ScheduledAt) // 5-minute delay
++	require.Equal(t, bhMondayMs, pending.CreatedAt)
++
++	// The 12h cooldown is reserved at schedule time: a second inbound
++	// from the same customer schedules nothing.
++	again, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	})
++	require.NoError(t, err)
++	require.Nil(t, again)
++}
++
++func TestBusinessHoursScheduleSkips(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	base := service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	}
++	// Disabled settings schedule nothing.
++	off := bhInput()
++	off.Enabled = false
++	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", off)
++	require.NoError(t, err)
++	p, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, base)
++	require.NoError(t, err)
++	require.Nil(t, p)
++	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++
++	// Group / newsletter / status / from-me never get a reply.
++	for _, tc := range []struct {
++		name string
++		in   service.InboundAwayReply
++	}{
++		{"group", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: "123@g.us", SenderJID: base.SenderJID, EventTimestampMs: bhMondayMs}},
++		{"newsletter", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: "123@newsletter", SenderJID: base.SenderJID, EventTimestampMs: bhMondayMs}},
++		{"status", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: "status@broadcast", SenderJID: base.SenderJID, EventTimestampMs: bhMondayMs}},
++		{"from-me", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: base.SenderJID, IsFromMe: true, EventTimestampMs: bhMondayMs}},
++		{"internal number", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: lifeDevB, EventTimestampMs: bhMondayMs}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, tc.in)
++			require.NoError(t, err)
++			require.Nil(t, p)
++		})
++	}
++
++	// Empty windows read as inside hours (Lite fail-silent): nothing
++	// is scheduled even though the device is enabled.
++	empty := bhInput()
++	empty.Windows = nil
++	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", empty)
++	require.NoError(t, err)
++	p, err = env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, base)
++	require.NoError(t, err)
++	require.Nil(t, p)
++}
++
++func TestBusinessHoursFireSends(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, pending)
++
++	outcome, err := env.svc.FirePendingAwayReply(context.Background(), pending.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplySent, outcome)
++	require.Len(t, env.sender.sends, 1)
++	sent := env.sender.sends[0]
++	require.Equal(t, env.tenantA.ID, sent.tenantID)
++	require.Equal(t, lifeChat1, sent.jid)
++	require.NotContains(t, sent.text, "{open_time}")
++	// The test window is Monday-only 08:00–15:00, so the next opening
++	// after Monday 15:30 Riyadh is next Monday 08:00.
++	require.Contains(t, sent.text, "8:00")
++	require.Contains(t, sent.text, "الاثنين")
++	require.Contains(t, sent.key, "away-reply-")
++
++	// The pending row is gone and the log records the send.
++	_, err = env.st.GetPendingAwayReply(context.Background(), pending.ID)
++	require.ErrorIs(t, err, store.ErrNotFound)
++	log, err := env.st.GetAwayReplyLog(context.Background(), env.tenantA.ID, "", lifeDevA, lifeChat1)
++	require.NoError(t, err)
++	require.Equal(t, bhMondayMs, log.LastSentAt)
++	require.Equal(t, 0, log.LastVariantIdx)
++
++	// Firing again finds nothing.
++	outcome, err = env.svc.FirePendingAwayReply(context.Background(), pending.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplyGone, outcome)
++}
++
++func TestBusinessHoursFireCancelledByAgentReply(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, pending)
++
++	// An agent (from-me) message cached after the schedule cancels it.
++	_, err = env.st.UpsertCachedMessages(context.Background(), env.tenantA.ID,
++		[]store.CachedMessage{{
++			ConnectionID: "", DeviceID: lifeDevA, ChatJID: lifeChat1, ID: "agent-1",
++			SenderJID: "me", Content: "hello", TimestampMs: bhMondayMs + 1000, IsFromMe: true,
++		}}, store.UpsertCachedOptions{})
++	require.NoError(t, err)
++
++	outcome, err := env.svc.FirePendingAwayReply(context.Background(), pending.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplyCancelled, outcome)
++	require.Empty(t, env.sender.sends)
++	_, err = env.st.GetPendingAwayReply(context.Background(), pending.ID)
++	require.ErrorIs(t, err, store.ErrNotFound)
++}
++
++func TestBusinessHoursFireCancelledInsideHours(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, pending)
++
++	*env.nowMs = bhMondayInHoursMs // the shop opened before the timer fired
++	outcome, err := env.svc.FirePendingAwayReply(context.Background(), pending.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplyCancelled, outcome)
++	require.Empty(t, env.sender.sends)
++}
++
++func TestBusinessHoursFireSendFailureDropsPending(t *testing.T) {
++	env := newBHEnv(t)
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++		DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++		EventTimestampMs: bhMondayMs,
++	})
++	require.NoError(t, err)
++	require.NotNil(t, pending)
++	env.sender.fail = errFakeSend
++
++	outcome, err := env.svc.FirePendingAwayReply(context.Background(), pending.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplyFailed, outcome)
++	_, err = env.st.GetPendingAwayReply(context.Background(), pending.ID)
++	require.ErrorIs(t, err, store.ErrNotFound)
++}
++
++func TestBusinessHoursVariantRotation(t *testing.T) {
++	env := newBHEnv(t)
++	in := bhInput()
++	in.AwayMessages = []string{"First {open_time}", "Second {open_time}"}
++	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	schedule := func(nowMs int64) *store.PendingAwayReply {
++		t.Helper()
++		*env.nowMs = nowMs
++		p, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
++			DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net",
++			EventTimestampMs: nowMs,
++		})
++		require.NoError(t, err)
++		require.NotNil(t, p, "now %d should schedule", nowMs)
++		return p
++	}
++	p1 := schedule(bhMondayMs)
++	outcome, err := env.svc.FirePendingAwayReply(context.Background(), p1.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplySent, outcome)
++	require.Len(t, env.sender.sends, 1)
++	first := env.sender.sends[0].text
++
++	// 13h later (Tuesday 04:30 Riyadh): still outside the Monday-only
++	// window, and past the 12h cooldown, so a second reply schedules —
++	// and it must not repeat the first variant.
++	p2 := schedule(bhMondayMs + 13*60*60*1000)
++	outcome, err = env.svc.FirePendingAwayReply(context.Background(), p2.ID)
++	require.NoError(t, err)
++	require.Equal(t, service.AwayReplySent, outcome)
++	require.Len(t, env.sender.sends, 2)
++	require.NotEqual(t, first, env.sender.sends[1].text)
++	require.Contains(t, env.sender.sends[1].text, "Second")
++}
++
++func TestBusinessHoursRearm(t *testing.T) {
++	env := newBHEnv(t)
++	ctx := context.Background()
++	_, err := env.st.ClaimPendingAwayReply(ctx, env.tenantA.ID, "", lifeDevA, lifeChat1,
++		bhMondayMs+60*60*1000, bhMondayMs)
++	require.NoError(t, err)
++	defer env.svc.Stop()
++	n, err := env.svc.RearmPendingAwayReplies(ctx)
++	require.NoError(t, err)
++	require.Equal(t, 1, n)
++}
++
++func TestIsWithinBusinessHours(t *testing.T) {
++	def := service.DefaultBusinessHoursWindows()
++	in := func(ms int64) bool {
++		return service.IsWithinBusinessHours(def, time.UnixMilli(ms), 180)
++	}
++	// Monday 13:00 Riyadh: inside 08:00–15:00.
++	require.True(t, in(bhMondayInHoursMs))
++	// Monday 15:30 Riyadh: the break.
++	require.False(t, in(bhMondayMs))
++	// Friday 13:00 Riyadh: Friday opens at 16:00 only.
++	require.False(t, in(bhFridayMiddayMs))
++	// Friday 17:00 Riyadh: inside.
++	require.True(t, in(time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC).UnixMilli()))
++	// Empty / broken windows read as inside (fail-silent).
++	require.True(t, service.IsWithinBusinessHours(nil, time.UnixMilli(bhMondayMs), 180))
++	require.True(t, service.IsWithinBusinessHours(
++		[]store.BusinessHourWindow{{Days: []int{1}, StartTime: "25:00", EndTime: "26:00"}},
++		time.UnixMilli(bhMondayMs), 180))
++	// Overnight window: Monday 22:00–02:00 covers Monday 23:00 and
++	// Tuesday 01:00, but not Tuesday 03:00.
++	overnight := []store.BusinessHourWindow{{Days: []int{1}, StartTime: "22:00", EndTime: "02:00"}}
++	require.True(t, service.IsWithinBusinessHours(overnight,
++		time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC), 180)) // Mon 23:00 Riyadh
++	require.True(t, service.IsWithinBusinessHours(overnight,
++		time.Date(2026, 12, 7, 22, 0, 0, 0, time.UTC), 180)) // Tue 01:00 Riyadh
++	require.False(t, service.IsWithinBusinessHours(overnight,
++		time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC), 180)) // Tue 03:00 Riyadh
++}
++
++func TestNextOpeningTime(t *testing.T) {
++	def := service.DefaultBusinessHoursWindows()
++	atMs, label, ok := service.NextOpeningTime(def, time.UnixMilli(bhMondayMs), 180)
++	require.True(t, ok)
++	// Monday 15:30 Riyadh → next opening Monday 16:00 Riyadh =
++	// 13:00 UTC.
++	require.Equal(t, time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC).UnixMilli(), atMs)
++	require.Contains(t, label, "4:00")
++	// Friday 13:00 Riyadh → Friday 16:00 Riyadh.
++	atMs, _, ok = service.NextOpeningTime(def, time.UnixMilli(bhFridayMiddayMs), 180)
++	require.True(t, ok)
++	require.Equal(t, time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC).UnixMilli(), atMs)
++	// No valid window → no opening.
++	_, _, ok = service.NextOpeningTime(nil, time.UnixMilli(bhMondayMs), 180)
++	require.False(t, ok)
++}
+diff --git a/src/internal/lite/service/events.go b/src/internal/lite/service/events.go
+index 2f92aac..777816d 100644
+--- a/src/internal/lite/service/events.go
++++ b/src/internal/lite/service/events.go
+@@ -94,6 +94,15 @@ type EventIngest struct {
+ 	tenants *TenantService
+ 	hub     ws.Broadcaster
+ 
++	// BusinessHoursHook, when set, is called after a MESSAGE_RECEIVED
++	// is persisted and broadcast (Lite upstream-relay.ts
++	// maybeScheduleBusinessHoursReply — the business-hours enforcement
++	// point). It runs on the ingest worker goroutine, never on the
++	// whatsmeow event loop, and must not block ingestion: the hook is
++	// fail-silent (see BusinessHoursService.HandleIngestEvent). Set
++	// once at boot, before the worker starts.
++	BusinessHoursHook func(ctx context.Context, tenantID string, evt IngestEvent)
++
+ 	queueSize int
+ 	queue     chan IngestEvent
+ 	done      chan struct{}
+@@ -209,6 +218,13 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
+ 			return err
+ 		}
+ 		e.broadcast(tenantID, evt, messageResult(stored[0]))
++		// PR13: the business-hours away-reply hook runs after the
++		// message was persisted (Lite upstream-relay.ts:591 — WS and
++		// webhook alike flow through Ingest). The hook itself only
++		// acts on MESSAGE_RECEIVED, and is fail-silent by contract.
++		if e.BusinessHoursHook != nil {
++			e.BusinessHoursHook(ctx, tenantID, evt)
++		}
+ 		return nil
+ 	case "MESSAGE_REVOKED":
+ 		if evt.Revoke != nil {
+diff --git a/src/internal/lite/store/auth_test.go b/src/internal/lite/store/auth_test.go
+index 2b0a8da..b760368 100644
+--- a/src/internal/lite/store/auth_test.go
++++ b/src/internal/lite/store/auth_test.go
+@@ -28,7 +28,7 @@ func TestMigration002CreatesAuthTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ 
+ 	// System roles are seeded by the migration (Lite rbac.ts).
+ 	admin, err := st.GetRoleBySlug(ctx, "admin")
+diff --git a/src/internal/lite/store/businesshours.go b/src/internal/lite/store/businesshours.go
+new file mode 100644
+index 0000000..1f15d46
+--- /dev/null
++++ b/src/internal/lite/store/businesshours.go
+@@ -0,0 +1,402 @@
++// Business-hours persistence (PR13): Lite's device_business_settings,
++// business_hour_windows, away_reply_log and pending_away_replies
++// (Gowa-Lite @ 0814ff8, server/db/schema.ts:605-657 +
++// server/db/business-hours-repo.ts), plus the migration-011 tables
++// device_daily_reset_settings and call_auto_reject_logs, which are
++// schema-only here (their routes land in later PRs).
++//
++// Tenancy (spec D15/R-T3): every row carries tenant_id NOT NULL and
++// every method below scopes by it. Rows are keyed by the RESOLVED
++// connection (embedded "" or the remote connection id), never by a raw
++// request value (Lite Stage 6/F3, PR12 convention).
++//
++// Timestamps: updated_at is INTEGER unix seconds (Go convention);
++// last_sent_at / scheduled_at / created_at (pending) are INTEGER ms,
++// because Lite compares them in ms (12h cooldown, timer arming).
++package store
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"sort"
++	"time"
++)
++
++// BusinessHourWindow is one flexible window: days use JS getDay()
++// numbering (0 = Sunday .. 6 = Saturday, Lite shared/business-hours.ts)
++// and times are "HH:MM", except an end of "24:00" (midnight).
++type BusinessHourWindow struct {
++	ID        int64  `json:"id"`
++	Days      []int  `json:"days"`
++	StartTime string `json:"start_time"`
++	EndTime   string `json:"end_time"`
++}
++
++// BusinessHoursSettings is one device's business-hours + auto-reply
++// settings with its windows (Lite BusinessHoursSettings).
++type BusinessHoursSettings struct {
++	DeviceID     string               `json:"device_id"`
++	Enabled      bool                 `json:"enabled"`
++	UTCOffsetMin int                  `json:"utc_offset_min"`
++	AwayMessages []string             `json:"away_messages"`
++	MinDelayMin  int                  `json:"min_delay_min"`
++	MaxDelayMin  int                  `json:"max_delay_min"`
++	Windows      []BusinessHourWindow `json:"windows"`
++}
++
++// BusinessHoursSettingsInput is the PUT body (Lite
++// BusinessHoursSettingsInput): the full settings object, windows
++// included — a PUT replaces the window list entirely.
++type BusinessHoursSettingsInput struct {
++	Enabled      bool                 `json:"enabled"`
++	UTCOffsetMin int                  `json:"utc_offset_min"`
++	AwayMessages []string             `json:"away_messages"`
++	MinDelayMin  int                  `json:"min_delay_min"`
++	MaxDelayMin  int                  `json:"max_delay_min"`
++	Windows      []BusinessHourWindow `json:"windows"`
++}
++
++// PendingAwayReply is one scheduled away reply (Lite PendingAwayReply).
++type PendingAwayReply struct {
++	ID           int64  `json:"id"`
++	TenantID     string `json:"tenant_id"`
++	ConnectionID string `json:"connection_id"`
++	DeviceID     string `json:"device_id"`
++	JID          string `json:"jid"`
++	ScheduledAt  int64  `json:"scheduled_at"`
++	CreatedAt    int64  `json:"created_at"`
++}
++
++// AwayReplyLogEntry is one customer's away-reply state (Lite
++// AwayReplyLogEntry): last_sent_at is set at schedule time (the 12h
++// cooldown is reserved when the reply is scheduled, not when it
++// fires); last_variant_idx drives the no-immediate-repeat rotation
++// (-1 = nothing sent yet).
++type AwayReplyLogEntry struct {
++	DeviceID       string `json:"device_id"`
++	JID            string `json:"jid"`
++	LastSentAt     int64  `json:"last_sent_at"`
++	LastVariantIdx int    `json:"last_variant_idx"`
++}
++
++// businessHoursCooldownMs is Lite's BUSINESS_HOURS_COOLDOWN_MS (12h):
++// at most one away reply per customer per 12 hours.
++const businessHoursCooldownMs = 12 * 60 * 60 * 1000
++
++func parseWindowDays(raw string) []int {
++	var days []int
++	if err := json.Unmarshal([]byte(raw), &days); err != nil {
++		return []int{}
++	}
++	out := days[:0]
++	for _, d := range days {
++		if d >= 0 && d <= 6 {
++			out = append(out, d)
++		}
++	}
++	if out == nil {
++		return []int{}
++	}
++	return out
++}
++
++func canonicalDays(days []int) string {
++	sorted := append([]int(nil), days...)
++	sort.Ints(sorted)
++	b, _ := json.Marshal(sorted)
++	return string(b)
++}
++
++func parseAwayMessages(raw string) []string {
++	var parsed []string
++	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
++		return []string{}
++	}
++	out := make([]string, 0, len(parsed))
++	for _, v := range parsed {
++		if v != "" {
++			out = append(out, v)
++		}
++	}
++	return out
++}
++
++// GetBusinessHoursSettings reads one device's settings. ErrNotFound
++// when no row was ever saved (the service answers the Lite library
++// defaults then).
++func (s *Store) GetBusinessHoursSettings(ctx context.Context, tenantID, connectionID, deviceID string) (*BusinessHoursSettings, error) {
++	var row struct {
++		enabled      int
++		utcOffsetMin int
++		awayMessages string
++		minDelayMin  int
++		maxDelayMin  int
++	}
++	err := s.db.QueryRowContext(ctx, `
++SELECT enabled, utc_offset_min, away_messages, min_delay_min, max_delay_min
++  FROM device_business_settings
++ WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
++		tenantID, connectionID, deviceID).Scan(
++		&row.enabled, &row.utcOffsetMin, &row.awayMessages, &row.minDelayMin, &row.maxDelayMin)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, ErrNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	windows, err := s.listBusinessHourWindows(ctx, tenantID, connectionID, deviceID)
++	if err != nil {
++		return nil, err
++	}
++	return &BusinessHoursSettings{
++		DeviceID: deviceID, Enabled: row.enabled == 1,
++		UTCOffsetMin: row.utcOffsetMin,
++		AwayMessages: parseAwayMessages(row.awayMessages),
++		MinDelayMin:  row.minDelayMin, MaxDelayMin: row.maxDelayMin,
++		Windows: windows,
++	}, nil
++}
++
++func (s *Store) listBusinessHourWindows(ctx context.Context, tenantID, connectionID, deviceID string) ([]BusinessHourWindow, error) {
++	rows, err := s.db.QueryContext(ctx, `
++SELECT id, days, start_time, end_time FROM business_hour_windows
++ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? ORDER BY id ASC`,
++		tenantID, connectionID, deviceID)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	windows := []BusinessHourWindow{}
++	for rows.Next() {
++		var w BusinessHourWindow
++		var days string
++		if err := rows.Scan(&w.ID, &days, &w.StartTime, &w.EndTime); err != nil {
++			return nil, err
++		}
++		w.Days = parseWindowDays(days)
++		windows = append(windows, w)
++	}
++	return windows, rows.Err()
++}
++
++// UpsertBusinessHoursSettings saves the full settings object and
++// replaces the window list (Lite upsertBusinessHoursSettings): the
++// days are canonicalised (sorted) and exact duplicates skipped, so
++// [2,1] and [1,2] are the same window (Lite Task 3.8/D11).
++func (s *Store) UpsertBusinessHoursSettings(ctx context.Context, tenantID, connectionID, deviceID string, in BusinessHoursSettingsInput) (*BusinessHoursSettings, error) {
++	awayJSON, err := json.Marshal(in.AwayMessages)
++	if err != nil {
++		return nil, err
++	}
++	now := time.Now().UTC().Unix()
++	err = s.withTx(ctx, func(tx *sql.Tx) error {
++		if _, err := tx.ExecContext(ctx, `
++INSERT INTO device_business_settings
++  (tenant_id, connection_id, device_id, enabled, utc_offset_min, away_messages, min_delay_min, max_delay_min, updated_at)
++VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
++ON CONFLICT(tenant_id, connection_id, device_id) DO UPDATE SET
++  enabled = excluded.enabled,
++  utc_offset_min = excluded.utc_offset_min,
++  away_messages = excluded.away_messages,
++  min_delay_min = excluded.min_delay_min,
++  max_delay_min = excluded.max_delay_min,
++  updated_at = excluded.updated_at`,
++			tenantID, connectionID, deviceID, boolToInt(in.Enabled), in.UTCOffsetMin,
++			string(awayJSON), in.MinDelayMin, in.MaxDelayMin, now); err != nil {
++			return err
++		}
++		if _, err := tx.ExecContext(ctx,
++			`DELETE FROM business_hour_windows WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
++			tenantID, connectionID, deviceID); err != nil {
++			return err
++		}
++		seen := map[string]bool{}
++		for _, w := range in.Windows {
++			key := canonicalDays(w.Days) + "|" + w.StartTime + "|" + w.EndTime
++			if seen[key] {
++				continue
++			}
++			seen[key] = true
++			if _, err := tx.ExecContext(ctx, `
++INSERT INTO business_hour_windows (tenant_id, connection_id, device_id, days, start_time, end_time)
++VALUES (?, ?, ?, ?, ?, ?)`,
++				tenantID, connectionID, deviceID, canonicalDays(w.Days), w.StartTime, w.EndTime); err != nil {
++				return err
++			}
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	return s.GetBusinessHoursSettings(ctx, tenantID, connectionID, deviceID)
++}
++
++// ClaimPendingAwayReply is Lite's claimPendingAwayReply: the cooldown
++// check + pending reservation in ONE transaction, so two concurrent
++// inbound messages for the same customer can never schedule two
++// replies. It reserves the 12h cooldown at schedule time
++// (last_sent_at = nowMs) and refuses when a pending row already
++// exists. A last_sent_at in the future (clock skew) never blocks.
++// Nil (no error) means: cooldown active, or a reply is already
++// pending for this customer.
++func (s *Store) ClaimPendingAwayReply(ctx context.Context, tenantID, connectionID, deviceID, jid string, scheduledAtMs, nowMs int64) (*PendingAwayReply, error) {
++	var claimed *PendingAwayReply
++	err := s.withTx(ctx, func(tx *sql.Tx) error {
++		var lastSentAt int64
++		err := tx.QueryRowContext(ctx, `
++SELECT last_sent_at FROM away_reply_log
++ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND jid = ?`,
++			tenantID, connectionID, deviceID, jid).Scan(&lastSentAt)
++		if err != nil && !errors.Is(err, sql.ErrNoRows) {
++			return err
++		}
++		if err == nil && nowMs >= lastSentAt && nowMs-lastSentAt < businessHoursCooldownMs {
++			return nil
++		}
++		var existing int64
++		err = tx.QueryRowContext(ctx, `
++SELECT id FROM pending_away_replies
++ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND jid = ? LIMIT 1`,
++			tenantID, connectionID, deviceID, jid).Scan(&existing)
++		if err != nil && !errors.Is(err, sql.ErrNoRows) {
++			return err
++		}
++		if err == nil {
++			return nil
++		}
++		res, err := tx.ExecContext(ctx, `
++INSERT INTO pending_away_replies (tenant_id, connection_id, device_id, jid, scheduled_at, created_at)
++VALUES (?, ?, ?, ?, ?, ?)`,
++			tenantID, connectionID, deviceID, jid, scheduledAtMs, nowMs)
++		if err != nil {
++			return err
++		}
++		id, err := res.LastInsertId()
++		if err != nil {
++			return err
++		}
++		if _, err := tx.ExecContext(ctx, `
++INSERT INTO away_reply_log (tenant_id, connection_id, device_id, jid, last_sent_at, last_variant_idx)
++VALUES (?, ?, ?, ?, ?, -1)
++ON CONFLICT(tenant_id, connection_id, device_id, jid) DO UPDATE SET last_sent_at = excluded.last_sent_at`,
++			tenantID, connectionID, deviceID, jid, nowMs); err != nil {
++			return err
++		}
++		claimed = &PendingAwayReply{
++			ID: id, TenantID: tenantID, ConnectionID: connectionID,
++			DeviceID: deviceID, JID: jid, ScheduledAt: scheduledAtMs, CreatedAt: nowMs,
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	return claimed, nil
++}
++
++// ListPendingAwayReplies lists every pending away reply, all tenants:
++// the boot re-arm (Lite listPendingAwayReplies, also global). It is a
++// system-scope read — the fire path re-checks each row under its own
++// tenant before sending anything.
++func (s *Store) ListPendingAwayReplies(ctx context.Context) ([]*PendingAwayReply, error) {
++	rows, err := s.db.QueryContext(ctx, `
++SELECT id, tenant_id, connection_id, device_id, jid, scheduled_at, created_at
++  FROM pending_away_replies ORDER BY scheduled_at ASC`)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	out := []*PendingAwayReply{}
++	for rows.Next() {
++		var p PendingAwayReply
++		if err := rows.Scan(&p.ID, &p.TenantID, &p.ConnectionID, &p.DeviceID, &p.JID, &p.ScheduledAt, &p.CreatedAt); err != nil {
++			return nil, err
++		}
++		out = append(out, &p)
++	}
++	return out, rows.Err()
++}
++
++// GetPendingAwayReply reads one pending row by id (ErrNotFound when it
++// was already sent, cancelled or never existed).
++func (s *Store) GetPendingAwayReply(ctx context.Context, id int64) (*PendingAwayReply, error) {
++	var p PendingAwayReply
++	err := s.db.QueryRowContext(ctx, `
++SELECT id, tenant_id, connection_id, device_id, jid, scheduled_at, created_at
++  FROM pending_away_replies WHERE id = ?`, id).
++		Scan(&p.ID, &p.TenantID, &p.ConnectionID, &p.DeviceID, &p.JID, &p.ScheduledAt, &p.CreatedAt)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, ErrNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	return &p, nil
++}
++
++// DeletePendingAwayReply deletes one pending row, tenant-scoped (a
++// row of another tenant is never touched — and reports not deleted).
++func (s *Store) DeletePendingAwayReply(ctx context.Context, tenantID string, id int64) (bool, error) {
++	res, err := s.db.ExecContext(ctx,
++		`DELETE FROM pending_away_replies WHERE tenant_id = ? AND id = ?`, tenantID, id)
++	if err != nil {
++		return false, err
++	}
++	n, err := res.RowsAffected()
++	if err != nil {
++		return false, err
++	}
++	return n > 0, nil
++}
++
++// GetAwayReplyLog reads one customer's away-reply state (ErrNotFound
++// when nothing was ever sent to them).
++func (s *Store) GetAwayReplyLog(ctx context.Context, tenantID, connectionID, deviceID, jid string) (*AwayReplyLogEntry, error) {
++	var log AwayReplyLogEntry
++	err := s.db.QueryRowContext(ctx, `
++SELECT device_id, jid, last_sent_at, last_variant_idx FROM away_reply_log
++ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND jid = ?`,
++		tenantID, connectionID, deviceID, jid).
++		Scan(&log.DeviceID, &log.JID, &log.LastSentAt, &log.LastVariantIdx)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, ErrNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	return &log, nil
++}
++
++// UpdateAwayReplyLog records a sent away reply (Lite
++// updateAwayReplyLog): last_sent_at and the variant actually sent.
++func (s *Store) UpdateAwayReplyLog(ctx context.Context, tenantID, connectionID, deviceID, jid string, lastSentAtMs int64, lastVariantIdx int) error {
++	_, err := s.db.ExecContext(ctx, `
++INSERT INTO away_reply_log (tenant_id, connection_id, device_id, jid, last_sent_at, last_variant_idx)
++VALUES (?, ?, ?, ?, ?, ?)
++ON CONFLICT(tenant_id, connection_id, device_id, jid) DO UPDATE SET
++  last_sent_at = excluded.last_sent_at,
++  last_variant_idx = excluded.last_variant_idx`,
++		tenantID, connectionID, deviceID, jid, lastSentAtMs, lastVariantIdx)
++	return err
++}
++
++// HasOutgoingMessageSince is Lite's hasAgentRepliedSince: true when an
++// outgoing (agent or system) message was cached after sinceMs.
++func (s *Store) HasOutgoingMessageSince(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, sinceMs int64) (bool, error) {
++	var found int
++	err := s.db.QueryRowContext(ctx, `
++SELECT 1 FROM cached_messages
++ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
++   AND is_from_me = 1 AND timestamp_ms > ? LIMIT 1`,
++		tenantID, connectionID, deviceID, chatJID, sinceMs).Scan(&found)
++	if errors.Is(err, sql.ErrNoRows) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	return true, nil
++}
+diff --git a/src/internal/lite/store/businesshours_test.go b/src/internal/lite/store/businesshours_test.go
+new file mode 100644
+index 0000000..8a5bba4
+--- /dev/null
++++ b/src/internal/lite/store/businesshours_test.go
+@@ -0,0 +1,58 @@
++// PR13: migration 011 creates the 6 business-hours tables, all
++// tenant_id NOT NULL with ON DELETE CASCADE. The store methods below
++// exercise the settings + pending rows, proving the tables (and their
++// indexes) apply.
++package store_test
++
++import (
++	"context"
++	"testing"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/stretchr/testify/require"
++)
++
++func TestMigration011CreatesBusinessHoursTables(t *testing.T) {
++	st := openTestStore(t)
++	ctx := context.Background()
++
++	version, err := st.SchemaVersion(ctx)
++	require.NoError(t, err)
++	require.Equal(t, 11, version)
++
++	// One settings round-trip + one pending claim through the store:
++	// both fail if the migration-011 tables (or their columns) did
++	// not apply.
++	tenantA, err := st.CreateTenant(ctx, &store.Tenant{Name: "Tenant A"})
++	require.NoError(t, err)
++	saved, err := st.UpsertBusinessHoursSettings(ctx, tenantA.ID, "", "1111111111@s.whatsapp.net",
++		store.BusinessHoursSettingsInput{
++			Enabled: true, UTCOffsetMin: 180,
++			AwayMessages: []string{"Away {open_time}"},
++			MinDelayMin:  2, MaxDelayMin: 5,
++			Windows: []store.BusinessHourWindow{
++				{Days: []int{1}, StartTime: "08:00", EndTime: "15:00"},
++			},
++		})
++	require.NoError(t, err)
++	require.True(t, saved.Enabled)
++	require.Len(t, saved.Windows, 1)
++
++	pending, err := st.ClaimPendingAwayReply(ctx, tenantA.ID, "", "1111111111@s.whatsapp.net",
++		"3333333333@s.whatsapp.net", 1_000_000, 900_000)
++	require.NoError(t, err)
++	require.NotNil(t, pending)
++	// The cooldown is reserved at claim time: a second claim is refused.
++	again, err := st.ClaimPendingAwayReply(ctx, tenantA.ID, "", "1111111111@s.whatsapp.net",
++		"3333333333@s.whatsapp.net", 1_000_000, 900_001)
++	require.NoError(t, err)
++	require.Nil(t, again)
++
++	// Tenant-scoped delete: another tenant cannot delete the row.
++	deleted, err := st.DeletePendingAwayReply(ctx, "tenant-other", pending.ID)
++	require.NoError(t, err)
++	require.False(t, deleted)
++	deleted, err = st.DeletePendingAwayReply(ctx, tenantA.ID, pending.ID)
++	require.NoError(t, err)
++	require.True(t, deleted)
++}
+diff --git a/src/internal/lite/store/canned_test.go b/src/internal/lite/store/canned_test.go
+index 15a675b..31aa18d 100644
+--- a/src/internal/lite/store/canned_test.go
++++ b/src/internal/lite/store/canned_test.go
+@@ -17,7 +17,7 @@ func TestCannedResponsesMigration(t *testing.T) {
+ 	st := openTestDB(t)
+ 	version, err := st.SchemaVersion(context.Background())
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ }
+ 
+ func TestCannedResponseStoreCRUD(t *testing.T) {
+diff --git a/src/internal/lite/store/gateway_test.go b/src/internal/lite/store/gateway_test.go
+index d1b9a5f..b1c0be6 100644
+--- a/src/internal/lite/store/gateway_test.go
++++ b/src/internal/lite/store/gateway_test.go
+@@ -19,7 +19,7 @@ func TestGatewayConnectionStoreIsTenantScoped(t *testing.T) {
+ 	// Migration 003 created the PR4 tables.
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ 
+ 	tenantA, tenantB := "tnt_aaa", "tnt_bbb"
+ 	for _, id := range []string{tenantA, tenantB} {
+diff --git a/src/internal/lite/store/inbox_test.go b/src/internal/lite/store/inbox_test.go
+index 682bd17..72ed828 100644
+--- a/src/internal/lite/store/inbox_test.go
++++ b/src/internal/lite/store/inbox_test.go
+@@ -19,7 +19,7 @@ func TestMigration004CreatesInboxTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ 	// Version 4 implies every CREATE in migration 004 ran (a failed
+ 	// CREATE fails the migration transaction); each table is exercised
+ 	// by its own test below.
+diff --git a/src/internal/lite/store/lifecycle_test.go b/src/internal/lite/store/lifecycle_test.go
+index 4ee4ae9..f4cb93e 100644
+--- a/src/internal/lite/store/lifecycle_test.go
++++ b/src/internal/lite/store/lifecycle_test.go
+@@ -17,7 +17,7 @@ func TestMigration010CreatesLifecycleTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ 
+ 	// The tenant + a real user are needed for the tenant_id and
+ 	// created_by_id / rated_user_id FKs.
+diff --git a/src/internal/lite/store/migrations.go b/src/internal/lite/store/migrations.go
+index e6dd605..8e3a347 100644
+--- a/src/internal/lite/store/migrations.go
++++ b/src/internal/lite/store/migrations.go
+@@ -45,7 +45,8 @@ import (
+ //     no later PR re-creates them.
+ //   - PR13 (business hours): device_business_settings,
+ //     business_hour_windows, away_reply_log, pending_away_replies,
+-//     device_daily_reset_settings, call_auto_reject_logs.
++//     device_daily_reset_settings, call_auto_reject_logs. Created by
++//     migration 011; no later PR re-creates them.
+ //   - PR14 (dedup): media_dedup.
+ //   - PR15 (backups/settings): settings (per-tenant: key becomes
+ //     (tenant_id, key)), user_preferences.
+@@ -905,6 +906,118 @@ CREATE INDEX IF NOT EXISTS idx_close_rating_device_status
+   ON chat_close_ratings (tenant_id, device_id, status, rated_at DESC);
+ CREATE INDEX IF NOT EXISTS idx_close_rating_user_report
+   ON chat_close_ratings (tenant_id, rated_user_id, rated_at DESC) WHERE status = 'rated';
++`,
++	},
++	{
++		version: 11,
++		name:    "011_business_hours",
++		sql: `
++-- PR13 business-hours tables (Lite server/db/schema.ts DDL for the six
++-- tables + server/db/business-hours-repo.ts, PLUS a NOT NULL tenant_id
++-- per spec D15/R-T3 on every table; INTEGER unix seconds per the Go
++-- convention for updated_at, while *_ms columns keep Lite's
++-- millisecond values — last_sent_at, scheduled_at, created_at (pending),
++-- created_at_ms (call logs) — because Lite compares them in ms
++-- (12h cooldown, timer arming, log ordering).
++--
++-- Deliberate deviations from Lite's DDL (same reasons as PR12):
++-- NO foreign key on connection_id — Lite references
++-- gowa_connections(id), but the embedded connection ("", spec D8)
++-- has no row there; an FK would reject every embedded-device row.
++-- device_daily_reset_settings.last_run_date / last_run_at stay TEXT
++-- (Lite stores ISO date/datetime strings there; no Go code reads them
++-- yet — the daily-reset routes land in a later PR).
++-- call_auto_reject_logs.created_at stays TEXT for the same reason
++-- (Lite ISO string); created_at_ms is the ms value queries sort on.
++-- The business_hour_windows UNIQUE index carries tenant_id (Lite's
++-- is (connection_id, device_id, days, start_time, end_time)); the
++-- service canonicalises days (sorted) on write, like Lite's repo
++-- dedup, so [2,1] and [1,2] are the same window.
++-- Only the business-hours settings + windows + away-reply tables get
++-- a service in this PR; device_daily_reset_settings and
++-- call_auto_reject_logs are schema-only here (their routes land in
++-- later PRs: daily-reset in account.ts, call auto-reject in misc.ts).
++CREATE TABLE IF NOT EXISTS device_business_settings (
++  connection_id TEXT NOT NULL DEFAULT '',
++  device_id TEXT NOT NULL,
++  enabled INTEGER NOT NULL DEFAULT 0,
++  utc_offset_min INTEGER NOT NULL DEFAULT 180,
++  away_messages TEXT NOT NULL DEFAULT '[]',
++  min_delay_min INTEGER NOT NULL DEFAULT 2,
++  max_delay_min INTEGER NOT NULL DEFAULT 5,
++  updated_at INTEGER NOT NULL,
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
++  PRIMARY KEY (tenant_id, connection_id, device_id)
++);
++
++CREATE TABLE IF NOT EXISTS business_hour_windows (
++  id INTEGER PRIMARY KEY AUTOINCREMENT,
++  connection_id TEXT NOT NULL DEFAULT '',
++  device_id TEXT NOT NULL,
++  days TEXT NOT NULL DEFAULT '[]',
++  start_time TEXT NOT NULL,
++  end_time TEXT NOT NULL,
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
++);
++CREATE INDEX IF NOT EXISTS idx_business_hour_windows_device
++  ON business_hour_windows(tenant_id, connection_id, device_id);
++CREATE UNIQUE INDEX IF NOT EXISTS idx_business_hour_windows_unique
++  ON business_hour_windows (tenant_id, connection_id, device_id, days, start_time, end_time);
++
++CREATE TABLE IF NOT EXISTS away_reply_log (
++  connection_id TEXT NOT NULL DEFAULT '',
++  device_id TEXT NOT NULL,
++  jid TEXT NOT NULL,
++  last_sent_at INTEGER NOT NULL,
++  last_variant_idx INTEGER NOT NULL DEFAULT -1,
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
++  PRIMARY KEY (tenant_id, connection_id, device_id, jid)
++);
++
++CREATE TABLE IF NOT EXISTS pending_away_replies (
++  id INTEGER PRIMARY KEY AUTOINCREMENT,
++  connection_id TEXT NOT NULL DEFAULT '',
++  device_id TEXT NOT NULL,
++  jid TEXT NOT NULL,
++  scheduled_at INTEGER NOT NULL,
++  created_at INTEGER NOT NULL,
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
++);
++CREATE INDEX IF NOT EXISTS idx_pending_away_replies_device_jid
++  ON pending_away_replies(tenant_id, connection_id, device_id, jid);
++CREATE INDEX IF NOT EXISTS idx_pending_away_replies_scheduled
++  ON pending_away_replies(tenant_id, scheduled_at);
++
++CREATE TABLE IF NOT EXISTS device_daily_reset_settings (
++  connection_id TEXT NOT NULL DEFAULT '',
++  device_id TEXT NOT NULL,
++  enabled INTEGER NOT NULL DEFAULT 0,
++  reset_hour INTEGER NOT NULL DEFAULT 2 CHECK(reset_hour BETWEEN 0 AND 23),
++  timezone TEXT NOT NULL DEFAULT '',
++  last_run_date TEXT NOT NULL DEFAULT '',
++  last_run_at TEXT,
++  last_reset_count INTEGER NOT NULL DEFAULT 0,
++  updated_at INTEGER NOT NULL,
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
++  PRIMARY KEY (tenant_id, connection_id, device_id)
++);
++
++CREATE TABLE IF NOT EXISTS call_auto_reject_logs (
++  connection_id TEXT NOT NULL DEFAULT '',
++  device_id TEXT NOT NULL,
++  call_id TEXT NOT NULL,
++  caller_jid TEXT NOT NULL,
++  caller_name TEXT NOT NULL DEFAULT '',
++  reject_status TEXT NOT NULL CHECK(reject_status IN ('pending', 'rejected', 'already_rejected', 'failed')),
++  reply_status TEXT NOT NULL CHECK(reply_status IN ('pending', 'sent', 'failed', 'no_message', 'skipped')),
++  reply_message TEXT NOT NULL DEFAULT '',
++  created_at TEXT NOT NULL,
++  created_at_ms INTEGER NOT NULL,
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
++  PRIMARY KEY (tenant_id, connection_id, device_id, call_id)
++);
++CREATE INDEX IF NOT EXISTS idx_call_auto_reject_logs_device
++  ON call_auto_reject_logs(tenant_id, connection_id, device_id, created_at_ms DESC);
+ `,
+ 	},
+ }
+diff --git a/src/internal/lite/store/send_test.go b/src/internal/lite/store/send_test.go
+index a5fdf27..d1628c2 100644
+--- a/src/internal/lite/store/send_test.go
++++ b/src/internal/lite/store/send_test.go
+@@ -59,7 +59,7 @@ func TestMigration005CreatesSendTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ 
+ 	// The PR6 tables exist and accept a row each.
+ 	_, _, err = st.ClaimIdempotencyKey(ctx, "tnt_x", "key-1", store.IdempotencyMeta{
+diff --git a/src/internal/lite/store/tenancy_test.go b/src/internal/lite/store/tenancy_test.go
+index 4e32fb0..ec02094 100644
+--- a/src/internal/lite/store/tenancy_test.go
++++ b/src/internal/lite/store/tenancy_test.go
+@@ -37,7 +37,7 @@ func TestMigrationsApplyOnce(t *testing.T) {
+ 
+ 	version, err := second.SchemaVersion(context.Background())
+ 	require.NoError(t, err)
+-	require.Equal(t, 10, version)
++	require.Equal(t, 11, version)
+ }
+ 
+ func TestOpenLiteDBRejectsCorruptFile(t *testing.T) {

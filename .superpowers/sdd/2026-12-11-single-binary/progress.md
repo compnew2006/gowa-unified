@@ -793,3 +793,19 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   updated (PR12 DONE, PR13 IN PROGRESS).
 - Task 13: brief written (task-13-brief.md, Ponytail rules included);
   implementer + reviewer to be dispatched.
+- Task 13: implementer DONE (commit d7405f5, worktree
+  ~/workspace/gowa-unified-pr13, 16 files +2075/−9):
+  BusinessHoursService + GET/PUT business-hours routes + migration
+  011 (6 tables); enforcement hook in EventIngest after MESSAGE_RECEIVED
+  persistence (Lite upstream-relay.ts:591); timezone = device
+  utc_offset_min (default 180, Riyadh); 12h cooldown, variant rotation,
+  {open_time} rendered at send time; daily-reset + call-reject tables
+  schema-only. Two real bugs found by gates and fixed (zero-delay timer
+  race in tests; 7 store tests hardcoding schema version 10 → 11).
+  Gates green except the known sandbox-only usecase failure + one
+  TestLifecycleHTTPBulk load flake (passes standalone). Smoke boot
+  green (defaults → PUT → GET, invalid → 400, cross-tenant → 404).
+  Deferred: daily-reset routes, call auto-reject routes (need PR15
+  settings KV for the latter), inbox-policy + close-ratings (PR15).
+- Task 13: reviewer dispatched (brief task-13-review-brief.md,
+  package review-ac5b140..d7405f5.diff). Ponytail rules in the brief.
