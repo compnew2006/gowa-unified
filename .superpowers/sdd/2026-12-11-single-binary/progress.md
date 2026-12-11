@@ -1105,3 +1105,13 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   Enforcement: every brief from PR16 on carries the rule; reviewers
   flag unrecorded GOWA-owned touches. PR15 re-reviewer unaffected
   (in flight under the old scope).
+- HANDOFF.md maintenance rule (parent, 2026-12-11 ~23:06 EET): parent
+  wrote repo-root HANDOFF.md (Arabic, ~26KB). Keep it current after
+  every merged PR + material decision; commit with ledger updates
+  (root file, normal add). Precedence: spec/plan/ledger win over
+  HANDOFF.md on any contradiction — fix HANDOFF.md to match and note
+  the correction. Corrections applied ~23:10 EET: (1) license
+  follow-up NOT deferred — implemented in PR15; (2) PR15 status —
+  fix round 1 done (e72076d), re-review dispatched; (3) PR1 merge
+  time 05:32 → 05:34 EET (git log). All other table times verified
+  exact in EET; no other contradictions found.
