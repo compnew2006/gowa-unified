@@ -60,8 +60,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 17 | PR14 dedup job | DONE 2026-12-11 (PR #15, merge 935cee9; CI green — Go 2m46s, frontend 23s) |
 | 18 | PR15 backups + settings | DONE 2026-12-11 (PR #16, merge 6e0af5d; CI green — Go 2m18s, Frontend 11s) |
 | 19 | PR16 embedded/local account from the UI (D1, TOP PRIORITY) | DONE 2026-12-12 (PR #17, merge 2a13335; CI green — Go 2m29s, Frontend 16s; screenshots waived) |
-| 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | IN PROGRESS (branch feat/lite-pr17-passcode-setup) |
-| 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | TODO (first fix after PR17 — owner decision 2026-12-12 00:24 EET; spec D32) |
+| 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | DONE 2026-12-12 (PR #18, merge 1cf16dc; CI green — Go 2m6s, Frontend 19s) |
+| 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | IN PROGRESS (after PR17 — owner decision 2026-12-12 00:24 EET; spec D32) |
 | 22 | PR19 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
 | 23 | PR20 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
 | 24 | PR21 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
@@ -579,3 +579,11 @@ serves the Lite UI + GOWA API with no extra setup.
 - Pre-existing spec error corrected in the same pass (noted, not silent): D24 R-E2 cited "same mechanism as PR18" for the Lite re-vendor mechanism — PR18 (English names) is Go-only and has no Lite change; the mechanism is PR1's (`rebuild-lite-ui.sh`). Corrected to PR1.
 - HANDOFF.md fix in the same pass: §11 had the PR17 checkbox twice — duplicate removed.
 - No live deploy. PR17 (D2) continues unaffected (Task 17 + brief unchanged).
+
+**PR17 DONE (PR #18, merge 1cf16dc, 2026-12-12 ~00:55 EET; CI green Go 2m6s, Frontend 19s)**
+- D2 fixed: `AuthStatus` returns TWO signals — `initialized` = an ACTIVE super-admin exists, `setup_available` = no super-admin AND (passcode set OR zero users). `Setup` semantics untouched. Lite commit `758002f` (pushed to Gowa-Lite main): contract gains `setup_available`, `App.tsx` gates setup on it, live session wins over first-run gating. Pins updated in both spots to `758002f`; dist/ re-vendored (--check OK). New pin: Lite `758002f` (was `c0eece1`).
+- The `initialized` redefinition adjudicated: spec D25 R-P1 EXPLICITLY redefines it; R-P2's together-with condition satisfied (UI updated in the same PR, two old tests updated, every Go caller + Lite/dist reader checked by the reviewer — exactly one Go caller, updated; vendored entry chunk contains zero `initialized` reads). NOT a finding — recorded as verified.
+- Review GO (task-17-review.md): 0 Critical, 0 Important, 3 deferred Minors (no deactivated-super-admin test row, no `App.tsx` unit-test harness, no screenshots — judged not a blocker: no pixel on any screen changed, same class as the PR16 waiver). Implementer gates + reviewer gates + coordinator gates all green; full suite green except the known sandbox-only sticker failure (no load flake in the coordinator runs).
+- Coordinator smoke boot (port 3143, temp DB): /health OK, / 200, virgin+passcode → `setup_available:true, initialized:false`; after setup → `initialized:true, setup_available:false`.
+- Diff surface vs upstream: 6 non-dist files (2 pin spots + Go auth service/handler + tests) + vendored dist/ hash cascade; no GOWA-owned file touched (D30); no migration; no secrets.
+- PR18 IN PROGRESS next (R-E3 badge fix, spec D32, plan Task 18).
