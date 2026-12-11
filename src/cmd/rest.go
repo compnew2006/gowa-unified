@@ -416,6 +416,12 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	liteScheduler := litejobs.NewScheduler(scheduleUsecase, sendUsecase, liteEmbeddedDeviceContext, nil)
 	schedules := liteservice.NewScheduleService(st, devices, liteScheduler, hub)
 	litehandler.RegisterScheduleRoutes(authed, schedules)
+
+	// Canned responses (PR8): team-global responses, tenant-scoped.
+	// Mounted on the shared authed group, BEFORE the admin group
+	// (which stays last).
+	canned := liteservice.NewCannedService(st)
+	litehandler.RegisterCannedRoutes(authed, canned)
 	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
 	// events. Wiring only — the sink enqueues to a bounded channel and
 	// never blocks the event loop. The device id is the storage
