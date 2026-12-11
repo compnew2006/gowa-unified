@@ -1008,7 +1008,7 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   frontend test + the re-vendor check. Plan Task 18 inserted, Final
   renumbered to Task 19; PROGRESS.md PR18 row TODO. Runs after PR17,
   before Final. PR15 reviewer unaffected (docs-only change on main).
-- RESEQUENCING (owner order 2026-12-11 ~22:48 EET, main @ TBD):
+- RESEQUENCING (owner order 2026-12-11 ~22:48 EET, main @ 938c500):
   D1 is the first fix. New order: PR16 = D1 embedded accounts
   (implement first after PR15), PR17 = D2 passcode setup, PR18 =
   English-only names (was PR16), PR19 = storage limit (was PR17),
