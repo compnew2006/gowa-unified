@@ -348,17 +348,15 @@ func (s *DeviceService) resolveRemoteClient(ctx context.Context, id, connectionI
 
 // resolveRemote resolves a remote device to its gateway client. An
 // explicit connectionID routes there directly (ownership + ClientFor,
-// as before). Without one, the connection is resolved server-side:
-// the caller's enabled connections are listed live and the device's
-// connection is the one that reports it — Lite's resolveDeviceConnection
-// over known devices (gateway-binding.ts), where "known" is the local
-// binding. The Go port has no local per-connection device rows until
-// PR5's caches, so "known" here is the live list: one fan-out per
-// connection-less remote op, isolated per connection (a down gateway
-// simply cannot confirm the device). Zero known connections is 404
-// DEVICE_CONNECTION_UNKNOWN; more than one is 400
-// DEVICE_CONNECTION_AMBIGUOUS (the caller must specify the connection) —
-// both mirror Lite. (Fix round 1, I2.)
+// as before). Without one, the connection is resolved from the local
+// per-connection device cache first (PR5, I2): a device the caller has
+// listed before resolves without any live call. On a cache miss the
+// connection is resolved server-side from the live lists (the PR4
+// fan-out), which also refreshes the cache as a side effect — so a
+// device resolves from local data on every call after its first list.
+// Zero known connections is 404 DEVICE_CONNECTION_UNKNOWN; more than
+// one is 400 DEVICE_CONNECTION_AMBIGUOUS (the caller must specify the
+// connection) — both mirror Lite. (Fix round 1, I2.)
 func (s *DeviceService) resolveRemote(ctx context.Context, id, connectionID string) (*remoteTarget, error) {
 	if strings.TrimSpace(connectionID) != "" {
 		client, err := s.resolveRemoteClient(ctx, id, connectionID)
@@ -379,6 +377,34 @@ func (s *DeviceService) resolveRemote(ctx context.Context, id, connectionID stri
 		if owner != tenantID {
 			return nil, store.ErrNotFound
 		}
+	}
+	// Cache first: the local per-connection rows (PR5). A hit avoids
+	// the live fan-out entirely; a stale hit (connection disabled or
+	// deleted since) surfaces the ClientFor error instead of silently
+	// re-probing — the cache is refreshed on every list, and a deleted
+	// connection's rows are dropped with it.
+	cacheTenant := tenantID
+	if isSuper {
+		cacheTenant = ""
+	}
+	if cached, err := s.store.FindDeviceConnection(ctx, cacheTenant, id); err == nil {
+		client, err := s.gateways.ClientFor(ctx, cached.ConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		remoteID := cached.GatewayDeviceID
+		if remoteID == "" {
+			remoteID = cached.DeviceID
+		}
+		return &remoteTarget{
+			client: client, connID: cached.ConnectionID, remoteID: remoteID,
+			device: &GowaDevice{
+				ID: remoteID, JID: cached.JID, DisplayName: cached.DisplayName,
+				PhoneNumber: cached.PhoneNumber, State: cached.State,
+			},
+		}, nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
 	}
 	remote, _, err := s.listRemoteConnectionDevices(ctx)
 	if err != nil {
@@ -500,6 +526,12 @@ func (s *DeviceService) listRemoteConnectionDevices(ctx context.Context) ([]remo
 				}
 			}
 			devices = kept
+			// Refresh the per-connection device cache (PR5, I2): the
+			// live list just fetched is the cache's source of truth.
+			// Best-effort — a cache write failure must never fail a
+			// list call. Super-admin lists skip the refresh (the cache
+			// is tenant-owned; the super-admin owns no tenant).
+			s.refreshConnectionDevices(ctx, tenantID, conn, devices)
 		}
 		out = append(out, remoteConnDevices{conn: conn, client: client, devices: devices})
 	}
@@ -569,6 +601,124 @@ func (s *DeviceService) listEmbeddedDevices(ctx context.Context) ([]DeviceInfo, 
 		out = append(out, s.toDeviceInfo(d, alias))
 	}
 	return out, liveIDs, nil
+}
+
+// refreshConnectionDevices writes one connection's live device list
+// into the per-connection cache (replace-all: a device the gateway no
+// longer lists is pruned). Best-effort — errors are ignored so a cache
+// write can never fail a list call.
+func (s *DeviceService) refreshConnectionDevices(ctx context.Context, tenantID string, conn *store.GatewayConnection, devices []GowaDevice) {
+	rows := make([]store.ConnectionDevice, 0, len(devices))
+	now := time.Now().UTC()
+	for _, d := range devices {
+		rows = append(rows, store.ConnectionDevice{
+			TenantID: tenantID, ConnectionID: conn.ID,
+			DeviceID: remoteCanonical(d), GatewayDeviceID: d.ID, JID: d.JID,
+			DisplayName: d.DisplayName, PhoneNumber: d.PhoneNumber, State: d.State,
+			LastSeenAt: now,
+		})
+	}
+	_ = s.store.UpsertConnectionDevices(ctx, tenantID, conn.ID, rows)
+}
+
+// ScopedDevice is one device with its connection attached — the inbox
+// service's fetch unit (embedded or remote).
+type ScopedDevice struct {
+	Embedded       bool
+	ConnectionID   string
+	ConnectionName string
+	// GatewayID is the id the remote gateway lists the device under
+	// (remote only) — the value the X-Device-Id header carries.
+	GatewayID string
+	// StorageID is the canonical id (storage JID when logged in, else
+	// the slot alias).
+	StorageID   string
+	DisplayName string
+	PhoneNumber string
+	State       string
+	// Client is the remote gateway client (remote only).
+	Client *GowaClient
+}
+
+// ListScopedDevices lists every device the caller may use with its
+// connection attached: the embedded manager's devices plus each enabled
+// remote connection's devices (tenant-filtered, isolated per
+// connection — the same shape as ListDevices, but keeping the remote
+// gateway id the inbox's device-scoped calls need).
+func (s *DeviceService) ListScopedDevices(ctx context.Context) ([]ScopedDevice, []ConnectionError, error) {
+	embedded, _, err := s.listEmbeddedDevices(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make([]ScopedDevice, 0, len(embedded))
+	for _, d := range embedded {
+		out = append(out, ScopedDevice{
+			Embedded: true, ConnectionID: EmbeddedConnectionID, ConnectionName: EmbeddedConnectionName,
+			StorageID: d.ID, DisplayName: d.ResolvedName, PhoneNumber: d.PhoneNumber, State: d.State,
+		})
+	}
+	remote, connErrs, err := s.listRemoteConnectionDevices(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, rc := range remote {
+		for _, d := range rc.devices {
+			out = append(out, ScopedDevice{
+				Embedded: false, ConnectionID: rc.conn.ID, ConnectionName: rc.conn.Name,
+				GatewayID: d.ID, StorageID: remoteCanonical(d),
+				DisplayName: firstNonEmpty(d.DisplayName, remoteCanonical(d)),
+				PhoneNumber: d.PhoneNumber, State: d.State,
+				Client: rc.client,
+			})
+		}
+	}
+	if connErrs == nil {
+		connErrs = []ConnectionError{}
+	}
+	return out, connErrs, nil
+}
+
+// ResolvedDevice is a device resolved to where it lives: the embedded
+// manager, or a remote gateway with the client to call it.
+type ResolvedDevice struct {
+	Embedded       bool
+	ConnectionID   string
+	ConnectionName string
+	// GatewayID is the id to pass to the remote gateway (remote only).
+	GatewayID string
+	// StorageID is the canonical id (storage JID when logged in, else
+	// the slot alias).
+	StorageID string
+	// SlotID is what the embedded usecase takes (embedded only).
+	SlotID string
+	// Client is the remote gateway client (remote only).
+	Client *GowaClient
+}
+
+// ResolveDevice resolves a device id to where it lives, with the
+// caller's tenancy enforced (cross-tenant → 404). It wraps
+// resolveTarget for callers outside this package (the inbox service).
+func (s *DeviceService) ResolveDevice(ctx context.Context, id, connectionID string) (*ResolvedDevice, error) {
+	target, err := s.resolveTarget(ctx, id, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.embedded {
+		return &ResolvedDevice{
+			Embedded: true, ConnectionID: EmbeddedConnectionID, ConnectionName: EmbeddedConnectionName,
+			StorageID: canonicalID(target.dev), SlotID: target.slotID,
+		}, nil
+	}
+	storageID := id
+	if target.remote.device != nil {
+		storageID = remoteCanonical(*target.remote.device)
+	}
+	return &ResolvedDevice{
+		Embedded: false, ConnectionID: target.remote.connID,
+		GatewayID: target.remote.remoteID,
+		StorageID: storageID,
+		Client:    target.remote.client,
+	}, nil
 }
 
 // ListDevices lists every device the caller may use: the embedded
@@ -651,7 +801,7 @@ func (s *DeviceService) listRemoteDeviceInfos(ctx context.Context) ([]DeviceInfo
 // ListUnifiedAccounts lists every account the caller may use: the
 // embedded devices plus each enabled remote connection's devices
 // (isolated — one down connection never fails the list; it falls back
-// to nothing, since remote devices gain local cache rows only in PR5).
+// to its cached devices when the live fetch fails — PR5, I2).
 // The same device id on two connections appears twice, tagged per
 // connection (Lite's listDevicesForAllConnections).
 func (s *DeviceService) ListUnifiedAccounts(ctx context.Context) ([]AccountSummary, error) {
@@ -747,6 +897,38 @@ func (s *DeviceService) listAccounts(ctx context.Context, includeCached bool) ([
 			})
 		}
 	}
+	// A failed (enabled but unreachable) connection contributes its
+	// cached devices to the accounts surface, never to the chat list
+	// (Lite's listDevicesForAllConnections; PR5, I2): the operator
+	// still sees the known accounts while the gateway is down. The
+	// connection error stays in the response either way.
+	for _, ce := range connErrs {
+		var cached []store.ConnectionDevice
+		var err error
+		if isSuper {
+			cached, err = s.store.ListAllConnectionDevices(ctx, ce.ConnectionID)
+		} else {
+			cached, err = s.store.ListConnectionDevices(ctx, tenantID, ce.ConnectionID)
+		}
+		if err != nil {
+			continue
+		}
+		for _, d := range cached {
+			key := ce.ConnectionID + "::" + d.DeviceID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			accounts = append(accounts, AccountSummary{
+				ID:          d.DeviceID,
+				DisplayName: firstNonEmpty(d.DisplayName, d.DeviceID),
+				PhoneNumber: strPtrOrNil(d.PhoneNumber), State: firstNonEmpty(d.State, "disconnected"),
+				JID:          strPtrOrNil(d.JID),
+				ConnectionID: ce.ConnectionID, ConnectionName: ce.ConnectionName,
+				Source: "cached", ConnectionStatus: "unreachable",
+			})
+		}
+	}
 	if includeCached && !isSuper {
 		// Known devices with no live entry: the tenant's mapped devices
 		// the embedded manager no longer lists (e.g. slot removed).
@@ -835,6 +1017,14 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 	if err := s.store.MapDevice(ctx, canonical, tenantID, alias); err != nil {
 		return nil, err
 	}
+	// Cache the device on its connection (PR5, I2) so later
+	// connection-less ops resolve locally.
+	_ = s.store.UpsertConnectionDevice(ctx, store.ConnectionDevice{
+		TenantID: tenantID, ConnectionID: connectionID,
+		DeviceID: canonical, GatewayDeviceID: created.ID, JID: created.JID,
+		DisplayName: created.DisplayName, PhoneNumber: created.PhoneNumber,
+		State: created.State, LastSeenAt: time.Now().UTC(),
+	})
 	return &DeviceInfo{
 		ID: canonical, PhoneNumber: created.PhoneNumber, DisplayName: created.DisplayName,
 		Alias: alias, ResolvedName: firstNonEmpty(alias, created.DisplayName, canonical),
@@ -917,7 +1107,8 @@ func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID st
 // remote gateway second (server-side resolution, I2) — and the handler
 // forwards any connection_id the caller sends.
 func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID string) error {
-	if _, err := s.tenantForWrite(ctx); err != nil {
+	tenantID, err := s.tenantForWrite(ctx)
+	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(connectionID) != "" {
@@ -929,6 +1120,7 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 			return err
 		}
 		_ = s.store.UnmapDevice(ctx, id)
+		_ = s.store.DeleteConnectionDevice(ctx, tenantID, rt.connID, id)
 		return nil
 	}
 	dev, slotID, err := s.resolveEmbedded(ctx, id)
@@ -953,7 +1145,13 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 	if err := rt.client.DeleteDevice(ctx, rt.remoteID); err != nil {
 		return err
 	}
-	for _, key := range dedupeKeys(remoteCanonical(*rt.device), rt.device.ID, rt.device.JID, id) {
+	// Drop the device's cache row on its connection (PR5, I2).
+	_ = s.store.DeleteConnectionDevice(ctx, tenantID, rt.connID, id)
+	keys := []string{id}
+	if rt.device != nil {
+		keys = dedupeKeys(remoteCanonical(*rt.device), rt.device.ID, rt.device.JID, id)
+	}
+	for _, key := range keys {
 		if key != "" {
 			_ = s.store.UnmapDevice(ctx, key)
 		}

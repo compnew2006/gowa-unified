@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
+	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
+	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatwoot"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/uiasset"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
@@ -364,8 +366,49 @@ func registerLiteAPI(apiGroup fiber.Router) error {
 	litehandler.RegisterTenancyRoutes(authed, tenants)
 	litehandler.RegisterDeviceRoutes(authed, devices)
 	litehandler.RegisterGatewayRoutes(authed, gateways)
+	// Inbox (PR5): unified inbox (read) on the shared authed group,
+	// BEFORE the admin group (which stays last).
+	inbox := liteservice.NewInboxService(st, tenants, devices, gateways, chatStorageRepo,
+		liteEmbeddedMediaFetcher, liteEmbeddedAvatarFetcher)
+	litehandler.RegisterInboxRoutes(authed, inbox)
 	litehandler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 	return nil
+}
+
+// liteEmbeddedMediaFetcher downloads one message's media on the
+// embedded device via the message usecase (PR5). deviceID is the
+// canonical storage id (a JID); the device manager resolves it to the
+// live instance. The service validated tenancy before calling this.
+func liteEmbeddedMediaFetcher(ctx context.Context, deviceID, chatJID, messageID string) (string, string, int64, error) {
+	inst, _, err := whatsapp.GetDeviceManager().ResolveDevice(deviceID)
+	if err != nil {
+		return "", "", 0, err
+	}
+	resp, err := messageUsecase.DownloadMedia(whatsapp.ContextWithDevice(ctx, inst),
+		domainMessage.DownloadMediaRequest{MessageID: messageID, Phone: chatJID})
+	if err != nil {
+		return "", "", 0, err
+	}
+	return resp.MIMEType, resp.FilePath, resp.FileSize, nil
+}
+
+// liteEmbeddedAvatarFetcher fetches one JID's avatar on the embedded
+// device via the user usecase, then downloads the CDN URL through the
+// SSRF-safe public fetch (PR5). An unset avatar is ErrAvatarNotSet.
+func liteEmbeddedAvatarFetcher(ctx context.Context, deviceID, jid string) (string, []byte, error) {
+	inst, _, err := whatsapp.GetDeviceManager().ResolveDevice(deviceID)
+	if err != nil {
+		return "", nil, err
+	}
+	resp, err := userUsecase.Avatar(whatsapp.ContextWithDevice(ctx, inst),
+		domainUser.AvatarRequest{Phone: jid})
+	if err != nil {
+		return "", nil, err
+	}
+	if resp.URL == "" {
+		return "", nil, liteservice.ErrAvatarNotSet
+	}
+	return liteservice.FetchPublicImage(ctx, resp.URL)
 }
 
 func registerUIRoute(apiGroup fiber.Router, ctx context.Context) {

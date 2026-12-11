@@ -1,0 +1,311 @@
+// Inbox routes (PR5): the unified inbox (read) for the Lite UI.
+// Mounted on the shared authed group behind RequireAuth (see
+// registerLiteAPI in cmd/rest.go) — every route is tenant-scoped by
+// the session, and cross-tenant reads are 404, never 403.
+package handler
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/gofiber/fiber/v3"
+)
+
+// RegisterInboxRoutes mounts the 14 unified-inbox routes.
+func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
+	r.Get("/unified/chats", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		q := service.ChatListQuery{
+			Limit:      queryInt(c, "limit", 100),
+			Offset:     queryInt(c, "offset", 0),
+			Search:     strings.TrimSpace(c.Query("search")),
+			Tab:        strings.TrimSpace(c.Query("tab")),
+			AssignedTo: strings.TrimSpace(c.Query("assigned_to")),
+			ListID:     int64(queryInt(c, "list_id", 0)),
+		}
+		res, err := svc.ListChats(c.Context(), userID, q)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	r.Get("/unified/chats/:deviceId/:jid/messages", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		res, err := svc.ListMessages(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			queryInt(c, "limit", 50), queryInt(c, "offset", 0),
+			strings.TrimSpace(c.Query("search")),
+			c.Query("media_only") == "true" || c.Query("media_only") == "1")
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/read", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		seq, err := svc.MarkChatRead(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"last_read_seq": seq}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/unread", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Unread *bool `json:"unread"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		deviceID, jid, connID := c.Params("deviceId"), c.Params("jid"), requestConnectionID(c)
+		if body.Unread != nil && !*body.Unread {
+			seq, err := svc.MarkChatRead(c.Context(), userID, deviceID, jid, connID)
+			if err != nil {
+				return writeError(c, err)
+			}
+			return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+				"results": fiber.Map{"last_read_seq": seq}})
+		}
+		if err := svc.MarkChatUnread(c.Context(), userID, deviceID, jid, connID); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok"})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/favourite", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Favourite *bool `json:"favourite"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		fav := true
+		if body.Favourite != nil {
+			fav = *body.Favourite
+		}
+		if err := svc.SetChatFavourite(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), fav); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"favourite": fav}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/mute", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Duration string `json:"duration"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		mutedUntilMs, err := svc.SetChatMute(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), body.Duration)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"muted_until_ms": mutedUntilMs}})
+	})
+
+	r.Put("/unified/chats/:deviceId/:jid/lists", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			ListIDs []int64 `json:"list_ids"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		saved, err := svc.SetChatListMembership(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), body.ListIDs)
+		if err != nil {
+			return writeError(c, err)
+		}
+		if saved == nil {
+			saved = []int64{}
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"list_ids": saved}})
+	})
+
+	r.Get("/unified/chat-lists", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		lists, err := svc.ListChatLists(c.Context(), userID)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"data": toChatListResponses(lists)}})
+	})
+
+	r.Post("/unified/chat-lists", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		created, err := svc.CreateChatList(c.Context(), userID, body.Name)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"code": "SUCCESS",
+			"message": "chat list created", "results": toChatListResponse(*created)})
+	})
+
+	r.Delete("/unified/chat-lists/:id", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code": "VALIDATION_ERROR", "message": "invalid chat list id",
+			})
+		}
+		deleted, err := svc.DeleteChatList(c.Context(), userID, id)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"deleted": deleted}})
+	})
+
+	r.Get("/unified/media/download", func(c fiber.Ctx) error {
+		deviceID, messageID, phone := mediaDownloadParams(c)
+		if deviceID == "" || messageID == "" || phone == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code":    "VALIDATION_ERROR",
+				"message": "deviceId, messageId and phone are required",
+			})
+		}
+		dl, err := svc.DownloadMedia(c.Context(), deviceID, phone, messageID, requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": dl})
+	})
+
+	r.Get("/unified/media/thumbnail", func(c fiber.Ctx) error {
+		deviceID, messageID, phone := mediaDownloadParams(c)
+		if deviceID == "" || messageID == "" || phone == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code":    "VALIDATION_ERROR",
+				"message": "deviceId, messageId and phone are required",
+			})
+		}
+		thumb, err := svc.MediaThumbnail(c.Context(), deviceID, phone, messageID, requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		c.Set("Content-Type", thumb.ContentType)
+		c.Set("Cache-Control", "public, max-age=600")
+		c.Set("X-Thumbnail-Width", strconv.Itoa(thumb.Width))
+		c.Set("X-Thumbnail-Height", strconv.Itoa(thumb.Height))
+		return c.Send(thumb.Data)
+	})
+
+	r.Get("/unified/media/file", func(c fiber.Ctx) error {
+		deviceID := strings.TrimSpace(c.Query("deviceId"))
+		chatJID := strings.TrimSpace(c.Query("chatJid"))
+		messageID := strings.TrimSpace(c.Query("messageId"))
+		if deviceID == "" || chatJID == "" || messageID == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code":    "VALIDATION_ERROR",
+				"message": "deviceId, chatJid and messageId are required",
+			})
+		}
+		ct, filename, data, err := svc.MediaFile(c.Context(), deviceID, chatJID, messageID, requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		c.Set("Content-Type", ct)
+		c.Set("Content-Disposition", "inline; filename=\""+sanitizeFilename(filename)+"\"")
+		c.Set("Cache-Control", "public, max-age=600")
+		return c.Send(data)
+	})
+
+	r.Get("/unified/avatar", func(c fiber.Ctx) error {
+		deviceID := strings.TrimSpace(c.Query("deviceId"))
+		jid := strings.TrimSpace(c.Query("jid"))
+		if deviceID == "" || jid == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code":    "VALIDATION_ERROR",
+				"message": "deviceId and jid are required",
+			})
+		}
+		ct, data, found, err := svc.Avatar(c.Context(), deviceID, jid, requestConnectionID(c),
+			c.Query("force") == "true" || c.Query("force") == "1")
+		if err != nil {
+			return writeError(c, err)
+		}
+		if !found {
+			return c.SendStatus(fiber.StatusNoContent)
+		}
+		c.Set("Content-Type", ct)
+		c.Set("Cache-Control", "public, max-age=86400")
+		return c.Send(data)
+	})
+}
+
+// queryInt reads an integer query param, defaulting when absent or
+// unparsable (Fiber v3 has no QueryInt).
+func queryInt(c fiber.Ctx, name string, def int) int {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+// mediaDownloadParams reads the download/thumbnail query: deviceId,
+// messageId and phone (the chat JID — Lite's download route names the
+// chat "phone", as in the GOWA download endpoint).
+func mediaDownloadParams(c fiber.Ctx) (deviceID, messageID, phone string) {
+	return strings.TrimSpace(c.Query("deviceId")),
+		strings.TrimSpace(c.Query("messageId")),
+		strings.TrimSpace(c.Query("phone"))
+}
+
+// toChatListResponse renders one list with the UI's field names
+// (store.ChatList has no JSON tags).
+func toChatListResponse(l store.ChatList) fiber.Map {
+	return fiber.Map{
+		"id": l.ID, "name": l.Name, "chat_count": l.ChatCount,
+		"created_at": l.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+		"updated_at": l.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+	}
+}
+
+func toChatListResponses(lists []store.ChatList) []fiber.Map {
+	out := make([]fiber.Map, 0, len(lists))
+	for _, l := range lists {
+		out = append(out, toChatListResponse(l))
+	}
+	return out
+}
+
+// sanitizeFilename strips path separators and quotes from a filename
+// used in Content-Disposition.
+func sanitizeFilename(name string) string {
+	name = strings.ReplaceAll(name, "/", "_")
+	name = strings.ReplaceAll(name, "\\", "_")
+	name = strings.ReplaceAll(name, "\"", "_")
+	name = strings.ReplaceAll(name, "\r", "_")
+	name = strings.ReplaceAll(name, "\n", "_")
+	if name == "" {
+		name = "file"
+	}
+	return name
+}
