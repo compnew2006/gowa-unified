@@ -603,6 +603,43 @@ ALTER TABLE cached_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE cached_messages ADD COLUMN edited_at TEXT;
 `,
 	},
+	{
+		version: 6,
+		name:    "006_schedules",
+		sql: `
+-- PR7 schedule ownership (Lite server/db/schema.ts schedule_ownership
+-- DDL + server/db/schedule-ownership-repo.ts, PLUS a NOT NULL
+-- tenant_id per spec D15/R-T3; INTEGER unix seconds per the Go
+-- convention, not Lite's TEXT created_at). The gateway schedule rows
+-- themselves live in GOWA's chat storage (usecase.ScheduleService);
+-- Lite owns ONLY the ownership rows: who created each schedule, on
+-- which connection/device, for which chat — the P0-2 ownership rule
+-- (an agent manages only their own schedules; admins/supervisors
+-- manage all) and the can_manage list annotation.
+--
+-- Deliberate deviation from Lite's DDL: NO foreign key on
+-- connection_id. Lite references gowa_connections(id), but the
+-- embedded connection ("", spec D8) has no row there; an FK would
+-- reject every embedded-device ownership stamp. No FK on
+-- created_by_user_id either (Lite Task 3.2/D5: ownership history
+-- must survive its creator's deletion).
+CREATE TABLE IF NOT EXISTS schedule_ownership (
+  connection_id TEXT NOT NULL DEFAULT '',
+  schedule_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  created_by_user_id INTEGER NOT NULL,
+  created_by_name TEXT NOT NULL DEFAULT '',
+  chat_jid TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, schedule_id)
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_ownership_tenant_device
+  ON schedule_ownership(tenant_id, device_id);
+CREATE INDEX IF NOT EXISTS idx_schedule_ownership_creator
+  ON schedule_ownership(created_by_user_id);
+`,
+	},
 }
 
 // applyMigrations applies, in order and each inside its own transaction,

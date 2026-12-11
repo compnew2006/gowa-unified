@@ -5,6 +5,7 @@
 // *service.QuotaError → 409 QUOTA_EXCEEDED; *service.TenantExpiredError →
 // 403 TENANT_EXPIRED; service.ErrNoPlan → 409 NO_PLAN;
 // *service.ValidationError → 400 VALIDATION_ERROR;
+// service.ErrForbidden → 403 FORBIDDEN (schedule ownership rule, PR7);
 // *service.GatewayError → its status + code (gateway registry / remote
 // calls); anything else → 500.
 package handler
@@ -53,6 +54,10 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.As(err, &valErr):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"code": "VALIDATION_ERROR", "message": valErr.Error(),
+		})
+	case errors.Is(err, service.ErrForbidden):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "FORBIDDEN", "message": "not allowed to manage this schedule",
 		})
 	case errors.Is(err, service.ErrSendInProgress):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
