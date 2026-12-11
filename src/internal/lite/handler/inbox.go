@@ -38,8 +38,10 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	})
 
 	r.Get("/unified/chats/:deviceId/:jid/messages", service.RequireAnyPermission("chats:read", "groups:read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
-		res, err := svc.ListMessages(c.Context(), userID,
+		// PR12: the redacting variant (Lite inbox-message-fetch.ts) —
+		// a caller without chat-content access gets an empty page
+		// with content_redacted, never the messages.
+		res, err := svc.ListMessagesForUser(c.Context(), service.SessionUserFromLocals(c),
 			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
 			queryInt(c, "limit", 50), queryInt(c, "offset", 0),
 			strings.TrimSpace(c.Query("search")),

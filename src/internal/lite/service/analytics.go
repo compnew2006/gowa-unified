@@ -24,13 +24,12 @@ import (
 // - per-agent "messages sent today" is NOT a Lite figure (Lite never
 //   records which user sent a message) — dropped, not invented.
 //
-// DG-1 — DEFERRED GAP (owning PR: PR12 lifecycle):
-// chat_assignments and chat_lifecycle_events are PR12-owned tables
-// (store/migrations.go inventory) and do not exist yet, so openChats,
+// DG-1 — CLOSED by PR12 (lifecycle): chat_assignments and
+// chat_lifecycle_events exist (migration 010), so openChats,
 // waitingChats, closedToday, assignedNow and per-agent closedToday
-// are NOT computable in PR10. They are returned as 0 — a documented
-// placeholder, not a measured zero — until PR12 lands its tables and
-// this service reads them. Do NOT present these zeros as real counts.
+// are computed from them (Lite server/db/analytics-repo.ts).
+// Counts are tenant-scoped and pair-scoped exactly like the
+// message counts below.
 //
 // Tenancy (spec D13–D20): every count is scoped to the caller's
 // tenant; a super-admin owns no tenant, so its overview is zeros and
@@ -121,8 +120,22 @@ func (s *AnalyticsService) Overview(ctx context.Context, user *store.SessionUser
 	}
 	ov.MessagesReceivedToday = received
 	ov.MessagesSentToday = sent
-	// DG-1: OpenChats, WaitingChats and ClosedToday stay 0 until PR12
-	// creates chat_assignments / chat_lifecycle_events.
+	// DG-1 (PR12): open/waiting/closed from the lifecycle tables.
+	open, err := s.st.CountOpenChats(ctx, tenantID, pairs)
+	if err != nil {
+		return nil, err
+	}
+	waiting, err := s.st.CountWaitingChats(ctx, tenantID, pairs)
+	if err != nil {
+		return nil, err
+	}
+	closed, err := s.st.CountClosedChatsToday(ctx, tenantID, pairs, startMs, endMs)
+	if err != nil {
+		return nil, err
+	}
+	ov.OpenChats = open
+	ov.WaitingChats = waiting
+	ov.ClosedToday = closed
 	return ov, nil
 }
 
@@ -132,7 +145,7 @@ func (s *AnalyticsService) Overview(ctx context.Context, user *store.SessionUser
 // Arabic names, noted as a deviation for locale edge cases). A
 // device-restricted caller sees only their own row. A super-admin's
 // list is empty (it owns no tenant). The now parameter is the Riyadh
-// day for per-agent closedToday — unused until DG-1 lands (PR12).
+// day for per-agent closedToday (DG-1, wired by PR12).
 func (s *AnalyticsService) Agents(ctx context.Context, user *store.SessionUser, now time.Time) ([]AgentAnalyticsRow, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {
@@ -147,6 +160,26 @@ func (s *AnalyticsService) Agents(ctx context.Context, user *store.SessionUser, 
 	}
 	pairs := analyticsPairs(user)
 	restricted := len(pairs) > 0
+	_, startMs, endMs := RiyadhDayBounds(now)
+	// DG-1 (PR12): per-agent assigned-now and closed-today from the
+	// lifecycle tables (Lite listAssignedChatCountsByUser /
+	// listClosedChatCountsByActor).
+	assignedRows, err := s.st.ListAssignedChatCountsByUser(ctx, tenantID, pairs)
+	if err != nil {
+		return nil, err
+	}
+	closedRows, err := s.st.ListClosedChatCountsByActor(ctx, tenantID, pairs, startMs, endMs)
+	if err != nil {
+		return nil, err
+	}
+	assignedByUser := map[int64]int{}
+	for _, r := range assignedRows {
+		assignedByUser[r.AssignedUserID] = r.N
+	}
+	closedByUser := map[int64]int{}
+	for _, r := range closedRows {
+		closedByUser[r.ActorUserID] = r.N
+	}
 	rows := make([]AgentAnalyticsRow, 0, len(users))
 	for _, u := range users {
 		// Lite: admins never appear, inactive users never appear.
@@ -159,8 +192,7 @@ func (s *AnalyticsService) Agents(ctx context.Context, user *store.SessionUser, 
 		}
 		rows = append(rows, AgentAnalyticsRow{
 			UserID: u.ID, Username: u.Username, DisplayName: u.DisplayName,
-			// DG-1: AssignedNow and ClosedToday stay 0 until PR12
-			// creates chat_assignments / chat_lifecycle_events.
+			AssignedNow: assignedByUser[u.ID], ClosedToday: closedByUser[u.ID],
 		})
 	}
 	sort.SliceStable(rows, func(i, j int) bool {

@@ -41,7 +41,8 @@ import (
 //   - PR8 (canned): canned_responses.
 //   - PR12 (lifecycle): conversation_notes, note_edit_history,
 //     chat_assignments, chat_lifecycle_events, chat_device_states,
-//     deleted_chats, chat_close_ratings.
+//     deleted_chats, chat_close_ratings. Created by migration 010;
+//     no later PR re-creates them.
 //   - PR13 (business hours): device_business_settings,
 //     business_hour_windows, away_reply_log, pending_away_replies,
 //     device_daily_reset_settings, call_auto_reject_logs.
@@ -742,6 +743,168 @@ ALTER TABLE roles_new RENAME TO roles;
 CREATE UNIQUE INDEX idx_roles_tenant_slug ON roles(tenant_id, slug COLLATE NOCASE);
 CREATE UNIQUE INDEX idx_roles_tenant_name ON roles(tenant_id, name COLLATE NOCASE);
 CREATE INDEX idx_roles_tenant_id ON roles(tenant_id);
+`,
+	},
+	{
+		version: 10,
+		name:    "010_lifecycle",
+		sql: `
+-- PR12 lifecycle tables (Lite server/db/schema.ts DDL for the seven
+-- tables + server/db/chat-notes.ts, chat-device-states.ts,
+-- close-rating-repo.ts, lifecycle-repo.ts, PLUS a NOT NULL
+-- tenant_id per spec D15/R-T3 on every table; INTEGER unix seconds
+-- per the Go convention for created_at/updated_at/assigned_at/
+-- claimed_at/closed_at/rated_at, while *_ms columns keep Lite's
+-- millisecond values — last_activity_ms, created_at_ms, expires_at,
+-- sent_at, pinned_at_ms, blocked_at_ms, cleared_before_ms,
+-- deleted_before_ms, deleted_at_ms — because Lite compares them in
+-- ms (rating window, tombstone guard, pin/block ordering).
+--
+-- Deliberate deviations from Lite's DDL (same reasons as PR7's
+-- schedule_ownership): NO foreign key on connection_id — Lite
+-- references gowa_connections(id), but the embedded connection ("",
+-- spec D8) has no row there; an FK would reject every
+-- embedded-device row. No FK on note_edit_history.edited_by_id
+-- either (Lite Task 3.2/D5: history must survive its editor's
+-- deletion; the column is NOT NULL so SET NULL is impossible).
+-- The chat_close_ratings PK stays closed_event_id alone (Lite
+-- shape): lifecycle event ids come from one shared AUTOINCREMENT
+-- sequence, so they are globally unique across tenants.
+CREATE TABLE IF NOT EXISTS conversation_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  created_by_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_by_name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  is_pinned INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_notes_chat
+  ON conversation_notes(tenant_id, connection_id, device_id, chat_jid, is_pinned DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS note_edit_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  note_id INTEGER NOT NULL REFERENCES conversation_notes(id) ON DELETE CASCADE,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  edited_by_id INTEGER NOT NULL,
+  edited_by_name TEXT NOT NULL,
+  previous_content TEXT NOT NULL,
+  new_content TEXT NOT NULL,
+  edited_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_note_edit_history_note
+  ON note_edit_history(tenant_id, note_id, edited_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS chat_assignments (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'open', 'closed')),
+  assigned_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  assigned_at INTEGER,
+  claimed_at INTEGER,
+  closed_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  closed_at INTEGER,
+  close_reason TEXT NOT NULL DEFAULT '',
+  cached_title TEXT NOT NULL DEFAULT '',
+  last_activity_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id, chat_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_assignments_status_owner
+  ON chat_assignments(tenant_id, status, assigned_user_id, last_activity_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_assignments_status_device_activity
+  ON chat_assignments(tenant_id, connection_id, status, device_id, last_activity_ms DESC);
+
+CREATE TABLE IF NOT EXISTS chat_lifecycle_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  target_name TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_chat_lifecycle_events_chat
+  ON chat_lifecycle_events(tenant_id, connection_id, device_id, chat_jid, id ASC);
+
+CREATE TABLE IF NOT EXISTS chat_device_states (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  is_pinned INTEGER NOT NULL DEFAULT 0,
+  pinned_at_ms INTEGER NOT NULL DEFAULT 0,
+  archived_override INTEGER,
+  is_blocked INTEGER NOT NULL DEFAULT 0,
+  blocked_at_ms INTEGER NOT NULL DEFAULT 0,
+  cleared_before_ms INTEGER NOT NULL DEFAULT 0,
+  deleted_before_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id, chat_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_device_states_pinned
+  ON chat_device_states(tenant_id, connection_id, device_id, is_pinned DESC, pinned_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS deleted_chats (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  deleted_at_ms INTEGER NOT NULL,
+  deleted_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  deleted_by_name TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id, chat_jid)
+);
+
+CREATE TABLE IF NOT EXISTS chat_close_ratings (
+  closed_event_id INTEGER PRIMARY KEY,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  rated_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  rated_user_name TEXT NOT NULL DEFAULT '',
+  closed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL CHECK(status IN ('queued', 'sending', 'pending', 'rated', 'expired', 'failed')),
+  expires_at INTEGER NOT NULL,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  sent_at INTEGER,
+  prompt_message_id TEXT,
+  reply_message_id TEXT,
+  score INTEGER CHECK(score BETWEEN 1 AND 5),
+  rated_at INTEGER,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_close_rating_pending_chat
+  ON chat_close_ratings (tenant_id, connection_id, device_id, chat_jid) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_close_rating_queued
+  ON chat_close_ratings (closed_event_id) WHERE status = 'queued';
+CREATE INDEX IF NOT EXISTS idx_close_rating_pending_webhook
+  ON chat_close_ratings (chat_jid, expires_at) WHERE status = 'pending';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_close_rating_reply
+  ON chat_close_ratings (tenant_id, connection_id, device_id, chat_jid, reply_message_id) WHERE reply_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_close_rating_report
+  ON chat_close_ratings (tenant_id, connection_id, device_id, rated_at DESC) WHERE status = 'rated';
+CREATE INDEX IF NOT EXISTS idx_close_rating_device_status
+  ON chat_close_ratings (tenant_id, device_id, status, rated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_close_rating_user_report
+  ON chat_close_ratings (tenant_id, rated_user_id, rated_at DESC) WHERE status = 'rated';
 `,
 	},
 }
