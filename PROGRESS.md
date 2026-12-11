@@ -397,3 +397,7 @@ serves the Lite UI + GOWA API with no extra setup.
 - OPEN (owner decision): relicense the Gowa-Lite UI to MIT (he owns it — one word makes the whole binary cleanly MIT) or keep it Proprietary.
 - FOLLOW-UP (deferred): rebuild-lite-ui.sh should copy/verify LICENSE-GOWA-LITE on every rebuild so the copy never goes stale.
 - DECIDED 20:00 EET (owner): keep the Gowa-Lite UI Proprietary as-is. No relicense to MIT. The no-distribution rule in NOTICE.md stands — the combined binary must not be distributed to anyone without his written commercial license for the UI.
+
+**Ponytail adopted 2026-12-11 (owner order ~20:01 EET)**
+- Ponytail (DietrichGebert/ponytail, MIT, 209,141 stars): "lazy senior dev" rules — smallest change that fully solves the task, reuse-first ladder (existing code → stdlib/platform → installed dep → one line → minimum code), deletion beats addition, bug fix at the root cause once. Installed as workspace skill `ponytail` (verbatim SKILL.md). Adoption doc: docs/superpowers/ponytail.md (force-added, like spec/plan).
+- Level: full (default). NOT ultra (never question the owner's ordered scope), NOT lite (no questions to the owner). Applies inside the plan's task boundaries from PR12 onward; reviewer in every PR must flag unnecessary new code. Never cut: tenant isolation, auth, validation, error handling, security, tests for non-trivial logic. Benchmark claims (-53% code, -45% tokens) are the author's own, not a promise here — expected gain is smaller diffs + reuse-first reviews.
