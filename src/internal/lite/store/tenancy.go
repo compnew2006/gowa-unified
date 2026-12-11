@@ -1,0 +1,637 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrSuperAdminExists is returned when a platform super-admin already
+// exists and another bootstrap is attempted.
+var ErrSuperAdminExists = errors.New("lite store: a super-admin already exists")
+
+// Plan is one row of plans: the four super-admin knobs (spec D14/R-T2) —
+// max WhatsApp devices/accounts, max Lite users, storage quota in bytes,
+// and the plan duration in days (informational; expiry itself lives on
+// the tenant as expires_at).
+type Plan struct {
+	ID                string
+	Name              string
+	MaxDevices        int
+	MaxUsers          int
+	StorageQuotaBytes int64
+	DurationDays      int
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+// Tenant is one row of tenants: a customer organisation with a plan and
+// an optional expiry. ExpiresAt nil means "never expires".
+type Tenant struct {
+	ID        string
+	Name      string
+	PlanID    string
+	ExpiresAt *time.Time
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// User is one row of users (Lite shape: INTEGER id, bcrypt password_hash).
+// TenantID is nil ONLY for the platform super-admin (role super_admin);
+// every other user belongs to exactly one tenant.
+type User struct {
+	ID           int64
+	TenantID     *string
+	Username     string
+	DisplayName  string
+	Role         string // admin | agent | super_admin
+	PasswordHash string
+	IsActive     bool
+	CreatedAt    time.Time
+}
+
+// DeviceMapping is one row of tenant_devices: a GOWA device storage ID
+// (client.Store.ID.ToNonAD().String(), spec D7/D19) mapped to its tenant.
+type DeviceMapping struct {
+	DeviceID  string
+	TenantID  string
+	Alias     string
+	CreatedAt time.Time
+}
+
+func newID(prefix string) string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("lite store: random id: %v", err))
+	}
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+func unix(t time.Time) int64 { return t.Unix() }
+
+func fromUnix(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
+
+func fromUnixPtr(sec sql.NullInt64) *time.Time {
+	if !sec.Valid {
+		return nil
+	}
+	t := fromUnix(sec.Int64)
+	return &t
+}
+
+func toUnixPtr(t *time.Time) sql.NullInt64 {
+	if t == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: t.Unix(), Valid: true}
+}
+
+func toNullString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanPlan(row rowScanner) (*Plan, error) {
+	var p Plan
+	var created, updated int64
+	if err := row.Scan(&p.ID, &p.Name, &p.MaxDevices, &p.MaxUsers,
+		&p.StorageQuotaBytes, &p.DurationDays, &created, &updated); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	p.CreatedAt = fromUnix(created)
+	p.UpdatedAt = fromUnix(updated)
+	return &p, nil
+}
+
+func scanTenant(row rowScanner) (*Tenant, error) {
+	var t Tenant
+	var planID sql.NullString
+	var expires sql.NullInt64
+	var created, updated int64
+	if err := row.Scan(&t.ID, &t.Name, &planID, &expires, &created, &updated); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	t.PlanID = planID.String
+	t.ExpiresAt = fromUnixPtr(expires)
+	t.CreatedAt = fromUnix(created)
+	t.UpdatedAt = fromUnix(updated)
+	return &t, nil
+}
+
+func scanUser(row rowScanner) (*User, error) {
+	var u User
+	var tenantID sql.NullString
+	var created int64
+	var active int
+	if err := row.Scan(&u.ID, &tenantID, &u.Username, &u.DisplayName,
+		&u.Role, &u.PasswordHash, &active, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if tenantID.Valid {
+		u.TenantID = &tenantID.String
+	}
+	u.IsActive = active != 0
+	u.CreatedAt = fromUnix(created)
+	return &u, nil
+}
+
+// --- Plans ---
+
+// CreatePlan inserts a plan, generating its ID and timestamps when empty.
+func (s *Store) CreatePlan(ctx context.Context, p *Plan) (*Plan, error) {
+	if p.ID == "" {
+		p.ID = newID("plan")
+	}
+	now := time.Now().UTC()
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, duration_days, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DurationDays,
+		unix(p.CreatedAt), unix(p.UpdatedAt))
+	if err != nil {
+		return nil, fmt.Errorf("lite store: create plan: %w", err)
+	}
+	return p, nil
+}
+
+// GetPlan returns one plan by ID, or ErrNotFound.
+func (s *Store) GetPlan(ctx context.Context, id string) (*Plan, error) {
+	return scanPlan(s.db.QueryRowContext(ctx, `
+SELECT id, name, max_devices, max_users, storage_quota_bytes, duration_days, created_at, updated_at
+FROM plans WHERE id = ?`, id))
+}
+
+// ListPlans returns all plans ordered by name.
+func (s *Store) ListPlans(ctx context.Context) ([]*Plan, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, max_devices, max_users, storage_quota_bytes, duration_days, created_at, updated_at
+FROM plans ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*Plan
+	for rows.Next() {
+		p, err := scanPlan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// UpdatePlan rewrites a plan's limits (matched by ID).
+func (s *Store) UpdatePlan(ctx context.Context, p *Plan) error {
+	p.UpdatedAt = time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE plans SET name = ?, max_devices = ?, max_users = ?, storage_quota_bytes = ?,
+  duration_days = ?, updated_at = ? WHERE id = ?`,
+		p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DurationDays,
+		unix(p.UpdatedAt), p.ID)
+	if err != nil {
+		return fmt.Errorf("lite store: update plan: %w", err)
+	}
+	return expectOneRow(res, "plan")
+}
+
+// DeletePlan removes a plan. It refuses while any tenant still references
+// the plan — unassigning tenants silently would leave them planless and
+// every quota check failing.
+func (s *Store) DeletePlan(ctx context.Context, id string) error {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tenants WHERE plan_id = ?", id).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("lite store: cannot delete plan %s: still assigned to %d tenant(s)", id, n)
+	}
+	res, err := s.db.ExecContext(ctx, "DELETE FROM plans WHERE id = ?", id)
+	if err != nil {
+		return fmt.Errorf("lite store: delete plan: %w", err)
+	}
+	return expectOneRow(res, "plan")
+}
+
+// --- Tenants ---
+
+// CreateTenant inserts a tenant, generating its ID and timestamps when
+// empty. An empty PlanID stores NULL (no plan assigned yet).
+func (s *Store) CreateTenant(ctx context.Context, t *Tenant) (*Tenant, error) {
+	if t.ID == "" {
+		t.ID = newID("tnt")
+	}
+	now := time.Now().UTC()
+	t.CreatedAt = now
+	t.UpdatedAt = now
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO tenants (id, name, plan_id, expires_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Name, toNullString(t.PlanID), toUnixPtr(t.ExpiresAt),
+		unix(t.CreatedAt), unix(t.UpdatedAt))
+	if err != nil {
+		return nil, fmt.Errorf("lite store: create tenant: %w", err)
+	}
+	return t, nil
+}
+
+// CreateTenantWithAdmin inserts a tenant and its first admin in one
+// transaction: the two rows appear together or not at all.
+func (s *Store) CreateTenantWithAdmin(ctx context.Context, t *Tenant, admin *User) (*Tenant, *User, error) {
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if t.ID == "" {
+			t.ID = newID("tnt")
+		}
+		now := time.Now().UTC()
+		t.CreatedAt = now
+		t.UpdatedAt = now
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO tenants (id, name, plan_id, expires_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+			t.ID, t.Name, toNullString(t.PlanID), toUnixPtr(t.ExpiresAt),
+			unix(t.CreatedAt), unix(t.UpdatedAt)); err != nil {
+			return fmt.Errorf("lite store: create tenant: %w", err)
+		}
+		admin.TenantID = &t.ID
+		admin.CreatedAt = now
+		res, err := tx.ExecContext(ctx, `
+INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			admin.TenantID, admin.Username, admin.DisplayName, admin.Role,
+			admin.PasswordHash, boolInt(admin.IsActive), unix(now))
+		if err != nil {
+			return fmt.Errorf("lite store: create tenant admin: %w", err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		admin.ID = id
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return t, admin, nil
+}
+
+// GetTenant returns one tenant by ID, or ErrNotFound.
+func (s *Store) GetTenant(ctx context.Context, id string) (*Tenant, error) {
+	return scanTenant(s.db.QueryRowContext(ctx, `
+SELECT id, name, plan_id, expires_at, created_at, updated_at
+FROM tenants WHERE id = ?`, id))
+}
+
+// ListTenants returns all tenants ordered by creation time.
+func (s *Store) ListTenants(ctx context.Context) ([]*Tenant, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, plan_id, expires_at, created_at, updated_at
+FROM tenants ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*Tenant
+	for rows.Next() {
+		t, err := scanTenant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// UpdateTenant rewrites a tenant's name/plan/expiry (matched by ID).
+func (s *Store) UpdateTenant(ctx context.Context, t *Tenant) error {
+	t.UpdatedAt = time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE tenants SET name = ?, plan_id = ?, expires_at = ?, updated_at = ? WHERE id = ?`,
+		t.Name, toNullString(t.PlanID), toUnixPtr(t.ExpiresAt), unix(t.UpdatedAt), t.ID)
+	if err != nil {
+		return fmt.Errorf("lite store: update tenant: %w", err)
+	}
+	return expectOneRow(res, "tenant")
+}
+
+// DeleteTenant removes a tenant; its users, device mappings and storage
+// usage go with it via ON DELETE CASCADE. (Data-retention on expiry is a
+// different rule — expiry blocks access, it never deletes; see service.)
+func (s *Store) DeleteTenant(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM tenants WHERE id = ?", id)
+	if err != nil {
+		return fmt.Errorf("lite store: delete tenant: %w", err)
+	}
+	return expectOneRow(res, "tenant")
+}
+
+// --- Users (tenant-scoped repository helpers, spec D16) ---
+
+// CreateUser inserts a user. The password_hash must already be set by the
+// caller (service hashes with bcrypt). A nil TenantID is rejected for any
+// role other than super_admin — the DB CHECK enforces the same rule, this
+// check just fails with a clearer error first.
+func (s *Store) CreateUser(ctx context.Context, u *User) (*User, error) {
+	if u.TenantID == nil && u.Role != "super_admin" {
+		return nil, fmt.Errorf("lite store: user %q needs a tenant_id (only super_admin may have none)", u.Username)
+	}
+	u.CreatedAt = time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		nullableString(u.TenantID), u.Username, u.DisplayName, u.Role,
+		u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
+	if err != nil {
+		return nil, fmt.Errorf("lite store: create user: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	u.ID = id
+	return u, nil
+}
+
+// CreateSuperAdmin inserts a platform super-admin (NULL tenant_id) only
+// when no super-admin exists yet; otherwise ErrSuperAdminExists. The
+// check and the insert run in one transaction.
+func (s *Store) CreateSuperAdmin(ctx context.Context, u *User) (*User, error) {
+	u.Role = "super_admin"
+	u.TenantID = nil
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM users WHERE role = 'super_admin'").Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrSuperAdminExists
+		}
+		u.CreatedAt = time.Now().UTC()
+		res, err := tx.ExecContext(ctx, `
+INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
+VALUES (NULL, ?, ?, 'super_admin', ?, ?, ?)`,
+			u.Username, u.DisplayName, u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
+		if err != nil {
+			return fmt.Errorf("lite store: create super-admin: %w", err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		u.ID = id
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// CountSuperAdmins returns how many platform super-admins exist.
+func (s *Store) CountSuperAdmins(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM users WHERE role = 'super_admin'").Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// SetUserActive activates or deactivates a user by ID. Deactivation is
+// enforced by ValidateUserSession for every role, super-admin included.
+func (s *Store) SetUserActive(ctx context.Context, id int64, active bool) error {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE users SET is_active = ? WHERE id = ?", boolInt(active), id)
+	if err != nil {
+		return fmt.Errorf("lite store: set user active: %w", err)
+	}
+	return expectOneRow(res, "user")
+}
+
+// GetUserByID returns a user by ID, or ErrNotFound. This is the
+// unscoped lookup used by session resolution (PR3): the row itself
+// carries its tenant_id, which is how the tenant is resolved.
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
+	return scanUser(s.db.QueryRowContext(ctx, `
+SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+FROM users WHERE id = ?`, id))
+}
+
+// GetUserByUsername returns a user by username (case-insensitive, Lite
+// semantics), or ErrNotFound. Unscoped by necessity: login looks the user
+// up before any tenant is known; the tenant comes from the returned row.
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
+	return scanUser(s.db.QueryRowContext(ctx, `
+SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+FROM users WHERE username = ? COLLATE NOCASE`, username))
+}
+
+// GetUserByIDScoped is THE tenant-scoped user getter (spec D16): it
+// returns the user only when the user belongs to tenantID, and
+// ErrNotFound otherwise — a tenant A caller asking for a tenant B user
+// gets the same answer as for a missing user (→ 404).
+func (s *Store) GetUserByIDScoped(ctx context.Context, tenantID string, id int64) (*User, error) {
+	return scanUser(s.db.QueryRowContext(ctx, `
+SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+FROM users WHERE id = ? AND tenant_id = ?`, id, tenantID))
+}
+
+// ListUsersByTenant returns the users of one tenant only.
+func (s *Store) ListUsersByTenant(ctx context.Context, tenantID string) ([]*User, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+FROM users WHERE tenant_id = ? ORDER BY username`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// CountUsersByTenant returns how many users a tenant has (quota input).
+func (s *Store) CountUsersByTenant(ctx context.Context, tenantID string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM users WHERE tenant_id = ?", tenantID).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// --- Device → tenant mapping (spec D19) ---
+
+// MapDevice maps a GOWA device storage ID to a tenant. A device belongs
+// to exactly one tenant: mapping it elsewhere is an error, re-mapping it
+// to the same tenant only updates the alias.
+func (s *Store) MapDevice(ctx context.Context, deviceID, tenantID, alias string) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var owner string
+		err := tx.QueryRowContext(ctx,
+			"SELECT tenant_id FROM tenant_devices WHERE device_id = ?", deviceID).Scan(&owner)
+		switch {
+		case err == nil && owner != tenantID:
+			return fmt.Errorf("lite store: device %s already belongs to another tenant", deviceID)
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO tenant_devices (device_id, tenant_id, alias, created_at)
+VALUES (?, ?, ?, strftime('%s','now'))
+ON CONFLICT(device_id) DO UPDATE SET tenant_id = excluded.tenant_id, alias = excluded.alias`,
+			deviceID, tenantID, alias)
+		return err
+	})
+}
+
+// UnmapDevice removes a device→tenant mapping. Unknown devices are
+// ErrNotFound.
+func (s *Store) UnmapDevice(ctx context.Context, deviceID string) error {
+	res, err := s.db.ExecContext(ctx,
+		"DELETE FROM tenant_devices WHERE device_id = ?", deviceID)
+	if err != nil {
+		return fmt.Errorf("lite store: unmap device: %w", err)
+	}
+	return expectOneRow(res, "device mapping")
+}
+
+// GetDeviceTenant returns the tenant owning a device, or ErrNotFound when
+// the device is unmapped — the same answer as "no such device" (→ 404).
+func (s *Store) GetDeviceTenant(ctx context.Context, deviceID string) (string, error) {
+	var tenantID string
+	err := s.db.QueryRowContext(ctx,
+		"SELECT tenant_id FROM tenant_devices WHERE device_id = ?", deviceID).Scan(&tenantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return tenantID, err
+}
+
+// ListDevicesByTenant returns the device mappings of one tenant only.
+func (s *Store) ListDevicesByTenant(ctx context.Context, tenantID string) ([]DeviceMapping, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT device_id, tenant_id, alias, created_at
+FROM tenant_devices WHERE tenant_id = ? ORDER BY device_id`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeviceMapping
+	for rows.Next() {
+		var m DeviceMapping
+		var created int64
+		if err := rows.Scan(&m.DeviceID, &m.TenantID, &m.Alias, &created); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = fromUnix(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// CountDevicesByTenant returns how many devices a tenant has (quota input).
+func (s *Store) CountDevicesByTenant(ctx context.Context, tenantID string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tenant_devices WHERE tenant_id = ?", tenantID).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// --- Storage usage (quota input) ---
+
+// StorageUsage returns a tenant's counted media/storage bytes (0 when no
+// row exists yet).
+func (s *Store) StorageUsage(ctx context.Context, tenantID string) (int64, error) {
+	var used sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		"SELECT used_bytes FROM tenant_storage_usage WHERE tenant_id = ?", tenantID).Scan(&used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return used.Int64, nil
+}
+
+// SetStorageUsage sets a tenant's counted bytes absolutely.
+func (s *Store) SetStorageUsage(ctx context.Context, tenantID string, usedBytes int64) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO tenant_storage_usage (tenant_id, used_bytes, updated_at)
+VALUES (?, ?, strftime('%s','now'))
+ON CONFLICT(tenant_id) DO UPDATE SET used_bytes = excluded.used_bytes, updated_at = excluded.updated_at`,
+		tenantID, usedBytes)
+	return err
+}
+
+// AddStorageUsage adjusts a tenant's counted bytes by delta (negative
+// deltas free space; the CHECK constraint rejects a negative total).
+func (s *Store) AddStorageUsage(ctx context.Context, tenantID string, delta int64) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO tenant_storage_usage (tenant_id, used_bytes, updated_at)
+VALUES (?, ?, strftime('%s','now'))
+ON CONFLICT(tenant_id) DO UPDATE SET
+  used_bytes = tenant_storage_usage.used_bytes + excluded.used_bytes,
+  updated_at = excluded.updated_at`,
+		tenantID, delta)
+	return err
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func nullableString(s *string) sql.NullString {
+	if s == nil {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: *s, Valid: true}
+}
+
+// expectOneRow maps a zero-row write to ErrNotFound (update/delete of a
+// missing row is a 404, not a silent success).
+func expectOneRow(res sql.Result, what string) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%s: %w", what, ErrNotFound)
+	}
+	return nil
+}

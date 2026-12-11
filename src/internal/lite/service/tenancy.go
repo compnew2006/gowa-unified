@@ -1,0 +1,404 @@
+// Package service holds the Gowa-Lite business logic (auth, devices, chats).
+//
+// Tenancy (spec D13–D20): TenantService owns tenants, their admins, plan
+// assignment, expiry, and the three quota checks; PlanService owns plans.
+// Quota and expiry errors are typed sentinels so handlers can map them to
+// stable API codes (QUOTA_EXCEEDED, TENANT_EXPIRED) without string
+// matching.
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// Sentinel errors. Handlers map these to HTTP statuses/codes; services
+// and later PRs test them with errors.Is / errors.As.
+var (
+	// ErrInvalidPasscode is returned when the bootstrap passcode does not
+	// match ADMIN_PASSCODE (or ADMIN_PASSCODE is unset).
+	ErrInvalidPasscode = errors.New("lite service: invalid admin passcode")
+	// ErrAlreadyBootstrapped is returned when a super-admin already
+	// exists and another bootstrap is attempted.
+	ErrAlreadyBootstrapped = errors.New("lite service: a super-admin already exists")
+	// ErrTenantExpired is returned when a tenant's expires_at has passed.
+	// The wrapped *TenantExpiredError carries the tenant and expiry and
+	// renders the TENANT_EXPIRED code + renewal notice.
+	ErrTenantExpired = errors.New("lite service: tenant expired")
+	// ErrNoPlan is returned by quota checks when a tenant has no plan
+	// assigned: without a plan there is no limit to check against, so
+	// quota-controlled creation is refused until the super-admin assigns
+	// one.
+	ErrNoPlan = errors.New("lite service: tenant has no plan assigned")
+)
+
+// ValidationError is an input-validation failure (→ HTTP 400).
+type ValidationError struct{ Msg string }
+
+func (e *ValidationError) Error() string { return "lite service: " + e.Msg }
+
+// QuotaError names the resource and the limit that was hit (spec D17/R-T5:
+// the error must name the limit so the caller can act on it).
+type QuotaError struct {
+	Resource string // "devices" | "users" | "storage"
+	Limit    int64
+	Current  int64
+}
+
+func (e *QuotaError) Error() string {
+	return fmt.Sprintf("lite service: %s quota exceeded: limit %d, current %d",
+		e.Resource, e.Limit, e.Current)
+}
+
+// TenantExpiredError is the expired-tenant block (spec D18/R-T6): login is
+// refused with code TENANT_EXPIRED and a renewal notice; the tenant's data
+// is retained and the super-admin can restore access with ExtendExpiry.
+type TenantExpiredError struct {
+	TenantID  string
+	ExpiresAt time.Time
+}
+
+func (e *TenantExpiredError) Error() string {
+	return fmt.Sprintf("lite service: tenant %s expired on %s (TENANT_EXPIRED): "+
+		"access is blocked until the plan is renewed — contact the administrator to renew",
+		e.TenantID, e.ExpiresAt.Format("2006-01-02"))
+}
+
+// Unwrap lets errors.Is(err, ErrTenantExpired) work.
+func (e *TenantExpiredError) Unwrap() error { return ErrTenantExpired }
+
+// TenantService owns tenants, their admins, plan assignment, expiry, and
+// quota enforcement.
+type TenantService struct {
+	store *store.Store
+}
+
+// NewTenantService builds a TenantService over a Lite store.
+func NewTenantService(s *store.Store) *TenantService { return &TenantService{store: s} }
+
+// Store exposes the underlying store for handlers that need tenant-scoped
+// reads (e.g. listing a tenant's users/devices). All such reads go through
+// the store's tenant-scoped helpers, never raw queries.
+func (s *TenantService) Store() *store.Store { return s.store }
+
+// CreateTenant creates a tenant. planID "" means "no plan yet" (quota
+// checks refuse until one is assigned). expiresAt nil means "never
+// expires".
+func (s *TenantService) CreateTenant(ctx context.Context, name, planID string, expiresAt *time.Time) (*store.Tenant, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, &ValidationError{Msg: "tenant name is required"}
+	}
+	if planID != "" {
+		if _, err := s.store.GetPlan(ctx, planID); err != nil {
+			return nil, fmt.Errorf("lite service: create tenant: %w", err)
+		}
+	}
+	return s.store.CreateTenant(ctx, &store.Tenant{
+		Name: name, PlanID: planID, ExpiresAt: expiresAt,
+	})
+}
+
+// CreateTenantWithAdmin creates a tenant and its first admin atomically.
+// No user-quota check applies here: provisioning must succeed — a tenant
+// cannot exist without an admin. But max_users INCLUDES the tenant admin
+// (coordinator ruling, fix round 1, Finding 6): CheckUserQuota counts
+// the admin, so a plan with max_users=1 leaves no room for further users
+// (PR9 enforces max_users on later user creation). The admin password is
+// bcrypt-hashed (spec D6).
+func (s *TenantService) CreateTenantWithAdmin(ctx context.Context, name, planID string, expiresAt *time.Time, adminUsername, adminPassword, adminDisplayName string) (*store.Tenant, *store.User, error) {
+	if strings.TrimSpace(adminUsername) == "" {
+		return nil, nil, &ValidationError{Msg: "tenant admin username is required"}
+	}
+	if adminPassword == "" {
+		return nil, nil, &ValidationError{Msg: "tenant admin password is required"}
+	}
+	if planID != "" {
+		if _, err := s.store.GetPlan(ctx, planID); err != nil {
+			return nil, nil, fmt.Errorf("lite service: create tenant: %w", err)
+		}
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, nil, fmt.Errorf("lite service: hash admin password: %w", err)
+	}
+	if adminDisplayName == "" {
+		adminDisplayName = adminUsername
+	}
+	// One transaction in the store: tenant + admin appear together or
+	// not at all.
+	return s.store.CreateTenantWithAdmin(ctx,
+		&store.Tenant{Name: name, PlanID: planID, ExpiresAt: expiresAt},
+		&store.User{
+			Username:     adminUsername,
+			DisplayName:  adminDisplayName,
+			Role:         "admin",
+			PasswordHash: string(hash),
+			IsActive:     true,
+		})
+}
+
+// GetTenant returns one tenant by ID, or store.ErrNotFound.
+func (s *TenantService) GetTenant(ctx context.Context, tenantID string) (*store.Tenant, error) {
+	return s.store.GetTenant(ctx, tenantID)
+}
+
+// ListTenants returns all tenants (super-admin scope only).
+func (s *TenantService) ListTenants(ctx context.Context) ([]*store.Tenant, error) {
+	return s.store.ListTenants(ctx)
+}
+
+// ListTenantUsers returns the users of one tenant (super-admin scope, or
+// the tenant's own admin in later PRs).
+func (s *TenantService) ListTenantUsers(ctx context.Context, tenantID string) ([]*store.User, error) {
+	if _, err := s.store.GetTenant(ctx, tenantID); err != nil {
+		return nil, err
+	}
+	return s.store.ListUsersByTenant(ctx, tenantID)
+}
+
+// DeleteTenant removes a tenant and everything it owns (cascade).
+func (s *TenantService) DeleteTenant(ctx context.Context, tenantID string) error {
+	return s.store.DeleteTenant(ctx, tenantID)
+}
+
+// AssignPlan moves a tenant onto another plan. The plan must exist.
+func (s *TenantService) AssignPlan(ctx context.Context, tenantID, planID string) error {
+	if _, err := s.store.GetPlan(ctx, planID); err != nil {
+		return fmt.Errorf("lite service: assign plan: %w", err)
+	}
+	tenant, err := s.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	tenant.PlanID = planID
+	return s.store.UpdateTenant(ctx, tenant)
+}
+
+// ExtendExpiry sets a tenant's expiry (nil clears it: never expires).
+// This is how a super-admin restores an expired tenant's access.
+func (s *TenantService) ExtendExpiry(ctx context.Context, tenantID string, expiresAt *time.Time) error {
+	tenant, err := s.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	tenant.ExpiresAt = expiresAt
+	return s.store.UpdateTenant(ctx, tenant)
+}
+
+// planForQuota loads a tenant and its plan for a quota check.
+func (s *TenantService) planForQuota(ctx context.Context, tenantID string) (*store.Plan, error) {
+	tenant, err := s.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if tenant.PlanID == "" {
+		return nil, ErrNoPlan
+	}
+	plan, err := s.store.GetPlan(ctx, tenant.PlanID)
+	if err != nil {
+		return nil, fmt.Errorf("lite service: tenant plan %q: %w", tenant.PlanID, err)
+	}
+	return plan, nil
+}
+
+// CheckDeviceQuota refuses device creation when the tenant already uses
+// its plan's max_devices (spec D17/R-T5). Call before creating a device.
+// A 0 limit means UNLIMITED (coordinator ruling, fix round 1): 0 is also
+// what an omitted JSON field decodes to, so 0-as-deny would silently
+// break every plan created without explicit limits.
+func (s *TenantService) CheckDeviceQuota(ctx context.Context, tenantID string) error {
+	plan, err := s.planForQuota(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if plan.MaxDevices == 0 {
+		return nil
+	}
+	count, err := s.store.CountDevicesByTenant(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if int64(count) >= int64(plan.MaxDevices) {
+		return &QuotaError{Resource: "devices", Limit: int64(plan.MaxDevices), Current: int64(count)}
+	}
+	return nil
+}
+
+// CheckUserQuota refuses user creation when the tenant already uses its
+// plan's max_users. Call before creating a user (PR9). A 0 limit means
+// UNLIMITED (see CheckDeviceQuota).
+func (s *TenantService) CheckUserQuota(ctx context.Context, tenantID string) error {
+	plan, err := s.planForQuota(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if plan.MaxUsers == 0 {
+		return nil
+	}
+	count, err := s.store.CountUsersByTenant(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if int64(count) >= int64(plan.MaxUsers) {
+		return &QuotaError{Resource: "users", Limit: int64(plan.MaxUsers), Current: int64(count)}
+	}
+	return nil
+}
+
+// CheckStorageQuota refuses a media upload/ingest of bytes when the
+// tenant's counted usage plus bytes would exceed its plan's storage
+// quota. Call before storing media (PR6). A 0 limit means UNLIMITED
+// (see CheckDeviceQuota).
+func (s *TenantService) CheckStorageQuota(ctx context.Context, tenantID string, bytes int64) error {
+	plan, err := s.planForQuota(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if plan.StorageQuotaBytes == 0 {
+		return nil
+	}
+	used, err := s.store.StorageUsage(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if used+bytes > plan.StorageQuotaBytes {
+		return &QuotaError{Resource: "storage", Limit: plan.StorageQuotaBytes, Current: used + bytes}
+	}
+	return nil
+}
+
+// ValidateTenantSession validates a tenant for session use: the tenant
+// must exist and must not be expired (spec D18/R-T6). It never deletes
+// anything — an expired tenant's data stays until renewed.
+func (s *TenantService) ValidateTenantSession(ctx context.Context, tenantID string) error {
+	tenant, err := s.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if tenant.ExpiresAt != nil && time.Now().After(*tenant.ExpiresAt) {
+		return &TenantExpiredError{TenantID: tenant.ID, ExpiresAt: *tenant.ExpiresAt}
+	}
+	return nil
+}
+
+// ValidateUserSession validates the tenant of the user owning a session
+// (what PR3's login/session check calls). An inactive user is refused
+// whatever the role; an active platform super-admin has no tenant and
+// always passes.
+func (s *TenantService) ValidateUserSession(ctx context.Context, userID int64) error {
+	user, err := s.store.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	// Deactivation applies to every role, super-admin included: the
+	// IsActive check runs BEFORE the super-admin bypass (fix round 1,
+	// Finding 3 — a deactivated super-admin must not pass validation).
+	if !user.IsActive {
+		return fmt.Errorf("lite service: user %d is inactive", userID)
+	}
+	if user.Role == "super_admin" {
+		return nil
+	}
+	if user.TenantID == nil {
+		return fmt.Errorf("lite service: user %d has no tenant", userID)
+	}
+	return s.ValidateTenantSession(ctx, *user.TenantID)
+}
+
+// BootstrapSuperAdmin creates the platform super-admin (tenant_id NULL)
+// from the ADMIN_PASSCODE bootstrap passcode. It works only while NO
+// admin exists (spec D6/D13/R-T1); the HTTP setup route lands in PR3.
+// The passcode is compared against the ADMIN_PASSCODE environment value.
+func (s *TenantService) BootstrapSuperAdmin(ctx context.Context, passcode, username, password string) (*store.User, error) {
+	expected := os.Getenv("ADMIN_PASSCODE")
+	if expected == "" {
+		return nil, fmt.Errorf("lite service: ADMIN_PASSCODE is not set; cannot bootstrap a super-admin")
+	}
+	if passcode != expected {
+		return nil, ErrInvalidPasscode
+	}
+	if strings.TrimSpace(username) == "" || password == "" {
+		return nil, &ValidationError{Msg: "super-admin username and password are required"}
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, fmt.Errorf("lite service: hash super-admin password: %w", err)
+	}
+	user, err := s.store.CreateSuperAdmin(ctx, &store.User{
+		Username:     username,
+		DisplayName:  username,
+		PasswordHash: string(hash),
+		IsActive:     true,
+	})
+	if errors.Is(err, store.ErrSuperAdminExists) {
+		return nil, ErrAlreadyBootstrapped
+	}
+	return user, err
+}
+
+// PlanService owns plan CRUD.
+type PlanService struct {
+	store *store.Store
+}
+
+// NewPlanService builds a PlanService over a Lite store.
+func NewPlanService(s *store.Store) *PlanService { return &PlanService{store: s} }
+
+// CreatePlan creates a plan (ID generated when empty). Limits must not be
+// negative; a zero limit means UNLIMITED for that resource (coordinator
+// ruling, fix round 1, Finding 2).
+func (s *PlanService) CreatePlan(ctx context.Context, p *store.Plan) (*store.Plan, error) {
+	if strings.TrimSpace(p.Name) == "" {
+		return nil, &ValidationError{Msg: "plan name is required"}
+	}
+	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DurationDays < 0 {
+		return nil, &ValidationError{Msg: "plan limits must not be negative"}
+	}
+	return s.store.CreatePlan(ctx, p)
+}
+
+// GetPlan returns one plan by ID, or store.ErrNotFound.
+func (s *PlanService) GetPlan(ctx context.Context, id string) (*store.Plan, error) {
+	return s.store.GetPlan(ctx, id)
+}
+
+// ListPlans returns all plans ordered by name.
+func (s *PlanService) ListPlans(ctx context.Context) ([]*store.Plan, error) {
+	return s.store.ListPlans(ctx)
+}
+
+// UpdatePlan rewrites a plan's limits (matched by ID).
+func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) (*store.Plan, error) {
+	if strings.TrimSpace(p.Name) == "" {
+		return nil, &ValidationError{Msg: "plan name is required"}
+	}
+	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DurationDays < 0 {
+		return nil, &ValidationError{Msg: "plan limits must not be negative"}
+	}
+	existing, err := s.store.GetPlan(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	existing.Name = p.Name
+	existing.MaxDevices = p.MaxDevices
+	existing.MaxUsers = p.MaxUsers
+	existing.StorageQuotaBytes = p.StorageQuotaBytes
+	existing.DurationDays = p.DurationDays
+	if err := s.store.UpdatePlan(ctx, existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+// DeletePlan removes a plan. The store refuses while any tenant still
+// references it.
+func (s *PlanService) DeletePlan(ctx context.Context, id string) error {
+	return s.store.DeletePlan(ctx, id)
+}
