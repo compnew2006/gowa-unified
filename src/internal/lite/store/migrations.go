@@ -640,6 +640,33 @@ CREATE INDEX IF NOT EXISTS idx_schedule_ownership_creator
   ON schedule_ownership(created_by_user_id);
 `,
 	},
+	{
+		version: 7,
+		name:    "007_canned_responses",
+		sql: `
+-- PR8 canned responses (Lite server/db/schema.ts canned_responses
+-- DDL + server/db/canned-responses-repo.ts, PLUS a NOT NULL
+-- tenant_id per spec D15/R-T3; INTEGER unix seconds per the Go
+-- convention, not Lite's TEXT created_at/updated_at). Lite Task
+-- 3.2/D5: created_by is ON DELETE SET NULL so a response survives
+-- its author being deleted; the author name is denormalized into
+-- created_by_name for the same reason.
+CREATE TABLE IF NOT EXISTS canned_responses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_by_name TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_canned_responses_tenant_id
+  ON canned_responses(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_canned_responses_title
+  ON canned_responses(title COLLATE NOCASE);
+`,
+	},
 }
 
 // applyMigrations applies, in order and each inside its own transaction,
