@@ -63,6 +63,19 @@ rollout a single artifact.
     whose numbers 403 for it. R20 stands: the super-admin is never let
     through tenant gates and never implicitly reads tenant data; the
     fix is the landing, not the gate.
+14. Navigation shows page names (Arabic) with the current item clear,
+    and settings are arranged by task/permission — canned replies and
+    inbox policy are OUT of "GOWA connection" — under "اتصالات
+    الخوادم", "الردود الجاهزة", "ساعات العمل والرد التلقائي",
+    "الصندوق" (if available), "الفريق والصلاحيات".
+15. The inbox explains why it is empty and what to do next, with a
+    distinct state for each case (no linked account / no chats yet /
+    no search results), and on mobile the list and the conversation
+    are two screens (back returns the filters and list position).
+16. The users table shows name, role, and status as primary on mobile
+    with named actions (not icon-only), and the roles screen makes
+    system roles clearly read-only ("دور نظامي • للقراءة فقط") with
+    "نسخ لدور مخصص" as the clear action.
 
 ## 3. Out of scope (what we will NOT do)
 
@@ -154,6 +167,13 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   dry-run reports without linking.
 - [ ] PR15 — backups + settings (6h scheduled backup of `gowa-lite.db`,
   settings API) — verify: backup file appears on schedule and restores.
+- [ ] PR15 verification (owner defect D4 + UI item 3, no new PR): a
+  tenant admin loads inbox policy without 403; platform admin, tenant
+  admin, and agent each see only the sections available to them, and
+  no request returns 403 just for opening an ordinary settings page;
+  understandable Arabic text on expected errors, with server
+  access-denial remaining — verify after PR15 merges (fix round 1
+  carries the D4 check); if it still fails, queue a fix then.
 - [ ] PR16 — embedded/local account from the UI (owner defect D1,
   top priority, 2026-12-11): the Accounts screen lists the embedded
   connection ("Embedded") and a local account can be created from it
@@ -193,6 +213,24 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   (`tenant_id` null); the `/api/admin` surface the landing needs is
   reachable by the super-admin session; the Lite redirect is covered
   by a Lite frontend test + the re-vendor check.
+- [ ] PR21 — navigation labels + settings by task/permission (UI item
+  4, P1): sidebar expandable with Arabic page names and a clear
+  current item (name on hover/focus when collapsed; openable menu on
+  mobile); canned replies and inbox policy OUT of "GOWA connection",
+  arranged by task; one primary button per screen; settings page
+  centred on desktop, one column on mobile — verify per the file's
+  acceptance (verbatim in D26).
+- [ ] PR22 — inbox empty states + mobile two screens (UI item 5, P1):
+  distinct states (no linked account / no chats yet / no search
+  results), each with its next step; loading vs error distinguished;
+  status filters in one clear row; account name clear in list and
+  header when more than one number is in the inbox — verify per the
+  file's acceptance (verbatim in D27).
+- [ ] PR23 — users table + roles screen (UI item 6, P2): name, role,
+  status primary on mobile; named actions; delete confirmed with the
+  user's name; system roles clearly read-only with "نسخ لدور مخصص"
+  as the clear action; Arabic description prominent, permission keys
+  secondary — verify per the file's acceptance (verbatim in D28).
 - [ ] Final — whole-branch verify + converge + archive: full gates,
   upstream-merge dry run, smoke boot, tenancy smoke, spec archive.
 
@@ -453,6 +491,115 @@ on every material claim in the plan and in review findings.
   screen needs one that does not exist — if so, record it); reuse
   existing helpers; reviewer flags unnecessary code. One PR, gates
   green, CI green, merge when green. No live deploy.
+  UI item 1(b) behaviour (owner file, verbatim — authoritative): «من
+  غير المتغير، إنشاء المسؤول العام نجح لكن الواجهة بعته للوحة العميل
+  اللي رجعت `403`. بعد الإعداد أو الدخول، افتح للمسؤول العام صفحة
+  إدارة المنصة (العملاء والباقات)، ولمسؤول العميل لوحة عميله. لو شاشة
+  إدارة المنصة مش موجودة في الفرع، اعمل صفحة بداية بسيطة توصل
+  للوظائف المتاحة أو توضّح إيه لسه مش متاح، بدل رابط مكسور. استخدم
+  «مسؤول المنصة» و«مسؤول العميل» بدل تسمية واحدة مبهمة.» (Item 1
+  acceptance is recorded under D25 and applies to this PR too.)
+- **D26 — Navigation labels + settings by task/permission (UI item
+  4, P1; PR21).** Owner file, verbatim — authoritative: «الشريط
+  الجانبي في الصور أيقونات فقط. في العرض الواسع خلّيه قابل للتوسيع
+  وفيه اسم كل صفحة بالعربي والعنصر الحالي واضح. لو اتطوى، اظهر الاسم
+  عند المرور والتركيز. على الموبايل استخدم قائمة قابلة للفتح بدل ضغط
+  الأعمدة.» «ما تحطّش الردود الجاهزة وسياسة الصندوق جوه «اتصال
+  gowa». رتّبها حسب المهمة: «اتصالات الخوادم»، «الردود الجاهزة»،
+  «ساعات العمل والرد التلقائي»، «الصندوق» لو متاح، و«الفريق
+  والصلاحيات». استخدم عنوان قسم واضح وزرًا رئيسيًا واحدًا لكل شاشة.
+  وسّط مساحة صفحة الإعدادات على الديسكتوب بدل الفراغ الكبير ناحية
+  الشمال، واستخدم عمودًا واحدًا على الموبايل.» Acceptance, verbatim:
+  «مسؤول العميل يلاقي إضافة حساب وإضافة رد جاهز من مسارات واضحة من
+  غير تجربة الأيقونات. زر الرجوع والتحديث يحافظوا على القسم المفتوح.
+  التنقل قابل للاستخدام بالتاتش والكيبورد وله مؤشر تركيز واضح.»
+  Ponytail-full; one PR, gates green, CI green, merge when green.
+  No live deploy. Baseline rule (D29): verify the item on the target
+  branch before modifying.
+- **D27 — Inbox empty states + mobile two screens (UI item 5, P1;
+  PR22).** Owner file, verbatim — authoritative: «في الصورة بيقول
+  «لا توجد محادثات مطابقة للبحث الحالي» رغم إن البحث فاضي، وفي اللوح
+  التاني «اختر محادثة» مع عدم وجود محادثات. اعمل حالات مختلفة:
+  «مفيش حساب مرتبط» مع «ربط واتساب» للمخوّل، «مفيش محادثات لسه» مع
+  توضيح الخطوة التالية، و«مفيش نتائج للبحث أو الفلاتر» مع «مسح البحث
+  والفلاتر». فرّق كمان بين التحميل والخطأ. عند عدم وجود محادثات، خلي
+  اللوح التاني هادي ومفيهوش تعليمات بتتعارض مع حالة القائمة.» «اجمع
+  فلاتر الحالة (الكل، لي، المفتوحة، الانتظار، المغلقة) في صف واحد
+  واضح. ميّز فلاتر العرض زي «غير مقروءة» و«وسائط فقط» بتسمية منفصلة.
+  على الموبايل اعرض القائمة أولًا ثم المحادثة في شاشة كاملة، وزر
+  الرجوع يرجّع الفلاتر ومكان القائمة.» Acceptance, verbatim: «اختبر
+  الحالات السابقة ببيانات اختبار متحكم فيها. تغيير البحث يغير النص
+  المناسب، وزر المسح يمسح الفلاتر والبحث معًا. لما يكون فيه أكتر من
+  رقم في الصندوق، يظهر اسم الحساب بوضوح في القائمة ورأس المحادثة،
+  ومفيش التباس بين محادثتين للجهة نفسها على رقمين مختلفين. أزرار شريط
+  الصندوق ليها أسماء واضحة وقابلة للقراءة بالتقنيات المساعدة.»
+  Ponytail-full; one PR, gates green, CI green, merge when green.
+  No live deploy. Baseline rule (D29): verify the item on the target
+  branch before modifying.
+- **D28 — Users table + roles screen (UI item 6, P2; PR23).** Owner
+  file, verbatim — authoritative: «جدول المستخدمين في الصورة واسع،
+  وإجراءات الحساب أيقونات غير مكتوب عليها. اعرض الاسم والدور والحالة
+  أساسيين على الموبايل، وسيب التفاصيل الإضافية في عرض المستخدم. سمِّ
+  الإجراءات («تعديل المستخدم»، «حسابات واتساب المسموحة»، «حذف
+  المستخدم») بدل الاعتماد على الأيقونة. أكّد الحذف باسم المستخدم،
+  واعرض صلاحيات الحساب الحالي زي ما هي من غير إجراءات غير متاحة.»
+  «شاشة الأدوار بتعرض الأدوار النظامية للقراءة فقط بالفعل؛ خَلّي
+  الفرق أبين باستخدام «دور نظامي • للقراءة فقط»، وخلي «نسخ لدور
+  مخصص» الإجراء الواضح. خَلّي الوصف العربي بارز، ومفاتيح زي
+  `chats:read` تفاصيل ثانوية. احتفظ بتجميع الصلاحيات والبحث، واعرض
+  حالة واضحة للتغييرات اللي لسه ما اتحفظتش.» Acceptance, verbatim:
+  «فتح دور نظامي ما يوحيش إنه قابل للتعديل؛ نسخه ينتج دورًا مخصصًا
+  بتعديلاته من غير تغيير الأصل. بحث الصلاحيات يعرض النتيجة الصحيحة،
+  والرجوع مع تغييرات غير محفوظة ينبه المستخدم. اختبر تعديل مستخدم
+  وإسناد حساب له ببيانات محلية، وراجع إن الإجراءات متاحة فقط للأدوار
+  المخوّلة.» Ponytail-full; one PR, gates green, CI green, merge
+  when green. No live deploy. Baseline rule (D29): verify the item on
+  the target branch before modifying.
+- **D29 — UI pin/rebuild mechanism + standing UI-work rules (owner
+  instruction file 2026-12-11; verified in code 2026-12-11).** The
+  pin lives in exactly TWO functional places, verified by grep on
+  main: `scripts/rebuild-lite-ui.sh` (`PINNED_COMMIT`) and
+  `.github/workflows/lite-ci.yml` (frontend job `ref:`) — both
+  `0814ff83fec6672d53534e3bdee403d53b60cfa3` today; all other
+  `0814ff8` mentions are comments/docs. The script builds from a
+  LOCAL checkout (`$LITE_DIR`, default `~/workspace/Gowa-Lite`) and
+  REFUSES unless that checkout's HEAD is exactly the pinned commit
+  and its tracked tree is clean (unless `--force`, recorded in
+  `REBUILD-OVERRIDES.md` — never use `--force` to bypass the pin for
+  UI work; update the pin instead). CI checks out
+  `compnew2006/Gowa-Lite` FROM GITHUB at the pinned ref into
+  `lite-src` and runs `--check` against the vendored `dist/`. **So
+  YES — a Lite source change MUST be pushed to GitHub Gowa-Lite for
+  CI to fetch the new pin.** Per UI change the mechanism requires:
+  (1) edit the Lite source in `~/workspace/Gowa-Lite` (available
+  locally, HEAD `0814ff8`, remote `compnew2006/Gowa-Lite`); (2)
+  commit there; (3) PUSH the Lite commit to GitHub (direct push to
+  Lite main — the mechanism's requirement, since CI can only fetch
+  what exists on GitHub; if the owner prefers Lite PRs instead, the
+  pin update waits for the Lite PR to merge); (4) update BOTH the
+  script's `PINNED_COMMIT`/`PINNED_SHORT` AND the workflow's `ref:`
+  to the new hash; (5) run `scripts/rebuild-lite-ui.sh` (re-vendors
+  `dist/` + verifies `LICENSE-GOWA-LITE`) so the gowa-unified PR
+  carries the rebuilt output. The vendored `dist/` is NEVER
+  hand-edited (file: «عدّل المصدر وحدّث الربط وأعد بناء الحزمة
+  بمسار المشروع (`scripts/rebuild-lite-ui.sh`) بدل ترقيع الـJS
+  المجمّع. لو المصدر مش متاح، حدّد المطلوب للوصول إليه بدل تعديل
+  المخرجات يدويًا»). Standing rules for all UI PRs (file, verbatim
+  in substance): keep the current look and dark identity; fix usage
+  paths before any beautification; deliver P0 changes separately
+  from beautification; baseline is `915de0f` — verify each item on
+  the target branch before modifying (newer versions untested);
+  testing per batch: Go tests (`go test -p 4 ./internal/lite/...
+  ./cmd`) + UI tests for setup/login paths, both modes, inbox
+  states, roles; test DB + fake numbers, never real messages;
+  before/after screenshots at 390 and 1280px, Arabic RTL + English
+  LTR, dark + light; no horizontal scroll; keyboard/focus checks
+  (focus enters the dialog and returns to the button when closed);
+  isolate display of numbers and account IDs so they do not get
+  mixed in Arabic; in each batch report what was done, what was
+  verified with tests/screenshots, and what is still untested;
+  separate slot creation/display from actual pairing and
+  send/receive/sync — the last three were not tested end-to-end.
 - **D24 — Embedded/local account creatable + listed from the UI
   (owner defect D1, TOP PRIORITY, local test report 2026-12-11 ~22:48
   EET on main @915de0f; PR16, parent rulings R-E1–R-E4).** The bug: in
@@ -495,6 +642,22 @@ on every material claim in the plan and in review findings.
   the owning tenant (`MapDevice`); cross-tenant visibility stays 404.
   Ponytail-full: smallest change; reviewer flags unnecessary code.
   One PR, gates green, CI green, merge when green. No live deploy.
+  UI item 2 acceptance (owner file, verbatim — authoritative): «من
+  الواجهة وعلى خادم مدمج بلا اتصال خارجي، أنشئ حساب اختبار وظهر
+  فورًا وبعد التحديث «غير مرتبط» واتحسب ضمن الحسابات المسجّلة. في
+  الوضع الخارجي، لا تختار اتصالًا بالنيابة عن المستخدم لو فيه أكتر من
+  واحد، وما تخليش النافذة تقف على قائمة فاضية بلا إجراء. عند بلوغ حد
+  الباقة تظهر رسالة مفهومة بدل `QUOTA_EXCEEDED`، وتفضل مدخلات النموذج
+  موجودة. اختبار الإنشاء والعدادات لا يتطلب QR أو رقمًا حقيقيًا.» Also
+  verbatim from the file: in embedded mode the connection is «الخادم
+  المدمج» automatic or the choice hidden if unneeded; in external
+  mode with no qualified connection, offer «إعداد اتصال خارجي» to the
+  authorized user or «اطلب من مسؤولك إعداد الاتصال»; clarify the
+  difference between «إنشاء خانة» and «ربط رقم واتساب»; show the
+  account after creation as «غير مرتبط» with a clear next step «ربط
+  واتساب» when available; unify the data source for account selection
+  and its update after creation; name counters clearly if they show
+  different groups, e.g. «المسجّلة» and «المتصلة».
 - **D25 — AuthStatus distinguishes "admin exists" from "passcode
   setup is available" (owner defect D2, local test report 2026-12-11
   ~22:48 EET on main @915de0f; PR17, parent rulings R-P1–R-P4).** The
@@ -528,6 +691,17 @@ on every material claim in the plan and in review findings.
   (R-P4) Ponytail-full: smallest change; reuse the existing status
   endpoint (no new endpoint); reviewer flags unnecessary code. One
   PR, gates green, CI green, merge when green. No live deploy.
+  UI item 1 acceptance (owner file, verbatim — authoritative, shared
+  by D25 + D23): «قاعدة فاضية مع المتغير ومن غيره، ثم قاعدة مهيأة:
+  المسار الصحيح في الحالات الثلاث. تسجيل الدخول والتحديث وفتح الرابط
+  المباشر يودّوا كل دور للمكان المناسب أو يعرضوا منعًا مفهومًا. الصفحة
+  الافتراضية ما تطلبش بيانات دور آخر، وصلاحيات السيرفر تفضل زي ما
+  هي.» Item 1(a) behaviour, verbatim: «على قاعدة فاضية مع
+  `ADMIN_PASSCODE` ظهرت شاشة الدخول بدل إعداد أول مسؤول. خَلّي
+  السيرفر يحدد هل التهيئة اكتملت، مش مجرد وجود متغير إعداد. اظهر
+  خطوات الإعداد فقط لو التهيئة لازمة، مع الإبقاء على ضوابط التهيئة
+  المطلوبة. لو إعداد التشغيل ناقص، وضّح المطلوب بدل شاشة دخول مالهاش
+  حساب.»
 
 ## Appendix — Uncomfortable truths (Expert Council)
 

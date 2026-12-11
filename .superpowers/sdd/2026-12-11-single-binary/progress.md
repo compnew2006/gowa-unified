@@ -1050,3 +1050,39 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   a known race, not fixed here). Fix brief:
   task-15-fix-round-1-brief.md. Scoped re-review follows on the fix
   report.
+- UI improvements queued (owner verdict + instruction file 2026-12-11
+  ~22:55 EET, main @ TBD): keep the current look and dark identity;
+  fix usage paths before any beautification. Instruction file saved
+  VERBATIM at docs/superpowers/specs/2026-12-11-ui-improvements.md;
+  acceptance criteria authoritative, quoted verbatim in spec D23–D28.
+  Order P0 (items 1–3), then P1 (4–5), then P2 (6). Baseline: verify
+  each item on the target branch before modifying; tested version
+  915de0f, newer versions untested. Queue mapping — NO duplicate PRs
+  for P0: item 1 folds into PR17 (D2) + PR20 (D3); item 2 folds into
+  PR16 (D1); item 3 folds into the PR15 verification (D4). Item 4 →
+  NEW PR21, item 5 → NEW PR22, item 6 → NEW PR23 — all after the P0
+  set (after PR20), before Final. Spec §2 criteria 14–16 + §5 rows;
+  decisions D26 (item 4, PR21), D27 (item 5, PR22), D28 (item 6,
+  PR23), D29 (pin/rebuild mechanism + standing UI rules); plan Tasks
+  21–23, Final renumbered to Task 24. PIN/REBUILD MECHANISM VERIFIED
+  FIRST: pin lives in exactly TWO functional places —
+  scripts/rebuild-lite-ui.sh (PINNED_COMMIT) and
+  .github/workflows/lite-ci.yml (frontend ref:), both 0814ff8… today;
+  script builds from LOCAL ~/workspace/Gowa-Lite (HEAD 0814ff8,
+  clean except untracked docs) and REFUSES unless HEAD is exactly
+  the pin with a clean tracked tree (never --force to bypass the
+  pin); CI checks out compnew2006/Gowa-Lite FROM GITHUB at the
+  pinned ref and runs --check. YES — a Lite source change MUST be
+  pushed to GitHub Gowa-Lite for CI to fetch the new pin. Per UI
+  change: edit Lite source → commit → PUSH to GitHub → update BOTH
+  pin spots → run rebuild-lite-ui.sh. Never hand-edit vendored
+  dist/. (PR15 license copy/verify step lives on the PR15 branch,
+  not main yet.) Standing UI rules in D29: Go tests (go test -p 4
+  ./internal/lite/... ./cmd) + UI tests; test DB + fake numbers,
+  never real messages; before/after screenshots 390 + 1280px, AR
+  RTL + EN LTR, dark + light; no horizontal scroll; keyboard/focus
+  checks; per-batch report (done / verified / still untested); P0
+  delivered separately from beautification; slot creation/display
+  separated from pairing + send/receive/sync (last three untested
+  end-to-end). PR15 fix round 1 implementer unaffected (docs-only
+  change on main).

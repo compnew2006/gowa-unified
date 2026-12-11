@@ -389,6 +389,8 @@
 - [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check (`bash scripts/rebuild-lite-ui.sh --check`), smoke boot (Accounts screen shows the embedded/local account; create flow works; the slot itself needs no pairing).
 - [ ] Step 5: Commit on branch `feat/lite-pr16-embedded-accounts`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks).
 
+**Acceptance (owner file, verbatim — see spec D24; authoritative):** embedded server with no external connection → create a test account from the UI, it appears immediately and after refresh as «غير مرتبط» and counted among registered accounts; external mode → no connection chosen on the user's behalf when more than one exists, dialog never stops on an empty list with no action; at plan limit an understandable message instead of `QUOTA_EXCEEDED` with form inputs kept; creation/counter testing needs no QR or real number. Verify the item on the target branch before modifying (baseline `915de0f`).
+
 **Migration:** none expected — verify; if one is needed, take the next number and record why.
 
 ### Task 17: PR17 — AuthStatus distinguishes "admin exists" from "passcode setup available" (D2)
@@ -409,6 +411,8 @@
 - [ ] Step 3: Implement (minimal code to pass — Ponytail-full; reuse the existing status endpoint, no new endpoint; Lite change only if the UI needs the new field).
 - [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check, smoke boot (passcode + virgin DB → UI offers setup; existing admin → login).
 - [ ] Step 5: Commit on branch `feat/lite-pr17-passcode-setup`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks, if any).
+
+**Acceptance (owner file item 1, verbatim — see spec D25; authoritative, shared with PR20):** empty DB with the var and without it, then a configured DB: the right path in all three cases; login, refresh, and direct-link opening take each role to the right place or show an understandable denial; the default page must not request another role's data; server permissions stay as they are. Verify the item on the target branch before modifying (baseline `915de0f`).
 
 **Migration:** none expected — verify; if one is needed, take the next number and record why.
 
@@ -471,9 +475,79 @@
 - [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check (`bash scripts/rebuild-lite-ui.sh --check`), smoke boot (super-admin Setup → admin area reachable; tenant admin dashboard numbers still load).
 - [ ] Step 5: Commit on branch `feat/lite-pr20-super-admin-landing`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks).
 
+**Acceptance (owner file item 1, verbatim — see spec D23; authoritative, shared with PR17):** empty DB with the var and without it, then a configured DB: the right path in all three cases; login, refresh, and direct-link opening take each role to the right place or show an understandable denial; the default page must not request another role's data; server permissions stay as they are. After setup/login the platform admin opens the platform admin page and the tenant admin opens their own dashboard; labels use «مسؤول المنصة» / «مسؤول العميل». Verify the item on the target branch before modifying (baseline `915de0f`).
 
 **Migration:** none expected — verify; if one is needed, take the next number and record why.
-### Task 21: Final — whole-branch verify + converge + archive
+### Task 21: PR21 — navigation labels + settings by task/permission (UI item 4, P1)
+
+**Files:**
+- Lite change (in `~/workspace/Gowa-Lite`, committed there first, then PUSHED to GitHub — CI fetches the new pin from GitHub, see spec D29): sidebar (expandable with Arabic page names, current item clear; name on hover/focus when collapsed; openable menu on mobile) + settings arrangement by task (move canned replies + inbox policy OUT of "GOWA connection" into "الردود الجاهزة" / "الصندوق"; sections "اتصالات الخوادم", "الردود الجاهزة", "ساعات العمل والرد التلقائي", "الصندوق" if available, "الفريق والصلاحيات"; one primary button per screen; settings page centred on desktop, one column on mobile). Update the pinned Lite HEAD (script + workflow, D29) after the Lite commit, then re-vendor with `scripts/rebuild-lite-ui.sh`. Update `src/internal/lite/ui/inventory.md` if routes/calls change.
+- Go side (this repo): only if the investigation proves a backend gap; otherwise regression/UI tests only. Record in the report what the Go side needed (if anything).
+- Tests: Lite UI tests (navigation by touch + keyboard with a clear focus indicator; back/refresh preserves the open section; tenant admin finds add-account + add-canned-reply from clear paths) + Go tests if any Go change is made.
+
+**Interfaces:**
+- Consumes: PR1 vendored UI (sidebar + settings pages), PR8 canned replies, PR12 inbox policy, PR15 settings API, PR9 RBAC (sections shown only to authorized roles)
+- Produces: labelled navigation + task-arranged settings; no permission widened — sections are hidden/shown by the existing gates, never by granting access
+- Tenancy: navigation/settings visibility is per-role within the tenant; no cross-tenant data exposed by the rearrangement.
+
+**Steps:**
+- [ ] Step 1: Verify the item on the target branch before modifying (baseline `915de0f` — sidebar icons-only, canned replies + inbox policy inside "GOWA connection"). Write failing UI tests: sidebar shows Arabic names + current item; canned replies reachable outside "GOWA connection"; back/refresh preserves the open section.
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; Lite change + push + pin update + re-vendor; keep the current look and dark identity — usage paths only, no redesign).
+- [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test -p 4 ./internal/lite/... ./cmd` (owner file) + full `go test ./...` (from `src/`), rebuild check (`bash scripts/rebuild-lite-ui.sh --check`), before/after screenshots at 390 and 1280px, Arabic RTL + English LTR, dark + light; no horizontal scroll; keyboard/focus checks.
+- [ ] Step 5: Commit on branch `feat/lite-pr21-navigation-settings`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks). Report in the PR what was done, what was verified with tests/screenshots, and what is still untested.
+
+**Acceptance (owner file, verbatim — see spec D26; authoritative).**
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+
+### Task 22: PR22 — inbox empty states + mobile two screens (UI item 5, P1)
+
+**Files:**
+- Lite change (in `~/workspace/Gowa-Lite`, committed there first, then PUSHED to GitHub — CI fetches the new pin from GitHub, see spec D29): inbox empty states (distinct: no linked account + «ربط واتساب» for the authorized; no chats yet + next step; no search results + «مسح البحث والفلاتر»; loading vs error distinguished; second panel calm with no contradicting instructions when there are no chats) + status filters in one clear row (الكل، لي، المفتوحة، الانتظار، المغلقة) with display filters («غير مقروءة», «وسائط فقط») separately labelled + mobile list-first then full-screen conversation, back returns filters + list position + account name clear in list + header when more than one number is in the inbox + toolbar buttons with clear accessible names. Update the pinned Lite HEAD (script + workflow, D29) after the Lite commit, then re-vendor with `scripts/rebuild-lite-ui.sh`.
+- Go side (this repo): only if the investigation proves a backend gap; otherwise regression/UI tests only.
+- Tests: Lite UI tests with controlled test data for each empty state (search change → the right text; clear button clears filters + search together; multi-number inbox shows the account name in list + header); Go tests if any Go change is made.
+
+**Interfaces:**
+- Consumes: PR5/PR6 inbox (list, filters, read states), PR4 devices (account identity per chat), PR1 vendored UI (inbox pages)
+- Produces: distinct inbox empty states + mobile two-screen flow; no behaviour change to message data — display only
+- Tenancy: empty states are per-tenant (a tenant with no linked account sees "no linked account", never another tenant's chats).
+
+**Steps:**
+- [ ] Step 1: Verify the item on the target branch before modifying (baseline `915de0f` — "no matching conversations" with empty search; "choose a conversation" with no conversations). Write failing UI tests for each state with controlled test data.
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; Lite change + push + pin update + re-vendor; keep the current look and dark identity).
+- [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test -p 4 ./internal/lite/... ./cmd` (owner file) + full `go test ./...` (from `src/`), rebuild check, before/after screenshots at 390 and 1280px, Arabic RTL + English LTR, dark + light; no horizontal scroll; keyboard/focus checks.
+- [ ] Step 5: Commit on branch `feat/lite-pr22-inbox-empty-states`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks). Report in the PR what was done, what was verified with tests/screenshots, and what is still untested.
+
+**Acceptance (owner file, verbatim — see spec D27; authoritative).**
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+
+### Task 23: PR23 — users table + roles screen (UI item 6, P2)
+
+**Files:**
+- Lite change (in `~/workspace/Gowa-Lite`, committed there first, then PUSHED to GitHub — CI fetches the new pin from GitHub, see spec D29): users table (name, role, status primary on mobile; extra details in the user view; named actions «تعديل المستخدم», «حسابات واتساب المسموحة», «حذف المستخدم»; delete confirmed with the user's name; current account's permissions shown as-is without unavailable actions) + roles screen (system roles «دور نظامي • للقراءة فقط» with «نسخ لدور مخصص» as the clear action; Arabic description prominent, permission keys like `chats:read` secondary; permission grouping + search kept; clear state for unsaved changes). Update the pinned Lite HEAD (script + workflow, D29) after the Lite commit, then re-vendor with `scripts/rebuild-lite-ui.sh`.
+- Go side (this repo): only if the investigation proves a backend gap (e.g. a missing copy-role endpoint — PR9 has role CRUD; verify first); otherwise regression/UI tests only.
+- Tests: Lite UI tests (open a system role → nothing suggests editable; copy → custom role with its edits, original unchanged; permission search returns the right result; back with unsaved changes warns; edit user + assign an account with local data; actions available only to authorized roles) + Go tests if any Go change is made.
+
+**Interfaces:**
+- Consumes: PR9 RBAC (users/roles CRUD, permission catalog, gates), PR4 devices (assignable accounts), PR1 vendored UI (users/roles pages)
+- Produces: named user actions + clearly read-only system roles with copy-to-custom; no permission widened — actions shown only to authorized roles, enforced server-side as today
+- Tenancy: users/roles are per-tenant; system roles are platform-wide read-only templates; copying a system role creates a tenant-scoped custom role.
+
+**Steps:**
+- [ ] Step 1: Verify the item on the target branch before modifying (baseline `915de0f` — wide users table, icon-only actions, system roles already read-only). Write failing UI tests: system role not editable; copy produces a custom role; unsaved-changes warning on back; actions gated by role.
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; Lite change + push + pin update + re-vendor; keep the current look and dark identity).
+- [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test -p 4 ./internal/lite/... ./cmd` (owner file) + full `go test ./...` (from `src/`), rebuild check, before/after screenshots at 390 and 1280px, Arabic RTL + English LTR, dark + light; no horizontal scroll; keyboard/focus checks.
+- [ ] Step 5: Commit on branch `feat/lite-pr23-users-roles`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks). Report in the PR what was done, what was verified with tests/screenshots, and what is still untested.
+
+**Acceptance (owner file, verbatim — see spec D28; authoritative).**
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+
+### Task 24: Final — whole-branch verify + converge + archive
 
 **Files:**
 - Modify: `PROGRESS.md` (all items DONE, final diff surface, upstream merge result)
@@ -494,8 +568,8 @@
 
 ## Self-Review (plan vs spec)
 
-- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 21 step 4. §2.7 (gates) → per-PR gates + Task 21 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 21 step 6. §2.9 (embedded account from the UI) → PR16 (Task 16). §2.10 (passcode setup) → PR17 (Task 17). §2.11 (English-only names) → PR18 (Task 18). §2.12 (real storage limit) → PR19 (Task 19). §2.13 (super-admin landing) → PR20 (Task 20).
+- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 24 step 4. §2.7 (gates) → per-PR gates + Task 24 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 24 step 6. §2.9 (embedded account from the UI) → PR16 (Task 16). §2.10 (passcode setup) → PR17 (Task 17). §2.11 (English-only names) → PR18 (Task 18). §2.12 (real storage limit) → PR19 (Task 19). §2.13 (super-admin landing) → PR20 (Task 20). §2.14 (navigation + settings by task) → PR21 (Task 21). §2.15 (inbox empty states) → PR22 (Task 22). §2.16 (users table + roles) → PR23 (Task 23).
 - Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; billing/payment collection (super-admin assigns plans manually); no live deploy. The silo model is a deployment option, not the product model.
 - Type/signature consistency: every task's Produces block names the exact symbols the next task Consumes; the implementer's report must record the actual signatures, and the next task's brief carries them verbatim.
 - Review Focus: all eight failure modes have owning tasks with tests (PR3, PR5, PR6, PR7, PR3/PR15, tenancy leak per PR, quotas in PR4/PR9/PR6, expiry in PR3).
-- Proportion: the plan is longer than the spec because 21 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
+- Proportion: the plan is longer than the spec because 24 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
