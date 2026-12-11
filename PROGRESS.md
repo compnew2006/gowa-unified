@@ -53,8 +53,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 10 | PR7 schedules | DONE 2026-12-11 (PR #8, merge f54b19d; CI green — Go 2m8s, frontend 21s) |
 | 11 | PR8 canned responses | DONE 2026-12-11 (PR #9, merge fe649cf; CI green — Go 2m1s, frontend 13s) |
 | 12 | PR9 roles/permissions | DONE 2026-12-11 (PR #10, merge 55fa3c3; CI green — Go 2m10s, frontend 17s) |
-| 13 | PR10 analytics | IN PROGRESS (branch feat/lite-pr10-analytics) |
-| 14 | PR11 groups | TODO |
+| 13 | PR10 analytics | DONE 2026-12-11 (PR #11, merge d057f9d; CI green — Go 2m22s, frontend 16s) |
+| 14 | PR11 groups | IN PROGRESS (branch feat/lite-pr11-groups) |
 | 15 | PR12 notes/ratings/chat lifecycle | TODO |
 | 16 | PR13 business hours | TODO |
 | 17 | PR14 dedup job | TODO |
@@ -347,3 +347,21 @@ serves the Lite UI + GOWA API with no extra setup.
   new files under `src/internal/lite/{store,service,handler}`.
   Deferred to final triage: M3 bare device ids (no stamping); the
   re-review's 3 FK-toggle observations.
+- 2026-12-11 (PR10 merged): PR #11, merge d057f9d. Analytics (spec
+  §2.2/§2.3, D7, D13–D20): AnalyticsService (Riyadh day bounds, fixed
+  UTC+3) + 2 routes behind RequireAuth + analytics:read, camelCase
+  wire shape (verified against Lite's contract + the vendored
+  dashboard bundle); CountCachedMessagesByDay in store/events.go.
+  DG-1 (deferred gap, owning PR: PR12): openChats/waitingChats/
+  closedToday/assignedNow/per-agent closedToday returned as
+  documented 0 placeholders (chat_assignments / chat_lifecycle_events
+  do not exist yet) — not invented figures; reviewer confirmed DG-1
+  legitimate on all three axes and independently recomputed a
+  hand-computed figure (A unrestricted 5 received / 3 sent). No
+  migration. Review GO (0 Critical, 0 Important, 1 Minor — agent
+  sort is Go byte order, not Arabic localeCompare; deferred to final
+  triage). CI green (Go 2m22s, Frontend 16s). Merged main verified
+  locally (build/vet OK, lite+cmd tests pass). Worktree removed,
+  branch deleted. Diff surface vs upstream: 1 modified GOWA-owned
+  file (`src/cmd/rest.go`, +10 lines wiring) + new files under
+  `src/internal/lite/{store,service,handler}`.
