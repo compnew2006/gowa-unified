@@ -1086,3 +1086,22 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   separated from pairing + send/receive/sync (last three untested
   end-to-end). PR15 fix round 1 implementer unaffected (docs-only
   change on main).
+- STANDING RULE restated (owner, 2026-12-11 ~23:04 EET, main @ TBD):
+  NO touching the original GOWA project. Recorded in spec §3 +
+  decision D30; plan Global Constraints updated. Governs PR16 onward
+  + the Instinct review loop fixes; does NOT rewrite PR0–PR14
+  history. (1) All UI work in the Gowa-Lite SOURCE only — never the
+  vendored dist JS, never GOWA's own UI. (2) All new Go code only in
+  src/internal/lite/* as separate files. (3) Any PR needing to touch
+  a GOWA-owned file must flag it in that PR's spec as an exception
+  needing the owner's decision + record it in the ledger — never
+  silently. Grandfathered: PR15 (in flight) rest.go wiring (+65) was
+  approved before this rule; PR0–PR14 history stands. KNOWN
+  EXCEPTION already flagged: PR19 (storage, D22 R-S3) — the
+  download-time guard hook needs a call site in GOWA's
+  media-download path (GOWA-owned code); flagged in D22 + plan Task
+  19; if declined, fallbacks (e.g. post-download enforcement at
+  ingest) go to a spec decision instead of silent wiring.
+  Enforcement: every brief from PR16 on carries the rule; reviewers
+  flag unrecorded GOWA-owned touches. PR15 re-reviewer unaffected
+  (in flight under the old scope).

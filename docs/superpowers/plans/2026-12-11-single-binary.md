@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Go commands run from `src/`; module `github.com/aldinokemal/go-whatsapp-web-multidevice`.
-- Do NOT modify existing GOWA files except minimal wiring (route mounts in `src/cmd/rest.go`, env/flags in `src/cmd/root.go`). New code lives in `src/internal/lite/*`.
+- STANDING RULE (owner restatement 2026-12-11, spec D30; governs PR16 onward): NO touching the original GOWA project. All UI work in the Gowa-Lite SOURCE only (never vendored dist JS, never GOWA's own UI). All new Go code only in `src/internal/lite/*` as separate files. If a PR needs to touch a GOWA-owned file, flag it in that PR's spec as an exception needing the owner's decision and record it in the ledger — never silently. (PR0–PR14 merged history + PR15 in flight are grandfathered under the old minimal-wiring rule; no new GOWA-owned wiring from PR16 on without a flagged exception.)
 - From Gowa-Lite take ONLY the UI (frontend). No Lite server code moves over; Lite backend features are reimplemented in Go.
 - Lite UI source is Lite `main@0814ff8` only; admin-assign cross-device is OUT of scope.
 - Device scope uses `client.Store.ID.ToNonAD().String()`, never the user-facing alias.
@@ -441,6 +441,7 @@
 **Files:**
 - Create/modify: disk-quota enforcement in `src/internal/lite/service/` + `src/internal/lite/store/` (exact files confirmed by the implementer — likely a disk-quota check beside PR2's `CheckStorageQuota` in `service/tenancy.go`, a per-tenant media-inventory repo in `store/`, and a periodic reconciliation job in `jobs/` reusing an existing tick pattern — do NOT invent a second quota system; reuse the existing quota machinery: `planForQuota`, `QuotaError`, the `plans` table).
 - Modify (minimal wiring only): the GOWA media-download path — a Lite-registered guard hook consulted before bytes are written, same hook-registry precedent as PR6's `src/infrastructure/whatsapp/client_events.go` (Lite layer owns the allow/skip decision; GOWA-owned code only calls the hook). The implementer must verify the exact download call sites first (PR14 report §3 lists the writers: `event_message.go` ExtractMedia → `statics/media`; `handleImageMessage` → `storages/` flat files; scheduled/newsletter writers) and the size information available at each site.
+- **EXCEPTION (D30 — flagged, needs the owner's decision):** the guard hook above requires a call site in GOWA's media-download path, which is GOWA-owned code. Under the standing rule (D30) this touch is NOT done silently: build the Lite-side guard, inventory, and periodic job; the hook-site wiring proceeds only after the owner's decision on this exception (record the decision in the report). If the owner declines, record fallback options (e.g. post-download enforcement at ingest) for a spec decision instead of wiring silently.
 - Test: `src/internal/lite/service/` + `src/internal/lite/store/` + `src/internal/lite/jobs/` tests for the quota check, the inventory, and reconciliation (new test files only where no suitable file exists).
 
 **Interfaces:**

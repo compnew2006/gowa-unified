@@ -85,6 +85,10 @@ rollout a single artifact.
   `fix/admin-assign-cross-device`) is out of scope.
 - No change to GOWA's REST / MCP / webhook / scheduling contracts; the
   gowa-ui dashboard is not removed (it moves to `/gowa`).
+- NO touching the original GOWA project (standing rule, spec D30):
+  all UI work in the Gowa-Lite SOURCE only, all new Go code only in
+  `src/internal/lite/*`; any GOWA-owned file touch is a flagged
+  exception needing the owner's decision, never silent.
 - Multi-tenancy in one process is REQUIRED (see §4): `tenant_id` scoping
   on all Lite tables. The silo model (one binary per tenant) remains a
   deployment option, not the product model.
@@ -411,7 +415,11 @@ on every material claim in the plan and in review findings.
   (R-S3) Enforcement points: primary = at download time, via a
   minimal Lite-registered guard hook in GOWA's media-download path
   (same hook-registry precedent as PR6's `client_events.go` — minimal
-  wiring in GOWA-owned code, Lite layer owns the decision). Consulted
+  wiring in GOWA-owned code, Lite layer owns the decision).
+  **EXCEPTION (D30, flagged — needs the owner's decision):** the hook
+  requires a call site in GOWA's media-download path, which is
+  GOWA-owned code. This touch is flagged here, not done silently; see
+  D30 + plan Task 19. Consulted
   before bytes are written; when the tenant's computed usage +
   incoming size would exceed `disk_quota_bytes`, the download is
   skipped (the message text is still stored/delivered; the media is
@@ -600,6 +608,34 @@ on every material claim in the plan and in review findings.
   verified with tests/screenshots, and what is still untested;
   separate slot creation/display from actual pairing and
   send/receive/sync — the last three were not tested end-to-end.
+- **D30 — Standing rule: NO touching the original GOWA project
+  (owner restatement 2026-12-11 ~23:04 EET; governs PR16 onward +
+  the Instinct review loop fixes; does NOT rewrite PR0–PR14
+  history).** (1) All UI work happens in the Gowa-Lite SOURCE only —
+  never the vendored dist JS, never GOWA's own UI. (2) All new Go
+  code lives only in `src/internal/lite/*` as separate files
+  (surgical injection). (3) If any PR needs to touch a GOWA-owned
+  file (e.g. wiring in `src/cmd/rest.go`), do NOT do it silently —
+  flag it in that PR's spec as an exception needing the owner's
+  decision, and record it in the ledger.
+  Scope: PR15 (in flight, fix round 1) is grandfathered — its
+  `src/cmd/rest.go` wiring (+65, mount/hook/startup) was approved in
+  the plan before this rule; it completes under its existing approved
+  scope. PR0–PR14 merged history stands (`rest.go` mounts + the PR6
+  `client_events.go` hook registry are existing wiring, not to be
+  re-litigated). From PR16 on, no NEW GOWA-owned wiring is added
+  without a flagged exception.
+  Known exception already flagged: PR19 (storage, D22 R-S3) — the
+  download-time guard hook requires a call site in GOWA's
+  media-download path (GOWA-owned code). Flagged in D22 + plan Task
+  19 as an exception needing the owner's decision. If the owner
+  declines it, the implementer records fallback options (e.g.
+  post-download enforcement at ingest) for a spec decision instead
+  of wiring silently.
+  Enforcement: every implementer/reviewer brief from PR16 on carries
+  this rule; the reviewer flags any GOWA-owned touch that is not a
+  recorded exception; the coordinator records each exception in the
+  spec + ledger before the PR starts.
 - **D24 — Embedded/local account creatable + listed from the UI
   (owner defect D1, TOP PRIORITY, local test report 2026-12-11 ~22:48
   EET on main @915de0f; PR16, parent rulings R-E1–R-E4).** The bug: in
