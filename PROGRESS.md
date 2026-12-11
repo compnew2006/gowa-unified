@@ -48,8 +48,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 5 | PR2 tenant/plan model + super-admin | DONE 2026-12-11 (PR #3, merge 1c25e7c; CI green — Go 2m10s, frontend 15s) |
 | 6 | PR3 auth (admin login/sessions, passcode bootstrap) | DONE 2026-12-11 (PR #4, merge 3eb38f6; CI green — Go 2m39s, frontend 23s) |
 | 7 | PR4 devices/accounts + gateway connections | DONE 2026-12-11 (PR #5, merge 6d536bd; CI green — Go 2m20s, frontend 15s) |
-| 8 | PR5 unified inbox (read) | IN PROGRESS (branch feat/lite-pr5-inbox) |
-| 9 | PR6 send/receive + webhooks | TODO |
+| 8 | PR5 unified inbox (read) | DONE 2026-12-11 (PR #6, merge 3c0a8c4; CI green — Go 1m58s, frontend 18s; branch feat/lite-pr5-inbox-read) |
+| 9 | PR6 send/receive + webhooks | IN PROGRESS (branch feat/lite-pr6-send-ws) |
 | 10 | PR7 schedules | TODO |
 | 11 | PR8 canned responses | TODO |
 | 12 | PR9 roles/permissions | TODO |
@@ -236,3 +236,27 @@ serves the Lite UI + GOWA API with no extra setup.
   returns NOT_FOUND; (2) zero-known path has no direct test; (3)
   connection-less op on a mapped device whose gateway is down yields
   404 rather than unreachable (disappears with PR5 caches).
+- 2026-12-11 (PR5 merged): PR #6, merge 3c0a8c4. Unified inbox, read
+  (spec §2.2/§2.3, D7, D13–D20): migration 004 (8 Lite tables +
+  connection_devices cache); InboxService (unified list, messages,
+  lists, read/unread, favourite, mute, media, thumbnails, avatars);
+  14 routes on the shared authed group (admin LAST); R8 gate +
+  I2 cache-first resolution. Review ❌ → fix round 1/5 (8dab8ac:
+  Critical 1 camelCase proxy keys + round-trip test, Important 1
+  user-scoped list-membership DELETE + two-user test) → scoped
+  re-review GO (both addressed, no scope creep, no new breakage).
+  CI green (Go 1m58s, Frontend 18s). Merged main verified locally
+  (build/vet OK, lite+cmd tests pass). Worktree removed, branch
+  deleted. Diff surface vs upstream: 1 modified GOWA-owned file
+  (`src/cmd/rest.go`, inbox mount + two fetcher closures) + new files
+  under `src/internal/lite/{store,service,handler}` + tests;
+  DeviceService/GatewayService gains (cache-first resolution, R8 gate,
+  FetchForDevice). Rulings: R12 route deferrals (archive/pin/block/
+  clear/delete → PR12; history/send/etc. → PR6); R13 last-message text
+  omitted (PR6 enriches from cached_messages); R14 unread/seq interim
+  proxies (PR6 fixes properly); R15 remote mutations skip existence
+  check (PR6/12 decision); R16 unsigned media proxy URL; R17
+  first-contact fan-out remains by design; R18 thumbnail gaps. 7
+  review minors deferred to final triage. PR6 carry-overs: exact
+  seq-based unread + last-message enrichment from cached_messages
+  population; remote-mutation existence verification decision.
