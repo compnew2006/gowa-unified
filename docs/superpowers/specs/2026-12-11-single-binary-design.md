@@ -416,10 +416,11 @@ on every material claim in the plan and in review findings.
   minimal Lite-registered guard hook in GOWA's media-download path
   (same hook-registry precedent as PR6's `client_events.go` — minimal
   wiring in GOWA-owned code, Lite layer owns the decision).
-  **EXCEPTION (D30, flagged — needs the owner's decision):** the hook
-  requires a call site in GOWA's media-download path, which is
-  GOWA-owned code. This touch is flagged here, not done silently; see
-  D30 + plan Task 19. Consulted
+  **EXCEPTION (D30) — GRANTED by the owner 2026-12-11 ~23:13 EET:**
+  the hook requires a call site in GOWA's media-download path, which
+  is GOWA-owned code. The owner approved it; implement per R-S3
+  (minimal call site, decision logic in Lite) + the mandatory
+  end-to-end regression test. See D30 + D31 + plan Task 19. Consulted
   before bytes are written; when the tenant's computed usage +
   incoming size would exceed `disk_quota_bytes`, the download is
   skipped (the message text is still stored/delivered; the media is
@@ -508,6 +509,15 @@ on every material claim in the plan and in review findings.
   screen needs one that does not exist — if so, record it); reuse
   existing helpers; reviewer flags unnecessary code. One PR, gates
   green, CI green, merge when green. No live deploy.
+  (R-L6) Instinct screenshot answer (verified from his WhatsApp reply
+  2026-12-11 23:01:34 EET, msg 03FED521F02860F1E3): after super-admin
+  creation the Setup success message AND the dashboard-numbers load
+  error appear on the SAME screen. Acceptance: the landing must not
+  show both at once — the platform admin is routed to the admin area
+  and the success message is never shown together with a tenant
+  dashboard-numbers load error (which 403s by R20 design). The Lite
+  frontend test for the redirect must cover this: Setup success →
+  admin area, with no tenant dashboard request/error on that screen.
   UI item 1(b) behaviour (owner file, verbatim — authoritative): «من
   غير المتغير، إنشاء المسؤول العام نجح لكن الواجهة بعته للوحة العميل
   اللي رجعت `403`. بعد الإعداد أو الدخول، افتح للمسؤول العام صفحة
@@ -533,6 +543,10 @@ on every material claim in the plan and in review findings.
   Ponytail-full; one PR, gates green, CI green, merge when green.
   No live deploy. Baseline rule (D29): verify the item on the target
   branch before modifying.
+  Provenance (Instinct screenshot answers, 2026-12-11 23:01:34 EET,
+  msg 03FED521F02860F1E3): the mobile two-screens suggestion in this
+  item is a PROPOSED improvement, NOT a mobile-tested defect — keep
+  it in PR22 as planned; do not treat it as a confirmed bug.
 - **D27 — Inbox empty states + mobile two screens (UI item 5, P1;
   PR22).** Owner file, verbatim — authoritative: «في الصورة بيقول
   «لا توجد محادثات مطابقة للبحث الحالي» رغم إن البحث فاضي، وفي اللوح
@@ -634,13 +648,13 @@ on every material claim in the plan and in review findings.
   `client_events.go` hook registry are existing wiring, not to be
   re-litigated). From PR16 on, no NEW GOWA-owned wiring is added
   without a flagged exception.
-  Known exception already flagged: PR19 (storage, D22 R-S3) — the
-  download-time guard hook requires a call site in GOWA's
-  media-download path (GOWA-owned code). Flagged in D22 + plan Task
-  19 as an exception needing the owner's decision. If the owner
-  declines it, the implementer records fallback options (e.g.
-  post-download enforcement at ingest) for a spec decision instead
-  of wiring silently.
+  Known exception already flagged — now GRANTED (owner 2026-12-11
+  ~23:13 EET): PR19 (storage, D22 R-S3) — the download-time guard
+  hook requires a call site in GOWA's media-download path
+  (GOWA-owned code). The owner approved it; implement per R-S3 with
+  the mandatory end-to-end regression test (D22 R-S3 + D31). Any
+  OTHER new GOWA-owned touch still needs its own flagged exception +
+  the owner's decision.
   Enforcement: every implementer/reviewer brief from PR16 on carries
   this rule; the reviewer flags any GOWA-owned touch that is not a
   recorded exception; the coordinator records each exception in the
@@ -717,6 +731,16 @@ on every material claim in the plan and in review findings.
   واتساب» when available; unify the data source for account selection
   and its update after creation; name counters clearly if they show
   different groups, e.g. «المسجّلة» and «المتصلة».
+  (R-E5) Instinct screenshot answer (verified from his WhatsApp reply
+  2026-12-11 23:01:34 EET, msg 03FED521F02860F1E3): the add-account
+  screenshot shows the connection list EMPTY and the form stuck there.
+  Acceptance: the embedded/local account must be creatable AND listed
+  from the UI even with an empty connection list — the form must never
+  strand on an empty list with no action (the owner file already says
+  so verbatim above: «ما تخليش النافذة تقف على قائمة فاضية بلا
+  إجراء» — this is the observed instance of it). The Lite frontend
+  test must cover the empty-connection-list case: embedded mode offers
+  the local-account creation path and the created slot appears.
 - **D25 — AuthStatus distinguishes "admin exists" from "passcode
   setup is available" (owner defect D2, local test report 2026-12-11
   ~22:48 EET on main @915de0f; PR17, parent rulings R-P1–R-P4).** The

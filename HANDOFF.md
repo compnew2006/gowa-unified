@@ -2,10 +2,12 @@
 
 > **إيه الملف ده:** كل اللي اتفق عليه المالك، والتقدم، واللي تم، واللي باقي — مكتوب عشان أي وكيل يكمل من غير ما يسأل المالك من الأول. لو بتكمل الشغل، اقرأ الملف ده الأول، وبعدها المواصفة والخطة والسجل (الروابط تحت)، وبعدها تحقق من الحالة الحية بالأوامر في قسم «إزاي تكمل».
 >
-> **آخر تحديث:** 11 ديسمبر 2026 ~23:13 EET — main عند `fb5f7d5`.
-> **الحالة وقتها:** PR0–PR14 مدمجة، PR15: fix round 1 خلص (`e72076d`) والمراجعة المحدودة (re-review) اتبعتت ومستنية الحكم، PR16–PR23 في الطابور، ثم التحقق النهائي.
+> **آخر تحديث:** 11 ديسمبر 2026 ~23:31 EET — main عند `6e0af5d`.
+> **الحالة وقتها:** PR0–PR15 مدمجة، PR16 قيد التنفيذ (D1 — الأولوية الأولى)، PR17–PR23 في الطابور، ثم التحقق النهائي.
 >
 > **تحديث 11 ديسمبر ~23:13 EET (قرار المالك):** الـ hook بتاع PR19 **اتوافق عليه** — استثناء D30 بقى ممنوح، يتنفذ حسب R-S3 + اختبار regression إلزامي. وأُضيف للملف ده قسم 9 (الدستور الكامل) وقسم 10 (سجل الـ PRs بالتفصيل من PR0) وقسم 11 (checklist اللي باقي).
+>
+> **تحديث 11 ديسمبر ~23:31 EET:** PR15 مدمج (GitHub #16، `6e0af5d`) + D4 متحقق ومقفول؛ إجابات Instinct من السكرينات اتضافت للقبول (R-L6 في PR20: رسالة نجاح الإعداد وخطأ تحميل أرقام اللوحة ميتظهروش مع بعض على نفس الشاشة؛ R-E5 في PR16: الحساب المدمج لازم يتضاف/يظهر حتى مع قائمة اتصالات فاضية؛ ملحوظة provenance في PR22: الموبايل شاشتين اقتراح مش عيب مؤكد).
 >
 > **الملف ده جوه المشروع (أكده المالك 11 ديسمبر ~23:11 EET):** الملف ده متcommit في الريبو نفسه — المالك عايزه كده صراحة، مش ملف بينه وبين Muse. التصحيحات اللي اتعملت فيه متسجلة تحت.
 >
@@ -52,7 +54,7 @@
 | الريبو | `https://github.com/compnew2006/gowa-unified` — public (الوالدين public؛ القرار ده من Muse لأن المالك قال متسألش، ويقدر يقلبه خاص) |
 | النسخة المحلية | `~/workspace/gowa-unified` — `origin` = الريبو الجديد، `upstream` = `aldinokemal/go-whatsapp-web-multidevice` |
 | الأساس | upstream `main @ 586e6ca` (أحدث من نسخة 28 نوفمبر المحلية) |
-| المواصفة | `~/workspace/gowa-unified/docs/superpowers/specs/2026-12-11-single-binary-design.md` (قرارات D1–D30) |
+| المواصفة | `~/workspace/gowa-unified/docs/superpowers/specs/2026-12-11-single-binary-design.md` (قرارات D1–D31) |
 | الخطة | `~/workspace/gowa-unified/docs/superpowers/plans/2026-12-11-single-binary.md` (Tasks + التحقق لكل PR) |
 | السجل (ledger) | `~/workspace/gowa-unified/PROGRESS.md` — يتحدث بعد كل PR مدمج وقرار جوهري |
 | ملف تحسين الواجهة (6 بنود P0/P1/P2) | `~/workspace/gowa-unified/docs/superpowers/specs/2026-12-11-ui-improvements.md` (نص المالك حرفيًا) |
@@ -314,11 +316,12 @@
 - **الملفات (14، +1277/−10):** `src/cmd/rest.go` + `src/internal/lite/jobs/dedup.go` (+ tests) + `store/dedup.go` (+ tests) + تعديلات `migrations.go`/tests.
 - **اللي باقي:** لا HTTP API للـ dedup؛ لا حذف تلقائي (بالتصميم — report-only).
 
-### PR15 — النسخ الاحتياطي + الإعدادات 🔄 (قيد التنفيذ)
-- **Branch:** `feat/lite-pr15-backups-settings` — worktree `~/workspace/gowa-unified-pr15` عند `e72076d` — **لا GitHub PR لسه.**
-- **حصل فيه إيه (لحد الآن):** التنفيذ `2bf7c6d` (migration 013، مهمة النسخ الاحتياطي، settings API، تنفيذ سياسة الصندوق، إرسال prompt تقييم الإغلاق) + fix round 1 `e72076d` (إعادة استخدام credentials same-origin، gowaConfig مبني على الـ presence، 400s للـ empty-patch، مللي ثواني نسخ احتياطي حقيقية، assertion إن الـ hook مش migration صفر). المراجعة المحدودة (re-review) اتبعتت ومستنية الحكم.
-- **الملفات لحد الآن (31 ملف):** جديد: `handler/settings.go` (+ tests)، `jobs/backup.go` (+ tests)، `service/settings.go` (+ tests)، `service/lifecycle_pr15.go` (+ tests)، `store/settings.go` (+ tests). معدل: `src/cmd/rest.go`، `scripts/rebuild-lite-ui.sh` (نسخ/تحقق `LICENSE-GOWA-LITE` عند كل rebuild — متابعة الترخيص)، `store/migrations.go`، `store/store.go`، `store/lifecycle.go`، `service/lifecycle.go`، `service/send.go`، `service/events.go`، `store/businesshours.go`، `handler/tenancy.go`، `handler/lifecycle_test.go` + تحديثات tests تانية.
-- **اللي باقي:** حكم الـ re-review → فتح GitHub PR → CI أخضر → دمج. **بعد الدمج مباشرة: تحقق D4** — مسؤول العميل لازم يقدر يحمّل `GET /api/settings/inbox-policy`؛ لو لسه بيفشل، يتسجل إصلاح لوحده.
+### PR15 — النسخ الاحتياطي + الإعدادات ✅
+- **GitHub #16** — merge `6e0af5d`، 23:26 EET — **CI أخضر** (Go 2m18s، frontend 11s).
+- **حصل فيه إيه:** التنفيذ `2bf7c6d` (migration 013 — settings KV per-tenant، مهمة النسخ الاحتياطي، settings API، تنفيذ سياسة الصندوق، إرسال prompt تقييم الإغلاق) + fix round 1 `e72076d` (إعادة استخدام credentials same-origin، gowaConfig مبني على الـ presence، 400s للـ empty-patch، مللي ثواني نسخ احتياطي حقيقية، assertion إن الـ hook مش migration صفر). المراجعة NEEDS FIXES (0 Critical، 2 Important، 13 Minor) → fix round 1 → **re-review GO** (كل الـ 5 ملاحظات اتعالجت، D4 ثابت). الـ branch اتمسح بعد الدمج (local + remote).
+- **الملفات (30، +3515/−48 — متحقق من `git diff`):** `scripts/rebuild-lite-ui.sh` (نسخ/تحقق `LICENSE-GOWA-LITE` عند كل rebuild — متابعة الترخيص اتقفلت) + `src/cmd/rest.go` (توصيلة — grandfathered تحت خطة ما قبل D30) + جديد: `handler/settings.go` (+ tests)، `jobs/backup.go` (+ tests)، `service/settings.go` (+ tests)، `service/lifecycle_pr15.go` (+ tests)، `store/settings.go` (+ tests). معدل: `store/migrations.go`، `store/store.go`، `store/lifecycle.go`، `service/lifecycle.go`، `service/send.go`، `service/events.go`، `store/businesshours.go`، `handler/tenancy.go`، `handler/lifecycle_test.go` + تحديثات tests تانية.
+- **تحقق D4 (المنسق، smoke boot على 3141):** مسؤول العميل `GET /api/settings/inbox-policy` → **200**؛ `GET /api/settings/gowa` → 200؛ agent: PUT gowa-settings → 403 (رفض نظيف)، GET inbox-policy → 200 (بوابة Lite الـ any-of)، من غير جلسة → 401. النسخ الاحتياطي pre-migration + periodic اتكتبت عند الـ boot. **D4 مقفول — مش محتاج إصلاح لوحده.** (الأب بعت الاختبار لـ Instinct 23:29 EET.)
+- **اللي باقي:** لا شيء. المؤجلات للفرز النهائي: سلوك الرفض التلقائي للمكالمات الحي، routes الـ daily-reset، `POST /call/reject`، والـ minors M1، M3، M6–M13.
 
 ### PR16 — الحساب المحلي من الواجهة (عيب D1 — الأولوية الأولى) ⬜
 - **المواصفة:** D1/D24. **الهدف:** الاتصال المدمج («Embedded») يظهر كحساب قابل للإضافة والعرض من شاشة الحسابات، مع خطوة «ربط واتساب» واضحة. **اللي باقي:** التنفيذ كله (أول إصلاح بعد PR15).
@@ -351,7 +354,7 @@
 
 ## 11. اللي باقي — Checklist
 
-- [ ] PR15: حكم الـ re-review → GitHub PR → CI أخضر → دمج → **تحقق D4** (سياسة الصندوق لمسؤول العميل)
+- [x] PR15: مدمج (GitHub #16، `6e0af5d`، 23:26 EET) — **تحقق D4 مقفول** (سياسة الصندوق لمسؤول العميل → 200)
 - [ ] PR16: الحساب المحلي من الواجهة (D1 — الأولوية الأولى)
 - [ ] PR17: `AuthStatus` يفرّق أدمن موجود vs إعداد passcode (D2)
 - [ ] PR18: الاسم الإنجليزي بس (D21)
@@ -363,5 +366,5 @@
 - [ ] Final: تحقق نهائي + تجميع + أرشفة (Task 24)
 - [ ] Instinct: آخر تقييم من غير معوقات مفتوحة (حلقة الـ 30 دقيقة، cutoff واتساب 14 ديسمبر → Telegram)
 - [ ] المالك: تأكيد الجاهزية للإنتاج (بعد Final + تقييم Instinct)
-- [ ] تأكيد حسم سؤال PR3/PR9: معاني تعطيل الـ super-admin الوحيد (قبل Final)
-- [ ] تأكيد إغلاق DG-1 (من PR11/PR12) في السجل (قبل Final)
+- [x] تأكيد حسم سؤال PR3/PR9: معاني تعطيل الـ super-admin الوحيد — **محسوم بالكود** (SetUserActive يرفض تعطيل آخر super-admin نشط؛ Setup يعد النشطين بس ويعيد فتح نفسه كمسار استرداد عند صفر نشط؛ آخر أدمن عميل محمي بـ ErrLastAdminProtected 400)
+- [x] تأكيد إغلاق DG-1 (من PR11/PR12) في السجل — **مقفول** (PR12 وصّل كل الـ 5 حقول لأرقام حقيقية)

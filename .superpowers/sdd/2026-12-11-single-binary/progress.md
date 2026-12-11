@@ -1128,3 +1128,32 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   REAL download path skipped; end-to-end through the hooked call
   site, NOT a guard-only unit test (spec D22 R-S3 + plan Task 19
   Step 1 now state this explicitly).
+- Task 15: PR15 DONE (PR #16, merge 6e0af5d, 2026-12-11 23:26 EET;
+  CI green Go 2m18s, Frontend 11s). Review NEEDS FIXES → fix round
+  1/5 (e72076d) → scoped re-review GO (task-15-re-review.md). Diff
+  30 files +3515/−48. Coordinator gates: build/vet OK, full suite
+  green except sandbox-only sticker failure (+ one
+  TestMcpDocumentUpload load flake, passes standalone), rebuild
+  check OK incl. license check, smoke boot OK (D4 tenant-admin
+  inbox-policy 200, item-3 agent 403-on-write / 200-on-read,
+  backups written). PR16 IN PROGRESS next (D1).
+- PR19 hook exception GRANTED (owner 2026-12-11 ~23:13 EET):
+  recorded in spec D22 R-S3 + D30, plan Task 19, HANDOFF.md.
+  Implement per R-S3 + mandatory end-to-end regression test. Queue
+  order UNCHANGED — PR19 in its turn (after PR16–PR18); the grant
+  removes the blocker, it does not reorder the queue.
+- Pre-Final verification points CONFIRMED 2026-12-11 ~23:26 EET
+  (code-checked): (1) PR3 carry-over settled by PR9 —
+  SetUserActive refuses deactivating the last active super-admin
+  (ErrLastActiveSuperAdmin, test-pinned); Setup counts only ACTIVE
+  super-admins, zero-active re-opens Setup as recovery; tenant-level
+  last-admin refusal is ErrLastAdminProtected (400). (2) DG-1 CLOSED
+  in the ledger (PR12 wired all 5 fields to real counts). Both
+  HANDOFF.md §11 items checked.
+- Instinct screenshot answers folded into acceptance (2026-12-11
+  23:01:34 EET, WhatsApp msg 03FED521F02860F1E3; no PR reordering):
+  R-L6 (PR20: success message + dashboard-numbers error must never
+  show together), R-E5 (PR16: embedded account creatable/listed even
+  with an empty connection list — required test), D27 provenance
+  (PR22 mobile two-screens is a PROPOSED improvement, not a
+  confirmed bug). Spec D23/D24/D27 + plan Tasks 16/20/22 updated.
