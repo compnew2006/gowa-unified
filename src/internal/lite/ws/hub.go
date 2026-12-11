@@ -480,7 +480,10 @@ func (c *client) handleIncoming(data []byte) {
 		return
 	}
 	h := c.hub
-	if h.PresenceChecker != nil && !h.PresenceChecker(context.Background(), c.user, frame.ConnectionID, frame.DeviceID, frame.ChatJID) {
+	// I1: a nil checker denies the frame (fail closed, matching the
+	// field comment) — presence without a wired checker is never
+	// accepted.
+	if h.PresenceChecker == nil || !h.PresenceChecker(context.Background(), c.user, frame.ConnectionID, frame.DeviceID, frame.ChatJID) {
 		return
 	}
 	key := presenceKey{connectionID: frame.ConnectionID, deviceID: frame.DeviceID, chatJID: frame.ChatJID}

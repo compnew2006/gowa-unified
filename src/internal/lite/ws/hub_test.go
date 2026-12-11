@@ -248,6 +248,27 @@ func TestWsSuperAdminGetsNoTenantEvents(t *testing.T) {
 	require.Error(t, err, "super-admin must not receive tenant events")
 }
 
+func TestWsPresenceNilCheckerDenies(t *testing.T) {
+	hub, _, _ := testHub(t)
+	// I1: a nil PresenceChecker must fail CLOSED (the field comment
+	// says "nil denies all") — a hub without a wired checker accepts
+	// no presence frame at all.
+	hub.PresenceChecker = nil
+	url, _ := testApp(t, hub)
+
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+
+	err := connA.WriteMessage(fws.TextMessage, []byte(
+		`{"code":"CHAT_VIEWING","device_id":"111@s.whatsapp.net","chat_jid":"333@s.whatsapp.net"}`))
+	require.NoError(t, err)
+	// No CHAT_VIEWERS frame: the frame was dropped, the client was
+	// never registered as a viewer.
+	_ = connA.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err = connA.ReadMessage()
+	require.Error(t, err, "nil PresenceChecker must deny the presence frame")
+}
+
 func TestWsPresenceViewers(t *testing.T) {
 	hub, _, _ := testHub(t)
 	url, _ := testApp(t, hub)

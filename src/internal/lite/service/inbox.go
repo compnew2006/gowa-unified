@@ -452,6 +452,22 @@ func (s *InboxService) VerifyEmbeddedChat(ctx context.Context, storageID, chatJI
 	return s.requireEmbeddedChat(ctx, storageID, chatJID)
 }
 
+// VerifyRemoteChat verifies one chat exists on one remote device: the
+// remote gateway call itself is the verification (R15 — no separate
+// pre-check round-trip exists for remote chats, and the Lite cache
+// cannot prove a chat the gateway knows). A limit-1 message fetch is
+// the cheapest read; any gateway error (unknown chat, down gateway)
+// denies the check. Used by the WS PresenceChecker (fix round 1, I1).
+func (s *InboxService) VerifyRemoteChat(ctx context.Context, target *ResolvedDevice, chatJID string) error {
+	if target == nil || target.Client == nil {
+		return store.ErrNotFound
+	}
+	var resp domainChat.GetChatMessagesResponse
+	return target.Client.FetchForDevice(ctx, http.MethodGet,
+		"/chat/"+url.PathEscape(chatJID)+"/messages",
+		map[string]string{"limit": "1"}, nil, &resp, target.GatewayID)
+}
+
 // requireEmbeddedChat verifies one chat exists on one device.
 // GetChatByDevice returns (nil, nil) — not an error — when the chat
 // is absent, so the nil check is the 404.

@@ -1297,24 +1297,28 @@ func (s *GatewayService) WebhookSecretForConnection(ctx context.Context, connect
 	return "", store.ErrNotFound
 }
 
-// FirstEnabledConnectionWebhookSecret returns the first enabled
-// connection's decrypted webhook secret (legacy route), or ("", nil)
-// when no enabled connection stores one.
-func (s *GatewayService) FirstEnabledConnectionWebhookSecret(ctx context.Context) (string, error) {
+// FirstEnabledConnection returns the first enabled connection's id and
+// decrypted webhook secret (legacy route). The secret is THE first
+// enabled connection's stored secret (Lite gowa-webhook.ts): when it
+// stores none, the route answers 401 WEBHOOK_DISABLED — a later
+// connection's secret is never substituted. ("", "", nil) when no
+// enabled connection exists. Fix round 1, M4.
+func (s *GatewayService) FirstEnabledConnection(ctx context.Context) (string, string, error) {
 	rows, err := s.store.ListAllGatewayConnections(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, row := range rows {
 		if !row.Enabled {
 			continue
 		}
-		if strings.TrimSpace(row.WebhookSecretEnc) == "" {
-			continue
+		secret, err := decryptSecret(row.WebhookSecretEnc, s.keyPath)
+		if err != nil {
+			return "", "", err
 		}
-		return decryptSecret(row.WebhookSecretEnc, s.keyPath)
+		return row.ID, secret, nil
 	}
-	return "", nil
+	return "", "", nil
 }
 
 func (s *GatewayService) connectionWithCredentials(ctx context.Context, id string) (*store.GatewayConnection, string, string, error) {

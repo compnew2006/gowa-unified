@@ -176,6 +176,12 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			return nil
 		}
 		msg := *evt.Message
+		// The cached row is keyed by the event's connection (M4): a
+		// webhook message lands under the connection that verified
+		// its signature, so enrichment/lookup keys built from the
+		// scoped device (connection, device, chat) find it. The live
+		// sink carries "" (the embedded connection) either way.
+		msg.ConnectionID = evt.ConnectionID
 		if evt.Code == "MESSAGE_EDITED" {
 			msg.IsEdited = true
 			if msg.EditedAt == "" {
@@ -513,6 +519,15 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 	if deviceID == "" {
 		return fmt.Errorf("lite events: webhook envelope has no device_id or session_id")
 	}
+	// I2: the connection whose secret verified this delivery must own
+	// the device it names — a secret from tenant B never ingests into
+	// tenant A's inbox. Drop + log on mismatch (the route still
+	// answers 200: the delivery was well-formed, never retry it).
+	if strings.TrimSpace(connectionID) != "" && !e.webhookConnectionOwnsDevice(ctx, connectionID, deviceID) {
+		log.Printf("lite events: dropping webhook %s for device %s: connection %s belongs to another tenant",
+			env.Event, deviceID, connectionID)
+		return nil
+	}
 	payload := env.Payload
 	if payload == nil {
 		payload = map[string]any{}
@@ -571,6 +586,23 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 	default:
 		return nil
 	}
+}
+
+// webhookConnectionOwnsDevice verifies the connection that verified
+// a webhook signature belongs to the same tenant as the device named
+// in the envelope (fix round 1, I2). Both live in the Lite DB — no
+// live fetch. Unknown connection or device → false (Ingest drops
+// unknown devices anyway).
+func (e *EventIngest) webhookConnectionOwnsDevice(ctx context.Context, connectionID, deviceID string) bool {
+	connTenant, err := e.st.GetConnectionTenant(ctx, connectionID)
+	if err != nil {
+		return false
+	}
+	deviceTenant, err := e.st.GetDeviceTenant(ctx, deviceID)
+	if err != nil {
+		return false
+	}
+	return connTenant == deviceTenant
 }
 
 // webhookCachedMessage maps a webhook message payload onto a cached

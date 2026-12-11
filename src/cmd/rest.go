@@ -394,6 +394,9 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 
 	// Send + webhooks + live WS (PR6).
 	hub := litews.NewHub(auth.ConsumeWsTicket, liteWsUserResolver(st), liteBridgeStatusProvider(devices))
+	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
+	// device + chat); a hub without a checker denies everything.
+	hub.PresenceChecker = liteservice.NewPresenceChecker(devices, inbox)
 	ingest := liteservice.NewEventIngest(st, tenants, hub)
 	ingest.Start()
 	liteWSHub = hub

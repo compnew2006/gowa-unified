@@ -98,6 +98,19 @@ FROM gowa_connections WHERE id = ? AND tenant_id = ?`, id, tenantID))
 	return c, err
 }
 
+// GetConnectionTenant returns the tenant owning a gateway connection,
+// regardless of the caller (the webhook receiver verifies signatures
+// without a session — fix round 1, I2). ErrNotFound for an unknown id.
+func (s *Store) GetConnectionTenant(ctx context.Context, id string) (string, error) {
+	var tenantID string
+	err := s.db.QueryRowContext(ctx,
+		"SELECT tenant_id FROM gowa_connections WHERE id = ?", id).Scan(&tenantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return tenantID, err
+}
+
 // GetGatewayConnectionByName resolves a connection by (tenant, name), or
 // ErrNotFound.
 func (s *Store) GetGatewayConnectionByName(ctx context.Context, tenantID, name string) (*GatewayConnection, error) {

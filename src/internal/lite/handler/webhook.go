@@ -55,7 +55,11 @@ func handleGowaWebhook(c fiber.Ctx, ingest *service.EventIngest, gateways *servi
 			return writeError(c, err)
 		}
 	} else {
-		secret, err = gateways.FirstEnabledConnectionWebhookSecret(c.Context())
+		// M4: the legacy route resolves to THE first enabled
+		// connection — its id is stamped on ingest and its stored
+		// secret verifies (empty secret → 401 WEBHOOK_DISABLED
+		// below, never a later connection's secret).
+		connectionID, secret, err = gateways.FirstEnabledConnection(c.Context())
 		if err != nil {
 			return writeError(c, err)
 		}

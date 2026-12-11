@@ -100,10 +100,11 @@ func TestWebhookPerConnectionHMAC(t *testing.T) {
 	body := webhookPayload(t, "message")
 	path := "/api/webhooks/gowa/" + connID
 
-	// Valid signature → 200 and the message is cached.
+	// Valid signature → 200 and the message is cached under the
+	// verifying connection's id (M4 stamping).
 	status := postWebhook(t, app, path, body, signWebhook(t, "hook-secret", body))
 	require.Equal(t, http.StatusOK, status)
-	got, err := st.GetCachedMessage(ctx, tenantID, "", hInboxDevA, hInboxChatA1, "wh1")
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
 	require.NoError(t, err)
 	require.Equal(t, "via webhook", got.Content)
 
@@ -144,7 +145,7 @@ func TestWebhookLegacyRouteUsesFirstEnabledSecret(t *testing.T) {
 	st := openTestStore(t)
 	app, gateways, _, tenantID := webhookApp(t, st)
 	ctx := service.WithTenant(context.Background(), tenantID, false)
-	mustConnection(t, ctx, st, gateways, "Legacy", "legacy-secret", true)
+	connID := mustConnection(t, ctx, st, gateways, "Legacy", "legacy-secret", true)
 
 	body := webhookPayload(t, "message")
 	// The legacy route verifies against the first enabled connection's
@@ -154,6 +155,75 @@ func TestWebhookLegacyRouteUsesFirstEnabledSecret(t *testing.T) {
 
 	status = postWebhook(t, app, "/api/webhooks/gowa", body, signWebhook(t, "env-secret", body))
 	require.Equal(t, http.StatusUnauthorized, status)
+
+	// M4: the legacy route stamps the resolved first-enabled
+	// connection's id on ingest — the message is cached under it,
+	// not under "".
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+	_, err = st.GetCachedMessage(ctx, tenantID, "", hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestWebhookLegacyRouteFirstEnabledWithoutSecretIsDisabled covers the
+// M4 secret half: the legacy route verifies against THE first enabled
+// connection's stored secret — when it stores none, the route is
+// disabled (401 WEBHOOK_DISABLED), even though a later enabled
+// connection has a secret. The created_at values pin the order: the
+// no-secret connection is first.
+func TestWebhookLegacyRouteFirstEnabledWithoutSecretIsDisabled(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	noSecret := mustConnection(t, ctx, st, gateways, "No Secret First", "", true)
+	withSecret := mustConnection(t, ctx, st, gateways, "Has Secret Second", "second-secret", true)
+	_, err := st.ExecForTest(ctx, "UPDATE gowa_connections SET created_at = ? WHERE id = ?", 1000, noSecret)
+	require.NoError(t, err)
+	_, err = st.ExecForTest(ctx, "UPDATE gowa_connections SET created_at = ? WHERE id = ?", 2000, withSecret)
+	require.NoError(t, err)
+
+	body := webhookPayload(t, "message")
+	req := httptest.NewRequest("POST", "/api/webhooks/gowa", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Hub-Signature-256", signWebhook(t, "second-secret", body))
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	var decoded map[string]any
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&decoded))
+	require.Equal(t, "WEBHOOK_DISABLED", decoded["code"])
+}
+
+// TestWebhookCrossTenantIsDropped covers I2 at the HTTP layer, on both
+// routes: a delivery signed with tenant B's connection secret naming
+// tenant A's device is answered 200 (well-formed, never retry it) but
+// ingests nothing — no cached row under either connection key.
+func TestWebhookCrossTenantIsDropped(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctxA := service.WithTenant(context.Background(), tenantID, false)
+	tokenB := mustTenantAdmin(t, app, st, 0, "hook-b")
+	tenantB := tenantIDForToken(t, app, tokenB)
+	ctxB := service.WithTenant(context.Background(), tenantB, false)
+	connB := mustConnection(t, ctxB, st, gateways, "Beta", "beta-secret", true)
+
+	body := webhookPayload(t, "message")
+
+	// Scoped route: verified by B's secret, device belongs to A.
+	status := postWebhook(t, app, "/api/webhooks/gowa/"+connB, body, signWebhook(t, "beta-secret", body))
+	require.Equal(t, http.StatusOK, status)
+
+	// Legacy route: B's is the only enabled connection, so it is the
+	// first enabled — verified by B's secret, device belongs to A.
+	status = postWebhook(t, app, "/api/webhooks/gowa", body, signWebhook(t, "beta-secret", body))
+	require.Equal(t, http.StatusOK, status)
+
+	_, err := st.GetCachedMessage(ctxA, tenantID, connB, hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = st.GetCachedMessage(ctxA, tenantID, "", hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 func TestWebhookUnknownEventIsNoContent(t *testing.T) {

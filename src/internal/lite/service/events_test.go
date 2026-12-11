@@ -262,6 +262,65 @@ func TestIngestWebhookEnvelope(t *testing.T) {
 	require.Equal(t, "MESSAGE_REACTION", env.framesFor(env.tenantA.ID)[1].Code)
 }
 
+func TestIngestWebhookCrossTenantIsDropped(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+
+	// A connection owned by tenant B, and a webhook naming tenant A's
+	// device: the secret verified the delivery, but the device belongs
+	// to another tenant — the event is dropped, never cached, never
+	// broadcast (fix round 1, I2).
+	gateways := service.NewGatewayService(env.st)
+	connB, err := gateways.CreateConnection(env.ctxB, service.GatewayConnectionInput{
+		Name: "Beta Remote", URL: "http://127.0.0.1:9/", WebhookSecret: "beta-secret", Enabled: false,
+	})
+	require.NoError(t, err)
+	err = env.ingest.IngestWebhook(ctx, connB.ID, service.GowaWebhookEnvelope{
+		Event: "message", DeviceID: inboxDevA,
+		Payload: map[string]any{
+			"id": "wh-x", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+			"sender_display_name": "N", "timestamp": time.Now().UTC().Format(time.RFC3339),
+			"is_from_me": false, "body": "forged",
+		},
+	})
+	require.NoError(t, err)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, connB.ID, inboxDevA, inboxChatA1, "wh-x")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "wh-x")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.Empty(t, env.framesFor(env.tenantA.ID))
+	require.Empty(t, env.framesFor(env.tenantB.ID))
+}
+
+func TestIngestWebhookStampsConnectionID(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+
+	// A webhook verified by tenant A's own connection is cached under
+	// that connection's id (fix round 1, M4): enrichment/lookup keys
+	// built from the scoped device (connection, device, chat) must
+	// find it — caching under "" would miss them.
+	gateways := service.NewGatewayService(env.st)
+	connA, err := gateways.CreateConnection(env.ctxA, service.GatewayConnectionInput{
+		Name: "Acme Remote", URL: "http://127.0.0.1:9/", WebhookSecret: "acme-secret", Enabled: false,
+	})
+	require.NoError(t, err)
+	err = env.ingest.IngestWebhook(ctx, connA.ID, service.GowaWebhookEnvelope{
+		Event: "message", DeviceID: inboxDevA,
+		Payload: map[string]any{
+			"id": "wh-s", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+			"sender_display_name": "N", "timestamp": time.Now().UTC().Format(time.RFC3339),
+			"is_from_me": false, "body": "stamped",
+		},
+	})
+	require.NoError(t, err)
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, connA.ID, inboxDevA, inboxChatA1, "wh-s")
+	require.NoError(t, err)
+	require.Equal(t, "stamped", got.Content)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "wh-s")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
 func TestIngestFeedsInboxList(t *testing.T) {
 	ienv := newInboxEnv(t)
 	ingest := service.NewEventIngest(ienv.st, service.NewTenantService(ienv.st), &fakeBroadcaster{})
