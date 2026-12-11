@@ -733,3 +733,15 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   PR12 IN PROGRESS).
 - Task 12: brief written (task-12-brief.md); implementer + reviewer to be
   dispatched.
+- License correction (parent, 2026-12-11 ~19:30 EET, main @ ec19fd7):
+  GOWA is MIT but the vendored Gowa-Lite UI (Lite @0814ff8) is
+  Proprietary (evaluation only, no commercial use without a written
+  license from @compnew2006); PROGRESS.md wrongly said "both parents
+  public/MIT". Fixed: NOTICE.md (split + no-distribution rule), README
+  "Licensing" section, full UI license text at
+  src/internal/lite/ui/LICENSE-GOWA-LITE. Standing rules: (1) never
+  write "both MIT" or treat the UI as MIT in any spec/plan/ledger/PR
+  text; (2) the combined binary must not be distributed without a
+  written commercial license for the UI; (3) deferred follow-up —
+  rebuild-lite-ui.sh should copy/verify LICENSE-GOWA-LITE on every
+  rebuild (a later PR, not now). PR12 implementer notified of rule (1).
