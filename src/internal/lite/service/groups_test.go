@@ -1086,3 +1086,51 @@ func newStubGowaServer(t *testing.T, handle http.HandlerFunc) *httptest.Server {
 	t.Cleanup(srv.Close)
 	return srv
 }
+
+// TestGroupsUnreadLiveDevicesOnlyAfterPrune (PR18, spec D32 R-B5):
+// after pruning, GroupsUnread counts only messages from devices that
+// still exist for the tenant; another tenant's stale rows are
+// untouched by the prune.
+func TestGroupsUnreadLiveDevicesOnlyAfterPrune(t *testing.T) {
+	st := openTestStore(t)
+	svc, ctxA, ctxB, adminA, tenantA, tenantB := groupsFixture(t, st)
+	ctx := context.Background()
+	now := time.Now()
+
+	// The cached rows are keyed by the storage JID (spec D7, live sink
+	// cmd/rest.go) — map that id for tenant A, like production ingest
+	// requires (GetDeviceTenant must resolve it).
+	require.NoError(t, st.MapDevice(ctx, groupDevAJID, tenantA.ID, ""))
+
+	seed := func(tenant, device, chat, id string) {
+		_, err := st.UpsertCachedMessages(ctx, tenant, []store.CachedMessage{
+			{ConnectionID: "", DeviceID: device, ChatJID: chat, ID: id,
+				Content: "hi", TimestampMs: now.UnixMilli()},
+		}, store.UpsertCachedOptions{MarkUnreadCandidate: true})
+		require.NoError(t, err)
+	}
+	// Tenant A: 2 unread from the live device, 1 from a removed one.
+	seed(tenantA.ID, groupDevAJID, groupAlphaJID, "live-1")
+	seed(tenantA.ID, groupDevAJID, groupAlphaJID, "live-2")
+	seed(tenantA.ID, "gone-dev", groupBetaJID, "gone-1")
+	// Tenant B: 1 unread from a removed device (must survive A's prune).
+	seed(tenantB.ID, "gone-dev-b", groupGammaJID, "gone-b-1")
+
+	total, err := svc.GroupsUnread(ctxA, sessionUserFor(t, adminA))
+	require.NoError(t, err)
+	require.Equal(t, 3, total) // stale row still counted before pruning
+
+	pruned, err := st.PruneCachedMessagesForRemovedDevices(ctx, tenantA.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), pruned)
+
+	total, err = svc.GroupsUnread(ctxA, sessionUserFor(t, adminA))
+	require.NoError(t, err)
+	require.Equal(t, 2, total) // live devices only
+
+	adminB, err := st.GetUserByUsername(ctx, "groups-admin-b")
+	require.NoError(t, err)
+	total, err = svc.GroupsUnread(ctxB, sessionUserFor(t, adminB))
+	require.NoError(t, err)
+	require.Equal(t, 1, total) // tenant B untouched by tenant A's prune
+}
