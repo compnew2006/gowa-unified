@@ -745,3 +745,19 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   written commercial license for the UI; (3) deferred follow-up —
   rebuild-lite-ui.sh should copy/verify LICENSE-GOWA-LITE on every
   rebuild (a later PR, not now). PR12 implementer notified of rule (1).
+- Ponytail adopted (parent, owner order 2026-12-11 ~20:01 EET, main @
+  6061357): full level, from PR12 onward. Adoption doc
+  docs/superpowers/ponytail.md (force-added); skill at
+  ~/workspace/custom-skills/ponytail/SKILL.md. Rules: smallest change
+  that fully solves the task; reuse-first ladder (existing GOWA
+  usecase/domain/infrastructure helper → stdlib/platform → installed
+  dep → one line → minimum code); deletion beats addition; bug fix at
+  the root cause once in shared code; new non-trivial logic leaves one
+  small test. Plan still names the files per PR — Ponytail decides the
+  smallest implementation inside those boundaries. Reviewer must flag
+  unnecessary new code and send it back. NEVER ultra (do not question
+  the ordered scope) or lite (no questions to the owner). NEVER cut
+  tenant isolation, auth, validation, error handling, security, or
+  tests for non-trivial logic. PROGRESS.md adoption entry done by
+  parent. PR12 implementer notified mid-flight; the PR12 reviewer
+  brief (when written) must carry the Ponytail rules.
