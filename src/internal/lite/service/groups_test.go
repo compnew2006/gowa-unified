@@ -392,6 +392,14 @@ func (f *fakeGroupLister) seed(deviceID string, groups ...types.GroupInfo) {
 	f.groups[deviceID] = append(f.groups[deviceID], groups...)
 }
 
+// set replaces the whole list for a device (used to re-seed a
+// first-seen device with an empty group name for the merge tests).
+func (f *fakeGroupLister) set(deviceID string, groups ...types.GroupInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.groups[deviceID] = append([]types.GroupInfo{}, groups...)
+}
+
 func (f *fakeGroupLister) fail(deviceID string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -421,6 +429,13 @@ func testGroupInfo(jid, name, topic string, count int, participants ...types.Gro
 // groupsFixture seeds two tenants, their devices, and the fakes.
 // Returns the service + tenant contexts + the tenant rows.
 func groupsFixture(t *testing.T, st *store.Store) (*service.GroupService, context.Context, context.Context, *store.User, *store.Tenant, *store.Tenant) {
+	svc, ctxA, ctxB, adminA, tenantA, tenantB, _ := groupsFixtureWithLister(t, st)
+	return svc, ctxA, ctxB, adminA, tenantA, tenantB
+}
+
+// groupsFixtureWithLister is groupsFixture plus the fake lister, so
+// merge tests can re-seed a first-seen device's groups.
+func groupsFixtureWithLister(t *testing.T, st *store.Store) (*service.GroupService, context.Context, context.Context, *store.User, *store.Tenant, *store.Tenant, *fakeGroupLister) {
 	t.Helper()
 	ctx := context.Background()
 	tenants := service.NewTenantService(st)
@@ -468,7 +483,7 @@ func groupsFixture(t *testing.T, st *store.Store) (*service.GroupService, contex
 	devices := service.NewDeviceService(st, tenants, fakeDevices, gateways)
 	svc := service.NewGroupService(st, devices, groups, lister, groupTestDeviceCtx)
 	return svc, service.WithTenant(ctx, tenantA.ID, false),
-		service.WithTenant(ctx, tenantB.ID, false), adminA, tenantA, tenantB
+		service.WithTenant(ctx, tenantB.ID, false), adminA, tenantA, tenantB, lister
 }
 
 func seedFakeGroupDevice(t *testing.T, f *fakeDeviceUsecase, id, jid string) {
@@ -848,6 +863,96 @@ func TestGroupListUnifiedDedupeAcrossDevices(t *testing.T) {
 	require.Len(t, alpha.Accounts, 2)
 	require.Equal(t, 5, alpha.ParticipantCount) // max(3 embedded, 5 remote)
 	require.Equal(t, 1, alpha.UnreadCount)      // remote cached message
+}
+
+// stubRemoteAlphaGroup adds a second tenant-A (remote) device that
+// lists the same Alpha JID with the given name/topic/count, so the
+// unified directory merges it into the embedded Alpha entry.
+func stubRemoteAlphaGroup(t *testing.T, st *store.Store, tenantA *store.Tenant, name, topic string, count int) {
+	t.Helper()
+	ctx := context.Background()
+	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/devices":
+			writeGowaEnvelope(w, []map[string]any{{
+				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
+				"display_name": "Remote One", "state": "logged_in",
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
+			writeGowaEnvelope(w, map[string]any{"data": []map[string]any{{
+				"JID": groupAlphaJID, "Name": name, "Topic": topic,
+				"ParticipantCount": count,
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	created, err := st.CreateGatewayConnection(ctx, &store.GatewayConnection{
+		TenantID: tenantA.ID, Name: "gw-1", URL: remote.URL, Enabled: true, Status: "unknown",
+	})
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(ctx, "remote-1", tenantA.ID, ""))
+	require.NoError(t, st.MapDevice(ctx, "966500000001@s.whatsapp.net", tenantA.ID, ""))
+	_ = created
+}
+
+// I1: a first-seen device reports the group with an empty name and a
+// later device reports the real name with no topic and no higher
+// participant count — the merged entry's name AND its embedded
+// Group.Name must both equal the real name (Lite
+// deduplicateUnifiedDirectoryItems sets group.Name = mergedName).
+func TestGroupListUnifiedMergeSyncsEmbeddedName(t *testing.T) {
+	st := openTestStore(t)
+	svc, ctxA, _, adminA, tenantA, _, lister := groupsFixtureWithLister(t, st)
+
+	lister.set(groupDevAID,
+		testGroupInfo(groupAlphaJID, "", "Alpha topic", 3),
+		testGroupInfo(groupBetaJID, "Beta Group", "", 1),
+	)
+	lister.set(groupDevAJID,
+		testGroupInfo(groupAlphaJID, "", "Alpha topic", 3),
+		testGroupInfo(groupBetaJID, "Beta Group", "", 1),
+	)
+	stubRemoteAlphaGroup(t, st, tenantA, "Alpha Group", "", 3)
+
+	res, err := svc.ListUnifiedGroups(ctxA, sessionUserFor(t, adminA), nil)
+	require.NoError(t, err)
+	require.Len(t, res.Items, 2)
+	var alpha service.UnifiedGroupItem
+	for _, it := range res.Items {
+		if it.JID == groupAlphaJID {
+			alpha = it
+		}
+	}
+	require.Equal(t, "Alpha Group", alpha.Name)
+	require.Equal(t, "Alpha Group", alpha.Group.GroupName.Name)
+	require.Equal(t, "Alpha topic", alpha.Group.GroupTopic.Topic)
+	require.Equal(t, 3, alpha.ParticipantCount)
+}
+
+// M2 (fixed as part of I1's sync): a higher-count incoming record
+// with a different non-empty topic must not overwrite an existing
+// non-empty topic — Lite keeps Topic: existing || incoming even when
+// the incoming record wins on count.
+func TestGroupListUnifiedMergeHigherCountKeepsExistingTopic(t *testing.T) {
+	st := openTestStore(t)
+	svc, ctxA, _, adminA, tenantA, _, _ := groupsFixtureWithLister(t, st)
+
+	stubRemoteAlphaGroup(t, st, tenantA, "Alpha Group", "Remote topic", 5)
+
+	res, err := svc.ListUnifiedGroups(ctxA, sessionUserFor(t, adminA), nil)
+	require.NoError(t, err)
+	require.Len(t, res.Items, 2)
+	var alpha service.UnifiedGroupItem
+	for _, it := range res.Items {
+		if it.JID == groupAlphaJID {
+			alpha = it
+		}
+	}
+	require.Equal(t, 5, alpha.ParticipantCount) // max(3 embedded, 5 remote)
+	require.Equal(t, "Alpha Group", alpha.Name)
+	require.Equal(t, "Alpha Group", alpha.Group.GroupName.Name)
+	require.Equal(t, "Alpha topic", alpha.Group.GroupTopic.Topic)
 }
 
 func TestGroupListUnifiedRemoteFailureIsDeviceError(t *testing.T) {

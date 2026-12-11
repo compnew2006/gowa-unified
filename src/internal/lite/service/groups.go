@@ -1020,11 +1020,20 @@ func (s *GroupService) ListUnifiedGroups(ctx context.Context, user *store.Sessio
 			if isFallbackName(existing.Name, key) && !isFallbackName(name, key) {
 				existing.Name = name
 			}
+			// Lite's merged topic is existing || incoming, computed
+			// before any record replacement below.
+			mergedTopic := firstNonEmpty(existing.Group.GroupTopic.Topic, g.GroupTopic.Topic)
 			if existing.Group.GroupTopic.Topic == "" && g.GroupTopic.Topic != "" {
 				existing.Group = g
 			} else if count > prevMax {
 				existing.Group = g
 			}
+			// Sync the embedded record to the merged values (Lite
+			// deduplicateUnifiedDirectoryItems): the merged name
+			// always wins, and the topic stays existing || incoming
+			// even when the incoming record wins on count.
+			existing.Group.GroupName.Name = existing.Name
+			existing.Group.GroupTopic.Topic = mergedTopic
 			existing.Group.ParticipantCount = existing.ParticipantCount
 		}
 	}
