@@ -137,6 +137,40 @@ func TestChatListMembership(t *testing.T) {
 	require.Empty(t, ids)
 }
 
+// Fix round 1 (Important 1): one user's reassignment must not wipe
+// another user's membership rows for the same chat (Lite scopes the
+// DELETE to the caller's own lists).
+func TestChatListMembershipIsPerUser(t *testing.T) {
+	st := openTestDB(t)
+	ctx := context.Background()
+	tenantA, _ := mustInboxTenants(t, st)
+
+	listA, err := st.CreateChatList(ctx, tenantA, 101, "Agent A list")
+	require.NoError(t, err)
+	listB, err := st.CreateChatList(ctx, tenantA, 102, "Agent B list")
+	require.NoError(t, err)
+
+	// Both agents assign their own list to the same chat.
+	saved, err := st.SetChatListMembership(ctx, tenantA, 101, "", "dev-a", "111@s.whatsapp.net", []int64{listA.ID})
+	require.NoError(t, err)
+	require.Equal(t, []int64{listA.ID}, saved)
+	saved, err = st.SetChatListMembership(ctx, tenantA, 102, "", "dev-a", "111@s.whatsapp.net", []int64{listB.ID})
+	require.NoError(t, err)
+	require.Equal(t, []int64{listB.ID}, saved)
+
+	// Agent A clears their own assignment: agent B's row must survive.
+	saved, err = st.SetChatListMembership(ctx, tenantA, 101, "", "dev-a", "111@s.whatsapp.net", []int64{})
+	require.NoError(t, err)
+	require.Empty(t, saved)
+
+	ids, err := st.ListIDsForChat(ctx, tenantA, 102, "", "dev-a", "111@s.whatsapp.net")
+	require.NoError(t, err)
+	require.Equal(t, []int64{listB.ID}, ids)
+	ids, err = st.ListIDsForChat(ctx, tenantA, 101, "", "dev-a", "111@s.whatsapp.net")
+	require.NoError(t, err)
+	require.Empty(t, ids)
+}
+
 func TestChatReadStates(t *testing.T) {
 	st := openTestDB(t)
 	ctx := context.Background()

@@ -675,13 +675,15 @@ func (s *InboxService) SetChatMute(ctx context.Context, userID int64, deviceID, 
 
 // mediaProxyURL is the unsigned proxy URL the UI uses to fetch one
 // message's media through the /file route (which re-validates device
-// access per request — see DownloadedMedia).
+// access per request — see DownloadedMedia). The query keys are
+// camelCase to match the /file handler (deviceId/chatJid/messageId);
+// connection_id stays snake_case to match requestConnectionID.
 func mediaProxyURL(connectionID, deviceID, chatJID, messageID string) string {
 	q := url.Values{}
 	q.Set("connection_id", connectionID)
-	q.Set("device_id", deviceID)
-	q.Set("chat_jid", chatJID)
-	q.Set("message_id", messageID)
+	q.Set("deviceId", deviceID)
+	q.Set("chatJid", chatJID)
+	q.Set("messageId", messageID)
 	return "/api/unified/media/file?" + q.Encode()
 }
 

@@ -1,12 +1,18 @@
 package handler_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -30,12 +36,7 @@ const (
 
 func testInboxApp(t *testing.T, st *store.Store, fake *handlerFakeDevices, repo domainChatStorage.IChatStorageRepository) *fiber.App {
 	t.Helper()
-	tenants := service.NewTenantService(st)
-	plans := service.NewPlanService(st)
-	auth := service.NewAuthService(st, tenants)
-	gateways := service.NewGatewayService(st)
-	devices := service.NewDeviceService(st, tenants, fake, gateways)
-	inbox := service.NewInboxService(st, tenants, devices, gateways, repo,
+	return testInboxAppWithFetchers(t, st, fake, repo,
 		func(_ context.Context, _, _, _ string) (string, string, int64, error) {
 			return "", "", 0, fmt.Errorf("no media in handler tests")
 		},
@@ -43,6 +44,16 @@ func testInboxApp(t *testing.T, st *store.Store, fake *handlerFakeDevices, repo 
 			return "", nil, fmt.Errorf("no avatar in handler tests")
 		},
 	)
+}
+
+func testInboxAppWithFetchers(t *testing.T, st *store.Store, fake *handlerFakeDevices, repo domainChatStorage.IChatStorageRepository, mediaFetch service.EmbeddedMediaFetcher, avatarFetch service.EmbeddedAvatarFetcher) *fiber.App {
+	t.Helper()
+	tenants := service.NewTenantService(st)
+	plans := service.NewPlanService(st)
+	auth := service.NewAuthService(st, tenants)
+	gateways := service.NewGatewayService(st)
+	devices := service.NewDeviceService(st, tenants, fake, gateways)
+	inbox := service.NewInboxService(st, tenants, devices, gateways, repo, mediaFetch, avatarFetch)
 	app := fiber.New()
 	api := app.Group("/api")
 	handler.RegisterAuthRoutes(api, auth)
@@ -195,4 +206,87 @@ func tenantIDForToken(t *testing.T, app *fiber.App, token string) string {
 	tenantID, _ := user["tenant_id"].(string)
 	require.NotEmpty(t, tenantID)
 	return tenantID
+}
+
+// Fix round 1 (Critical 1): the proxy_url /download returns must round
+// trip through GET /unified/media/file. mediaProxyURL used to emit
+// snake_case keys (device_id/chat_jid/message_id) while /file reads
+// camelCase (deviceId/chatJid/messageId), so every proxy fetch 400d.
+func TestInboxMediaProxyRoundTrip(t *testing.T) {
+	st := openTestStore(t)
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := chatstorage.NewStorageRepository(db)
+	require.NoError(t, repo.InitializeSchema())
+
+	// A real 2x2 PNG on disk, standing in for the file the message
+	// usecase download writes.
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var pngBuf bytes.Buffer
+	require.NoError(t, png.Encode(&pngBuf, img))
+	f, err := os.CreateTemp("", "inbox-proxy-*.png")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(f.Name()) })
+	_, err = f.Write(pngBuf.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	fake := newHandlerFakeDevices()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	require.NoError(t, repo.StoreChat(&domainChatStorage.Chat{
+		DeviceID: hInboxDevA, JID: hInboxChatA1, Name: "Alice",
+		LastMessageTime: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, repo.StoreMessage(&domainChatStorage.Message{
+		ID: "hm3", ChatJID: hInboxChatA1, DeviceID: hInboxDevA, Sender: hInboxChatA1,
+		Content: "a photo", Timestamp: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
+		MediaType: "image", Filename: "photo.png", FileLength: uint64(pngBuf.Len()),
+	}))
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
+
+	app := testInboxAppWithFetchers(t, st, fake, repo,
+		func(_ context.Context, _, _, _ string) (string, string, int64, error) {
+			return "image/png", f.Name(), int64(pngBuf.Len()), nil
+		},
+		func(_ context.Context, _, _ string) (string, []byte, error) {
+			return "", nil, fmt.Errorf("no avatar in handler tests")
+		},
+	)
+	tokenA := mustTenantAdmin(t, app, st, 0, "inbox-proxy-a")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantA, "Line A"))
+
+	// /download returns the proxy URL.
+	downloadPath := "/api/unified/media/download?deviceId=" + url.QueryEscape(hInboxDevA) +
+		"&messageId=hm3&phone=" + url.QueryEscape(hInboxChatA1)
+	status, body, _ := doReq(t, app, "GET", downloadPath, nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	proxyURL, _ := results["proxy_url"].(string)
+	require.NotEmpty(t, proxyURL)
+
+	// The proxy URL must carry the camelCase keys the /file handler
+	// reads — and none of the old snake_case ones.
+	parsed, err := url.Parse(proxyURL)
+	require.NoError(t, err)
+	require.Equal(t, "/api/unified/media/file", parsed.Path)
+	q := parsed.Query()
+	require.Equal(t, hInboxDevA, q.Get("deviceId"))
+	require.Equal(t, hInboxChatA1, q.Get("chatJid"))
+	require.Equal(t, "hm3", q.Get("messageId"))
+	require.Equal(t, "", q.Get("device_id"))
+	require.Equal(t, "", q.Get("chat_jid"))
+	require.Equal(t, "", q.Get("message_id"))
+
+	// Fetch the proxy URL verbatim through the app, as the frontend does.
+	status, raw, header := doReqRaw(t, app, "GET", proxyURL, tokenA)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "image/png", header.Get("Content-Type"))
+	require.Equal(t, pngBuf.Bytes(), raw)
 }

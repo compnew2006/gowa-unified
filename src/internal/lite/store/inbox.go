@@ -96,10 +96,14 @@ func (s *Store) DeleteChatList(ctx context.Context, tenantID string, userID int6
 func (s *Store) SetChatListMembership(ctx context.Context, tenantID string, userID int64, connectionID, deviceID, chatJID string, listIDs []int64) ([]int64, error) {
 	var saved []int64
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// Lite parity (server/db/chat-lists.ts): the DELETE is scoped
+		// to the caller's own lists, so one agent's reassignment can
+		// never wipe another agent's membership rows for the same chat.
 		if _, err := tx.ExecContext(ctx, `
 DELETE FROM chat_list_items
-WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
-			tenantID, connectionID, deviceID, chatJID); err != nil {
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND list_id IN (SELECT id FROM chat_lists WHERE user_id = ?)`,
+			tenantID, connectionID, deviceID, chatJID, userID); err != nil {
 			return err
 		}
 		// chat_list_items carries no user_id column (Lite's shape); the
