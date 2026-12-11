@@ -197,6 +197,48 @@ func TestInboxHTTPFlow(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, resp.StatusCode)
 }
 
+// Fix round 1 (I5): GET .../messages is any-of chats:read |
+// groups:read (Lite inbox-messages.ts:77), not chats:read alone — a
+// role holding groups:read without chats:read must read messages.
+func TestInboxMessagesGateLimitedRole(t *testing.T) {
+	st := openTestStore(t)
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := chatstorage.NewStorageRepository(db)
+	require.NoError(t, repo.InitializeSchema())
+
+	fake := newHandlerFakeDevices()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	require.NoError(t, repo.StoreChat(&domainChatStorage.Chat{
+		DeviceID: hInboxDevA, JID: hInboxChatA1, Name: "Alice",
+		LastMessageTime: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, repo.StoreMessage(&domainChatStorage.Message{
+		ID: "hm-gate", ChatJID: hInboxChatA1, DeviceID: hInboxDevA, Sender: hInboxChatA1,
+		Content: "hello http", Timestamp: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
+	}))
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
+
+	app := testInboxApp(t, st, fake, repo)
+	tokenA := mustTenantAdmin(t, app, st, 0, "inbox-gate-a")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantA, "Line A"))
+
+	msgs := "/api/unified/chats/" + hInboxDevA + "/" + hInboxChatA1 + "/messages?limit=50"
+	groupsToken := mustLimitedToken(t, app, st, tokenA, "Inbox Groups", "inbox-groups", []string{"groups:read"})
+	status, body, _ := doReq(t, app, "GET", msgs, nil, groupsToken)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	neitherToken := mustLimitedToken(t, app, st, tokenA, "Inbox Notes", "inbox-notes", []string{"notes:read"})
+	status, _, _ = doReq(t, app, "GET", msgs, nil, neitherToken)
+	require.Equal(t, http.StatusForbidden, status)
+}
+
 // tenantIDForToken resolves the tenant id behind a bearer token via /me.
 func tenantIDForToken(t *testing.T, app *fiber.App, token string) string {
 	t.Helper()

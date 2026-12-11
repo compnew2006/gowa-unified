@@ -351,11 +351,16 @@ var liteEventIngest *liteservice.EventIngest
 //	RegisterDeviceRoutes(authed, devices)
 //	RegisterGatewayRoutes(authed, gateways)
 //	RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
-//	  — the admin group LAST: Fiber v3 registers group middleware as a
-//	  USE route at the group's prefix, and it runs for every route
-//	  registered AFTER it on the same parent (same reason the
-//	  device-scoped group must stay last in restServer). Any route
-//	  mounted after the admin group would silently require super-admin.
+//
+// Exact mount (PR9 — added below): RegisterUserRoutes(authed, users)
+// and RegisterRoleRoutes(authed, roles) join the shared authed group,
+// before the admin group (which stays last).
+//
+//	— the admin group LAST: Fiber v3 registers group middleware as a
+//	USE route at the group's prefix, and it runs for every route
+//	registered AFTER it on the same parent (same reason the
+//	device-scoped group must stay last in restServer). Any route
+//	mounted after the admin group would silently require super-admin.
 func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
 	if err != nil {
@@ -422,6 +427,14 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// (which stays last).
 	canned := liteservice.NewCannedService(st)
 	litehandler.RegisterCannedRoutes(authed, canned)
+
+	// Users + roles (PR9): tenant user CRUD and role/permission CRUD.
+	// Mounted on the shared authed group, BEFORE the admin group
+	// (which stays last).
+	users := liteservice.NewUserService(st, tenants)
+	litehandler.RegisterUserRoutes(authed, users)
+	roles := liteservice.NewRoleService(st)
+	litehandler.RegisterRoleRoutes(authed, roles)
 	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
 	// events. Wiring only — the sink enqueues to a bounded channel and
 	// never blocks the event loop. The device id is the storage

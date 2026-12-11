@@ -2,6 +2,11 @@
 // Mounted on the shared authed group behind RequireAuth (see
 // registerLiteAPI in cmd/rest.go) — every route is tenant-scoped by
 // the session, and cross-tenant reads are 404, never 403.
+// Permission gates (PR9) apply per the inventory: the chat/list
+// routes are chats:read, except the messages route, which is
+// any-permission chats:read | groups:read (Lite inbox-messages.ts:77
+// — fix round 1, I5); the media/avatar routes are any-permission
+// (they serve the chat view, groups, and status surfaces).
 package handler
 
 import (
@@ -15,7 +20,7 @@ import (
 
 // RegisterInboxRoutes mounts the 14 unified-inbox routes.
 func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
-	r.Get("/unified/chats", func(c fiber.Ctx) error {
+	r.Get("/unified/chats", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		q := service.ChatListQuery{
 			Limit:      queryInt(c, "limit", 100),
@@ -32,7 +37,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
 	})
 
-	r.Get("/unified/chats/:deviceId/:jid/messages", func(c fiber.Ctx) error {
+	r.Get("/unified/chats/:deviceId/:jid/messages", service.RequireAnyPermission("chats:read", "groups:read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		res, err := svc.ListMessages(c.Context(), userID,
 			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
@@ -45,7 +50,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/read", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/read", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		seq, err := svc.MarkChatRead(c.Context(), userID,
 			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c))
@@ -56,7 +61,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"results": fiber.Map{"last_read_seq": seq}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/unread", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/unread", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Unread *bool `json:"unread"`
@@ -79,7 +84,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok"})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/favourite", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/favourite", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Favourite *bool `json:"favourite"`
@@ -99,7 +104,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"results": fiber.Map{"favourite": fav}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/mute", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/mute", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Duration string `json:"duration"`
@@ -116,7 +121,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"results": fiber.Map{"muted_until_ms": mutedUntilMs}})
 	})
 
-	r.Put("/unified/chats/:deviceId/:jid/lists", func(c fiber.Ctx) error {
+	r.Put("/unified/chats/:deviceId/:jid/lists", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			ListIDs []int64 `json:"list_ids"`
@@ -136,7 +141,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"results": fiber.Map{"list_ids": saved}})
 	})
 
-	r.Get("/unified/chat-lists", func(c fiber.Ctx) error {
+	r.Get("/unified/chat-lists", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		lists, err := svc.ListChatLists(c.Context(), userID)
 		if err != nil {
@@ -146,7 +151,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"results": fiber.Map{"data": toChatListResponses(lists)}})
 	})
 
-	r.Post("/unified/chat-lists", func(c fiber.Ctx) error {
+	r.Post("/unified/chat-lists", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Name string `json:"name"`
@@ -162,7 +167,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"message": "chat list created", "results": toChatListResponse(*created)})
 	})
 
-	r.Delete("/unified/chat-lists/:id", func(c fiber.Ctx) error {
+	r.Delete("/unified/chat-lists/:id", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		id, err := strconv.ParseInt(c.Params("id"), 10, 64)
 		if err != nil {
@@ -178,7 +183,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			"results": fiber.Map{"deleted": deleted}})
 	})
 
-	r.Get("/unified/media/download", func(c fiber.Ctx) error {
+	r.Get("/unified/media/download", service.RequireAnyPermission("chats:read", "misc:status.read", "groups:read"), func(c fiber.Ctx) error {
 		deviceID, messageID, phone := mediaDownloadParams(c)
 		if deviceID == "" || messageID == "" || phone == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -193,7 +198,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": dl})
 	})
 
-	r.Get("/unified/media/thumbnail", func(c fiber.Ctx) error {
+	r.Get("/unified/media/thumbnail", service.RequireAnyPermission("chats:read", "misc:status.read", "groups:read"), func(c fiber.Ctx) error {
 		deviceID, messageID, phone := mediaDownloadParams(c)
 		if deviceID == "" || messageID == "" || phone == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -212,7 +217,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.Send(thumb.Data)
 	})
 
-	r.Get("/unified/media/file", func(c fiber.Ctx) error {
+	r.Get("/unified/media/file", service.RequireAnyPermission("chats:read", "misc:status.read", "misc:channels.manage", "groups:read"), func(c fiber.Ctx) error {
 		deviceID := strings.TrimSpace(c.Query("deviceId"))
 		chatJID := strings.TrimSpace(c.Query("chatJid"))
 		messageID := strings.TrimSpace(c.Query("messageId"))
@@ -232,7 +237,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.Send(data)
 	})
 
-	r.Get("/unified/avatar", func(c fiber.Ctx) error {
+	r.Get("/unified/avatar", service.RequireAnyPermission("chats:read", "groups:read", "accounts:read", "misc:status.read"), func(c fiber.Ctx) error {
 		deviceID := strings.TrimSpace(c.Query("deviceId"))
 		jid := strings.TrimSpace(c.Query("jid"))
 		if deviceID == "" || jid == "" {

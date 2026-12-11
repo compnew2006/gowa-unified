@@ -13,9 +13,10 @@ import (
 // Schedule routes (PR7): the Lite schedules + inbox-schedules
 // surfaces (server/routes/schedules.ts, server/routes/inbox-schedules.ts).
 // All behind RequireAuth (the shared authed group); permission checks
-// (schedules:read/write/manage) land in PR9 — until then any
-// authenticated user may call them, the same interim PR4–PR6 used, and
-// the service enforces Lite's ownership rule on manage actions.
+// (schedules:read/write/manage, PR9) apply per the inventory — GETs
+// are schedules:read, POST creates are schedules:write, PATCH and
+// :action are schedules:manage — and the service enforces Lite's
+// ownership rule on manage actions.
 //
 // Envelopes mirror Lite: {code: "SUCCESS", message, results} — list
 // results are {data, pagination}; create 201s with the GOWA create
@@ -26,7 +27,7 @@ import (
 // (inbox-schedules.ts).
 func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 	// --- device-scoped (schedules.ts) ---
-	r.Get("/devices/:deviceId/schedules", func(c fiber.Ctx) error {
+	r.Get("/devices/:deviceId/schedules", service.RequirePermission("schedules", "read"), func(c fiber.Ctx) error {
 		list, err := svc.ListDeviceSchedules(c.Context(), service.SessionUserFromLocals(c),
 			c.Params("deviceId"), requestConnectionID(c), scheduleListFilter(c))
 		if err != nil {
@@ -37,7 +38,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		}})
 	})
 
-	r.Post("/devices/:deviceId/schedules", func(c fiber.Ctx) error {
+	r.Post("/devices/:deviceId/schedules", service.RequirePermission("schedules", "write"), func(c fiber.Ctx) error {
 		input, err := decodeScheduleBody(c)
 		if err != nil {
 			return err
@@ -52,7 +53,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		})
 	})
 
-	r.Patch("/devices/:deviceId/schedules/:id", func(c fiber.Ctx) error {
+	r.Patch("/devices/:deviceId/schedules/:id", service.RequirePermission("schedules", "manage"), func(c fiber.Ctx) error {
 		var body struct {
 			ScheduledAt string `json:"scheduled_at"`
 			Message     string `json:"message"`
@@ -68,7 +69,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث الجدولة", "results": resp})
 	})
 
-	r.Post("/devices/:deviceId/schedules/:id/:action", func(c fiber.Ctx) error {
+	r.Post("/devices/:deviceId/schedules/:id/:action", service.RequirePermission("schedules", "manage"), func(c fiber.Ctx) error {
 		if err := svc.ScheduleAction(c.Context(), service.SessionUserFromLocals(c),
 			c.Params("deviceId"), requestConnectionID(c), c.Params("id"), c.Params("action")); err != nil {
 			return writeError(c, err)
@@ -77,7 +78,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 	})
 
 	// --- chat-scoped (inbox-schedules.ts) ---
-	r.Get("/unified/chats/:deviceId/:jid/schedules", func(c fiber.Ctx) error {
+	r.Get("/unified/chats/:deviceId/:jid/schedules", service.RequirePermission("schedules", "read"), func(c fiber.Ctx) error {
 		status := strings.TrimSpace(c.Query("status"))
 		scanAll := c.Query("all_devices") == "1" || strings.EqualFold(strings.TrimSpace(c.Query("all_devices")), "true")
 		list, err := svc.ListChatSchedules(c.Context(), service.SessionUserFromLocals(c),
@@ -90,7 +91,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/schedules", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/schedules", service.RequirePermission("schedules", "write"), func(c fiber.Ctx) error {
 		input, media, err := decodeChatScheduleBody(c)
 		if err != nil {
 			return err
@@ -105,7 +106,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		})
 	})
 
-	r.Patch("/unified/chats/:deviceId/:jid/schedules/:id", func(c fiber.Ctx) error {
+	r.Patch("/unified/chats/:deviceId/:jid/schedules/:id", service.RequirePermission("schedules", "manage"), func(c fiber.Ctx) error {
 		var body struct {
 			ScheduledAt string `json:"scheduled_at"`
 			Message     string `json:"message"`
@@ -121,7 +122,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث موعد الجدولة", "results": resp})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/schedules/:id/:action", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/schedules/:id/:action", service.RequirePermission("schedules", "manage"), func(c fiber.Ctx) error {
 		if err := svc.ChatScheduleAction(c.Context(), service.SessionUserFromLocals(c),
 			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), c.Params("id"), c.Params("action")); err != nil {
 			return writeError(c, err)

@@ -19,7 +19,7 @@ func TestMigration004CreatesInboxTables(t *testing.T) {
 
 	version, err := st.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 7, version)
+	require.Equal(t, 9, version)
 	// Version 4 implies every CREATE in migration 004 ran (a failed
 	// CREATE fails the migration transaction); each table is exercised
 	// by its own test below.

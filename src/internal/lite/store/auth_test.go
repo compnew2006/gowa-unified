@@ -28,7 +28,7 @@ func TestMigration002CreatesAuthTables(t *testing.T) {
 
 	version, err := st.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 7, version)
+	require.Equal(t, 9, version)
 
 	// System roles are seeded by the migration (Lite rbac.ts).
 	admin, err := st.GetRoleBySlug(ctx, "admin")
@@ -205,4 +205,71 @@ func TestExpiredSessionIsRejected(t *testing.T) {
 	require.NoError(t, err)
 	_, err = st.GetSessionUser(ctx, token)
 	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestCountSuperAdminsCountsActiveOnly(t *testing.T) {
+	// C1(a): Setup counts only ACTIVE super-admins — a deactivated
+	// sole super-admin must not block the recovery path forever.
+	st := openTestDB(t)
+	ctx := context.Background()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	super, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "root", DisplayName: "Root",
+		PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+
+	n, err := st.CountSuperAdmins(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	// Deactivation outside the app (direct DB write — the app-level
+	// guard in SetUserActive refuses this, see below) drops the count.
+	_, err = st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", super.ID)
+	require.NoError(t, err)
+	n, err = st.CountSuperAdmins(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	// Re-activation restores it.
+	require.NoError(t, st.SetUserActive(ctx, super.ID, true))
+	n, err = st.CountSuperAdmins(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+}
+
+func TestSetUserActiveRefusesLastActiveSuperAdmin(t *testing.T) {
+	// C1(b): deactivating the last active super-admin is refused
+	// unless another active super-admin exists.
+	st := openTestDB(t)
+	ctx := context.Background()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	first, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "root-1", DisplayName: "Root 1",
+		PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+
+	// Sole active super-admin: deactivation refused.
+	require.ErrorIs(t, st.SetUserActive(ctx, first.ID, false), store.ErrLastActiveSuperAdmin)
+
+	// Recovery path: with the first one inactive (forced by a direct
+	// DB write, simulating an out-of-band change), a second
+	// super-admin can be created — then the first may be re-activated,
+	// and deactivating either one is allowed while the other stays up.
+	_, err = st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", first.ID)
+	require.NoError(t, err)
+	second, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "root-2", DisplayName: "Root 2",
+		PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, st.SetUserActive(ctx, first.ID, true))
+	require.NoError(t, st.SetUserActive(ctx, first.ID, false))
+	// Now the second is the last active one: refused again.
+	require.ErrorIs(t, st.SetUserActive(ctx, second.ID, false), store.ErrLastActiveSuperAdmin)
 }

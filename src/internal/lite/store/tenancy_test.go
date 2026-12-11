@@ -37,7 +37,7 @@ func TestMigrationsApplyOnce(t *testing.T) {
 
 	version, err := second.SchemaVersion(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 7, version)
+	require.Equal(t, 9, version)
 }
 
 func TestOpenLiteDBRejectsCorruptFile(t *testing.T) {
@@ -217,6 +217,7 @@ func TestSuperAdminHasNullTenantID(t *testing.T) {
 		DisplayName:  "Super Admin",
 		Role:         "super_admin",
 		PasswordHash: "hash",
+		IsActive:     true, // C1(a): CountSuperAdmins counts ACTIVE super-admins only
 	})
 	require.NoError(t, err)
 	require.Nil(t, super.TenantID)

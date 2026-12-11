@@ -107,8 +107,12 @@ func TestInactiveSuperAdminFailsValidation(t *testing.T) {
 
 	// Deactivating the super-admin must refuse its sessions too: the
 	// IsActive check applies before the super-admin bypass (fix round 1,
-	// Finding 3).
-	require.NoError(t, st.SetUserActive(ctx, super.ID, false))
+	// Finding 3). The deactivation itself goes through a direct SQL
+	// write: C1(b) (PR9) refuses deactivating the last active
+	// super-admin through SetUserActive, so the inactive state — which
+	// no HTTP route can produce — is simulated out-of-band here.
+	_, err = st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", super.ID)
+	require.NoError(t, err)
 	require.Error(t, tenants.ValidateUserSession(ctx, super.ID))
 
 	// Re-activating restores access.

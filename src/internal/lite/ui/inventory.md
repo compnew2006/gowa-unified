@@ -137,7 +137,7 @@ affected PR must re-check parity.
 | GET | `/api/devices/:id/qr-image` | auth: session; permission accounts:write |
 | POST | `/api/devices/:id/reconnect` | auth: session; permission accounts:write |
 | GET | `/api/devices/:id/status` | auth: session; permission accounts:read |
-| GET | `/api/unified/accounts` | auth: session |
+| GET | `/api/unified/accounts` | auth: session; any-permission accounts:read \| accounts:assign \| chats:read \| schedules:read \| groups:read \| misc:status.read \| misc:channels.manage \| misc:calls.reject \| users:read \| users:write |
 | GET | `/api/users/assignable-accounts` | auth: session; any-permission users:read | users:write | accounts:assign |
 
 ### `gateway-connections.ts` (8)

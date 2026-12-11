@@ -18,11 +18,11 @@ import (
 // plus the tenant scope this repo adds: tenant_id is null for the
 // platform super-admin. The password hash is never rendered.
 // allowed_device_ids / allowed_device_pairs are always present (empty
-// arrays until a later PR implements device scoping): Lite's PublicUser
-// declares them and the vendored UI dereferences allowed_device_ids
-// unconditionally in hasSameAccessScope (src/stores/auth.ts), so
-// omitting them throws a TypeError after login (review round 1,
-// Critical 1).
+// arrays when the user has no grants — PR9 hydrates them from
+// user_device_access): Lite's PublicUser declares them and the
+// vendored UI dereferences allowed_device_ids unconditionally in
+// hasSameAccessScope (src/stores/auth.ts), so omitting them throws a
+// TypeError after login (review round 1, Critical 1).
 type publicUserResponse struct {
 	ID                 int64    `json:"id"`
 	TenantID           *string  `json:"tenant_id"`
@@ -46,11 +46,19 @@ func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
 	if perms == nil {
 		perms = []string{}
 	}
+	ids := su.AllowedDeviceIDs
+	if ids == nil {
+		ids = []string{}
+	}
+	pairs := su.AllowedDevicePairs
+	if pairs == nil {
+		pairs = []string{}
+	}
 	return publicUserResponse{
 		ID: su.User.ID, TenantID: su.TenantID, Username: su.User.Username,
 		DisplayName: su.User.DisplayName, Role: su.User.Role, RoleID: su.User.RoleID,
 		RoleSlug: su.RoleSlug, RoleName: su.RoleName, Permissions: perms,
-		AllowedDeviceIDs: []string{}, AllowedDevicePairs: []string{},
+		AllowedDeviceIDs: ids, AllowedDevicePairs: pairs,
 		IsActive: su.User.IsActive, CreatedAt: formatTime(su.User.CreatedAt),
 		Theme: su.Theme, Language: su.Language,
 	}

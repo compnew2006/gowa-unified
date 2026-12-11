@@ -73,8 +73,9 @@ import (
 //   - roles: Lite (id INTEGER PK, slug/name UNIQUE COLLATE NOCASE,
 //     description, is_system, is_default, created_at/updated_at TEXT).
 //     Go: same, INTEGER timestamps. Seeded with Lite's three system
-//     roles from server/rbac.ts SYSTEM_ROLE_DEFINITIONS: admin (all 32
-//     permission keys), manager (24 keys), agent (11 keys, is_default).
+//     roles from server/rbac.ts SYSTEM_ROLE_DEFINITIONS: admin (all 31
+//     permission keys — Lite has 31 keys in total, not 32; the "32"
+//     figure in the plan/brief is a miscount, the seed is Lite-exact),
 //   - role_permissions: Lite (role_id INTEGER FK roles ON DELETE
 //     CASCADE, permission_key TEXT, PK (role_id, permission_key)).
 //     Go: identical.
@@ -185,6 +186,16 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	// disableFK, when true, runs the migration with foreign keys OFF
+	// (step 1 of SQLite's 12-step table-rebuild procedure). The
+	// pragma is a no-op inside a transaction, so the runner toggles
+	// it around the migration transaction; the store opens with
+	// MaxOpenConns(1), so the toggle and the transaction share the
+	// one connection. Only rebuilds need this — a DROP TABLE on a
+	// referenced parent fires ON DELETE CASCADE/SET NULL on its
+	// children while FK is on (proven: migration 009 wiped
+	// role_permissions and nulled users.role_id before this flag).
+	disableFK bool
 }
 
 var migrations = []migration{
@@ -298,7 +309,7 @@ INSERT INTO roles (slug, name, description, is_system, is_default, created_at, u
 ('manager', 'مشرف الفريق', 'إدارة المحادثات والمجموعات والجدولة والحسابات ومراقبة الفريق', 1, 0, strftime('%s','now'), strftime('%s','now')),
 ('agent', 'وكيل خدمة', 'الرد على المحادثات وإضافة الملاحظات والجدولة وقراءة الحسابات المصرح بها', 1, 1, strftime('%s','now'), strftime('%s','now'));
 
--- admin: all 32 permission keys.
+-- admin: all 31 permission keys (Lite's ALL_PERMISSION_KEYS).
 INSERT INTO role_permissions (role_id, permission_key)
 SELECT r.id, p.column1 FROM roles r, (VALUES
 ('chats:read'), ('chats:write'), ('chats:revoke'), ('chats:revoke_own'), ('chats:view_all'), ('chats:assign'), ('chats:close'),
@@ -667,6 +678,72 @@ CREATE INDEX IF NOT EXISTS idx_canned_responses_title
   ON canned_responses(title COLLATE NOCASE);
 `,
 	},
+	{
+		version: 8,
+		name:    "008_roles_tenant_id",
+		sql: `
+-- PR9 roles tenancy (plan Task 9: "roles/permissions are
+-- tenant-scoped"). roles gains a tenant_id: NULL = a shared system
+-- role (admin/manager/agent, seeded by 002 — one shared set, looked
+-- up by slug); a custom role carries its creator tenant, and a tenant
+-- sees the system roles plus its own custom roles only. This is the
+-- same deliberate NULL exception as users.tenant_id for the platform
+-- super-admin (migration 001): a NOT NULL tenant_id would force a
+-- copy of the three system roles per tenant. role_permissions follows
+-- the role (keyed by role_id) and needs no change. The name/slug
+-- UNIQUE constraints stay global (SQLite cannot ALTER them without a
+-- table rebuild): two tenants cannot both name a custom role
+-- "Support" — the second create fails with ROLE_NAME_TAKEN.
+ALTER TABLE roles ADD COLUMN tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_roles_tenant_id ON roles(tenant_id);
+`,
+	},
+	{
+		version:   9,
+		name:      "009_roles_per_tenant_unique",
+		disableFK: true,
+		sql: `
+-- PR9 fix round 1 (I3): role name/slug uniqueness is per-tenant,
+-- not global. The global UNIQUE constraints from 002 (UNIQUE(name),
+-- UNIQUE(slug)) let one tenant's role name block another tenant's
+-- legitimate create with a confusing 409 ROLE_NAME_TAKEN — a spec
+-- deviation (roles are tenant-scoped, D15/R-T3). SQLite cannot ALTER
+-- a UNIQUE constraint, so the table is rebuilt with the standard
+-- 12-step pattern (new table + copy + drop + rename + indexes),
+-- inside the migration transaction, with foreign keys DISABLED by
+-- the runner (disableFK) for the whole migration. That step is
+-- load-bearing, not belt-and-braces: with FK on, DROP TABLE roles
+-- fires the children's ON DELETE actions — role_permissions rows
+-- cascade away and users.role_id is set NULL — which silently
+-- strips every role of its permissions (proven in a scratch
+-- reproduction before this flag existed). After the rebuild the
+-- runner re-enables FK and runs foreign_key_check, which must be
+-- clean (all role ids are copied verbatim, so role_permissions and
+-- users.role_id keep resolving).
+-- New shape: UNIQUE(tenant_id, name COLLATE NOCASE) and
+-- UNIQUE(tenant_id, slug COLLATE NOCASE); NULL tenant = the shared
+-- system roles (seeded once by 002, never created at runtime, so the
+-- SQLite NULLs-are-distinct rule for system rows is inert).
+CREATE TABLE roles_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  is_system INTEGER NOT NULL DEFAULT 0,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE
+);
+INSERT INTO roles_new (id, slug, name, description, is_system, is_default, created_at, updated_at, tenant_id)
+  SELECT id, slug, name, description, is_system, is_default, created_at, updated_at, tenant_id FROM roles;
+DROP TABLE roles;
+ALTER TABLE roles_new RENAME TO roles;
+CREATE UNIQUE INDEX idx_roles_tenant_slug ON roles(tenant_id, slug COLLATE NOCASE);
+CREATE UNIQUE INDEX idx_roles_tenant_name ON roles(tenant_id, name COLLATE NOCASE);
+CREATE INDEX idx_roles_tenant_id ON roles(tenant_id);
+`,
+	},
 }
 
 // applyMigrations applies, in order and each inside its own transaction,
@@ -694,12 +771,31 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if exists > 0 {
 			continue
 		}
+		if m.disableFK {
+			// Step 1 of the 12-step rebuild: foreign keys OFF
+			// BEFORE the transaction starts — the pragma is a
+			// no-op inside a transaction. The store opens with
+			// MaxOpenConns(1), so this Exec and the transaction
+			// below share the one connection. Restored (and
+			// checked) after commit; also restored on every
+			// failure path below so a failed rebuild never leaves
+			// the connection without FK enforcement.
+			if _, err := db.Exec("PRAGMA foreign_keys=OFF"); err != nil {
+				return fmt.Errorf("lite store: disable foreign keys for migration %d: %w", m.version, err)
+			}
+		}
 		tx, err := db.Begin()
 		if err != nil {
+			if m.disableFK {
+				_, _ = db.Exec("PRAGMA foreign_keys=ON")
+			}
 			return fmt.Errorf("lite store: begin migration %d: %w", m.version, err)
 		}
 		if _, err := tx.Exec(m.sql); err != nil {
 			_ = tx.Rollback()
+			if m.disableFK {
+				_, _ = db.Exec("PRAGMA foreign_keys=ON")
+			}
 			return fmt.Errorf("lite store: apply migration %d (%s): %w", m.version, m.name, err)
 		}
 		if _, err := tx.Exec(
@@ -707,10 +803,38 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			m.version, m.name,
 		); err != nil {
 			_ = tx.Rollback()
+			if m.disableFK {
+				_, _ = db.Exec("PRAGMA foreign_keys=ON")
+			}
 			return fmt.Errorf("lite store: record migration %d: %w", m.version, err)
 		}
 		if err := tx.Commit(); err != nil {
+			if m.disableFK {
+				_, _ = db.Exec("PRAGMA foreign_keys=ON")
+			}
 			return fmt.Errorf("lite store: commit migration %d: %w", m.version, err)
+		}
+		if m.disableFK {
+			if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
+				return fmt.Errorf("lite store: re-enable foreign keys after migration %d: %w", m.version, err)
+			}
+			// A rebuild must leave no dangling references.
+			rows, err := db.Query("PRAGMA foreign_key_check")
+			if err != nil {
+				return fmt.Errorf("lite store: foreign key check after migration %d: %w", m.version, err)
+			}
+			violations := 0
+			for rows.Next() {
+				violations++
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("lite store: foreign key check after migration %d: %w", m.version, err)
+			}
+			_ = rows.Close()
+			if violations > 0 {
+				return fmt.Errorf("lite store: migration %d (%s) left %d foreign key violations", m.version, m.name, violations)
+			}
 		}
 	}
 	return nil

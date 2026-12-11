@@ -39,7 +39,9 @@ type Session struct {
 	CreatedAt time.Time
 }
 
-// Role is one row of roles (Lite shape).
+// Role is one row of roles (Lite shape). TenantID is nil for a shared
+// system role (migration 002 seed) and the creator tenant for a custom
+// role (migration 008, PR9).
 type Role struct {
 	ID          int64
 	Slug        string
@@ -47,22 +49,27 @@ type Role struct {
 	Description string
 	IsSystem    bool
 	IsDefault   bool
+	TenantID    *string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
 
 // SessionUser is a resolved session: the user it belongs to, the tenant
 // it is scoped to (nil + IsSuperAdmin for the platform super-admin),
-// the user's display preferences, and the effective permission keys.
+// the user's display preferences, the effective permission keys, and
+// the device allow-list (Lite PublicUser allowed_device_ids /
+// allowed_device_pairs, hydrated from user_device_access).
 type SessionUser struct {
-	User         *User
-	TenantID     *string
-	IsSuperAdmin bool
-	Theme        string
-	Language     string
-	RoleSlug     string
-	RoleName     string
-	Permissions  []string
+	User               *User
+	TenantID           *string
+	IsSuperAdmin       bool
+	Theme              string
+	Language           string
+	RoleSlug           string
+	RoleName           string
+	Permissions        []string
+	AllowedDeviceIDs   []string
+	AllowedDevicePairs []string
 }
 
 // AllPermissionKeys is Lite's ALL_PERMISSION_KEYS (server/rbac.ts): the
@@ -207,6 +214,11 @@ func (s *Store) SessionUserForUser(ctx context.Context, user *User) (*SessionUse
 			return nil, err
 		}
 	}
+	if ids, pairs, err := s.GetUserDeviceAccess(ctx, user.ID); err == nil {
+		su.AllowedDeviceIDs, su.AllowedDevicePairs = ids, pairs
+	} else {
+		su.AllowedDeviceIDs, su.AllowedDevicePairs = []string{}, []string{}
+	}
 	if theme, lang, err := s.GetUserPreferences(ctx, user.ID); err == nil {
 		su.Theme, su.Language = theme, lang
 	}
@@ -214,34 +226,32 @@ func (s *Store) SessionUserForUser(ctx context.Context, user *User) (*SessionUse
 }
 
 // resolveRole returns the effective role slug, display name, and
-// permission keys for a tenant user: the roles row when role_id is set
-// (admin slug → all keys, like Lite toPublicUser), else the legacy role
-// column (admin → all keys, agent → the agent role's keys).
+// permission keys for a tenant user. R21 (PR9): the role's
+// role_permissions rows are the source of truth — there is no
+// hardcoded role-name shortcut, not even for the admin slug (the
+// seeded admin role holds all 31 keys in the DB, so reading them
+// gives the same set Lite's isAdminSubject shortcut gave, without
+// the name check). The legacy fallback (no role_id) resolves through
+// the legacy role column's system role row the same way.
 func (s *Store) resolveRole(ctx context.Context, user *User) (slug, name string, perms []string, err error) {
 	if user.RoleID != nil {
 		role, err := s.GetRoleByID(ctx, *user.RoleID)
 		if err != nil {
 			return "", "", nil, err
 		}
-		slug, name = role.Slug, role.Name
-		if slug == "admin" {
-			return slug, name, append([]string(nil), AllPermissionKeys...), nil
-		}
-		perms, err = s.GetRolePermissions(ctx, role.ID)
-		return slug, name, perms, err
+		perms, err := s.GetRolePermissions(ctx, role.ID)
+		return role.Slug, role.Name, perms, err
 	}
-	// Legacy fallback: no role_id (a user created before migration 002
-	// whose backfill did not run is impossible — 002 backfills — but
-	// the fallback keeps the read path total).
-	if user.Role == "admin" {
-		return "admin", "مسؤول النظام", append([]string(nil), AllPermissionKeys...), nil
+	slug = user.Role
+	if slug != "admin" {
+		slug = "agent"
 	}
-	agent, err := s.GetRoleBySlug(ctx, "agent")
+	role, err := s.GetRoleBySlug(ctx, slug)
 	if err != nil {
 		return "", "", nil, err
 	}
-	perms, err = s.GetRolePermissions(ctx, agent.ID)
-	return "agent", agent.Name, perms, err
+	perms, err = s.GetRolePermissions(ctx, role.ID)
+	return role.Slug, role.Name, perms, err
 }
 
 // DeleteSession revokes one session by its raw token (logout).
@@ -327,14 +337,14 @@ ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, language = excluded.l
 // GetRoleBySlug returns one role by slug (case-insensitive).
 func (s *Store) GetRoleBySlug(ctx context.Context, slug string) (*Role, error) {
 	return scanRole(s.db.QueryRowContext(ctx, `
-SELECT id, slug, name, description, is_system, is_default, created_at, updated_at
+SELECT id, slug, name, description, is_system, is_default, created_at, updated_at, tenant_id
 FROM roles WHERE slug = ? COLLATE NOCASE`, slug))
 }
 
 // GetRoleByID returns one role by ID.
 func (s *Store) GetRoleByID(ctx context.Context, id int64) (*Role, error) {
 	return scanRole(s.db.QueryRowContext(ctx, `
-SELECT id, slug, name, description, is_system, is_default, created_at, updated_at
+SELECT id, slug, name, description, is_system, is_default, created_at, updated_at, tenant_id
 FROM roles WHERE id = ?`, id))
 }
 
@@ -342,8 +352,9 @@ func scanRole(row rowScanner) (*Role, error) {
 	var r Role
 	var created, updated int64
 	var isSystem, isDefault int
+	var tenantID sql.NullString
 	if err := row.Scan(&r.ID, &r.Slug, &r.Name, &r.Description,
-		&isSystem, &isDefault, &created, &updated); err != nil {
+		&isSystem, &isDefault, &created, &updated, &tenantID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -351,6 +362,9 @@ func scanRole(row rowScanner) (*Role, error) {
 	}
 	r.IsSystem = isSystem != 0
 	r.IsDefault = isDefault != 0
+	if tenantID.Valid {
+		r.TenantID = &tenantID.String
+	}
 	r.CreatedAt = fromUnix(created)
 	r.UpdatedAt = fromUnix(updated)
 	return &r, nil

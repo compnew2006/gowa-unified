@@ -404,22 +404,65 @@ func TestReactAndRevoke(t *testing.T) {
 	require.Equal(t, 1, env.messenger.reactCalls)
 	require.Equal(t, env.broadcastCount(), 1)
 
-	// Revoke of a message that was never cached fails closed (Lite
-	// assertCanRevokeMessage: no proof of ownership → refuse).
-	_, err = env.svc.RevokeMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "hm1")
+	// Revoke of a message that was never cached fails closed for a
+	// caller WITHOUT chats:revoke (Lite assertCanRevokeMessage: no
+	// proof of ownership → refuse). The agent holds chats:revoke_own
+	// only, so the ownership proof still applies to it.
+	agentSU := mustAgentUser(t, env.st, env.tenantA.ID, "revoke-agent")
+	_, err = env.svc.RevokeMessage(env.ctxA, agentSU, inboxDevA, inboxChatA1, "", "hm1")
 	require.Error(t, err)
 	var vErr3 *service.ValidationError
 	require.ErrorAs(t, err, &vErr3)
 
-	// Revoke of our own sent message works: cached as from-me by the send.
-	res, err := env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "to revoke", "", "key-rv")
-	require.NoError(t, err)
-	_, err = env.svc.RevokeMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", res.MessageID)
+	// The same uncached revoke SUCCEEDS for a caller WITH chats:revoke
+	// (C2 / PR9: the admin bypasses the ownership proof).
+	adminSU := mustSessionUser(t, env.st, env.userA)
+	_, err = env.svc.RevokeMessage(env.ctxA, adminSU, inboxDevA, inboxChatA1, "", "hm1")
 	require.NoError(t, err)
 	require.Equal(t, 1, env.messenger.revokeCalls)
+
+	// Revoke of our own sent message works for the agent too: cached
+	// as from-me by the send.
+	res, err := env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "to revoke", "", "key-rv")
+	require.NoError(t, err)
+	_, err = env.svc.RevokeMessage(env.ctxA, agentSU, inboxDevA, inboxChatA1, "", res.MessageID)
+	require.NoError(t, err)
+	require.Equal(t, 2, env.messenger.revokeCalls)
 	got, err := env.st.GetCachedMessage(context.Background(), env.tenantA.ID, "", inboxDevA, inboxChatA1, res.MessageID)
 	require.NoError(t, err)
 	require.True(t, got.IsRevoked)
+}
+
+// TestRevokeBypassWithChatsRevoke pins C2 (PR9): a user holding
+// chats:revoke bypasses verifyRevokeOwnership entirely — even a
+// message that is NOT ours and was never cached revokes — while a
+// user without it keeps the PR6 fail-closed rule.
+func TestRevokeBypassWithChatsRevoke(t *testing.T) {
+	env := newSendEnv(t)
+	adminSU := mustSessionUser(t, env.st, env.userA)
+	agentSU := mustAgentUser(t, env.st, env.tenantA.ID, "revoke-agent-2")
+
+	// Seed a cached message that is NOT from-me (someone else's).
+	_, err := env.st.RecordSentMessage(context.Background(), env.tenantA.ID, env.userA.ID, store.CachedMessage{
+		ConnectionID: "", DeviceID: inboxDevA, ChatJID: inboxChatA1, ID: "hm-other",
+		SenderJID: "other@s.whatsapp.net", Content: "not mine",
+		Timestamp: "2026-12-11T10:00:00Z", TimestampMs: 1765440000000,
+		IsFromMe: false,
+	})
+	require.NoError(t, err)
+
+	// Agent: someone else's message → refused (fail closed).
+	_, err = env.svc.RevokeMessage(env.ctxA, agentSU, inboxDevA, inboxChatA1, "", "hm-other")
+	require.Error(t, err)
+	var vErr *service.ValidationError
+	require.ErrorAs(t, err, &vErr)
+	require.Equal(t, 0, env.messenger.revokeCalls)
+
+	// Admin (chats:revoke): the same message revokes — the ownership
+	// proof is bypassed, so the gateway is called.
+	_, err = env.svc.RevokeMessage(env.ctxA, adminSU, inboxDevA, inboxChatA1, "", "hm-other")
+	require.NoError(t, err)
+	require.Equal(t, 1, env.messenger.revokeCalls)
 }
 
 func TestForwardAndHistory(t *testing.T) {

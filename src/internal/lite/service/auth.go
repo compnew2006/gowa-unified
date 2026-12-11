@@ -60,6 +60,11 @@ func NewAuthService(s *store.Store, tenants *TenantService) *AuthService {
 	return &AuthService{store: s, tenants: tenants, tickets: make(map[string]wsTicket)}
 }
 
+// Store returns the underlying Lite store (used by tests to force a
+// state the HTTP layer cannot produce — e.g. deactivating every
+// super-admin out-of-band to exercise the Setup recovery path).
+func (a *AuthService) Store() *store.Store { return a.store }
+
 // Login authenticates a user and opens a session. The user is resolved
 // globally by username (before any tenant is known); the tenant comes
 // from the user row. An expired tenant blocks login with

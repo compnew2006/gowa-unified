@@ -13,8 +13,13 @@ import (
 // Send routes (PR6): the Lite inbox send endpoints
 // (server/routes/inbox-messages.ts). All behind RequireAuth (the
 // shared authed group); tenancy is enforced in the service.
+// Permission gates (PR9) apply per the inventory: send / send-media /
+// reaction / forward are chats:write, revoke is any-permission
+// chats:revoke | chats:revoke_own (the ownership proof inside the
+// service still applies to revoke_own callers — C2), history is
+// any-permission chats:read | groups:read.
 func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
-	r.Post("/unified/chats/:deviceId/:jid/send", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/send", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Message        string `json:"message"`
@@ -41,7 +46,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/send-media", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/send-media", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		fh, err := c.FormFile("file")
 		if err != nil || fh == nil {
@@ -70,7 +75,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/reaction", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/reaction", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Emoji string `json:"emoji"`
@@ -89,9 +94,8 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/revoke", func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
-		res, err := svc.RevokeMessage(c.Context(), userID,
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/revoke", service.RequireAnyPermission("chats:revoke", "chats:revoke_own"), func(c fiber.Ctx) error {
+		res, err := svc.RevokeMessage(c.Context(), service.SessionUserFromLocals(c),
 			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
 			c.Params("messageId"))
 		if err != nil {
@@ -102,7 +106,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/forward", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/forward", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			TargetDeviceID   string `json:"target_device_id"`
@@ -138,7 +142,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
-	r.Post("/unified/chats/:deviceId/:jid/history", func(c fiber.Ctx) error {
+	r.Post("/unified/chats/:deviceId/:jid/history", service.RequireAnyPermission("chats:read", "groups:read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Count int `json:"count"`

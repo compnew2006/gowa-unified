@@ -10,8 +10,8 @@ import (
 // Gateway-connection routes (PR4, inventory gateway-connections.ts):
 // the tenant-owned gateway registry. All routes are mounted behind
 // RequireAuth (see registerLiteAPI); permission checks
-// (settings:read/write) land in PR9 — until then any authenticated
-// user may call them, the same interim PR2 used for /api/admin.
+// (settings:read/write, PR9) apply per the inventory — GET is
+// settings:read, everything else settings:write.
 //
 // Probing is IMPLICIT on save (Lite's decided rule): POST/PATCH run a
 // probe on the effective values and reject a failed probe with 400
@@ -73,7 +73,7 @@ func toProbeResponse(probe service.ProbeResult) fiber.Map {
 // RegisterGatewayRoutes mounts the Lite gateway-connection routes on the
 // Lite /api group (r).
 func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
-	r.Get("/settings/gateways", func(c fiber.Ctx) error {
+	r.Get("/settings/gateways", service.RequirePermission("settings", "read"), func(c fiber.Ctx) error {
 		connections, err := svc.ListConnections(c.Context())
 		if err != nil {
 			return writeError(c, err)
@@ -85,7 +85,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": results})
 	})
 
-	r.Post("/settings/gateways", func(c fiber.Ctx) error {
+	r.Post("/settings/gateways", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		var body struct {
 			Name          string `json:"name"`
 			URL           string `json:"url"`
@@ -116,7 +116,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 	// Interactive probe for a NEW connection (no id yet): candidate
 	// values only — never merged with any saved connection, never
 	// written to the DB.
-	r.Post("/settings/gateways/test", func(c fiber.Ctx) error {
+	r.Post("/settings/gateways/test", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		var body struct {
 			URL      string `json:"url"`
 			Username string `json:"username"`
@@ -134,7 +134,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 		return c.JSON(toProbeResponse(probe))
 	})
 
-	r.Patch("/settings/gateways/:id", func(c fiber.Ctx) error {
+	r.Patch("/settings/gateways/:id", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		var body struct {
 			Name          *string `json:"name"`
 			URL           *string `json:"url"`
@@ -158,7 +158,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 		})
 	})
 
-	r.Delete("/settings/gateways/:id", func(c fiber.Ctx) error {
+	r.Delete("/settings/gateways/:id", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		if err := svc.DeleteConnection(c.Context(), c.Params("id")); err != nil {
 			return writeError(c, err)
 		}
@@ -168,7 +168,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 		})
 	})
 
-	r.Post("/settings/gateways/:id/test", func(c fiber.Ctx) error {
+	r.Post("/settings/gateways/:id/test", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		var body struct {
 			URL      *string `json:"url"`
 			Username *string `json:"username"`
@@ -184,7 +184,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 		return c.JSON(toProbeResponse(probe))
 	})
 
-	r.Post("/settings/gateways/:id/enable", func(c fiber.Ctx) error {
+	r.Post("/settings/gateways/:id/enable", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		updated, err := svc.SetConnectionEnabled(c.Context(), c.Params("id"), true)
 		if err != nil {
 			return writeError(c, err)
@@ -194,7 +194,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 		})
 	})
 
-	r.Post("/settings/gateways/:id/disable", func(c fiber.Ctx) error {
+	r.Post("/settings/gateways/:id/disable", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		updated, err := svc.SetConnectionEnabled(c.Context(), c.Params("id"), false)
 		if err != nil {
 			return writeError(c, err)
