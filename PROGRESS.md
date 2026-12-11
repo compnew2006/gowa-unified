@@ -62,7 +62,7 @@ serves the Lite UI + GOWA API with no extra setup.
 | 19 | Final verify + converge + archive | TODO |
 
 **Decisions log**
-- 2026-12-11: repo name `gowa-unified`, public (both parents public/MIT). Fresh repo
+- 2026-12-11: repo name `gowa-unified`, public (GOWA MIT; Gowa-Lite Proprietary — see NOTICE.md; corrected 2026-12-11, was wrongly "both parents public/MIT"). Fresh repo
   (not a GitHub fork) with `upstream` remote added, so upstream updates merge cleanly.
 - 2026-12-11: base = upstream main @ 586e6ca (latest), not the Nov 28 local clone.
 
@@ -390,3 +390,9 @@ serves the Lite UI + GOWA API with no extra setup.
   localeCompare), M6 (export filename computed but discarded by
   handler). Smoke: unconnected device → 500 ErrWaCLI; cross-tenant
   → 404; unified groups → 200 empty. No pairing performed.
+
+**License fix 2026-12-11 (owner order — most important)**
+- CONTRADICTION FOUND (owner): GitHub shows the repo as MIT (GOWA LICENCE.txt), but the vendored Gowa-Lite UI (Lite @0814ff8) is Proprietary — evaluation only, no commercial/production/distribution/hosting use without a written commercial license from @compnew2006 (the owner himself). PROGRESS.md wrongly said "both parents public/MIT" — corrected above.
+- FIX (parent, docs-only, main): NOTICE.md (license split + no-distribution rule), README "Licensing" section, full UI license text copied verbatim to src/internal/lite/ui/LICENSE-GOWA-LITE (outside dist/, so rebuild-lite-ui.sh --check is unaffected — it diffs dist/ only). Combined binary must NOT be distributed to anyone without a written commercial license for the UI. Verified: no GitHub releases, no tags on origin (local v1.x/v2.x tags are upstream GOWA's, never pushed), no deploy — nothing has been distributed.
+- OPEN (owner decision): relicense the Gowa-Lite UI to MIT (he owns it — one word makes the whole binary cleanly MIT) or keep it Proprietary.
+- FOLLOW-UP (deferred): rebuild-lite-ui.sh should copy/verify LICENSE-GOWA-LITE on every rebuild so the copy never goes stale.

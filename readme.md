@@ -893,3 +893,19 @@ export CGO_CFLAGS_ALLOW="-Xpreprocessor"
 - This project is unofficial and not affiliated with WhatsApp.
 - Use the official WhatsApp Business Platform when you require a supported, production-grade integration.
 - This project follows the [Code of Conduct](./CODE_OF_CONDUCT.md).
+
+## Licensing
+
+This repository has **two licenses** — see [NOTICE.md](./NOTICE.md):
+
+- **GOWA-derived code: MIT** (`LICENCE.txt`, Copyright (c) 2022 Aldino Kemal).
+- **Gowa-Lite user interface (served at `/`, vendored from
+  `compnew2006/Gowa-Lite` @ `0814ff8`): Proprietary** (Copyright (c) 2026
+  Noiemany Mostafa Mohamed) — evaluation only; no production, commercial,
+  distribution or hosted use without a separate written commercial license
+  from the copyright holder. Full text:
+  `src/internal/lite/ui/LICENSE-GOWA-LITE`.
+
+Do not distribute the combined binary to anyone without that commercial
+license for the UI. GitHub's "MIT" label comes from the GOWA license file
+alone and does not cover the UI.
