@@ -1,0 +1,686 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
+	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
+	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
+	"github.com/google/uuid"
+)
+
+// Send service (PR6): Lite send/reaction/revoke/forward/history.
+//
+// Mirrors Lite server/services/inbox-message-send.ts (Task 0.4/R1
+// idempotency) and server/routes/inbox-messages.ts. The service owns
+// idempotency, tenancy, quotas and the Lite cache writes; the actual
+// delivery is delegated to GOWA's send/message/chat usecases (embedded
+// devices) or to the remote gateway over HTTP (remote devices). It never
+// reimplements sending.
+//
+// Idempotency contract (Lite): the key is claimed pending BEFORE the
+// gateway call. A retry replays the stored result without a second
+// gateway call. 'failed' may re-attempt; 'unknown' (gateway timeout)
+// is terminal — never resend, replay 'unknown'. A key for a different
+// send is a 409 conflict.
+
+// ErrSendInProgress is returned when the idempotency key is already
+// claimed by a send in flight (HTTP 409 SEND_ALREADY_IN_PROGRESS).
+var ErrSendInProgress = errors.New("lite send: send already in progress")
+
+// ErrIdempotencyConflict is returned when the key belongs to a
+// different send (HTTP 409 IDEMPOTENCY_KEY_CONFLICT).
+var ErrIdempotencyConflict = errors.New("lite send: idempotency key belongs to a different send")
+
+// MaxMediaUploadBytes is Lite's 20 MiB media cap.
+const MaxMediaUploadBytes = 20 * 1024 * 1024
+
+// MaxCaptionLength is Lite's 4096-char caption cap.
+const MaxCaptionLength = 4096
+
+// LiteSender is the GOWA send usecase surface this service needs
+// (domainSend.ISendUsecase, subset).
+type LiteSender interface {
+	SendText(ctx context.Context, req domainSend.MessageRequest) (domainSend.GenericResponse, error)
+	SendImage(ctx context.Context, req domainSend.ImageRequest) (domainSend.GenericResponse, error)
+	SendFile(ctx context.Context, req domainSend.FileRequest) (domainSend.GenericResponse, error)
+	SendVideo(ctx context.Context, req domainSend.VideoRequest) (domainSend.GenericResponse, error)
+	SendAudio(ctx context.Context, req domainSend.AudioRequest) (domainSend.GenericResponse, error)
+	SendForward(ctx context.Context, req domainSend.ForwardRequest) (domainSend.GenericResponse, error)
+}
+
+// LiteMessenger is the GOWA message usecase surface this service needs.
+type LiteMessenger interface {
+	ReactMessage(ctx context.Context, req domainMessage.ReactionRequest) (domainMessage.GenericResponse, error)
+	RevokeMessage(ctx context.Context, req domainMessage.RevokeRequest) (domainMessage.GenericResponse, error)
+}
+
+// LiteChatter is the GOWA chat usecase surface this service needs.
+type LiteChatter interface {
+	RequestChatHistory(ctx context.Context, req domainChat.RequestChatHistoryRequest) (domainChat.RequestChatHistoryResponse, error)
+}
+
+// EmbeddedDeviceContext returns a context carrying the embedded GOWA
+// device (whatsapp.ContextWithDevice), given the device's storage id.
+// Injected from rest.go so this package stays free of the whatsapp
+// infrastructure import.
+type EmbeddedDeviceContext func(ctx context.Context, deviceID string) (context.Context, error)
+
+// SendResult is the outcome of a send (Lite IdempotentSendResult).
+type SendResult struct {
+	MessageID      string `json:"message_id"`
+	Status         string `json:"status"`
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+// MediaUpload is one media send: the multipart file plus its metadata.
+// The FileHeader is passed through to the GOWA usecase (embedded) or
+// re-uploaded as multipart (remote); its Size drives the quota check.
+type MediaUpload struct {
+	File     *multipart.FileHeader
+	Filename string
+	MIMEType string
+	Caption  string
+}
+
+// SendService sends on behalf of one tenant's devices.
+type SendService struct {
+	st        *store.Store
+	tenants   *TenantService
+	devices   *DeviceService
+	gateways  *GatewayService
+	inbox     *InboxService
+	sender    LiteSender
+	messenger LiteMessenger
+	chatter   LiteChatter
+	hub       ws.Broadcaster
+	deviceCtx EmbeddedDeviceContext
+}
+
+// NewSendService builds the send service. sender/messenger/chatter are
+// GOWA's usecases (embedded path); gateways serves the remote path.
+func NewSendService(st *store.Store, tenants *TenantService, devices *DeviceService, gateways *GatewayService, inbox *InboxService, sender LiteSender, messenger LiteMessenger, chatter LiteChatter, hub ws.Broadcaster, deviceCtx EmbeddedDeviceContext) *SendService {
+	return &SendService{
+		st: st, tenants: tenants, devices: devices, gateways: gateways, inbox: inbox,
+		sender: sender, messenger: messenger, chatter: chatter, hub: hub, deviceCtx: deviceCtx,
+	}
+}
+
+// SendText sends one text message. ReplyTo is "" for a plain message.
+// A gateway timeout returns status "unknown" with no error (the
+// message may already have gone out).
+func (s *SendService) SendText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey string) (SendResult, error) {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return SendResult{}, &ValidationError{Msg: "message is required"}
+	}
+	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	key := normalizeIdempotencyKey(idempotencyKey)
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text"}
+	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
+	if err != nil {
+		return SendResult{}, err
+	}
+	switch outcome {
+	case store.ClaimReplay:
+		res := SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}
+		if replay.Status == "sent" && replay.MessageID != "" {
+			s.cacheSentText(ctx, tenantID, userID, connectionID, deviceID, chatJID, replay.MessageID, message, replyTo)
+		}
+		return res, nil
+	case store.ClaimInProgress:
+		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrSendInProgress)
+	case store.ClaimConflict:
+		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrIdempotencyConflict)
+	}
+
+	var messageID string
+	var sendErr error
+	if target.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+		if err != nil {
+			sendErr = err
+		} else {
+			var reply *string
+			if replyTo != "" {
+				reply = &replyTo
+			}
+			var resp domainSend.GenericResponse
+			resp, sendErr = s.sender.SendText(sendCtx, domainSend.MessageRequest{
+				BaseRequest:    domainSend.BaseRequest{Phone: chatJID},
+				Message:        message,
+				ReplyMessageID: reply,
+			})
+			messageID = resp.MessageID
+		}
+	} else {
+		body := map[string]any{"phone": chatJID, "message": message}
+		if replyTo != "" {
+			body["reply_message_id"] = replyTo
+		}
+		var out struct {
+			MessageID string `json:"message_id"`
+			Status    string `json:"status"`
+		}
+		sendErr = target.Client.FetchForDevice(ctx, http.MethodPost, "/send/message", nil, body, &out, target.GatewayID)
+		messageID = out.MessageID
+	}
+	if isSendTimeout(sendErr) {
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
+		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
+	}
+	if sendErr != nil {
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, sendErr
+	}
+	_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+		&store.IdempotencyResult{MessageID: messageID, Status: "sent"})
+	s.cacheSentText(ctx, tenantID, userID, connectionID, deviceID, chatJID, messageID, message, replyTo)
+	return SendResult{MessageID: messageID, Status: "sent", IdempotencyKey: key}, nil
+}
+
+// SendMedia sends one media message, routed by MIME type (Lite
+// resolveGowaMediaTarget). The upload counts against the tenant's
+// storage quota (checked before the gateway call); a replay does not
+// double-charge.
+func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, upload MediaUpload, idempotencyKey string) (SendResult, error) {
+	if upload.File == nil {
+		return SendResult{}, &ValidationError{Msg: "file is required"}
+	}
+	size := upload.File.Size
+	if size > MaxMediaUploadBytes {
+		return SendResult{}, &ValidationError{Msg: fmt.Sprintf("file exceeds the %d byte media limit", MaxMediaUploadBytes)}
+	}
+	if len(upload.Caption) > MaxCaptionLength {
+		return SendResult{}, &ValidationError{Msg: "caption exceeds 4096 characters"}
+	}
+	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if err := s.tenants.CheckStorageQuota(ctx, tenantID, size); err != nil {
+		return SendResult{}, err
+	}
+	key := normalizeIdempotencyKey(idempotencyKey)
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "media"}
+	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
+	if err != nil {
+		return SendResult{}, err
+	}
+	switch outcome {
+	case store.ClaimReplay:
+		return SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}, nil
+	case store.ClaimInProgress:
+		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrSendInProgress)
+	case store.ClaimConflict:
+		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrIdempotencyConflict)
+	}
+
+	mime := strings.TrimSpace(upload.MIMEType)
+	if mime == "" {
+		mime = upload.File.Header.Get("Content-Type")
+	}
+	kind := mediaKindFor(mime)
+	var messageID string
+	var sendErr error
+	if target.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+		if err != nil {
+			sendErr = err
+		} else {
+			messageID, sendErr = s.sendMediaEmbedded(sendCtx, chatJID, kind, upload)
+		}
+	} else {
+		messageID, sendErr = s.sendMediaRemote(ctx, target, chatJID, kind, upload)
+	}
+	if isSendTimeout(sendErr) {
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
+		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
+	}
+	if sendErr != nil {
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, sendErr
+	}
+	_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+		&store.IdempotencyResult{MessageID: messageID, Status: "sent"})
+	if err := s.st.AddStorageUsage(ctx, tenantID, size); err != nil {
+		log.Printf("lite send: storage usage update failed for tenant %s: %v", tenantID, err)
+	}
+	s.cacheSentMedia(ctx, tenantID, userID, connectionID, deviceID, chatJID, messageID, kind, upload, size)
+	return SendResult{MessageID: messageID, Status: "sent", IdempotencyKey: key}, nil
+}
+
+func (s *SendService) sendMediaEmbedded(ctx context.Context, chatJID, kind string, upload MediaUpload) (string, error) {
+	phone := chatJID
+	switch kind {
+	case "image":
+		resp, err := s.sender.SendImage(ctx, domainSend.ImageRequest{
+			BaseRequest: domainSend.BaseRequest{Phone: phone},
+			Caption:     upload.Caption, Image: upload.File,
+		})
+		return resp.MessageID, err
+	case "video":
+		resp, err := s.sender.SendVideo(ctx, domainSend.VideoRequest{
+			BaseRequest: domainSend.BaseRequest{Phone: phone},
+			Caption:     upload.Caption, Video: upload.File,
+		})
+		return resp.MessageID, err
+	case "audio":
+		resp, err := s.sender.SendAudio(ctx, domainSend.AudioRequest{
+			BaseRequest: domainSend.BaseRequest{Phone: phone},
+			Audio:       upload.File, MIMEType: upload.MIMEType,
+		})
+		return resp.MessageID, err
+	default:
+		resp, err := s.sender.SendFile(ctx, domainSend.FileRequest{
+			BaseRequest: domainSend.BaseRequest{Phone: phone},
+			Caption:     upload.Caption, File: upload.File, MIMEType: upload.MIMEType,
+		})
+		return resp.MessageID, err
+	}
+}
+
+func (s *SendService) sendMediaRemote(ctx context.Context, target *ResolvedDevice, chatJID, kind string, upload MediaUpload) (string, error) {
+	var path, field string
+	fields := map[string]string{"phone": chatJID}
+	switch kind {
+	case "image":
+		path, field = "/send/image", "image"
+		fields["caption"] = upload.Caption
+	case "video":
+		path, field = "/send/video", "video"
+		fields["caption"] = upload.Caption
+	case "audio":
+		path, field = "/send/audio", "audio"
+	default:
+		path, field = "/send/file", "file"
+		fields["caption"] = upload.Caption
+	}
+	var out struct {
+		MessageID string `json:"message_id"`
+		Status    string `json:"status"`
+	}
+	if err := target.Client.PostMultipartForDevice(ctx, path, field, upload.File, fields, &out, target.GatewayID); err != nil {
+		return "", err
+	}
+	return out.MessageID, nil
+}
+
+// mediaKindFor routes a MIME type to a gateway send (Lite
+// resolveGowaMediaTarget): image/* (not SVG) → image, video/* →
+// video, audio/* → audio, everything else → file/document.
+func mediaKindFor(mime string) string {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	switch {
+	case strings.HasPrefix(mime, "image/") && mime != "image/svg+xml":
+		return "image"
+	case strings.HasPrefix(mime, "video/"):
+		return "video"
+	case strings.HasPrefix(mime, "audio/"):
+		return "audio"
+	default:
+		return "file"
+	}
+}
+
+// ReactToMessage reacts to a message (empty emoji removes the
+// reaction). The reaction is recorded locally and broadcast.
+func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID, chatJID, connectionID, messageID, emoji string) (SendResult, error) {
+	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if target.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+		if err != nil {
+			return SendResult{}, err
+		}
+		if _, err := s.messenger.ReactMessage(sendCtx, domainMessage.ReactionRequest{
+			MessageID: messageID, Phone: chatJID, Emoji: emoji,
+		}); err != nil {
+			return SendResult{}, err
+		}
+	} else {
+		var out domainMessage.GenericResponse
+		if err := target.Client.FetchForDevice(ctx, http.MethodPost,
+			"/message/"+url.PathEscape(messageID)+"/reaction", nil,
+			map[string]any{"phone": chatJID, "emoji": emoji}, &out, target.GatewayID); err != nil {
+			return SendResult{}, err
+		}
+	}
+	now := time.Now().UTC()
+	change := ReactionChange{
+		ChatJID: chatJID, MessageID: messageID, ActorJID: "me", Emoji: emoji,
+		IsFromMe: true, Timestamp: now,
+	}
+	if _, err := s.st.RecordReactionChange(ctx, tenantID, connectionID, deviceID,
+		chatJID, messageID, "me", emoji, "me", "", true, now.UnixMilli()); err != nil {
+		log.Printf("lite send: record own reaction failed: %v", err)
+	} else if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil {
+		if merged, err := mergeReactions(cached.ReactionsJSON, change); err == nil {
+			if raw, err := json.Marshal(merged); err == nil {
+				cached.ReactionsJSON = string(raw)
+				_, _ = s.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{*cached}, store.UpsertCachedOptions{})
+			}
+		}
+	}
+	if s.hub != nil {
+		s.hub.Broadcast(tenantID, ws.WsEvent{
+			Code: "MESSAGE_REACTION", DeviceID: deviceID, ConnectionID: connectionID,
+			Result: map[string]any{
+				"chat_jid":   chatJID,
+				"message_id": messageID,
+				"emoji":      emoji,
+				"sender_jid": target.StorageID,
+				"is_from_me": true,
+				"timestamp":  now.Format(time.RFC3339),
+			},
+		})
+	}
+	return SendResult{MessageID: messageID, Status: "ok", IdempotencyKey: ""}, nil
+}
+
+// RevokeMessage revokes an own message. Fail-closed (Lite
+// assertCanRevokeMessage): the cached message must prove is_from_me;
+// a message that was never cached (or is not ours) is refused without
+// calling the gateway.
+func (s *SendService) RevokeMessage(ctx context.Context, userID int64, deviceID, chatJID, connectionID, messageID string) (SendResult, error) {
+	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if err := s.verifyRevokeOwnership(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID); err != nil {
+		return SendResult{}, err
+	}
+	if target.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+		if err != nil {
+			return SendResult{}, err
+		}
+		if _, err := s.messenger.RevokeMessage(sendCtx, domainMessage.RevokeRequest{
+			MessageID: messageID, Phone: chatJID,
+		}); err != nil {
+			return SendResult{}, err
+		}
+	} else {
+		var out domainMessage.GenericResponse
+		if err := target.Client.FetchForDevice(ctx, http.MethodPost,
+			"/message/"+url.PathEscape(messageID)+"/revoke", nil,
+			map[string]any{"phone": chatJID}, &out, target.GatewayID); err != nil {
+			return SendResult{}, err
+		}
+	}
+	now := time.Now().UTC()
+	_, _ = s.st.MarkCachedMessageRevoked(ctx, tenantID, connectionID, deviceID, chatJID, messageID, "me", now)
+	if s.hub != nil {
+		s.hub.Broadcast(tenantID, ws.WsEvent{
+			Code: "MESSAGE_REVOKED", DeviceID: deviceID, ConnectionID: connectionID,
+			Result: map[string]any{
+				"chat_jid":   chatJID,
+				"message_id": messageID,
+				"revoked_by": "me",
+			},
+		})
+	}
+	return SendResult{MessageID: messageID, Status: "ok", IdempotencyKey: ""}, nil
+}
+
+// ForwardMessage forwards a message by id to another chat on (possibly)
+// another device of the same tenant. A cached revoked source is
+// refused. Content-based forwarding (media re-upload) is not
+// implemented in PR6: the gateway's by-id forward is the path.
+func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDeviceID, srcChatJID, srcConnectionID, messageID, targetDeviceID, targetChatJID, targetConnectionID, content, mediaType, filename, idempotencyKey string) (SendResult, error) {
+	tenantID, src, err := s.resolveSendTarget(ctx, srcDeviceID, srcChatJID, srcConnectionID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if _, err := s.devices.ResolveDevice(ctx, targetDeviceID, targetConnectionID); err != nil {
+		return SendResult{}, err
+	}
+	if cached, err := s.st.GetCachedMessage(ctx, tenantID, srcConnectionID, srcDeviceID, srcChatJID, messageID); err == nil && cached.IsRevoked {
+		return SendResult{}, &ValidationError{Msg: "cannot forward a revoked message"}
+	}
+	key := normalizeIdempotencyKey(idempotencyKey)
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: srcDeviceID, ChatJID: srcChatJID, ConnectionID: srcConnectionID, Kind: "forward"}
+	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
+	if err != nil {
+		return SendResult{}, err
+	}
+	switch outcome {
+	case store.ClaimReplay:
+		return SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}, nil
+	case store.ClaimInProgress:
+		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrSendInProgress)
+	case store.ClaimConflict:
+		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrIdempotencyConflict)
+	}
+
+	var messageIDOut string
+	var sendErr error
+	if src.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, src.StorageID)
+		if err != nil {
+			sendErr = err
+		} else {
+			var resp domainSend.GenericResponse
+			resp, sendErr = s.sender.SendForward(sendCtx, domainSend.ForwardRequest{
+				MessageID: messageID, Phone: targetChatJID,
+			})
+			messageIDOut = resp.MessageID
+		}
+	} else {
+		var out struct {
+			MessageID string `json:"message_id"`
+			Status    string `json:"status"`
+		}
+		sendErr = src.Client.FetchForDevice(ctx, http.MethodPost,
+			"/message/"+url.PathEscape(messageID)+"/forward", nil,
+			map[string]any{"phone": targetChatJID}, &out, src.GatewayID)
+		messageIDOut = out.MessageID
+	}
+	if isSendTimeout(sendErr) {
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
+		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
+	}
+	if sendErr != nil {
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, sendErr
+	}
+	_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+		&store.IdempotencyResult{MessageID: messageIDOut, Status: "sent"})
+	now := time.Now().UTC()
+	_, _ = s.st.RecordSentMessage(ctx, tenantID, userID, store.CachedMessage{
+		ConnectionID: targetConnectionID, DeviceID: targetDeviceID, ChatJID: targetChatJID,
+		ID: messageIDOut, SenderJID: "me", Content: content,
+		Timestamp: time.Now().UTC().Format(time.RFC3339), TimestampMs: now.UnixMilli(),
+		IsFromMe: true, MediaType: mediaType, Filename: filename,
+	})
+	return SendResult{MessageID: messageIDOut, Status: "sent", IdempotencyKey: key}, nil
+}
+
+// RequestHistory asks the gateway for on-demand history (Lite
+// requestChatHistory). Count is clamped to 1..200 (default 50).
+func (s *SendService) RequestHistory(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, count int) (domainChat.RequestChatHistoryResponse, error) {
+	if count <= 0 {
+		count = 50
+	}
+	if count > 200 {
+		count = 200
+	}
+	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	if err != nil {
+		return domainChat.RequestChatHistoryResponse{}, err
+	}
+	_ = tenantID
+	if target.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+		if err != nil {
+			return domainChat.RequestChatHistoryResponse{}, err
+		}
+		return s.chatter.RequestChatHistory(sendCtx, domainChat.RequestChatHistoryRequest{
+			ChatJID: chatJID, Count: count,
+		})
+	}
+	var resp domainChat.RequestChatHistoryResponse
+	err = target.Client.FetchForDevice(ctx, http.MethodPost,
+		"/chat/"+url.PathEscape(chatJID)+"/history", nil,
+		map[string]any{"count": count}, &resp, target.GatewayID)
+	return resp, err
+}
+
+// verifyRevokeOwnership proves the message is ours before the
+// gateway is called (fail-closed). The Lite cache is the first proof;
+// for embedded devices, GOWA's chat storage is the fallback proof for
+// messages that predate the cache (live ingest + sends only populate
+// it). A message with no proof at all is refused.
+func (s *SendService) verifyRevokeOwnership(ctx context.Context, tenantID string, target *ResolvedDevice, connectionID, deviceID, chatJID, messageID string) error {
+	cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID)
+	if err == nil {
+		if !cached.IsFromMe {
+			return &ValidationError{Msg: "only your own messages can be revoked"}
+		}
+		return nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if !target.Embedded {
+		return &ValidationError{Msg: "cannot revoke a message this device did not send"}
+	}
+	repoMsg, err := s.inbox.FindEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &ValidationError{Msg: "cannot revoke a message this device did not send"}
+		}
+		return err
+	}
+	if !repoMsg.IsFromMe && repoMsg.Sender != target.StorageID {
+		return &ValidationError{Msg: "only your own messages can be revoked"}
+	}
+	return nil
+}
+
+// resolveSendTarget resolves the device (tenant-scoped 404) and
+// verifies the chat exists for embedded sends (R15: embedded sends
+// verify before the gateway call; the remote gateway call itself is
+// the verification for remote devices). Newsletter/status JIDs are
+// never sendable.
+func (s *SendService) resolveSendTarget(ctx context.Context, deviceID, chatJID, connectionID string) (string, *ResolvedDevice, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if isUnsuitableChat(chatJID) {
+		return "", nil, &ValidationError{Msg: "messages cannot be sent to this chat"}
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return "", nil, err
+	}
+	if target.Embedded {
+		if err := s.inbox.VerifyEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
+			return "", nil, err
+		}
+	}
+	return tenantID, target, nil
+}
+
+// isUnsuitableChat reports whether a chat JID is not a sendable inbox
+// chat (newsletter channel, status broadcast).
+func isUnsuitableChat(chatJID string) bool {
+	return strings.HasSuffix(chatJID, "@newsletter") || chatJID == "status@broadcast"
+}
+
+// normalizeIdempotencyKey trims the client key; an absent or over-long
+// key (Lite: max 128 chars) becomes a server-generated UUID, so the
+// retry is a new send rather than a collision.
+func normalizeIdempotencyKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" || len(key) > 128 {
+		return uuid.NewString()
+	}
+	return key
+}
+
+// isSendTimeout reports whether a send error is a timeout (gateway
+// unreachable/slow): the send is 'unknown', never 'failed'.
+func isSendTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		return true
+	}
+	var gwErr *GatewayError
+	if errors.As(err, &gwErr) && gwErr.TimedOut {
+		return true
+	}
+	return false
+}
+
+// cacheSentText records a sent text message (from-me) and marks the
+// chat read. Best-effort: the message already went out, so a cache
+// failure is logged, not returned (a retry with the same key replays
+// and retries the cache write).
+func (s *SendService) cacheSentText(ctx context.Context, tenantID string, userID int64, connectionID, deviceID, chatJID, messageID, message, replyTo string) {
+	if messageID == "" {
+		return
+	}
+	if _, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil {
+		return // already cached (e.g. by the live event sink)
+	}
+	now := time.Now().UTC()
+	contextMetadata := ""
+	if replyTo != "" {
+		if raw, err := json.Marshal(map[string]any{"replied_to_id": replyTo}); err == nil {
+			contextMetadata = string(raw)
+		}
+	}
+	_, err := s.st.RecordSentMessage(ctx, tenantID, userID, store.CachedMessage{
+		ConnectionID: connectionID, DeviceID: deviceID, ChatJID: chatJID, ID: messageID,
+		SenderJID: "me", Content: message,
+		Timestamp: now.Format(time.RFC3339), TimestampMs: now.UnixMilli(),
+		IsFromMe: true, ContextMetadata: contextMetadata,
+	})
+	if err != nil {
+		log.Printf("lite send: cache sent message %s failed: %v", messageID, err)
+	}
+}
+
+func (s *SendService) cacheSentMedia(ctx context.Context, tenantID string, userID int64, connectionID, deviceID, chatJID, messageID, kind string, upload MediaUpload, size int64) {
+	if messageID == "" {
+		return
+	}
+	if _, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil {
+		return
+	}
+	now := time.Now().UTC()
+	mediaType := kind
+	if kind == "file" {
+		mediaType = "document"
+	}
+	_, err := s.st.RecordSentMessage(ctx, tenantID, userID, store.CachedMessage{
+		ConnectionID: connectionID, DeviceID: deviceID, ChatJID: chatJID, ID: messageID,
+		SenderJID: "me", Content: upload.Caption,
+		Timestamp: now.Format(time.RFC3339), TimestampMs: now.UnixMilli(),
+		IsFromMe: true, MediaType: mediaType, Filename: upload.Filename, FileLength: size,
+	})
+	if err != nil {
+		log.Printf("lite send: cache sent media %s failed: %v", messageID, err)
+	}
+}

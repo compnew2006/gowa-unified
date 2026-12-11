@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -531,6 +532,13 @@ func (c *GowaClient) fetchWithTimeoutAndDevice(ctx context.Context, method, path
 	if err != nil {
 		return err
 	}
+	return decodeGowaEnvelope(status, data, out)
+}
+
+// decodeGowaEnvelope validates one GOWA envelope response (status +
+// body) and decodes its results into out. Shared by the JSON fetch
+// and the multipart post.
+func decodeGowaEnvelope(status int, data []byte, out any) error {
 	var env gowaEnvelope
 	if err := json.Unmarshal(data, &env); err != nil || env.Code == "" {
 		// A body that is not a GOWA envelope at all — but only when the
@@ -560,6 +568,70 @@ func (c *GowaClient) fetchWithTimeoutAndDevice(ctx context.Context, method, path
 		}
 	}
 	return nil
+}
+
+// mediaGowaTimeout is Lite's 45s gateway timeout for media sends.
+const mediaGowaTimeout = 45 * time.Second
+
+// PostMultipartForDevice posts one multipart file field plus string
+// fields to the remote gateway (media sends) and decodes the GOWA
+// envelope's results into out. The file is streamed from its
+// FileHeader; the 20 MiB cap is enforced by the caller.
+func (c *GowaClient) PostMultipartForDevice(ctx context.Context, path, field string, file *multipart.FileHeader, fields map[string]string, out any, deviceID string) error {
+	target, err := c.buildURL(path, nil)
+	if err != nil {
+		return err
+	}
+	src, err := file.Open()
+	if err != nil {
+		return gatewayError(400, "INVALID_UPLOAD", "could not read the uploaded file")
+	}
+	defer func() { _ = src.Close() }()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			return gatewayError(400, "INVALID_UPLOAD", "could not encode the upload fields")
+		}
+	}
+	fw, err := mw.CreateFormFile(field, file.Filename)
+	if err != nil {
+		return gatewayError(400, "INVALID_UPLOAD", "could not encode the uploaded file")
+	}
+	if _, err := io.Copy(fw, src); err != nil {
+		return gatewayError(400, "INVALID_UPLOAD", "could not read the uploaded file")
+	}
+	if err := mw.Close(); err != nil {
+		return gatewayError(400, "INVALID_UPLOAD", "could not encode the upload")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, mediaGowaTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
+	if auth := c.authHeader(); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	if deviceID != "" {
+		req.Header.Set("X-Device-Id", deviceID)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return &GatewayError{Status: 502, Code: "GOWA_UNREACHABLE",
+			Msg: "could not reach the gowa server", TimedOut: reqCtx.Err() == context.DeadlineExceeded}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGowaJSONBytes+1))
+	if err != nil {
+		return gatewayError(502, "GOWA_UNREACHABLE", "could not read the gowa server response")
+	}
+	if int64(len(data)) > maxGowaJSONBytes {
+		return gatewayError(502, "GOWA_RESPONSE_TOO_LARGE", "gowa server response exceeds the allowed size")
+	}
+	return decodeGowaEnvelope(resp.StatusCode, data, out)
 }
 
 func isSuccess(status int) bool { return status >= 200 && status < 300 }
@@ -1208,6 +1280,43 @@ func (s *GatewayService) ClientFor(ctx context.Context, connectionID string) (*G
 // connectionWithCredentials returns a tenant-visible connection row with
 // its decrypted password and webhook secret (internal use only — the
 // webhook secret authenticates inbound gateway webhooks, PR6).
+// WebhookSecretForConnection returns the decrypted webhook secret
+// for one connection, regardless of tenant (the HMAC signature is the
+// authentication for webhooks). Returns ("", nil) when the connection
+// has no secret stored, and store.ErrNotFound for an unknown id.
+func (s *GatewayService) WebhookSecretForConnection(ctx context.Context, connectionID string) (string, error) {
+	rows, err := s.store.ListAllGatewayConnections(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range rows {
+		if row.ID == connectionID {
+			return decryptSecret(row.WebhookSecretEnc, s.keyPath)
+		}
+	}
+	return "", store.ErrNotFound
+}
+
+// FirstEnabledConnectionWebhookSecret returns the first enabled
+// connection's decrypted webhook secret (legacy route), or ("", nil)
+// when no enabled connection stores one.
+func (s *GatewayService) FirstEnabledConnectionWebhookSecret(ctx context.Context) (string, error) {
+	rows, err := s.store.ListAllGatewayConnections(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range rows {
+		if !row.Enabled {
+			continue
+		}
+		if strings.TrimSpace(row.WebhookSecretEnc) == "" {
+			continue
+		}
+		return decryptSecret(row.WebhookSecretEnc, s.keyPath)
+	}
+	return "", nil
+}
+
 func (s *GatewayService) connectionWithCredentials(ctx context.Context, id string) (*store.GatewayConnection, string, string, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {

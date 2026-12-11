@@ -21,6 +21,7 @@ import (
 	liteservice "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	litestore "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	liteui "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ui"
+	litews "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/rest"
@@ -33,6 +34,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"go.mau.fi/whatsmeow"
 )
 
 // rootCmd represents the base command when called without any subcommands
@@ -229,8 +231,14 @@ func restServer(_ *cobra.Command, _ []string) {
 	// (fix round 1, Finding 1): the error is logged and the server
 	// continues without the Lite /api group, so a corrupt gowa-lite.db
 	// never removes pre-existing GOWA function (spec D11).
-	if err := registerLiteAPI(apiGroup); err != nil {
+	liteHub, err := registerLiteAPI(apiGroup)
+	if err != nil {
 		logrus.Warnf("Lite API disabled: failed to initialize Lite store: %v", err)
+	} else if liteHub != nil {
+		// Live Lite WS at /ws (PR6): ticket auth, tenant-scoped
+		// subscriptions. Mounted here — before the device-scoped
+		// group — so DeviceMiddleware never intercepts the handshake.
+		app.Get("/ws", liteHub.Handler())
 	}
 
 	// Dashboards: the vendored Lite UI is served at "/" (spec D1/D5) and
@@ -296,6 +304,12 @@ func restServer(_ *cobra.Command, _ []string) {
 				logrus.Warnf("Chat storage close: %v", err)
 			}
 		}
+		if liteEventIngest != nil {
+			liteEventIngest.Stop()
+		}
+		if liteWSHub != nil {
+			liteWSHub.Stop()
+		}
 	}
 }
 
@@ -303,6 +317,12 @@ func restServer(_ *cobra.Command, _ []string) {
 // once at boot by registerLiteAPI. Later PRs reuse it for auth, devices,
 // inbox, and jobs instead of opening the database again.
 var liteStore *litestore.Store
+
+// liteWSHub is the Lite WebSocket hub (PR6), and liteEventIngest is the
+// bounded-async inbound event pipeline (PR6). Both are set by
+// registerLiteAPI and stopped on shutdown.
+var liteWSHub *litews.Hub
+var liteEventIngest *liteservice.EventIngest
 
 // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
 // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
@@ -335,10 +355,10 @@ var liteStore *litestore.Store
 //	  registered AFTER it on the same parent (same reason the
 //	  device-scoped group must stay last in restServer). Any route
 //	  mounted after the admin group would silently require super-admin.
-func registerLiteAPI(apiGroup fiber.Router) error {
+func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	liteStore = st
 	tenants := liteservice.NewTenantService(st)
@@ -371,8 +391,119 @@ func registerLiteAPI(apiGroup fiber.Router) error {
 	inbox := liteservice.NewInboxService(st, tenants, devices, gateways, chatStorageRepo,
 		liteEmbeddedMediaFetcher, liteEmbeddedAvatarFetcher)
 	litehandler.RegisterInboxRoutes(authed, inbox)
+
+	// Send + webhooks + live WS (PR6).
+	hub := litews.NewHub(auth.ConsumeWsTicket, liteWsUserResolver(st), liteBridgeStatusProvider(devices))
+	ingest := liteservice.NewEventIngest(st, tenants, hub)
+	ingest.Start()
+	liteWSHub = hub
+	liteEventIngest = ingest
+	sendSvc := liteservice.NewSendService(st, tenants, devices, gateways, inbox,
+		sendUsecase, messageUsecase, chatUsecase, hub, liteEmbeddedDeviceContext)
+	litehandler.RegisterSendRoutes(authed, sendSvc)
+	litehandler.RegisterWebhookRoutes(api, ingest, gateways)
+	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
+	// events. Wiring only — the sink enqueues to a bounded channel and
+	// never blocks the event loop. The device id is the storage
+	// identity (spec D7), never the alias.
+	whatsapp.RegisterExtraEventHandler(func(client *whatsmeow.Client, evt any) {
+		deviceID := ""
+		if client != nil && client.Store != nil && client.Store.ID != nil {
+			deviceID = client.Store.ID.ToNonAD().String()
+		}
+		if deviceID == "" {
+			return
+		}
+		ingest.HandleWhatsmeowEvent(deviceID, evt)
+	})
+
 	litehandler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
-	return nil
+	return hub, nil
+}
+
+// liteEmbeddedDeviceContext returns a context carrying the embedded
+// GOWA device (whatsapp.ContextWithDevice), given the device's storage
+// id. Injected into the Lite send service so that package stays free
+// of the whatsapp infrastructure import.
+func liteEmbeddedDeviceContext(ctx context.Context, deviceID string) (context.Context, error) {
+	inst, _, err := whatsapp.GetDeviceManager().ResolveDevice(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	return whatsapp.ContextWithDevice(ctx, inst), nil
+}
+
+// liteWsUserResolver resolves a WS ticket's user id to a ws.WsUser
+// (the hub checks IsActive on every connect: a revoked session
+// closes the socket).
+func liteWsUserResolver(st *litestore.Store) litews.UserResolver {
+	return func(ctx context.Context, userID int64) (*litews.WsUser, error) {
+		u, err := st.GetUserByID(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		return &litews.WsUser{
+			ID: u.ID, Username: u.Username, DisplayName: u.DisplayName,
+			TenantID: u.TenantID, IsSuperAdmin: u.Role == "super_admin", IsActive: u.IsActive,
+		}, nil
+	}
+}
+
+// liteBridgeStatusProvider builds the BRIDGE_STATUS payload for one WS
+// user from their scoped devices, grouped by connection. The platform
+// super-admin owns no tenant's devices and gets an idle frame.
+func liteBridgeStatusProvider(devices *liteservice.DeviceService) litews.StatusProvider {
+	return func(ctx context.Context, user *litews.WsUser) (litews.BridgeStatus, error) {
+		if user == nil || user.IsSuperAdmin || user.TenantID == nil {
+			return litews.BridgeStatus{Message: "idle"}, nil
+		}
+		tctx := liteservice.WithTenant(ctx, *user.TenantID, false)
+		scoped, _, err := devices.ListScopedDevices(tctx)
+		if err != nil {
+			return litews.BridgeStatus{}, err
+		}
+		rank := map[string]int{"unknown": 0, "unreachable": 1, "connecting": 2, "connected": 3}
+		byConn := map[string]*litews.BridgeConnection{}
+		var order []string
+		for _, dev := range scoped {
+			cn, ok := byConn[dev.ConnectionID]
+			if !ok {
+				cn = &litews.BridgeConnection{
+					ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Status: "unknown",
+				}
+				byConn[dev.ConnectionID] = cn
+				order = append(order, dev.ConnectionID)
+			}
+			cn.UpstreamDevices = append(cn.UpstreamDevices, dev.StorageID)
+			if s := liteBridgeDeviceStatus(dev.State); rank[s] > rank[cn.Status] {
+				cn.Status = s
+			}
+		}
+		conns := make([]litews.BridgeConnection, 0, len(order))
+		for _, key := range order {
+			conns = append(conns, *byConn[key])
+		}
+		msg := "idle"
+		if len(conns) > 0 {
+			msg = "connected"
+		}
+		return litews.BridgeStatus{Message: msg, Connections: conns}, nil
+	}
+}
+
+// liteBridgeDeviceStatus maps a GOWA device state onto a Lite bridge
+// status (src/lib/bridge-status.ts).
+func liteBridgeDeviceStatus(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "connected", "logged_in":
+		return "connected"
+	case "connecting":
+		return "connecting"
+	case "disconnected":
+		return "unreachable"
+	default:
+		return "unknown"
+	}
 }
 
 // liteEmbeddedMediaFetcher downloads one message's media on the

@@ -1,0 +1,176 @@
+package handler
+
+import (
+	"mime"
+	"mime/multipart"
+	"path/filepath"
+	"strings"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/gofiber/fiber/v3"
+)
+
+// Send routes (PR6): the Lite inbox send endpoints
+// (server/routes/inbox-messages.ts). All behind RequireAuth (the
+// shared authed group); tenancy is enforced in the service.
+func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
+	r.Post("/unified/chats/:deviceId/:jid/send", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Message        string `json:"message"`
+			ReplyMessageID string `json:"reply_message_id"`
+			IdempotencyKey string `json:"idempotency_key"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		res, err := svc.SendText(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			body.Message, body.ReplyMessageID, body.IdempotencyKey)
+		if err != nil {
+			return writeError(c, err)
+		}
+		// A gateway timeout is not an error: 200 with
+		// SEND_STATUS_UNKNOWN (Lite inbox-messages.ts).
+		code := "SUCCESS"
+		if res.Status == "unknown" {
+			code = "SEND_STATUS_UNKNOWN"
+		}
+		return c.JSON(fiber.Map{"code": code, "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status, "idempotency_key": res.IdempotencyKey,
+		}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/send-media", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		fh, err := c.FormFile("file")
+		if err != nil || fh == nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code": "VALIDATION_ERROR", "message": "file is required",
+			})
+		}
+		res, err := svc.SendMedia(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			service.MediaUpload{
+				File:     fh,
+				Filename: fh.Filename,
+				MIMEType: mediaUploadMIME(c, fh),
+				Caption:  strings.TrimSpace(c.FormValue("caption")),
+			}, strings.TrimSpace(c.FormValue("idempotency_key")))
+		if err != nil {
+			return writeError(c, err)
+		}
+		code := "SUCCESS"
+		if res.Status == "unknown" {
+			code = "SEND_STATUS_UNKNOWN"
+		}
+		// The idempotency key is NOT echoed back for media (Lite).
+		return c.JSON(fiber.Map{"code": code, "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status,
+		}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/reaction", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Emoji string `json:"emoji"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		res, err := svc.ReactToMessage(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			c.Params("messageId"), body.Emoji)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status,
+		}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/revoke", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		res, err := svc.RevokeMessage(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			c.Params("messageId"))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status,
+		}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/forward", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			TargetDeviceID   string `json:"target_device_id"`
+			TargetJID        string `json:"target_jid"`
+			TargetConnection string `json:"target_connection_id"`
+			Content          string `json:"content"`
+			MediaType        string `json:"media_type"`
+			Filename         string `json:"filename"`
+			IdempotencyKey   string `json:"idempotency_key"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		if strings.TrimSpace(body.TargetJID) == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code": "VALIDATION_ERROR", "message": "target_jid is required",
+			})
+		}
+		res, err := svc.ForwardMessage(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			c.Params("messageId"),
+			body.TargetDeviceID, body.TargetJID, body.TargetConnection,
+			body.Content, body.MediaType, body.Filename, body.IdempotencyKey)
+		if err != nil {
+			return writeError(c, err)
+		}
+		code := "SUCCESS"
+		if res.Status == "unknown" {
+			code = "SEND_STATUS_UNKNOWN"
+		}
+		return c.JSON(fiber.Map{"code": code, "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status, "idempotency_key": res.IdempotencyKey,
+		}})
+	})
+
+	r.Post("/unified/chats/:deviceId/:jid/history", func(c fiber.Ctx) error {
+		userID := service.SessionUserFromLocals(c).User.ID
+		var body struct {
+			Count int `json:"count"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		res, err := svc.RequestHistory(c.Context(), userID,
+			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), body.Count)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+}
+
+// mediaUploadMIME resolves the upload's MIME type the way Lite does
+// (inbox-message-send.ts: uploaded mimetype, then the mimeType form
+// field), plus one Go-side fallback Lite never needs: the filename
+// extension, for clients whose multipart part carries the generic
+// application/octet-stream.
+func mediaUploadMIME(c fiber.Ctx, fh *multipart.FileHeader) string {
+	if mt := strings.TrimSpace(fh.Header.Get("Content-Type")); mt != "" && mt != "application/octet-stream" {
+		return mt
+	}
+	if mt := strings.TrimSpace(c.FormValue("mimeType")); mt != "" {
+		return mt
+	}
+	if ext := strings.ToLower(filepath.Ext(fh.Filename)); ext != "" {
+		if mt := mime.TypeByExtension(ext); mt != "" {
+			return strings.Split(mt, ";")[0]
+		}
+	}
+	return "application/octet-stream"
+}
