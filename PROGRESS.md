@@ -55,8 +55,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 12 | PR9 roles/permissions | DONE 2026-12-11 (PR #10, merge 55fa3c3; CI green — Go 2m10s, frontend 17s) |
 | 13 | PR10 analytics | DONE 2026-12-11 (PR #11, merge d057f9d; CI green — Go 2m22s, frontend 16s) |
 | 14 | PR11 groups | DONE 2026-12-11 (PR #12, merge 0e5e835; CI green — Go 2m9s, frontend 12s) |
-| 15 | PR12 notes/ratings/chat lifecycle | IN PROGRESS (branch feat/lite-pr12-lifecycle) |
-| 16 | PR13 business hours | TODO |
+| 15 | PR12 notes/ratings/chat lifecycle | DONE 2026-12-11 (PR #13, merge e9429b7; CI green — Go 2m53s, frontend 16s) |
+| 16 | PR13 business hours | IN PROGRESS (branch feat/lite-pr13-business-hours) |
 | 17 | PR14 dedup job | TODO |
 | 18 | PR15 backups + settings | TODO |
 | 19 | Final verify + converge + archive | TODO |
@@ -390,6 +390,30 @@ serves the Lite UI + GOWA API with no extra setup.
   localeCompare), M6 (export filename computed but discarded by
   handler). Smoke: unconnected device → 500 ErrWaCLI; cross-tenant
   → 404; unified groups → 200 empty. No pairing performed.
+- 2026-12-11 (PR12 merged): PR #13, merge e9429b7. Notes/ratings/
+  chat lifecycle (spec §2.2/§2.3, D7, D13–D20): LifecycleService +
+  21 routes + migration 010 (7 tables, tenant_id NOT NULL,
+  cross-tenant → 404); PR5 deferrals (archive/pin/block/clear/
+  delete), PR7 CHAT_DELETED (KEEP ruling — no cancel-on-delete, new
+  writes 404), PR10 DG-1 (all 5 analytics fields wired to real
+  counts), GET /api/me/ratings. Two smoke-found bugs fixed +
+  regression-tested: archive on disconnected device → 401 (GOWA
+  MustLogin panic; now synced_remote:false, local write applies);
+  %40 JID mangling (decodeRouteParam/lifeTarget in all 16 chat
+  routes). Ponytail trim applied (dead wrappers removed, duplicate
+  chatContentAccess merged, isSupervisor inlined). Review GO
+  (0 Critical, 0 Important, 9 Minors deferred to final triage;
+  Lite citations spot-checked incl. the supervisor correction —
+  hasSupervisorView includes the admin role). CI green (Go 2m53s,
+  Frontend 16s). Merged main verified locally (build/vet OK,
+  lite+cmd tests pass). Worktree removed, branch deleted. Diff
+  surface vs upstream: 1 modified GOWA-owned file (`src/cmd/rest.go`,
+  +8 mount lines) + new/changed files under
+  `src/internal/lite/*`. Coordinator flags carried forward:
+  (1) pre-existing %40 gap in inbox/schedules/groups/send handlers —
+  follow-up PR; (2) MarkChatRead redacted reply deferred (TBD);
+  (3) supervisor correction verified — other PRs with the old
+  permission-only reading should be checked.
 
 **License fix 2026-12-11 (owner order — most important)**
 - CONTRADICTION FOUND (owner): GitHub shows the repo as MIT (GOWA LICENCE.txt), but the vendored Gowa-Lite UI (Lite @0814ff8) is Proprietary — evaluation only, no commercial/production/distribution/hosting use without a written commercial license from @compnew2006 (the owner himself). PROGRESS.md wrongly said "both parents public/MIT" — corrected above.

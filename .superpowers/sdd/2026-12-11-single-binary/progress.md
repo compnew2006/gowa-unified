@@ -777,3 +777,19 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
 - Task 12: reviewer dispatched (brief task-12-review-brief.md,
   package review-ed2dfda..6bda258.diff). Ponytail rules in the brief:
   reviewer must flag unnecessary new code.
+- Task 12: review GO (report task-12-review.md): 0 Critical, 0 Important,
+  9 Minors deferred to final triage. Spec conformance verified (all 21
+  routes, migration 010 exactly the 7 tables, all 4 carry-overs closed);
+  tenancy hand-traced; Lite citations spot-checked incl. the supervisor
+  correction; panic recovery narrow; all 16 routes decode; zero s.db.
+  uses inside withTx; surgical surface only rest.go +8; Ponytail trim
+  verified real, no unnecessary new code. Reviewer note: %40 gap also
+  in send.go (report listed only inbox/schedules/groups).
+- Task 12: PR #13 merged (merge e9429b7). Coordinator gates: build/vet
+  OK, lite+cmd tests OK, full suite green except the sandbox-only
+  usecase failure, rebuild check OK. CI green (Go 2m53s, Frontend
+  16s). Merged main verified locally (build/vet OK, lite+cmd tests
+  pass). Worktree removed, branch deleted (local + remote). PROGRESS.md
+  updated (PR12 DONE, PR13 IN PROGRESS).
+- Task 13: brief written (task-13-brief.md, Ponytail rules included);
+  implementer + reviewer to be dispatched.
