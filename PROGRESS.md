@@ -45,7 +45,7 @@ serves the Lite UI + GOWA API with no extra setup.
 | 2 | Plan (`docs/superpowers/plans/2026-12-11-single-binary.md`) | DONE 2026-12-11 |
 | 3 | PR0 repo layout + CI gates | DONE 2026-12-11 (PR #1, merge 2a3f39d; CI green) |
 | 4 | PR1 embed Lite frontend + serve at `/` | DONE 2026-12-11 (PR #2, merge b3ebab1; CI green — Go 1m46s, frontend 18s) |
-| 5 | PR2 tenant/plan model + super-admin | IN PROGRESS (spec/plan update, 2026-12-11) |
+| 5 | PR2 tenant/plan model + super-admin | IMPLEMENTED 2026-12-11 (branch feat/lite-pr2-tenancy, SHA in task-2-report.md; NOT pushed, no PR — coordinator handles after review; local gates green except pre-existing sandbox-only usecase failure) |
 | 6 | PR3 auth (admin login/sessions, passcode bootstrap) | TODO |
 | 7 | PR4 devices/accounts + gateway connections | TODO |
 | 8 | PR5 unified inbox (read) | TODO |
@@ -139,3 +139,26 @@ serves the Lite UI + GOWA API with no extra setup.
   PR2; PR1 finished unaffected (PR #2, merge b3ebab1). Renumbering: new
   PR2 tenancy inserted first; old PR2–PR14 → new PR3–PR15; Final is now
   Task 16.
+- 2026-12-11 (PR2): tenant/plan model + super-admin (spec D13–D20).
+  Committed locally on `feat/lite-pr2-tenancy` (SHA in task-2-report.md);
+  NOT pushed, no PR created — coordinator handles that after review. Diff surface vs upstream: 2 modified files, both minimal
+  wiring — `src/cmd/rest.go` (one mount: `registerLiteAPI(apiGroup)`,
+  `apiGroup.Group("/api")`, before the device-scoped group) and
+  `src/go.mod` (`golang.org/x/crypto v0.61.0` indirect → direct, same
+  version, no new dependency — bcrypt for password hashes). New files:
+  `src/internal/lite/store/{store,migrations,tenancy}.go`,
+  `src/internal/lite/service/{tenancy,tenant_context}.go`,
+  `src/internal/lite/handler/{tenancy,admin}.go`, plus tests
+  `store/tenancy_test.go`, `service/tenancy_test.go`,
+  `handler/tenancy_test.go`. Zero other GOWA-owned files touched.
+  Inventory (Lite@0814ff8 `server/db/schema.ts`): 35 tables, recorded as
+  a comment block atop `migrations.go` with the owning PR per table.
+  Migration 001 creates tenants/plans/users/tenant_devices/
+  tenant_storage_usage (+ schema_migrations); `users.tenant_id` NULLABLE
+  only for `super_admin`, enforced by CHECK (coordinator ruling) — PR3
+  migration 002 must create sessions/roles/role_permissions ONLY, never
+  re-create users. Known gaps for PR3 (see task-2-report.md §7):
+  `/api/admin` routes are unauthenticated in PR2 (no session store yet);
+  the HTTP setup route and the real login flow land in PR3.
+  `usecase/TestStickerGIFConversionFailureCleansUp` still fails in this
+  sandbox only — reproduced identically on pristine base b3f106b.

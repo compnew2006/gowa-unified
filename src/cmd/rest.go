@@ -15,6 +15,9 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatwoot"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/uiasset"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	litehandler "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
+	liteservice "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	litestore "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	liteui "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ui"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
@@ -216,6 +219,15 @@ func restServer(_ *cobra.Command, _ []string) {
 		apiGroup.Delete("/devices/:device_id/chatwoot/config", chatwootHandler.DeleteChatwootConfig)
 	}
 
+	// Lite API (PR2, spec D1/D3/D20): the ONE mount point for the Lite
+	// backend under /api. Later PRs extend registerLiteAPI; no further
+	// apiGroup mounts for Lite routes belong in restServer. This must
+	// stay above the device-scoped group (see
+	// TestDeviceGroupIsRegisteredLast).
+	if err := registerLiteAPI(apiGroup); err != nil {
+		logrus.Fatalf("Failed to initialize Lite store: %v", err)
+	}
+
 	// Dashboards: the vendored Lite UI is served at "/" (spec D1/D5) and
 	// gowa-ui — a separate project released as one HTML file, served from
 	// the runtime-downloaded copy — moved to "/gowa". Both sit behind
@@ -280,6 +292,30 @@ func restServer(_ *cobra.Command, _ []string) {
 			}
 		}
 	}
+}
+
+// liteStore is the single Gowa-Lite SQLite store (gowa-lite.db), opened
+// once at boot by registerLiteAPI. Later PRs reuse it for auth, devices,
+// inbox, and jobs instead of opening the database again.
+var liteStore *litestore.Store
+
+// registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
+// overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
+// and mounts the Lite /api group on apiGroup. PR2 mounts the tenancy and
+// super-admin routes; every later PR extends this function with its own
+// Register*Routes call — the mount itself never moves.
+func registerLiteAPI(apiGroup fiber.Router) error {
+	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
+	if err != nil {
+		return err
+	}
+	liteStore = st
+	tenants := liteservice.NewTenantService(st)
+	plans := liteservice.NewPlanService(st)
+	api := apiGroup.Group("/api")
+	litehandler.RegisterTenancyRoutes(api, tenants)
+	litehandler.RegisterAdminRoutes(api, tenants, plans)
+	return nil
 }
 
 func registerUIRoute(apiGroup fiber.Router, ctx context.Context) {
