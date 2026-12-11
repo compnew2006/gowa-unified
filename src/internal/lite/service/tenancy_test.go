@@ -37,6 +37,98 @@ func mustPlan(t *testing.T, st *store.Store, maxDevices, maxUsers int, quota int
 	return p
 }
 
+func TestQuotaZeroMeansUnlimited(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenants := service.NewTenantService(st)
+
+	// Coordinator ruling (fix round 1, Finding 2): a 0 limit means
+	// UNLIMITED for max_devices, max_users, and storage quota — 0 is
+	// also what an omitted JSON field decodes to, so 0-as-deny would
+	// silently break every plan created without explicit limits.
+	plan := mustPlanZero(t, st)
+	tenant, _, err := tenants.CreateTenantWithAdmin(
+		ctx, "Zero Co", plan.ID, nil, "zero-admin", "pw", "Zero Admin")
+	require.NoError(t, err)
+
+	// Devices: map several; the check must still pass.
+	for _, dev := range []string{"dev-1", "dev-2", "dev-3"} {
+		require.NoError(t, st.MapDevice(ctx, dev, tenant.ID, ""))
+	}
+	require.NoError(t, tenants.CheckDeviceQuota(ctx, tenant.ID))
+
+	// Users: the tenant admin exists, but a 0 max_users never blocks.
+	require.NoError(t, tenants.CheckUserQuota(ctx, tenant.ID))
+
+	// Storage: large usage + a large new upload must still pass.
+	require.NoError(t, st.AddStorageUsage(ctx, tenant.ID, 1<<40))
+	require.NoError(t, tenants.CheckStorageQuota(ctx, tenant.ID, 1<<40))
+}
+
+func TestQuotaZeroIsPerField(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenants := service.NewTenantService(st)
+
+	// 0 = unlimited applies per field: unlimited devices/storage here,
+	// but max_users = 1 is a real limit — and the tenant admin counts
+	// toward it (coordinator ruling, fix round 1, Finding 6).
+	plans := service.NewPlanService(st)
+	plan, err := plans.CreatePlan(ctx, &store.Plan{
+		Name: "Mixed", MaxDevices: 0, MaxUsers: 1, StorageQuotaBytes: 0,
+	})
+	require.NoError(t, err)
+	tenant, _, err := tenants.CreateTenantWithAdmin(
+		ctx, "Mixed Co", plan.ID, nil, "mixed-admin", "pw", "Mixed Admin")
+	require.NoError(t, err)
+
+	require.NoError(t, st.MapDevice(ctx, "dev-1", tenant.ID, ""))
+	require.NoError(t, st.MapDevice(ctx, "dev-2", tenant.ID, ""))
+	require.NoError(t, tenants.CheckDeviceQuota(ctx, tenant.ID))
+	require.NoError(t, tenants.CheckStorageQuota(ctx, tenant.ID, 1<<30))
+	err = tenants.CheckUserQuota(ctx, tenant.ID)
+	require.Error(t, err, "max_users = 1 is already used by the tenant admin")
+	var qErr *service.QuotaError
+	require.ErrorAs(t, err, &qErr)
+	require.Equal(t, "users", qErr.Resource)
+	require.Equal(t, int64(1), qErr.Limit)
+}
+
+func TestInactiveSuperAdminFailsValidation(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenants := service.NewTenantService(st)
+
+	t.Setenv("ADMIN_PASSCODE", "correct-horse")
+	super, err := tenants.BootstrapSuperAdmin(ctx, "correct-horse", "super", "s3cret-password")
+	require.NoError(t, err)
+	// An active super-admin passes (platform scope, no tenant).
+	require.NoError(t, tenants.ValidateUserSession(ctx, super.ID))
+
+	// Deactivating the super-admin must refuse its sessions too: the
+	// IsActive check applies before the super-admin bypass (fix round 1,
+	// Finding 3).
+	require.NoError(t, st.SetUserActive(ctx, super.ID, false))
+	require.Error(t, tenants.ValidateUserSession(ctx, super.ID))
+
+	// Re-activating restores access.
+	require.NoError(t, st.SetUserActive(ctx, super.ID, true))
+	require.NoError(t, tenants.ValidateUserSession(ctx, super.ID))
+}
+
+func mustPlanZero(t *testing.T, st *store.Store) *store.Plan {
+	t.Helper()
+	plans := service.NewPlanService(st)
+	p, err := plans.CreatePlan(context.Background(), &store.Plan{
+		Name: "zero-" + time.Now().Format("150405.000000000"),
+	})
+	require.NoError(t, err)
+	require.Zero(t, p.MaxDevices)
+	require.Zero(t, p.MaxUsers)
+	require.Zero(t, p.StorageQuotaBytes)
+	return p
+}
+
 func TestSuperAdminBootstrapViaPasscode(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()

@@ -420,6 +420,17 @@ func (s *Store) CountSuperAdmins(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// SetUserActive activates or deactivates a user by ID. Deactivation is
+// enforced by ValidateUserSession for every role, super-admin included.
+func (s *Store) SetUserActive(ctx context.Context, id int64, active bool) error {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE users SET is_active = ? WHERE id = ?", boolInt(active), id)
+	if err != nil {
+		return fmt.Errorf("lite store: set user active: %w", err)
+	}
+	return expectOneRow(res, "user")
+}
+
 // GetUserByID returns a user by ID, or ErrNotFound. This is the
 // unscoped lookup used by session resolution (PR3): the row itself
 // carries its tenant_id, which is how the tenant is resolved.

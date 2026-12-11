@@ -55,6 +55,37 @@ func doJSON(t *testing.T, app *fiber.App, method, path string, body any) (int, m
 	return resp.StatusCode, decoded
 }
 
+func TestAdminPlanWithOmittedLimitsIsUnlimited(t *testing.T) {
+	st := openTestStore(t)
+	app := testApp(st)
+	ctx := context.Background()
+
+	// A plan created with only a name decodes every limit as 0 — and 0
+	// means UNLIMITED (coordinator ruling, fix round 1, Finding 2), so
+	// the plan must be usable, not silently dead.
+	status, plan := doJSON(t, app, "POST", "/api/admin/plans", map[string]any{
+		"name": "Bare",
+	})
+	require.Equal(t, http.StatusCreated, status)
+	planID, _ := plan["id"].(string)
+	require.NotEmpty(t, planID)
+	require.Equal(t, float64(0), plan["max_devices"])
+	require.Equal(t, float64(0), plan["max_users"])
+	require.Equal(t, float64(0), plan["storage_quota_bytes"])
+
+	status, tenant := doJSON(t, app, "POST", "/api/admin/tenants", map[string]any{
+		"name": "Bare Co", "plan_id": planID,
+	})
+	require.Equal(t, http.StatusCreated, status)
+	tenantID, _ := tenant["id"].(string)
+
+	tenants := service.NewTenantService(st)
+	require.NoError(t, st.MapDevice(ctx, "dev-1", tenantID, ""))
+	require.NoError(t, tenants.CheckDeviceQuota(ctx, tenantID))
+	require.NoError(t, tenants.CheckUserQuota(ctx, tenantID))
+	require.NoError(t, tenants.CheckStorageQuota(ctx, tenantID, 1<<30))
+}
+
 func TestAdminPlanCRUD(t *testing.T) {
 	app := testApp(openTestStore(t))
 

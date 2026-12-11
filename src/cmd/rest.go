@@ -223,9 +223,12 @@ func restServer(_ *cobra.Command, _ []string) {
 	// backend under /api. Later PRs extend registerLiteAPI; no further
 	// apiGroup mounts for Lite routes belong in restServer. This must
 	// stay above the device-scoped group (see
-	// TestDeviceGroupIsRegisteredLast).
+	// TestDeviceGroupIsRegisteredLast). A Lite store failure is NON-FATAL
+	// (fix round 1, Finding 1): the error is logged and the server
+	// continues without the Lite /api group, so a corrupt gowa-lite.db
+	// never removes pre-existing GOWA function (spec D11).
 	if err := registerLiteAPI(apiGroup); err != nil {
-		logrus.Fatalf("Failed to initialize Lite store: %v", err)
+		logrus.Warnf("Lite API disabled: failed to initialize Lite store: %v", err)
 	}
 
 	// Dashboards: the vendored Lite UI is served at "/" (spec D1/D5) and
@@ -303,7 +306,9 @@ var liteStore *litestore.Store
 // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
 // and mounts the Lite /api group on apiGroup. PR2 mounts the tenancy and
 // super-admin routes; every later PR extends this function with its own
-// Register*Routes call — the mount itself never moves.
+// Register*Routes call — the mount itself never moves. A failure here is
+// non-fatal by design (fix round 1, Finding 1): the caller logs it and
+// continues without the Lite /api group.
 func registerLiteAPI(apiGroup fiber.Router) error {
 	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
 	if err != nil {

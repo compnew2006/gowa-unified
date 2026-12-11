@@ -9,8 +9,11 @@ import (
 // Tenancy inventory (PR2, Step 1).
 //
 // Source: Gowa-Lite @ 0814ff8, server/db/schema.ts (function
-// bootstrapSchemaTables) + server/db/*.ts repos. 35 tables exist in Lite's
-// schema; the list below is exact for that commit. Schedules themselves
+// bootstrapSchemaTables) + server/db/*.ts repos. 34 tables exist in Lite's
+// schema — verified by counting the CREATE TABLE statements in schema.ts
+// (no other server file creates a real table; foreign-keys-migration.ts
+// only rewrites DDL text). The per-PR list below enumerates all 34 Lite
+// tables plus the 4 tables new in this repo, i.e. 38 rows in total.
 // live in GOWA (ScheduleService) — Lite owns only schedule_ownership.
 // Chats/messages live in GOWA's chat storage; Lite's cached_messages /
 // message_* tables are Lite-side caches and read states.
@@ -23,7 +26,7 @@ import (
 // it; this migration (001) creates only the tenancy foundation + users.
 //
 // Tables new in this repo (not in Lite): tenants, plans, tenant_devices,
-// tenant_storage_usage.
+// tenant_storage_usage (4 tables).
 //
 //   - PR2 (this migration): tenants, plans, tenant_devices,
 //     tenant_storage_usage, users.
@@ -90,6 +93,11 @@ CREATE INDEX IF NOT EXISTS idx_tenants_plan_id ON tenants(plan_id);
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+  -- Username is GLOBALLY unique (not per-tenant) by design, inherited
+  -- from single-tenant Lite: login resolves the user before any tenant
+  -- is known, so the login identifier must identify the user on its own;
+  -- per-tenant usernames would need a tenant selector at login, which is
+  -- not in the spec (coordinator ruling, fix round 1, Finding 5).
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
   display_name TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL CHECK(role IN ('admin', 'agent', 'super_admin')),

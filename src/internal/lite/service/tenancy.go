@@ -106,9 +106,12 @@ func (s *TenantService) CreateTenant(ctx context.Context, name, planID string, e
 }
 
 // CreateTenantWithAdmin creates a tenant and its first admin atomically.
-// The first admin is tenant provisioning, not a counted user creation:
-// no user-quota check applies here (PR9 enforces max_users on later user
-// creation). The admin password is bcrypt-hashed (spec D6).
+// No user-quota check applies here: provisioning must succeed — a tenant
+// cannot exist without an admin. But max_users INCLUDES the tenant admin
+// (coordinator ruling, fix round 1, Finding 6): CheckUserQuota counts
+// the admin, so a plan with max_users=1 leaves no room for further users
+// (PR9 enforces max_users on later user creation). The admin password is
+// bcrypt-hashed (spec D6).
 func (s *TenantService) CreateTenantWithAdmin(ctx context.Context, name, planID string, expiresAt *time.Time, adminUsername, adminPassword, adminDisplayName string) (*store.Tenant, *store.User, error) {
 	if strings.TrimSpace(adminUsername) == "" {
 		return nil, nil, &ValidationError{Msg: "tenant admin username is required"}
@@ -207,10 +210,16 @@ func (s *TenantService) planForQuota(ctx context.Context, tenantID string) (*sto
 
 // CheckDeviceQuota refuses device creation when the tenant already uses
 // its plan's max_devices (spec D17/R-T5). Call before creating a device.
+// A 0 limit means UNLIMITED (coordinator ruling, fix round 1): 0 is also
+// what an omitted JSON field decodes to, so 0-as-deny would silently
+// break every plan created without explicit limits.
 func (s *TenantService) CheckDeviceQuota(ctx context.Context, tenantID string) error {
 	plan, err := s.planForQuota(ctx, tenantID)
 	if err != nil {
 		return err
+	}
+	if plan.MaxDevices == 0 {
+		return nil
 	}
 	count, err := s.store.CountDevicesByTenant(ctx, tenantID)
 	if err != nil {
@@ -223,11 +232,15 @@ func (s *TenantService) CheckDeviceQuota(ctx context.Context, tenantID string) e
 }
 
 // CheckUserQuota refuses user creation when the tenant already uses its
-// plan's max_users. Call before creating a user (PR9).
+// plan's max_users. Call before creating a user (PR9). A 0 limit means
+// UNLIMITED (see CheckDeviceQuota).
 func (s *TenantService) CheckUserQuota(ctx context.Context, tenantID string) error {
 	plan, err := s.planForQuota(ctx, tenantID)
 	if err != nil {
 		return err
+	}
+	if plan.MaxUsers == 0 {
+		return nil
 	}
 	count, err := s.store.CountUsersByTenant(ctx, tenantID)
 	if err != nil {
@@ -241,11 +254,15 @@ func (s *TenantService) CheckUserQuota(ctx context.Context, tenantID string) err
 
 // CheckStorageQuota refuses a media upload/ingest of bytes when the
 // tenant's counted usage plus bytes would exceed its plan's storage
-// quota. Call before storing media (PR6).
+// quota. Call before storing media (PR6). A 0 limit means UNLIMITED
+// (see CheckDeviceQuota).
 func (s *TenantService) CheckStorageQuota(ctx context.Context, tenantID string, bytes int64) error {
 	plan, err := s.planForQuota(ctx, tenantID)
 	if err != nil {
 		return err
+	}
+	if plan.StorageQuotaBytes == 0 {
+		return nil
 	}
 	used, err := s.store.StorageUsage(ctx, tenantID)
 	if err != nil {
@@ -272,18 +289,22 @@ func (s *TenantService) ValidateTenantSession(ctx context.Context, tenantID stri
 }
 
 // ValidateUserSession validates the tenant of the user owning a session
-// (what PR3's login/session check calls). The platform super-admin has
-// no tenant and always passes; an inactive user is refused.
+// (what PR3's login/session check calls). An inactive user is refused
+// whatever the role; an active platform super-admin has no tenant and
+// always passes.
 func (s *TenantService) ValidateUserSession(ctx context.Context, userID int64) error {
 	user, err := s.store.GetUserByID(ctx, userID)
 	if err != nil {
 		return err
 	}
-	if user.Role == "super_admin" {
-		return nil
-	}
+	// Deactivation applies to every role, super-admin included: the
+	// IsActive check runs BEFORE the super-admin bypass (fix round 1,
+	// Finding 3 — a deactivated super-admin must not pass validation).
 	if !user.IsActive {
 		return fmt.Errorf("lite service: user %d is inactive", userID)
+	}
+	if user.Role == "super_admin" {
+		return nil
 	}
 	if user.TenantID == nil {
 		return fmt.Errorf("lite service: user %d has no tenant", userID)
@@ -331,7 +352,8 @@ type PlanService struct {
 func NewPlanService(s *store.Store) *PlanService { return &PlanService{store: s} }
 
 // CreatePlan creates a plan (ID generated when empty). Limits must not be
-// negative; a zero limit means "none allowed" for that resource.
+// negative; a zero limit means UNLIMITED for that resource (coordinator
+// ruling, fix round 1, Finding 2).
 func (s *PlanService) CreatePlan(ctx context.Context, p *store.Plan) (*store.Plan, error) {
 	if strings.TrimSpace(p.Name) == "" {
 		return nil, &ValidationError{Msg: "plan name is required"}
