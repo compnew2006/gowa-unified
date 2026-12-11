@@ -45,7 +45,8 @@ import (
 //     no later PR re-creates them.
 //   - PR13 (business hours): device_business_settings,
 //     business_hour_windows, away_reply_log, pending_away_replies,
-//     device_daily_reset_settings, call_auto_reject_logs.
+//     device_daily_reset_settings, call_auto_reject_logs. Created by
+//     migration 011; no later PR re-creates them.
 //   - PR14 (dedup): media_dedup.
 //   - PR15 (backups/settings): settings (per-tenant: key becomes
 //     (tenant_id, key)), user_preferences.
@@ -907,6 +908,118 @@ CREATE INDEX IF NOT EXISTS idx_close_rating_user_report
   ON chat_close_ratings (tenant_id, rated_user_id, rated_at DESC) WHERE status = 'rated';
 `,
 	},
+	{
+		version: 11,
+		name:    "011_business_hours",
+		sql: `
+-- PR13 business-hours tables (Lite server/db/schema.ts DDL for the six
+-- tables + server/db/business-hours-repo.ts, PLUS a NOT NULL tenant_id
+-- per spec D15/R-T3 on every table; INTEGER unix seconds per the Go
+-- convention for updated_at, while *_ms columns keep Lite's
+-- millisecond values — last_sent_at, scheduled_at, created_at (pending),
+-- created_at_ms (call logs) — because Lite compares them in ms
+-- (12h cooldown, timer arming, log ordering).
+--
+-- Deliberate deviations from Lite's DDL (same reasons as PR12):
+-- NO foreign key on connection_id — Lite references
+-- gowa_connections(id), but the embedded connection ("", spec D8)
+-- has no row there; an FK would reject every embedded-device row.
+-- device_daily_reset_settings.last_run_date / last_run_at stay TEXT
+-- (Lite stores ISO date/datetime strings there; no Go code reads them
+-- yet — the daily-reset routes land in a later PR).
+-- call_auto_reject_logs.created_at stays TEXT for the same reason
+-- (Lite ISO string); created_at_ms is the ms value queries sort on.
+-- The business_hour_windows UNIQUE index carries tenant_id (Lite's
+-- is (connection_id, device_id, days, start_time, end_time)); the
+-- service canonicalises days (sorted) on write, like Lite's repo
+-- dedup, so [2,1] and [1,2] are the same window.
+-- Only the business-hours settings + windows + away-reply tables get
+-- a service in this PR; device_daily_reset_settings and
+-- call_auto_reject_logs are schema-only here (their routes land in
+-- later PRs: daily-reset in account.ts, call auto-reject in misc.ts).
+CREATE TABLE IF NOT EXISTS device_business_settings (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  utc_offset_min INTEGER NOT NULL DEFAULT 180,
+  away_messages TEXT NOT NULL DEFAULT '[]',
+  min_delay_min INTEGER NOT NULL DEFAULT 2,
+  max_delay_min INTEGER NOT NULL DEFAULT 5,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS business_hour_windows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  days TEXT NOT NULL DEFAULT '[]',
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_business_hour_windows_device
+  ON business_hour_windows(tenant_id, connection_id, device_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_hour_windows_unique
+  ON business_hour_windows (tenant_id, connection_id, device_id, days, start_time, end_time);
+
+CREATE TABLE IF NOT EXISTS away_reply_log (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  jid TEXT NOT NULL,
+  last_sent_at INTEGER NOT NULL,
+  last_variant_idx INTEGER NOT NULL DEFAULT -1,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id, jid)
+);
+
+CREATE TABLE IF NOT EXISTS pending_away_replies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  jid TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_pending_away_replies_device_jid
+  ON pending_away_replies(tenant_id, connection_id, device_id, jid);
+CREATE INDEX IF NOT EXISTS idx_pending_away_replies_scheduled
+  ON pending_away_replies(tenant_id, scheduled_at);
+
+CREATE TABLE IF NOT EXISTS device_daily_reset_settings (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  reset_hour INTEGER NOT NULL DEFAULT 2 CHECK(reset_hour BETWEEN 0 AND 23),
+  timezone TEXT NOT NULL DEFAULT '',
+  last_run_date TEXT NOT NULL DEFAULT '',
+  last_run_at TEXT,
+  last_reset_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS call_auto_reject_logs (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  caller_jid TEXT NOT NULL,
+  caller_name TEXT NOT NULL DEFAULT '',
+  reject_status TEXT NOT NULL CHECK(reject_status IN ('pending', 'rejected', 'already_rejected', 'failed')),
+  reply_status TEXT NOT NULL CHECK(reply_status IN ('pending', 'sent', 'failed', 'no_message', 'skipped')),
+  reply_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, connection_id, device_id, call_id)
+);
+CREATE INDEX IF NOT EXISTS idx_call_auto_reject_logs_device
+  ON call_auto_reject_logs(tenant_id, connection_id, device_id, created_at_ms DESC);
+`,
+	},
 }
 
 // applyMigrations applies, in order and each inside its own transaction,
@@ -999,6 +1112,36 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 				return fmt.Errorf("lite store: migration %d (%s) left %d foreign key violations", m.version, m.name, violations)
 			}
 		}
+	}
+	return nil
+}
+
+// withImmediateTx runs fn inside a BEGIN IMMEDIATE transaction (Lite's
+// withImmediateTransaction): the write lock is taken before the first
+// read, so two concurrent claims for the same key cannot both read
+// "no row" and both insert. A deferred transaction (withTx) takes no
+// lock until its first write — in WAL mode the second writer then
+// fails with SQLITE_BUSY_SNAPSHOT ("database is locked") instead of
+// waiting. database/sql has no TxOptions for this, so the transaction
+// is driven explicitly on one dedicated connection; the DSN's 30s
+// busy timeout lets a second BEGIN IMMEDIATE wait for the first
+// writer to commit.
+func (s *Store) withImmediateTx(ctx context.Context, fn func(*sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	if err := fn(conn); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		return err
 	}
 	return nil
 }
