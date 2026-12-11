@@ -50,8 +50,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 7 | PR4 devices/accounts + gateway connections | DONE 2026-12-11 (PR #5, merge 6d536bd; CI green — Go 2m20s, frontend 15s) |
 | 8 | PR5 unified inbox (read) | DONE 2026-12-11 (PR #6, merge 3c0a8c4; CI green — Go 1m58s, frontend 18s; branch feat/lite-pr5-inbox-read) |
 | 9 | PR6 send/receive + webhooks | DONE 2026-12-11 (PR #7, merge c39bd08; CI green — Go 2m47s, frontend 16s) |
-| 10 | PR7 schedules | IN PROGRESS (branch feat/lite-pr7-schedules) |
-| 11 | PR8 canned responses | TODO |
+| 10 | PR7 schedules | DONE 2026-12-11 (PR #8, merge f54b19d; CI green — Go 2m8s, frontend 21s) |
+| 11 | PR8 canned responses | IN PROGRESS (branch feat/lite-pr8-canned) |
 | 12 | PR9 roles/permissions | TODO |
 | 13 | PR10 analytics | TODO |
 | 14 | PR11 groups | TODO |
@@ -281,3 +281,23 @@ serves the Lite UI + GOWA API with no extra setup.
   {store,service,handler,ws}` + tests. Deferred to final triage: D1–D4 + M1–M11
   (incl. M6 super-admin tenant-"" sends, M7 media quota re-checked on replay).
   Live pairing-flow check of presence still open (no pairing performed).
+- 2026-12-11 (PR7 merged): PR #8, merge f54b19d. Schedules (spec §2.2/§2.3,
+  D7, D13–D20): jobs.Scheduler thin adapter over GOWA's ScheduleService
+  (zero worker/lease duplication; worker stays GOWA's, started by
+  cmd/root.go); service.ScheduleService (tenant-scoped CRUD +
+  pause/resume/cancel, Lite ownership rule, recreate-then-cancel
+  reschedule, can_manage); handler.RegisterScheduleRoutes (8 inventory
+  routes); migration 006 (schedule_ownership). Review GO (0 Critical,
+  0 Important, 5 Minor — M1 reschedule error code, M2 ?limit=0, M3
+  DeleteScheduleOwnershipAll dead code, M4 remote backend test gap,
+  M5 sID helper; all deferred to final triage). Coordinator gates:
+  two full-suite runs each flaked once on a different test (handler
+  TestScheduleInboxRoutes once, cmd TestMcpDocumentUpload once) — both
+  pass standalone and in the other full run; ruled sandbox load
+  contention (same pattern as PR6 re-review), not the fix. CI green
+  (Go 2m8s, Frontend 21s). Merged main verified locally (build/vet OK,
+  lite+cmd tests pass). Worktree removed, branch deleted. Diff surface
+  vs upstream: 1 modified GOWA-owned file (`src/cmd/rest.go`, 11 lines
+  wiring) + new files under `src/internal/lite/{store,service,handler,
+  jobs}` + tests. Deferred: live fire needs a paired device (lease-level
+  exactly-once proven); CHAT_DELETED/redaction → PR12; permissions → PR9.
