@@ -1,0 +1,1455 @@
+diff --git a/src/cmd/rest.go b/src/cmd/rest.go
+index d5f1812..1eda7c5 100644
+--- a/src/cmd/rest.go
++++ b/src/cmd/rest.go
+@@ -308,6 +308,9 @@ func restServer(_ *cobra.Command, _ []string) {
+ 		if liteBusinessHoursStop != nil {
+ 			liteBusinessHoursStop()
+ 		}
++		if liteDedupStop != nil {
++			liteDedupStop()
++		}
+ 		if liteEventIngest != nil {
+ 			liteEventIngest.Stop()
+ 		}
+@@ -333,6 +336,11 @@ var liteEventIngest *liteservice.EventIngest
+ // ingest pipeline stops.
+ var liteBusinessHoursStop func()
+ 
++// liteDedupStop disarms the media dedup timer (PR14). Set by
++// registerLiteAPI, called on shutdown before the ingest pipeline
++// stops.
++var liteDedupStop func()
++
+ // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
+ // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
+ // and mounts the Lite /api group on apiGroup. PR2 mounts the tenancy and
+@@ -448,6 +456,14 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
+ 	liteBusinessHoursStop = businessHours.Start(context.Background())
+ 	ingest.Start()
+ 
++	// Media dedup (PR14, spec D9): SHA-256 sweep over GOWA's media
++	// directory (config.PathMedia, overridable via LITE_DEDUP_DIR;
++	// dry-run via LITE_DEDUP_DRY_RUN=true). A wiring failure is
++	// NON-FATAL, like the Lite store failure above: dedup must never
++	// block startup, and the job itself never throws (a failed sweep
++	// logs and retries next round).
++	liteDedupStop = startLiteDedupJob(st)
++
+ 	// Schedules (PR7): the durable worker is GOWA's ScheduleService,
+ 	// started by cmd/root.go at boot; the lite adapter only maps Lite
+ 	// schedule rows to GOWA scheduled sends (no worker/lease logic
+@@ -511,6 +527,39 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
+ 	return hub, nil
+ }
+ 
++// startLiteDedupJob starts the media dedup job for the single tenant
++// in the store, or returns nil (logging why) when the job must stay
++// off. The job is bound to one tenant and one directory, and GOWA's
++// media directory is one shared tree with no per-tenant split — so
++// the job starts only while the store holds exactly one tenant.
++// With zero or two-plus tenants it stays off (and the timer ticks
++// re-check, so a second tenant created at runtime pauses the job
++// instead of letting it index that tenant's files under the first
++// tenant). The directory defaults to GOWA's media directory
++// (config.PathMedia, relative to the process working directory, like
++// every other GOWA runtime path); LITE_DEDUP_DIR overrides it, and
++// LITE_DEDUP_DRY_RUN=true makes the job report would-link/would-free
++// without linking anything.
++func startLiteDedupJob(st *litestore.Store) func() {
++	dir := strings.TrimSpace(os.Getenv("LITE_DEDUP_DIR"))
++	if dir == "" {
++		dir = config.PathMedia
++	}
++	dryRun := os.Getenv("LITE_DEDUP_DRY_RUN") == "true"
++	tenants, err := st.ListTenants(context.Background())
++	if err != nil {
++		logrus.Warnf("media dedup disabled: cannot list tenants: %v", err)
++		return nil
++	}
++	if len(tenants) != 1 {
++		logrus.Warnf("media dedup disabled: dedup runs only with exactly one tenant (found %d)", len(tenants))
++		return nil
++	}
++	job := litejobs.NewDedupJob(st, tenants[0].ID, dir, litejobs.WithDedupDryRun(dryRun))
++	logrus.Infof("media dedup enabled for tenant %s over %s (dry-run=%v)", tenants[0].ID, dir, dryRun)
++	return job.Start(context.Background())
++}
++
+ // liteEmbeddedDeviceContext returns a context carrying the embedded
+ // GOWA device (whatsapp.ContextWithDevice), given the device's storage
+ // id. Injected into the Lite send service so that package stays free
+diff --git a/src/internal/lite/jobs/dedup.go b/src/internal/lite/jobs/dedup.go
+new file mode 100644
+index 0000000..227d5fb
+--- /dev/null
++++ b/src/internal/lite/jobs/dedup.go
+@@ -0,0 +1,587 @@
++package jobs
++
++// Media dedup job (PR14, spec D9).
++//
++// Port of Lite server/services/media-dedup.ts (Gowa-Lite @ 0814ff8),
++// reimplemented in Go against GOWA's media directory. Exact SHA-256
++// only — no fuzzy/perceptual matching. A sweep hashes new/changed
++// files, links duplicates to one canonical copy with a hardlink, and
++// never deletes the last copy of any content. Files modified within
++// the previous 60 seconds are skipped (still being written). The
++// sweep runs every 15 minutes, first run 5 minutes after boot, and
++// never blocks startup or request handling: a failed sweep logs
++// loudly and retries next round.
++//
++// Tenancy (spec D15/R-T3, R-T4): a DedupJob is bound at construction
++// to exactly one tenant and one directory. Every index read/write
++// carries that tenant_id, and the sweep only links files inside its
++// own directory — so two jobs over two directories can never link
++// each other's files, by construction (see TestDedupCrossTenant).
++// GOWA's media directory is one shared tree with no per-tenant
++// split (no writer embeds a device or tenant in a media path — see
++// the report), so the production wiring starts the job only while
++// the store holds exactly one tenant, and every timer tick
++// re-validates that precondition before sweeping: a second tenant
++// created at runtime pauses the job instead of letting it index
++// that tenant's files under the first tenant. Per-tenant media
++// roots are deferred (see the report); the job already supports one
++// job per (tenant, dir) when they exist.
++//
++// Quota: dedup frees disk bytes; it does NOT touch
++// tenant_storage_usage, which counts bytes of media a tenant SENDS
++// (service/send.go SendMedia), not bytes on disk. Lite has no such
++// interaction either — none is invented here.
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"log"
++	"os"
++	"path/filepath"
++	"sort"
++	"sync"
++	"time"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++)
++
++// DefaultDedupInterval is the sweep cadence (Lite-exact) and
++// DefaultDedupStartupDelay is the first run after boot (Lite-exact).
++const (
++	DefaultDedupInterval     = 15 * time.Minute
++	DefaultDedupStartupDelay = 5 * time.Minute
++	dedupRecentWindow        = 60 * time.Second
++	dedupBackupRandomBytes   = 8
++)
++
++// DedupSweepResult is one sweep's counts (Lite's
++// MediaDedupSweepResult, plus WouldLink/WouldFree so a dry-run's
++// preview is observable). A dry-run reports zero Linked/BytesFreed
++// — nothing actually happened — and the would-be counts in
++// WouldLink/WouldFree.
++type DedupSweepResult struct {
++	Hashed        int
++	Linked        int
++	BytesFreed    int64
++	SkippedRecent int
++	Errors        int
++	WouldLink     int
++	WouldFree     int64
++}
++
++// DedupJob is one tenant's dedup sweeper over one directory.
++type DedupJob struct {
++	st           *store.Store
++	tenantID     string
++	dir          string
++	dryRun       bool
++	interval     time.Duration
++	startupDelay time.Duration
++
++	mu         sync.Mutex
++	running    bool // overlap guard: a concurrent sweep is a no-op
++	timer      *time.Timer
++	generation uint64 // invalidates a previous Start's reschedule chain
++}
++
++// DedupOption tunes a DedupJob. Only DryRun is normally set by
++// tests; Interval/StartupDelay are timer knobs for tests too.
++type DedupOption func(*DedupJob)
++
++// WithDedupDryRun reports would-link/would-free counts but links
++// nothing and frees nothing.
++func WithDedupDryRun(dryRun bool) DedupOption {
++	return func(j *DedupJob) { j.dryRun = dryRun }
++}
++
++// WithDedupInterval overrides the 15-minute sweep cadence.
++func WithDedupInterval(d time.Duration) DedupOption {
++	return func(j *DedupJob) { j.interval = d }
++}
++
++// WithDedupStartupDelay overrides the 5-minute first-run delay.
++func WithDedupStartupDelay(d time.Duration) DedupOption {
++	return func(j *DedupJob) { j.startupDelay = d }
++}
++
++// NewDedupJob builds the sweeper for one tenant over one directory.
++// The directory is GOWA's media directory (config.PathMedia) in
++// production; the caller resolves it (and the LITE_DEDUP_DIR /
++// LITE_DEDUP_DRY_RUN env overrides) — the job takes explicit values
++// so tests stay hermetic.
++func NewDedupJob(st *store.Store, tenantID, dir string, opts ...DedupOption) *DedupJob {
++	j := &DedupJob{
++		st:           st,
++		tenantID:     tenantID,
++		dir:          dir,
++		interval:     DefaultDedupInterval,
++		startupDelay: DefaultDedupStartupDelay,
++	}
++	for _, opt := range opts {
++		opt(j)
++	}
++	return j
++}
++
++// Start arms the first sweep after the startup delay and then every
++// interval, mirroring Lite's startMediaDedupProcessor (setTimeout
++// first tick, setInterval ticks). It returns a stop function; Stop
++// does the same. Calling Start again re-arms the timers (the old
++// chain is invalidated first). Every tick re-validates the
++// sole-tenant precondition and the directory before sweeping.
++func (j *DedupJob) Start(ctx context.Context) func() {
++	j.mu.Lock()
++	defer j.mu.Unlock()
++	j.stopLocked()
++	j.generation++
++	gen := j.generation
++	j.timer = time.AfterFunc(j.startupDelay, func() { j.tickLoop(ctx, gen) })
++	return j.Stop
++}
++
++// tickLoop runs one tick, then re-arms itself for the next interval
++// — unless Stop (or a re-Start) invalidated this chain in the
++// meantime. One self-rescheduling timer, no goroutine to leak.
++func (j *DedupJob) tickLoop(ctx context.Context, gen uint64) {
++	j.tick(ctx)
++	j.mu.Lock()
++	defer j.mu.Unlock()
++	if j.generation == gen && j.timer != nil {
++		j.timer = time.AfterFunc(j.interval, func() { j.tickLoop(ctx, gen) })
++	}
++}
++
++// Stop disarms the timers. Safe to call repeatedly and before Start.
++func (j *DedupJob) Stop() {
++	j.mu.Lock()
++	defer j.mu.Unlock()
++	j.stopLocked()
++}
++
++func (j *DedupJob) stopLocked() {
++	j.generation++
++	if j.timer != nil {
++		j.timer.Stop()
++		j.timer = nil
++	}
++}
++
++// tick is one timer firing: dir check, sole-tenant check, sweep.
++// It never throws — a failure is logged and the next tick retries.
++func (j *DedupJob) tick(ctx context.Context) {
++	if _, err := os.Stat(j.dir); err != nil {
++		log.Printf("[media-dedup] dir missing, skipping")
++		return
++	}
++	if !j.soleTenant(ctx) {
++		return
++	}
++	j.Sweep(ctx)
++}
++
++// soleTenant is the wiring precondition, re-checked on every tick:
++// the store must hold exactly one tenant and it must be this job's
++// tenant. Otherwise the sweep is skipped (logged): a second tenant
++// created at runtime must never have its files indexed under the
++// first tenant.
++func (j *DedupJob) soleTenant(ctx context.Context) bool {
++	tenants, err := j.st.ListTenants(ctx)
++	if err != nil {
++		log.Printf("[media-dedup] tenant check failed: %v", err)
++		return false
++	}
++	if len(tenants) != 1 || tenants[0].ID != j.tenantID {
++		log.Printf("[media-dedup] skipping sweep: dedup runs only with exactly one tenant (found %d)", len(tenants))
++		return false
++	}
++	return true
++}
++
++// Sweep runs one sweep for the job's tenant over the job's dir. It
++// never returns an error: per-file failures are counted, logged, and
++// the sweep continues. While a sweep is running, a concurrent call
++// is a no-op (overlap guard, Lite's sweepRunning).
++func (j *DedupJob) Sweep(ctx context.Context) DedupSweepResult {
++	j.mu.Lock()
++	if j.running {
++		j.mu.Unlock()
++		return DedupSweepResult{}
++	}
++	j.running = true
++	j.mu.Unlock()
++	defer func() {
++		j.mu.Lock()
++		j.running = false
++		j.mu.Unlock()
++	}()
++	return j.sweep(ctx)
++}
++
++type indexedFile struct {
++	path      string
++	sha256    string
++	sizeBytes int64
++}
++
++func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
++	nowMs := time.Now().UnixMilli()
++	result := DedupSweepResult{}
++	indexed := []indexedFile{}
++
++	// Walk: every regular file under the dir, lexical order (WalkDir
++	// already walks in lexical order). Symlinks are not regular
++	// files and are skipped, like Lite's entry.isFile() filter.
++	var files []string
++	err := filepath.WalkDir(j.dir, func(path string, d os.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if d.Type().IsRegular() {
++			files = append(files, path)
++		}
++		return nil
++	})
++	if err != nil {
++		result.Errors++
++		log.Printf("[media-dedup] sweep failed: cannot read %s: %v", j.dir, err)
++		return result
++	}
++
++	// Pass 1 — index: hash new/changed files; skip re-hashing when
++	// the indexed row's mtime and size still match the file on disk.
++	for _, filePath := range files {
++		stat, err := os.Stat(filePath)
++		if err != nil {
++			result.Errors++
++			log.Printf("[media-dedup] %s: %v", filePath, err)
++			continue
++		}
++		if nowMs-stat.ModTime().UnixMilli() < dedupRecentWindow.Milliseconds() {
++			result.SkippedRecent++
++			continue
++		}
++		existing, err := j.st.FindDedupFileByPath(ctx, j.tenantID, filePath)
++		if err != nil && err != store.ErrNotFound {
++			result.Errors++
++			log.Printf("[media-dedup] %s: %v", filePath, err)
++			continue
++		}
++		if existing != nil && existing.MtimeMs == stat.ModTime().UnixMilli() && existing.SizeBytes == stat.Size() {
++			indexed = append(indexed, indexedFile{path: filePath, sha256: existing.SHA256, sizeBytes: existing.SizeBytes})
++			continue
++		}
++		sha256sum, err := hashFile(filePath)
++		if err != nil {
++			result.Errors++
++			log.Printf("[media-dedup] %s: %v", filePath, err)
++			continue
++		}
++		result.Hashed++
++		siblings, err := j.st.FindDedupFilesByHash(ctx, j.tenantID, sha256sum)
++		if err != nil {
++			result.Errors++
++			log.Printf("[media-dedup] %s: %v", filePath, err)
++			continue
++		}
++		wasCanonical := existing != nil && existing.SHA256 == sha256sum && existing.IsCanonical
++		hasCanonical := false
++		for _, row := range siblings {
++			if row.Path != filePath && row.IsCanonical {
++				hasCanonical = true
++				break
++			}
++		}
++		if err := j.st.UpsertDedupFile(ctx, j.tenantID, store.DedupFile{
++			Path: filePath, SHA256: sha256sum, SizeBytes: stat.Size(),
++			MtimeMs: stat.ModTime().UnixMilli(), IsCanonical: wasCanonical || !hasCanonical,
++		}); err != nil {
++			result.Errors++
++			log.Printf("[media-dedup] %s: %v", filePath, err)
++			continue
++		}
++		indexed = append(indexed, indexedFile{path: filePath, sha256: sha256sum, sizeBytes: stat.Size()})
++	}
++
++	// Pass 2 — prune: drop every row whose file no longer exists,
++	// whether or not its hash appeared in this walk. When the pruned
++	// row was canonical, promote the oldest surviving copy.
++	allRows, err := j.st.FindAllDedupFiles(ctx, j.tenantID)
++	if err != nil {
++		result.Errors++
++		log.Printf("[media-dedup] prune: cannot list indexed files: %v", err)
++		allRows = nil
++	}
++	rowsByHash := map[string][]*store.DedupFile{}
++	for _, row := range allRows {
++		rowsByHash[row.SHA256] = append(rowsByHash[row.SHA256], row)
++	}
++	for sha256sum, rows := range rowsByHash {
++		prunedCanonical := false
++		var survivors []*store.DedupFile
++		for _, row := range rows {
++			if _, err := os.Stat(row.Path); err == nil {
++				survivors = append(survivors, row)
++				continue
++			}
++			if err := j.st.DeleteDedupFileByPath(ctx, j.tenantID, row.Path); err != nil {
++				result.Errors++
++				log.Printf("[media-dedup] prune %s: %v", sha256sum, err)
++				continue
++			}
++			if row.IsCanonical {
++				prunedCanonical = true
++			}
++		}
++		if prunedCanonical && len(survivors) > 0 {
++			oldest := oldestFirst(survivors)
++			if !oldest.IsCanonical {
++				if err := j.st.SetDedupCanonical(ctx, j.tenantID, oldest.Path, true); err != nil {
++					result.Errors++
++					log.Printf("[media-dedup] prune %s: %v", sha256sum, err)
++				}
++			}
++		}
++	}
++
++	// Pass 3 — link: within each group of files indexed this sweep,
++	// link every copy to the canonical one. A group whose canonical
++	// was not indexed this sweep (still being written) waits for the
++	// next sweep.
++	groups := map[string][]indexedFile{}
++	for _, file := range indexed {
++		groups[file.sha256] = append(groups[file.sha256], file)
++	}
++	for sha256sum, group := range groups {
++		canonical, err := j.ensureCanonicalForHash(ctx, sha256sum)
++		if err != nil {
++			result.Errors++
++			log.Printf("[media-dedup] link group %s: %v", sha256sum, err)
++			continue
++		}
++		if canonical == nil || len(group) < 2 {
++			continue
++		}
++		inGroup := false
++		for _, file := range group {
++			if file.path == canonical.Path {
++				inGroup = true
++				break
++			}
++		}
++		if !inGroup {
++			continue
++		}
++		canonicalStat, err := os.Stat(canonical.Path)
++		if err != nil {
++			result.Errors++
++			log.Printf("[media-dedup] link group %s: %v", sha256sum, err)
++			continue
++		}
++		for _, file := range group {
++			if file.path == canonical.Path {
++				continue
++			}
++			dupStat, err := os.Stat(file.path)
++			if err != nil {
++				result.Errors++
++				log.Printf("[media-dedup] %s: %v", file.path, err)
++				continue
++			}
++			if os.SameFile(dupStat, canonicalStat) {
++				continue // already linked: do not count it again
++			}
++			if j.dryRun {
++				result.WouldLink++
++				result.WouldFree += file.sizeBytes
++				continue
++			}
++			linked, reason := linkDuplicateToCanonical(file.path, canonical.Path)
++			if linked {
++				result.Linked++
++				result.BytesFreed += file.sizeBytes
++			} else {
++				result.Errors++
++				log.Printf("[media-dedup] could not link %s -> %s: %s", file.path, canonical.Path, reason)
++			}
++		}
++	}
++
++	if j.dryRun {
++		log.Printf("[media-dedup] dry-run: would link %d, would free %d bytes (hashed=%d skippedRecent=%d errors=%d)",
++			result.WouldLink, result.WouldFree, result.Hashed, result.SkippedRecent, result.Errors)
++	} else {
++		log.Printf("[media-dedup] hashed=%d linked=%d freed=%d skippedRecent=%d errors=%d",
++			result.Hashed, result.Linked, result.BytesFreed, result.SkippedRecent, result.Errors)
++	}
++	return result
++}
++
++// ensureCanonicalForHash repairs the one-canonical-per-hash
++// invariant: it returns the canonical row, or nil when the hash has
++// no rows left. Runs for every indexed group, including singletons:
++// when a file's content changes under the same path, its row moves
++// to the new hash and the old hash's surviving copy is left
++// non-canonical — without this the invariant breaks until another
++// copy of the old hash arrives.
++func (j *DedupJob) ensureCanonicalForHash(ctx context.Context, sha256sum string) (*store.DedupFile, error) {
++	rows, err := j.st.FindDedupFilesByHash(ctx, j.tenantID, sha256sum)
++	if err != nil {
++		return nil, err
++	}
++	if len(rows) == 0 {
++		return nil, nil
++	}
++	var canonical *store.DedupFile
++	for _, row := range rows {
++		if row.IsCanonical {
++			canonical = row
++			break
++		}
++	}
++	if canonical == nil {
++		canonical = oldestFirst(rows)
++		if err := j.st.SetDedupCanonical(ctx, j.tenantID, canonical.Path, true); err != nil {
++			return nil, err
++		}
++		canonical.IsCanonical = true
++	}
++	for _, row := range rows {
++		if row.Path != canonical.Path && row.IsCanonical {
++			if err := j.st.SetDedupCanonical(ctx, j.tenantID, row.Path, false); err != nil {
++				return nil, err
++			}
++		}
++	}
++	return canonical, nil
++}
++
++// oldestFirst returns the row seen first (then the lexically first
++// path on ties — first_seen_at has one-second resolution, so ties
++// are common within a sweep).
++func oldestFirst(rows []*store.DedupFile) *store.DedupFile {
++	sorted := append([]*store.DedupFile(nil), rows...)
++	sort.Slice(sorted, func(i, k int) bool {
++		if !sorted[i].FirstSeenAt.Equal(sorted[k].FirstSeenAt) {
++			return sorted[i].FirstSeenAt.Before(sorted[k].FirstSeenAt)
++		}
++		return sorted[i].Path < sorted[k].Path
++	})
++	return sorted[0]
++}
++
++// hashFile streams a file through SHA-256 (Lite's hashFile).
++func hashFile(filePath string) (string, error) {
++	f, err := os.Open(filePath)
++	if err != nil {
++		return "", err
++	}
++	defer func() { _ = f.Close() }()
++	h := sha256.New()
++	if _, err := io.Copy(h, f); err != nil {
++		return "", err
++	}
++	return hex.EncodeToString(h.Sum(nil)), nil
++}
++
++// linkDuplicateToCanonical replaces the duplicate with a hardlink to
++// the canonical copy (Lite's function, same name). It never deletes
++// the last copy of any content: the canonical's bytes are verified
++// (size + SHA-256) before anything is unlinked, the duplicate is
++// renamed to a same-directory backup before linking so a failed
++// link can never destroy the sole copy of its bytes, and the link
++// is re-hashed after creation — on any failure the backup is
++// restored. A failed link leaves the file untouched.
++func linkDuplicateToCanonical(duplicatePath, canonicalPath string) (linked bool, reason string) {
++	canonicalStat, err := os.Stat(canonicalPath)
++	if err != nil {
++		return false, fmt.Sprintf("canonical not found: %v", err)
++	}
++	duplicateStat, err := os.Stat(duplicatePath)
++	if err != nil {
++		return false, fmt.Sprintf("duplicate not found: %v", err)
++	}
++	if os.SameFile(canonicalStat, duplicateStat) {
++		return true, ""
++	}
++	if canonicalStat.Size() != duplicateStat.Size() {
++		return false, "size mismatch"
++	}
++	expectedHash, err := hashFile(duplicatePath)
++	if err != nil {
++		return false, fmt.Sprintf("cannot hash duplicate: %v", err)
++	}
++	// Verify the canonical's content BEFORE unlinking anything: size
++	// alone does not prove the bytes match.
++	canonicalHash, err := hashFile(canonicalPath)
++	if err != nil {
++		return false, fmt.Sprintf("cannot hash canonical: %v", err)
++	}
++	if canonicalHash != expectedHash {
++		return false, "hash mismatch"
++	}
++	// Re-verify the duplicate's hash immediately before unlinking.
++	if hash, err := hashFile(duplicatePath); err != nil {
++		return false, fmt.Sprintf("cannot re-hash duplicate: %v", err)
++	} else if hash != expectedHash {
++		return false, "duplicate hash changed before unlink"
++	}
++	backupPath := filepath.Join(filepath.Dir(duplicatePath),
++		fmt.Sprintf(".dedup-bak-%d-%s", os.Getpid(), randomHex(dedupBackupRandomBytes)))
++	if err := os.Rename(duplicatePath, backupPath); err != nil {
++		return false, fmt.Sprintf("cannot back up duplicate: %v", err)
++	}
++	if err := os.Link(canonicalPath, duplicatePath); err != nil {
++		if restoreErr := os.Rename(backupPath, duplicatePath); restoreErr != nil {
++			log.Printf("[media-dedup] link failed for %s -> %s AND backup restore failed: original bytes survive only at %s: %v",
++				duplicatePath, canonicalPath, backupPath, restoreErr)
++		}
++		return false, fmt.Sprintf("link failed: %v", err)
++	}
++	linkedHash, err := hashFile(duplicatePath)
++	if err != nil {
++		// The link exists but cannot be read: remove it and restore
++		// the backup.
++		_ = os.Remove(duplicatePath)
++		if restoreErr := os.Rename(backupPath, duplicatePath); restoreErr != nil {
++			log.Printf("[media-dedup] cannot re-hash linked file %s; original bytes may survive only at %s.",
++				duplicatePath, backupPath)
++		}
++		return false, fmt.Sprintf("cannot re-hash linked file: %v", err)
++	}
++	if linkedHash != expectedHash {
++		// Defensive-only now: the canonical hash was already verified
++		// before linking. Never copy bytes over the link: after link
++		// the duplicate path IS the canonical inode, so writing
++		// through it would corrupt the canonical. Unlink the bad
++		// link and restore the duplicate from backup.
++		_ = os.Remove(duplicatePath)
++		if restoreErr := os.Rename(backupPath, duplicatePath); restoreErr != nil {
++			log.Printf("[media-dedup] post-link hash mismatch for %s -> %s: could not restore the duplicate; original bytes may survive only at %s.",
++				duplicatePath, canonicalPath, backupPath)
++		}
++		log.Printf("[media-dedup] post-link hash mismatch for %s -> %s: unlinked the bad link; canonical untouched.",
++			duplicatePath, canonicalPath)
++		return false, "hash mismatch after link"
++	}
++	if err := os.Remove(backupPath); err != nil {
++		// The link succeeded; the leftover backup is a wasted copy,
++		// not data loss.
++		log.Printf("[media-dedup] could not delete backup %s: %v", backupPath, err)
++	}
++	return true, ""
++}
++
++func randomHex(n int) string {
++	b := make([]byte, n)
++	if _, err := rand.Read(b); err != nil {
++		// crypto/rand failing is fatal in practice; fall back to a
++		// time-based suffix rather than failing the link — the name
++		// only needs to be unique within the directory.
++		return fmt.Sprintf("%d", time.Now().UnixNano())
++	}
++	return hex.EncodeToString(b)
++}
+diff --git a/src/internal/lite/jobs/dedup_test.go b/src/internal/lite/jobs/dedup_test.go
+new file mode 100644
+index 0000000..7fd7734
+--- /dev/null
++++ b/src/internal/lite/jobs/dedup_test.go
+@@ -0,0 +1,335 @@
++package jobs_test
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/stretchr/testify/require"
++)
++
++// PR14 (dedup): SHA-256 sweep over GOWA's media directory, ported from
++// Lite server/services/media-dedup.ts. Tests run against real temp dirs
++// and a real temp Lite store — no mocks.
++
++// openDedupStore opens a fresh Lite DB (migration 012 creates
++// media_dedup) and creates one tenant per name given.
++func openDedupStore(t *testing.T, names ...string) (*store.Store, []string) {
++	t.Helper()
++	ctx := context.Background()
++	st, err := store.OpenLiteDB(filepath.Join(t.TempDir(), "gowa-lite.db"))
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = st.Close() })
++	ids := make([]string, 0, len(names))
++	for _, name := range names {
++		tenant, err := st.CreateTenant(ctx, &store.Tenant{Name: name})
++		require.NoError(t, err)
++		ids = append(ids, tenant.ID)
++	}
++	return st, ids
++}
++
++// writeMediaFile writes content and backdates its mtime by age, so the
++// sweep sees it as settled (files modified < 60s ago are skipped).
++func writeMediaFile(t *testing.T, dir, name string, content []byte, age time.Duration) string {
++	t.Helper()
++	path := filepath.Join(dir, name)
++	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
++	require.NoError(t, os.WriteFile(path, content, 0o644))
++	mtime := time.Now().Add(-age)
++	require.NoError(t, os.Chtimes(path, mtime, mtime))
++	return path
++}
++
++func sameFile(t *testing.T, a, b string) bool {
++	t.Helper()
++	fa, err := os.Stat(a)
++	require.NoError(t, err)
++	fb, err := os.Stat(b)
++	require.NoError(t, err)
++	return os.SameFile(fa, fb)
++}
++
++// TestDedupLinksDuplicates: two files with identical bytes link to one
++// inode; the freed bytes are counted; the content survives on both
++// paths.
++func TestDedupLinksDuplicates(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	dir := t.TempDir()
++	content := []byte("the same bytes, twice")
++	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
++	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
++	require.False(t, sameFile(t, a, b))
++
++	job := jobs.NewDedupJob(st, ids[0], dir)
++	result := job.Sweep(context.Background())
++
++	require.Equal(t, 2, result.Hashed)
++	require.Equal(t, 1, result.Linked)
++	require.Equal(t, int64(len(content)), result.BytesFreed)
++	require.True(t, sameFile(t, a, b), "duplicates must share one inode after the sweep")
++	require.Equal(t, content, readFile(t, a))
++	require.Equal(t, content, readFile(t, b))
++
++	// A second sweep links nothing more (already linked is not
++	// counted again).
++	again := job.Sweep(context.Background())
++	require.Equal(t, 0, again.Linked)
++	require.Equal(t, int64(0), again.BytesFreed)
++	require.True(t, sameFile(t, a, b))
++}
++
++func readFile(t *testing.T, path string) []byte {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	require.NoError(t, err)
++	return data
++}
++
++func sha256Hex(content []byte) string {
++	sum := sha256.Sum256(content)
++	return hex.EncodeToString(sum[:])
++}
++
++// TestDedupKeepsLastCopy: a file with no duplicate is never touched —
++// same inode, same bytes — and nothing is counted as freed.
++func TestDedupKeepsLastCopy(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	dir := t.TempDir()
++	content := []byte("the only copy")
++	only := writeMediaFile(t, dir, "only.bin", content, 2*time.Minute)
++	before, err := os.Stat(only)
++	require.NoError(t, err)
++
++	job := jobs.NewDedupJob(st, ids[0], dir)
++	result := job.Sweep(context.Background())
++
++	require.Equal(t, 0, result.Linked)
++	require.Equal(t, int64(0), result.BytesFreed)
++	after, err := os.Stat(only)
++	require.NoError(t, err)
++	require.True(t, os.SameFile(before, after), "the last copy must keep its inode")
++	require.Equal(t, content, readFile(t, only))
++}
++
++// TestDedupSkipsRecentFiles: a file modified < 60s ago is left alone
++// (it may still be written) and counted as skipped, never hashed.
++func TestDedupSkipsRecentFiles(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	dir := t.TempDir()
++	content := []byte("still arriving")
++	recent := writeMediaFile(t, dir, "recent.bin", content, 30*time.Second)
++	settled := writeMediaFile(t, dir, "settled.bin", content, 2*time.Minute)
++	require.False(t, sameFile(t, recent, settled))
++
++	job := jobs.NewDedupJob(st, ids[0], dir)
++	result := job.Sweep(context.Background())
++
++	require.Equal(t, 1, result.SkippedRecent)
++	require.Equal(t, 1, result.Hashed)
++	require.Equal(t, 0, result.Linked, "a duplicate whose copy is still being written waits for the next sweep")
++	require.False(t, sameFile(t, recent, settled))
++}
++
++// TestDedupDryRunLinksNothing: dry-run reports what would link and
++// would free, but links nothing and frees nothing.
++func TestDedupDryRunLinksNothing(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	dir := t.TempDir()
++	content := []byte("dry run bytes")
++	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
++	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
++
++	job := jobs.NewDedupJob(st, ids[0], dir, jobs.WithDedupDryRun(true))
++	result := job.Sweep(context.Background())
++
++	require.Equal(t, 0, result.Linked)
++	require.Equal(t, int64(0), result.BytesFreed)
++	require.Equal(t, 1, result.WouldLink)
++	require.Equal(t, int64(len(content)), result.WouldFree)
++	require.False(t, sameFile(t, a, b), "dry-run must not link anything")
++}
++
++// TestDedupPromotesCanonicalAfterPrune: when the canonical copy is
++// deleted, the next sweep promotes the oldest surviving copy to
++// canonical instead of leaving the group without one.
++func TestDedupPromotesCanonicalAfterPrune(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	ctx := context.Background()
++	dir := t.TempDir()
++	content := []byte("pruned canonical")
++	a := writeMediaFile(t, dir, "a.bin", content, 3*time.Minute)
++	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
++
++	job := jobs.NewDedupJob(st, ids[0], dir)
++	require.Equal(t, 1, job.Sweep(ctx).Linked)
++	require.True(t, sameFile(t, a, b))
++
++	// The prune script deletes the canonical path; the bytes survive
++	// on the other link.
++	require.NoError(t, os.Remove(a))
++	require.Equal(t, content, readFile(t, b))
++
++	result := job.Sweep(ctx)
++	require.Equal(t, 0, result.Linked)
++	require.Equal(t, content, readFile(t, b))
++
++	rows, err := st.FindDedupFilesByHash(ctx, ids[0], sha256Hex(content))
++	require.NoError(t, err)
++	require.Len(t, rows, 1)
++	require.Equal(t, b, rows[0].Path)
++	require.True(t, rows[0].IsCanonical, "the surviving copy must be promoted to canonical")
++}
++
++// TestDedupCrossTenant: identical bytes owned by two tenants are NEVER
++// linked together. The mechanism is by construction: each job is bound
++// to one tenant and one directory, and every index read/write carries
++// that tenant — so a job can only ever link files inside its own dir
++// under its own tenant_id. Two jobs over two dirs sharing one store
++// prove it: each tenant's own duplicates link, nothing crosses.
++func TestDedupCrossTenant(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant A", "Tenant B")
++	ctx := context.Background()
++	content := []byte("identical bytes, two owners")
++	dirA := t.TempDir()
++	dirB := t.TempDir()
++	a1 := writeMediaFile(t, dirA, "a1.bin", content, 2*time.Minute)
++	a2 := writeMediaFile(t, dirA, "a2.bin", content, 2*time.Minute)
++	b1 := writeMediaFile(t, dirB, "b1.bin", content, 2*time.Minute)
++	b2 := writeMediaFile(t, dirB, "b2.bin", content, 2*time.Minute)
++
++	jobA := jobs.NewDedupJob(st, ids[0], dirA)
++	jobB := jobs.NewDedupJob(st, ids[1], dirB)
++	require.Equal(t, 1, jobA.Sweep(ctx).Linked)
++	require.Equal(t, 1, jobB.Sweep(ctx).Linked)
++
++	// Each tenant's own duplicates linked…
++	require.True(t, sameFile(t, a1, a2))
++	require.True(t, sameFile(t, b1, b2))
++	// …but no file of A shares an inode with any file of B.
++	for _, a := range []string{a1, a2} {
++		for _, b := range []string{b1, b2} {
++			require.False(t, sameFile(t, a, b), "cross-tenant files must never share an inode")
++		}
++	}
++	require.Equal(t, content, readFile(t, a1))
++	require.Equal(t, content, readFile(t, b1))
++
++	// …and the shared index keeps the tenants apart: each tenant's
++	// hash lookup returns only its own paths.
++	hash := sha256Hex(content)
++	rowsA, err := st.FindDedupFilesByHash(ctx, ids[0], hash)
++	require.NoError(t, err)
++	require.Len(t, rowsA, 2)
++	for _, row := range rowsA {
++		require.Equal(t, ids[0], row.TenantID)
++		require.Contains(t, row.Path, dirA)
++	}
++	rowsB, err := st.FindDedupFilesByHash(ctx, ids[1], hash)
++	require.NoError(t, err)
++	require.Len(t, rowsB, 2)
++	for _, row := range rowsB {
++		require.Equal(t, ids[1], row.TenantID)
++		require.Contains(t, row.Path, dirB)
++	}
++}
++
++// TestDedupMissingDirSkipsCleanly: a missing media directory never
++// crashes the sweep — it is counted as an error and the job carries on.
++func TestDedupMissingDirSkipsCleanly(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	job := jobs.NewDedupJob(st, ids[0], filepath.Join(t.TempDir(), "no-such-dir"))
++	result := job.Sweep(context.Background())
++	require.GreaterOrEqual(t, result.Errors, 1)
++	require.Equal(t, 0, result.Linked)
++}
++
++// TestDedupConcurrentSweepsDoNotRace: two sweeps racing each other
++// link the duplicate exactly once between them (overlap guard) and
++// leave both paths readable with the same bytes.
++func TestDedupConcurrentSweepsDoNotRace(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	dir := t.TempDir()
++	content := []byte("raced bytes")
++	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
++	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
++
++	job := jobs.NewDedupJob(st, ids[0], dir)
++	results := make([]jobs.DedupSweepResult, 2)
++	var wg sync.WaitGroup
++	for i := 0; i < 2; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			results[i] = job.Sweep(context.Background())
++		}(i)
++	}
++	wg.Wait()
++
++	require.Equal(t, 1, results[0].Linked+results[1].Linked, "the duplicate must be linked exactly once across both sweeps")
++	require.True(t, sameFile(t, a, b))
++	require.Equal(t, content, readFile(t, a))
++	require.Equal(t, content, readFile(t, b))
++}
++
++// TestDedupStartSkipsWhenNotSoleTenant: the production entry point
++// (Start) re-validates the wiring precondition on every tick — the
++// store must hold exactly one tenant, and it must be this job's
++// tenant. With two tenants the job never sweeps: a second tenant
++// created at runtime must never have its files indexed under the
++// first tenant.
++func TestDedupStartSkipsWhenNotSoleTenant(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant A", "Tenant B")
++	dir := t.TempDir()
++	content := []byte("must stay unlinked")
++	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
++	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
++
++	job := jobs.NewDedupJob(st, ids[0], dir,
++		jobs.WithDedupStartupDelay(5*time.Millisecond),
++		jobs.WithDedupInterval(time.Hour))
++	stop := job.Start(context.Background())
++	defer stop()
++
++	// The first tick fires ~5ms after Start. Wait well past it: if the
++	// guard failed, the sweep would have linked the pair by now.
++	time.Sleep(200 * time.Millisecond)
++	require.False(t, sameFile(t, a, b), "with two tenants the timer must never sweep")
++
++	// A direct Sweep proves the files WOULD link without the guard —
++	// the test is not vacuous.
++	require.Equal(t, 1, job.Sweep(context.Background()).Linked)
++}
++
++// TestDedupStartRunsFirstSweep: with a single tenant the timer fires
++// the first sweep after the startup delay, and Stop disarms the timer
++// (a duplicate arriving after Stop is never linked).
++func TestDedupStartRunsFirstSweep(t *testing.T) {
++	st, ids := openDedupStore(t, "Tenant")
++	ctx := context.Background()
++	dir := t.TempDir()
++	content := []byte("timer bytes")
++	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
++	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
++
++	job := jobs.NewDedupJob(st, ids[0], dir,
++		jobs.WithDedupStartupDelay(5*time.Millisecond),
++		jobs.WithDedupInterval(50*time.Millisecond))
++	stop := job.Start(ctx)
++	require.Eventually(t, func() bool { return sameFile(t, a, b) },
++		2*time.Second, 10*time.Millisecond, "the first sweep must link the duplicate")
++	stop()
++
++	// A duplicate arriving after Stop must stay unlinked: the timer
++	// is disarmed, not merely paused.
++	c := writeMediaFile(t, dir, "c.bin", content, 2*time.Minute)
++	time.Sleep(150 * time.Millisecond)
++	require.False(t, sameFile(t, a, c), "no sweep may run after Stop")
++}
+diff --git a/src/internal/lite/store/auth_test.go b/src/internal/lite/store/auth_test.go
+index b760368..3257099 100644
+--- a/src/internal/lite/store/auth_test.go
++++ b/src/internal/lite/store/auth_test.go
+@@ -28,7 +28,7 @@ func TestMigration002CreatesAuthTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ 
+ 	// System roles are seeded by the migration (Lite rbac.ts).
+ 	admin, err := st.GetRoleBySlug(ctx, "admin")
+diff --git a/src/internal/lite/store/businesshours_test.go b/src/internal/lite/store/businesshours_test.go
+index 90780e9..d95eca7 100644
+--- a/src/internal/lite/store/businesshours_test.go
++++ b/src/internal/lite/store/businesshours_test.go
+@@ -21,7 +21,7 @@ func TestMigration011CreatesBusinessHoursTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ 
+ 	// One settings round-trip + one pending claim through the store:
+ 	// both fail if the migration-011 tables (or their columns) did
+diff --git a/src/internal/lite/store/canned_test.go b/src/internal/lite/store/canned_test.go
+index 31aa18d..0975f82 100644
+--- a/src/internal/lite/store/canned_test.go
++++ b/src/internal/lite/store/canned_test.go
+@@ -17,7 +17,7 @@ func TestCannedResponsesMigration(t *testing.T) {
+ 	st := openTestDB(t)
+ 	version, err := st.SchemaVersion(context.Background())
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ }
+ 
+ func TestCannedResponseStoreCRUD(t *testing.T) {
+diff --git a/src/internal/lite/store/dedup.go b/src/internal/lite/store/dedup.go
+new file mode 100644
+index 0000000..1acb1eb
+--- /dev/null
++++ b/src/internal/lite/store/dedup.go
+@@ -0,0 +1,153 @@
++package store
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"time"
++)
++
++// Media dedup index (PR14, migration 012).
++//
++// Mirrors Lite server/db/media-dedup-repo.ts (track: one row per media
++// file path, keyed by path, with its SHA-256 so the periodic dedup job
++// can find every file sharing a hash) PLUS a NOT NULL tenant_id (spec
++// D15/R-T3): the primary key is (tenant_id, path) and every query
++// below filters by tenant_id (spec D16/R-T4). Lite is single-tenant,
++// so its path-only PK and unscoped hash lookup do not port as-is.
++// Timestamps are INTEGER unix seconds (Go convention); mtime_ms keeps
++// Lite's millisecond value (the sweep compares it to the file's
++// mtime in ms).
++
++// DedupFile is one media_dedup row. TenantID is the owning tenant;
++// FirstSeenAt is set on insert and kept on upsert (it orders
++// canonical promotion: the oldest surviving copy wins).
++type DedupFile struct {
++	TenantID    string
++	Path        string
++	SHA256      string
++	SizeBytes   int64
++	MtimeMs     int64
++	IsCanonical bool
++	FirstSeenAt time.Time
++	UpdatedAt   time.Time
++}
++
++const dedupFileColumns = `
++  tenant_id, path, sha256, size_bytes, mtime_ms, is_canonical, first_seen_at, updated_at`
++
++func scanDedupFile(row *sql.Row) (*DedupFile, error) {
++	var f DedupFile
++	var isCanonical int
++	var firstSeenAt, updatedAt int64
++	err := row.Scan(&f.TenantID, &f.Path, &f.SHA256, &f.SizeBytes, &f.MtimeMs,
++		&isCanonical, &firstSeenAt, &updatedAt)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, ErrNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	f.IsCanonical = isCanonical != 0
++	f.FirstSeenAt = time.Unix(firstSeenAt, 0).UTC()
++	f.UpdatedAt = time.Unix(updatedAt, 0).UTC()
++	return &f, nil
++}
++
++func scanDedupFiles(rows *sql.Rows) ([]*DedupFile, error) {
++	var out []*DedupFile
++	for rows.Next() {
++		var f DedupFile
++		var isCanonical int
++		var firstSeenAt, updatedAt int64
++		if err := rows.Scan(&f.TenantID, &f.Path, &f.SHA256, &f.SizeBytes, &f.MtimeMs,
++			&isCanonical, &firstSeenAt, &updatedAt); err != nil {
++			return nil, err
++		}
++		f.IsCanonical = isCanonical != 0
++		f.FirstSeenAt = time.Unix(firstSeenAt, 0).UTC()
++		f.UpdatedAt = time.Unix(updatedAt, 0).UTC()
++		out = append(out, &f)
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// UpsertDedupFile inserts or refreshes one tenant's row for a path.
++// ON CONFLICT keeps first_seen_at: the INSERT values carry it, but
++// the DO UPDATE clause deliberately does not touch it (Lite's rule).
++func (s *Store) UpsertDedupFile(ctx context.Context, tenantID string, f DedupFile) error {
++	now := time.Now().UTC().Unix()
++	isCanonical := 0
++	if f.IsCanonical {
++		isCanonical = 1
++	}
++	_, err := s.db.ExecContext(ctx, `
++INSERT INTO media_dedup
++  (tenant_id, path, sha256, size_bytes, mtime_ms, is_canonical, first_seen_at, updated_at)
++VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++ON CONFLICT(tenant_id, path) DO UPDATE SET
++  sha256 = excluded.sha256,
++  size_bytes = excluded.size_bytes,
++  mtime_ms = excluded.mtime_ms,
++  is_canonical = excluded.is_canonical,
++  updated_at = excluded.updated_at`,
++		tenantID, f.Path, f.SHA256, f.SizeBytes, f.MtimeMs, isCanonical, now, now)
++	return err
++}
++
++// FindDedupFileByPath returns one tenant's row for a path, or
++// ErrNotFound — the same answer as "no such row" for another tenant's
++// row (spec R-T4).
++func (s *Store) FindDedupFileByPath(ctx context.Context, tenantID, path string) (*DedupFile, error) {
++	return scanDedupFile(s.db.QueryRowContext(ctx, `
++SELECT`+dedupFileColumns+`
++FROM media_dedup WHERE tenant_id = ? AND path = ?`, tenantID, path))
++}
++
++// FindDedupFilesByHash returns one tenant's rows sharing a hash,
++// ordered by path (Lite's repo order).
++func (s *Store) FindDedupFilesByHash(ctx context.Context, tenantID, sha256 string) ([]*DedupFile, error) {
++	rows, err := s.db.QueryContext(ctx, `
++SELECT`+dedupFileColumns+`
++FROM media_dedup WHERE tenant_id = ? AND sha256 = ? ORDER BY path ASC`, tenantID, sha256)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = rows.Close() }()
++	return scanDedupFiles(rows)
++}
++
++// FindAllDedupFiles returns every row of one tenant, ordered by path.
++func (s *Store) FindAllDedupFiles(ctx context.Context, tenantID string) ([]*DedupFile, error) {
++	rows, err := s.db.QueryContext(ctx, `
++SELECT`+dedupFileColumns+`
++FROM media_dedup WHERE tenant_id = ? ORDER BY path ASC`, tenantID)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = rows.Close() }()
++	return scanDedupFiles(rows)
++}
++
++// DeleteDedupFileByPath drops one tenant's row for a path. It is a
++// no-op (nil error) when the tenant has no such row.
++func (s *Store) DeleteDedupFileByPath(ctx context.Context, tenantID, path string) error {
++	_, err := s.db.ExecContext(ctx,
++		`DELETE FROM media_dedup WHERE tenant_id = ? AND path = ?`, tenantID, path)
++	return err
++}
++
++// SetDedupCanonical flips one tenant's row's canonical flag.
++func (s *Store) SetDedupCanonical(ctx context.Context, tenantID, path string, canonical bool) error {
++	isCanonical := 0
++	if canonical {
++		isCanonical = 1
++	}
++	_, err := s.db.ExecContext(ctx,
++		`UPDATE media_dedup SET is_canonical = ?, updated_at = ? WHERE tenant_id = ? AND path = ?`,
++		isCanonical, time.Now().UTC().Unix(), tenantID, path)
++	return err
++}
+diff --git a/src/internal/lite/store/dedup_test.go b/src/internal/lite/store/dedup_test.go
+new file mode 100644
+index 0000000..0d688c1
+--- /dev/null
++++ b/src/internal/lite/store/dedup_test.go
+@@ -0,0 +1,107 @@
++package store_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
++	"github.com/stretchr/testify/require"
++)
++
++// PR14 (dedup): the media_dedup index is tenant-scoped (spec D15/R-T3).
++// Every repo method below takes the tenant explicitly; a row is visible
++// only under its own tenant, never under another's.
++
++// TestDedupRepoTenantIsolation: the same path and the same hash under
++// two tenants are two independent rows — no read, delete, or canonical
++// flip in one tenant may touch the other's row.
++func TestDedupRepoTenantIsolation(t *testing.T) {
++	st := openTestDB(t)
++	ctx := context.Background()
++	tenantA, err := st.CreateTenant(ctx, &store.Tenant{Name: "Tenant A"})
++	require.NoError(t, err)
++	tenantB, err := st.CreateTenant(ctx, &store.Tenant{Name: "Tenant B"})
++	require.NoError(t, err)
++
++	row := store.DedupFile{
++		Path: "/media/shared.bin", SHA256: "aabbcc", SizeBytes: 10,
++		MtimeMs: 1_700_000_000_000, IsCanonical: true,
++	}
++	require.NoError(t, st.UpsertDedupFile(ctx, tenantA.ID, row))
++	require.NoError(t, st.UpsertDedupFile(ctx, tenantB.ID, row))
++
++	// Same path, same hash — each tenant sees only its own row.
++	byHashA, err := st.FindDedupFilesByHash(ctx, tenantA.ID, "aabbcc")
++	require.NoError(t, err)
++	require.Len(t, byHashA, 1)
++	require.Equal(t, tenantA.ID, byHashA[0].TenantID)
++	byHashB, err := st.FindDedupFilesByHash(ctx, tenantB.ID, "aabbcc")
++	require.NoError(t, err)
++	require.Len(t, byHashB, 1)
++	require.Equal(t, tenantB.ID, byHashB[0].TenantID)
++
++	// Canonical flip under A leaves B canonical.
++	require.NoError(t, st.SetDedupCanonical(ctx, tenantA.ID, "/media/shared.bin", false))
++	gotA, err := st.FindDedupFileByPath(ctx, tenantA.ID, "/media/shared.bin")
++	require.NoError(t, err)
++	require.False(t, gotA.IsCanonical)
++	gotB, err := st.FindDedupFileByPath(ctx, tenantB.ID, "/media/shared.bin")
++	require.NoError(t, err)
++	require.True(t, gotB.IsCanonical)
++
++	// Delete under A leaves B's row (and B's listing) untouched.
++	require.NoError(t, st.DeleteDedupFileByPath(ctx, tenantA.ID, "/media/shared.bin"))
++	_, err = st.FindDedupFileByPath(ctx, tenantA.ID, "/media/shared.bin")
++	require.ErrorIs(t, err, store.ErrNotFound)
++	gotB, err = st.FindDedupFileByPath(ctx, tenantB.ID, "/media/shared.bin")
++	require.NoError(t, err)
++	require.Equal(t, "/media/shared.bin", gotB.Path)
++	allB, err := st.FindAllDedupFiles(ctx, tenantB.ID)
++	require.NoError(t, err)
++	require.Len(t, allB, 1)
++	allA, err := st.FindAllDedupFiles(ctx, tenantA.ID)
++	require.NoError(t, err)
++	require.Empty(t, allA)
++
++	// A missing path under an existing tenant is ErrNotFound, never a
++	// leak of another tenant's row (spec D16/R-T4).
++	_, err = st.FindDedupFileByPath(ctx, tenantA.ID, "/media/never.bin")
++	require.ErrorIs(t, err, store.ErrNotFound)
++}
++
++// TestDedupRepoUpsertKeepsFirstSeen: a re-upsert refreshes hash/size/
++// mtime/canonical/updated_at but keeps the original first_seen_at
++// (Lite media-dedup-repo.ts: ON CONFLICT keeps first_seen_at).
++func TestDedupRepoUpsertKeepsFirstSeen(t *testing.T) {
++	st := openTestDB(t)
++	ctx := context.Background()
++	tenant, err := st.CreateTenant(ctx, &store.Tenant{Name: "Tenant"})
++	require.NoError(t, err)
++
++	first := store.DedupFile{
++		Path: "/media/a.bin", SHA256: "111111", SizeBytes: 4,
++		MtimeMs: 1_700_000_000_000, IsCanonical: true,
++	}
++	require.NoError(t, st.UpsertDedupFile(ctx, tenant.ID, first))
++	got, err := st.FindDedupFileByPath(ctx, tenant.ID, "/media/a.bin")
++	require.NoError(t, err)
++	firstSeen := got.FirstSeenAt
++	require.False(t, firstSeen.IsZero())
++
++	// Re-upsert under a new hash after the clock moved on: first seen
++	// must not move, everything else must.
++	time.Sleep(1100 * time.Millisecond)
++	second := store.DedupFile{
++		Path: "/media/a.bin", SHA256: "222222", SizeBytes: 5,
++		MtimeMs: 1_700_000_001_000, IsCanonical: false,
++	}
++	require.NoError(t, st.UpsertDedupFile(ctx, tenant.ID, second))
++	got, err = st.FindDedupFileByPath(ctx, tenant.ID, "/media/a.bin")
++	require.NoError(t, err)
++	require.True(t, got.FirstSeenAt.Equal(firstSeen), "first_seen_at must survive a re-upsert")
++	require.Equal(t, "222222", got.SHA256)
++	require.Equal(t, int64(5), got.SizeBytes)
++	require.False(t, got.IsCanonical)
++	require.True(t, got.UpdatedAt.After(firstSeen) || got.UpdatedAt.Equal(firstSeen))
++}
+diff --git a/src/internal/lite/store/gateway_test.go b/src/internal/lite/store/gateway_test.go
+index b1c0be6..a34f19e 100644
+--- a/src/internal/lite/store/gateway_test.go
++++ b/src/internal/lite/store/gateway_test.go
+@@ -19,7 +19,7 @@ func TestGatewayConnectionStoreIsTenantScoped(t *testing.T) {
+ 	// Migration 003 created the PR4 tables.
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ 
+ 	tenantA, tenantB := "tnt_aaa", "tnt_bbb"
+ 	for _, id := range []string{tenantA, tenantB} {
+diff --git a/src/internal/lite/store/inbox_test.go b/src/internal/lite/store/inbox_test.go
+index 72ed828..103e4bb 100644
+--- a/src/internal/lite/store/inbox_test.go
++++ b/src/internal/lite/store/inbox_test.go
+@@ -19,7 +19,7 @@ func TestMigration004CreatesInboxTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ 	// Version 4 implies every CREATE in migration 004 ran (a failed
+ 	// CREATE fails the migration transaction); each table is exercised
+ 	// by its own test below.
+diff --git a/src/internal/lite/store/lifecycle_test.go b/src/internal/lite/store/lifecycle_test.go
+index f4cb93e..5492091 100644
+--- a/src/internal/lite/store/lifecycle_test.go
++++ b/src/internal/lite/store/lifecycle_test.go
+@@ -17,7 +17,7 @@ func TestMigration010CreatesLifecycleTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ 
+ 	// The tenant + a real user are needed for the tenant_id and
+ 	// created_by_id / rated_user_id FKs.
+diff --git a/src/internal/lite/store/migrations.go b/src/internal/lite/store/migrations.go
+index 4f7f890..5a52845 100644
+--- a/src/internal/lite/store/migrations.go
++++ b/src/internal/lite/store/migrations.go
+@@ -47,7 +47,8 @@ import (
+ //     business_hour_windows, away_reply_log, pending_away_replies,
+ //     device_daily_reset_settings, call_auto_reject_logs. Created by
+ //     migration 011; no later PR re-creates them.
+-//   - PR14 (dedup): media_dedup.
++//   - PR14 (dedup): media_dedup. Created by migration 012; no later PR
++//     re-creates it.
+ //   - PR15 (backups/settings): settings (per-tenant: key becomes
+ //     (tenant_id, key)), user_preferences.
+ //
+@@ -1018,6 +1019,39 @@ CREATE TABLE IF NOT EXISTS call_auto_reject_logs (
+ );
+ CREATE INDEX IF NOT EXISTS idx_call_auto_reject_logs_device
+   ON call_auto_reject_logs(tenant_id, connection_id, device_id, created_at_ms DESC);
++`,
++	},
++	{
++		version: 12,
++		name:    "012_dedup",
++		sql: `
++-- PR14 dedup index (Lite server/db/schema.ts media_dedup DDL +
++-- server/db/media-dedup-repo.ts, PLUS a NOT NULL tenant_id per spec
++-- D15/R-T3; INTEGER unix seconds for first_seen_at/updated_at per
++-- the Go convention, while mtime_ms keeps Lite's millisecond value
++-- because the sweep compares it against the file's mtime in ms.
++--
++-- Deliberate deviation from Lite's DDL: the PRIMARY KEY is
++-- (tenant_id, path), not path alone — Lite is single-tenant, so its
++-- path PK is enough there; here two tenants' rows must coexist for
++-- the same path, and every lookup is tenant-scoped (spec D16/R-T4).
++-- The sha256 index carries tenant_id for the same reason: a hash
++-- lookup must never return another tenant's rows. first_seen_at is
++-- set on insert and kept on upsert (Lite's ON CONFLICT rule); it
++-- orders canonical promotion (oldest surviving copy wins).
++CREATE TABLE IF NOT EXISTS media_dedup (
++  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
++  path TEXT NOT NULL,
++  sha256 TEXT NOT NULL,
++  size_bytes INTEGER NOT NULL,
++  mtime_ms INTEGER NOT NULL,
++  is_canonical INTEGER NOT NULL DEFAULT 0,
++  first_seen_at INTEGER NOT NULL,
++  updated_at INTEGER NOT NULL,
++  PRIMARY KEY (tenant_id, path)
++);
++CREATE INDEX IF NOT EXISTS idx_media_dedup_tenant_sha256
++  ON media_dedup(tenant_id, sha256);
+ `,
+ 	},
+ }
+diff --git a/src/internal/lite/store/send_test.go b/src/internal/lite/store/send_test.go
+index d1628c2..2c829ce 100644
+--- a/src/internal/lite/store/send_test.go
++++ b/src/internal/lite/store/send_test.go
+@@ -59,7 +59,7 @@ func TestMigration005CreatesSendTables(t *testing.T) {
+ 
+ 	version, err := st.SchemaVersion(ctx)
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ 
+ 	// The PR6 tables exist and accept a row each.
+ 	_, _, err = st.ClaimIdempotencyKey(ctx, "tnt_x", "key-1", store.IdempotencyMeta{
+diff --git a/src/internal/lite/store/tenancy_test.go b/src/internal/lite/store/tenancy_test.go
+index ec02094..54478ee 100644
+--- a/src/internal/lite/store/tenancy_test.go
++++ b/src/internal/lite/store/tenancy_test.go
+@@ -30,14 +30,16 @@ func TestMigrationsApplyOnce(t *testing.T) {
+ 
+ 	// Second open on the same file must not re-apply the migrations
+ 	// (001 tenancy + 002 auth + 003 devices/gateways + 004 inbox read
+-	// + 005 send/events + 006 schedules).
++	// + 005 send/events + 006 schedules + 007 canned responses
++	// + 008 roles tenant_id + 009 roles per-tenant unique
++	// + 010 lifecycle + 011 business hours + 012 dedup).
+ 	second, err := store.OpenLiteDB(path)
+ 	require.NoError(t, err)
+ 	defer func() { _ = second.Close() }()
+ 
+ 	version, err := second.SchemaVersion(context.Background())
+ 	require.NoError(t, err)
+-	require.Equal(t, 11, version)
++	require.Equal(t, 12, version)
+ }
+ 
+ func TestOpenLiteDBRejectsCorruptFile(t *testing.T) {

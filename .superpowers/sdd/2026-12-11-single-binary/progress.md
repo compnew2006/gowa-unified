@@ -859,3 +859,24 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   updated (PR13 DONE, PR14 IN PROGRESS).
 - Task 14: brief written (task-14-brief.md, Ponytail rules included);
   implementer + reviewer to be dispatched.
+- Task 14: implementer DONE (commit b00203a, worktree
+  ~/workspace/gowa-unified-pr14, 14 files +1277/−10): DedupJob
+  (Start/Stop/Sweep) + tenant-scoped media_dedup repo + migration
+  012; SHA-256 streaming hash, backup-rename-then-link, never delete
+  the last copy, skip < 60s, 15-min sweep, first run 5 min after boot,
+  LITE_DEDUP_DRY_RUN, overlap guard. Media dir verified from code:
+  statics/media (config.PathMedia), whole tree recursively;
+  senditems/qrcode out of scope. Tenant ruling: a file's tenant cannot
+  be decided from disk, so the job is bound to one (tenantID, dir) pair
+  and production wiring starts it only while exactly one tenant exists
+  (boot + per-tick re-check; second tenant pauses it). Dry-run still
+  indexes/prunes, only counts would-link/would-free. Quota: dedup
+  frees disk bytes only, never touches tenant_storage_usage. Gates
+  green except the known sandbox-only usecase failure, no load flakes;
+  rebuild check OK; smoke boot green twice (0 tenants: dedup off;
+  1 tenant: first sweep hashed=3 linked=1 freed=21, duplicate pair
+  one inode, unique file untouched). Deferred: per-tenant media roots
+  (needs an owner decision on media layout), pre-migration backup hook
+  for 012 (PR15), no dedup HTTP API, no senditems/qrcode dedup.
+- Task 14: reviewer dispatched (brief task-14-review-brief.md,
+  package review-960634b..b00203a.diff). Ponytail rules in the brief.
