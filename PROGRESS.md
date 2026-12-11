@@ -58,16 +58,17 @@ serves the Lite UI + GOWA API with no extra setup.
 | 15 | PR12 notes/ratings/chat lifecycle | DONE 2026-12-11 (PR #13, merge e9429b7; CI green — Go 2m53s, frontend 16s) |
 | 16 | PR13 business hours | DONE 2026-12-11 (PR #14, merge a4dea54; CI green — Go 2m30s, frontend 11s) |
 | 17 | PR14 dedup job | DONE 2026-12-11 (PR #15, merge 935cee9; CI green — Go 2m46s, frontend 23s) |
-| 18 | PR15 backups + settings | IN PROGRESS (branch feat/lite-pr15-backups-settings) |
-| 19 | PR16 embedded/local account from the UI (D1, TOP PRIORITY) | TODO (first fix after PR15 — owner order 2026-12-11 ~22:48 EET) |
-| 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | TODO (after PR16 — owner defect 2026-12-11 ~22:48 EET) |
-| 21 | PR18 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
-| 22 | PR19 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
-| 23 | PR20 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
-| 24 | PR21 navigation labels + settings by task (UI item 4, P1) | TODO (queued after PR20, before Final — owner UI file 2026-12-11 ~22:55 EET) |
-| 25 | PR22 inbox empty states + mobile two screens (UI item 5, P1) | TODO (after PR21 — owner UI file 2026-12-11 ~22:55 EET) |
-| 26 | PR23 users table + roles screen (UI item 6, P2) | TODO (after PR22 — owner UI file 2026-12-11 ~22:55 EET) |
-| 27 | Final verify + converge + archive | TODO |
+| 18 | PR15 backups + settings | DONE 2026-12-11 (PR #16, merge 6e0af5d; CI green — Go 2m18s, Frontend 11s) |
+| 19 | PR16 embedded/local account from the UI (D1, TOP PRIORITY) | DONE 2026-12-12 (PR #17, merge 2a13335; CI green — Go 2m29s, Frontend 16s; screenshots waived) |
+| 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | IN PROGRESS (branch feat/lite-pr17-passcode-setup) |
+| 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | TODO (first fix after PR17 — owner decision 2026-12-12 00:24 EET; spec D32) |
+| 22 | PR19 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
+| 23 | PR20 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
+| 24 | PR21 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
+| 25 | PR22 navigation labels + settings by task (UI item 4, P1) | TODO (queued after PR21, before Final — owner UI file 2026-12-11 ~22:55 EET) |
+| 26 | PR23 inbox empty states + mobile two screens (UI item 5, P1) | TODO (after PR22 — owner UI file 2026-12-11 ~22:55 EET) |
+| 27 | PR24 users table + roles screen (UI item 6, P2) | TODO (after PR23 — owner UI file 2026-12-11 ~22:55 EET) |
+| 28 | Final verify + converge + archive | TODO |
 
 **Decisions log**
 - 2026-12-11: repo name `gowa-unified`, public (GOWA MIT; Gowa-Lite Proprietary — see NOTICE.md; corrected 2026-12-11, was wrongly "both parents public/MIT"). Fresh repo
@@ -569,3 +570,12 @@ serves the Lite UI + GOWA API with no extra setup.
 - Screenshots (D29) WAIVED explicitly by the coordinator for this PR: reviewer judged them NOT a blocker for this dialog-only change (no new component/layout; jsdom renders of the real page + --check byte-match are the proof). Waiver recorded here + HANDOFF.md §10 PR16 — not silently dropped.
 - D4 follow-up (parent note 23:38 EET): Instinct's re-test passed; backup-restore + inbox-policy enforcement on a real send still to verify at Final.
 - PR17 IN PROGRESS next (D2 passcode setup).
+
+**R-E3 FIX APPROVED + QUEUED AS PR18 (owner decision 2026-12-12 00:24 EET, chose «أصلح الشارة — نظّف الرسايل القديمة»)**
+- Spec first: new decision D32 (R-B1–R-B6) + spec §2 criterion 11 + §5 checklist row; plan Task 18 (`feat/lite-pr18-badge-cleanup`); D24 R-E3 annotated with the resolution (stale-cache badge, different gap, NOT a D1 symptom).
+- Location verified in code [مؤكد] before writing the spec: `cached_messages` lives in the Lite DB (`gowa-lite.db`, migration 004 `004_inbox_read`, PR5) — NOT in GOWA's `whatsapp.db`. Writes go through Lite's `EventIngest` (`UpsertCachedMessages`, `service/events.go:223`); zero GOWA-owned files reference `cached_messages` (grep). **No D30 exception needed** — the fix is Lite-side only (`src/internal/lite/*`); if the implementer finds a GOWA-owned touch is needed, it stops and flags it.
+- Queue: PR18 runs after PR17 merges (one PR at a time — no implementation started while PR17 is in flight). Renumbering: PR18–PR23 → PR19–PR24, Final Task 24 → Task 25 (spec §2 criteria 11–16 → 12–17, §5 rows, plan Tasks 18–24 → 19–25 + branch names + mapping line, ledger table, HANDOFF.md §4/§10/§11). Decision IDs D21/D22/D23/D26/D27/D28/D29 are STABLE content labels — NOT renumbered (same rule as the 2026-12-11 ~22:48 resequencing); only their PR refs changed (D21→PR19, D22→PR20, D23→PR21, D26→PR22, D27→PR23, D28→PR24). Historical ledger entries below are NOT rewritten — they record the numbering as it was at the time.
+- Ledger table fix (found while renumbering): the status table was stale — PR15/PR16 DONE entries existed only in the decisions log, the table still showed PR15 IN PROGRESS / PR16 TODO / PR17 TODO. Table now synced to reality (PR15 DONE GitHub #16 `6e0af5d`; PR16 DONE GitHub #17 `2a13335`; PR17 IN PROGRESS).
+- Pre-existing spec error corrected in the same pass (noted, not silent): D24 R-E2 cited "same mechanism as PR18" for the Lite re-vendor mechanism — PR18 (English names) is Go-only and has no Lite change; the mechanism is PR1's (`rebuild-lite-ui.sh`). Corrected to PR1.
+- HANDOFF.md fix in the same pass: §11 had the PR17 checkbox twice — duplicate removed.
+- No live deploy. PR17 (D2) continues unaffected (Task 17 + brief unchanged).
