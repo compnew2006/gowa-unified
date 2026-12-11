@@ -22,6 +22,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -40,6 +41,29 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.Is(err, store.ErrNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"code": "NOT_FOUND", "message": "not found",
+		})
+	// PR12 lifecycle sentinels (Lite chat-lifecycle-shared.ts error
+	// codes): a deleted chat 404s, a closed/already-claimed chat
+	// 409s, an unsupported chat type 400s, redacted content 403s.
+	case errors.Is(err, service.ErrChatDeleted):
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"code": "CHAT_DELETED", "message": "chat deleted",
+		})
+	case errors.Is(err, service.ErrChatClosed):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "CHAT_CLOSED", "message": "chat closed",
+		})
+	case errors.Is(err, service.ErrAlreadyClaimed):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "ALREADY_CLAIMED", "message": "chat already claimed",
+		})
+	case errors.Is(err, service.ErrUnsupportedChatType):
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"code": "UNSUPPORTED_CHAT_TYPE", "message": "unsupported chat type",
+		})
+	case errors.Is(err, service.ErrContentRedacted):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "CHAT_CONTENT_REDACTED", "message": "chat content redacted",
 		})
 	case errors.As(err, &qErr):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
@@ -125,6 +149,21 @@ func writeError(c fiber.Ctx, err error) error {
 			"code": "INTERNAL_ERROR", "message": err.Error(),
 		})
 	}
+}
+
+// decodeRouteParam decodes one URL route param (Lite security.ts
+// decodeRouteParam): clients send JIDs percent-encoded
+// (encodeURIComponent — the Lite UI does this for every :deviceId /
+// :jid), and Fiber leaves route params encoded, so a raw %40 would
+// otherwise normalize into a phantom JID
+// ("3333333333%40s.whatsapp.net" → "333333333340@s.whatsapp.net" —
+// caught by the PR12 smoke boot). An undecodable param is a 400.
+func decodeRouteParam(c fiber.Ctx, name string) (string, error) {
+	decoded, err := url.PathUnescape(c.Params(name))
+	if err != nil {
+		return "", &service.ValidationError{Msg: "invalid route param"}
+	}
+	return decoded, nil
 }
 
 // decodeJSON parses a request body, or answers 400 when it is not valid JSON.

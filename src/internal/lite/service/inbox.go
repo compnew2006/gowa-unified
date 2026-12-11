@@ -140,10 +140,15 @@ type Pagination struct {
 	Total  int `json:"total"`
 }
 
-// ChatMessagesResult is one chat's message page.
+// ChatMessagesResult is one chat's message page. ContentRedacted is
+// Lite inbox-message-fetch.ts:92: a caller without chat-content
+// access gets an empty page with the redaction reason, never the
+// messages.
 type ChatMessagesResult struct {
-	Data       []UnifiedMessage `json:"data"`
-	Pagination Pagination       `json:"pagination"`
+	Data            []UnifiedMessage `json:"data"`
+	Pagination      Pagination       `json:"pagination"`
+	ContentRedacted bool             `json:"content_redacted,omitempty"`
+	RedactionReason string           `json:"redaction_reason,omitempty"`
 }
 
 // DownloadedMedia is the result of a media download: the file the
@@ -438,10 +443,52 @@ func (s *InboxService) ListMessages(ctx context.Context, userID int64, deviceID,
 	if err != nil {
 		return nil, err
 	}
-	if target.Embedded {
-		return s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+	return s.listMessagesForTarget(ctx, target, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+}
+
+// ListMessagesForUser is ListMessages with the chat-content redaction
+// (Lite inbox-message-fetch.ts:57-95): a caller without content
+// access gets an empty page with content_redacted + redaction_reason,
+// never the messages. Non-lifecycle JIDs (groups, channels, status)
+// are always allowed, matching the lifecycle service. The safe chat
+// identity Lite also returns (jid + cached title) is already visible
+// via the chat list, so no chat_info is added here.
+func (s *InboxService) ListMessagesForUser(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	if limit <= 0 {
+		limit = 50
 	}
-	return s.listRemoteMessages(ctx, target, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if allowed, reason, err := chatContentAccess(ctx, s.st, tenantID, target.ConnectionID, target.StorageID, chatJID, user, isSuper); err != nil {
+		return nil, err
+	} else if !allowed {
+		return &ChatMessagesResult{
+			Data:            []UnifiedMessage{},
+			Pagination:      Pagination{Limit: limit, Offset: offset, Total: 0},
+			ContentRedacted: true,
+			RedactionReason: reason,
+		}, nil
+	}
+	return s.listMessagesForTarget(ctx, target, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+}
+
+func (s *InboxService) listMessagesForTarget(ctx context.Context, target *ResolvedDevice, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	if target.Embedded {
+		return s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, search, mediaOnly)
+	}
+	return s.listRemoteMessages(ctx, target, chatJID, limit, offset, search, mediaOnly)
 }
 
 // VerifyEmbeddedChat verifies one chat exists on one embedded device

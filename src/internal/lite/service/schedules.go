@@ -98,10 +98,15 @@ type AnnotatedSchedule struct {
 }
 
 // ScheduleList is a Lite schedule list envelope (GOWA's
-// ScheduleListResponse shape + can_manage annotation).
+// ScheduleListResponse shape + can_manage annotation). ContentRedacted
+// is Lite inbox-schedules.ts:193: a caller without chat-content
+// access gets an empty list with the redaction reason, never the
+// schedule messages.
 type ScheduleList struct {
-	Data       []AnnotatedSchedule           `json:"data"`
-	Pagination domainSend.PaginationResponse `json:"pagination"`
+	Data            []AnnotatedSchedule           `json:"data"`
+	Pagination      domainSend.PaginationResponse `json:"pagination"`
+	ContentRedacted bool                          `json:"content_redacted,omitempty"`
+	RedactionReason string                        `json:"redaction_reason,omitempty"`
 }
 
 // ScheduleService serves Lite schedules for one tenant's devices.
@@ -569,10 +574,48 @@ func (s *ScheduleService) ScheduleAction(ctx context.Context, user *store.Sessio
 // /api/unified/chats/:deviceId/:jid/schedules). With scanAll it scans
 // the caller's embedded devices (current first, capped at 10 — Lite
 // P1-1, default-connection-only scan); otherwise just this device.
+// checkChatNotDeleted returns ErrChatDeleted when the chat has a
+// tombstone under the resolved connection (Lite schedules.ts:100,183:
+// a deleted chat 404s before any gateway call). An unknown chat has
+// no tombstone to check. The device id is the resolved storage id —
+// the same key the lifecycle service writes tombstones under.
+func (s *ScheduleService) checkChatNotDeleted(ctx context.Context, t *scheduleTarget, deviceID, chatJID string) error {
+	if chatJID == "" {
+		return nil
+	}
+	tenantID := s.ownershipTenant(ctx, t, deviceID)
+	if tenantID == "" {
+		return nil
+	}
+	deleted, err := s.st.GetDeletedChat(ctx, tenantID, t.connectionID, t.target.StorageID, chatJID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if deleted != nil {
+		return ErrChatDeleted
+	}
+	return nil
+}
+
 func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID, status string, scanAll bool) (ScheduleList, error) {
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
 	if err != nil {
 		return ScheduleList{}, err
+	}
+	// PR12: a caller without chat-content access gets an empty list
+	// with the redaction reason (Lite inbox-schedules.ts:193).
+	if allowed, reason, err := chatContentAccess(ctx, s.st, s.ownershipTenant(ctx, t, deviceID), t.connectionID, t.target.StorageID, chatJID, user, t.isSuperAdmin); err != nil {
+		return ScheduleList{}, err
+	} else if !allowed {
+		return ScheduleList{
+			Data:            []AnnotatedSchedule{},
+			Pagination:      domainSend.PaginationResponse{Limit: 100, Offset: 0, Total: 0},
+			ContentRedacted: true,
+			RedactionReason: reason,
+		}, nil
 	}
 	if status == "all" {
 		status = ""
@@ -751,6 +794,14 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 		return domainSend.GenericResponse{}, err
 	}
 	phone := strings.TrimSpace(input.Phone)
+	// PR12: creating a schedule for a deleted chat 404s before any
+	// gateway call (Lite schedules.ts:100). The chat comes from the
+	// recipient phone; an unknown recipient has no tombstone.
+	if jid := normalizeWhatsAppJID(phone); jid != "" {
+		if err := s.checkChatNotDeleted(ctx, t, deviceID, jid); err != nil {
+			return domainSend.GenericResponse{}, err
+		}
+	}
 	var resp domainSend.GenericResponse
 	if media == nil {
 		resp, err = t.backend.CreateText(ctx, t.backendDeviceID, phone, strings.TrimSpace(input.Message), opts)
@@ -778,6 +829,17 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 	if err != nil {
 		return domainSend.GenericResponse{}, err
 	}
+	// PR12: a reschedule for a deleted chat 404s (the brief extends
+	// Lite schedules.ts:183's action guard to reschedule; Lite itself
+	// guards only create + action). The chat comes from the drawer
+	// param or the ownership row when the page route carries none.
+	checkJID := chatJID
+	if checkJID == "" {
+		checkJID = s.st.GetScheduleChatJID(ctx, s.ownershipTenant(ctx, t, deviceID), t.connectionID, scheduleID, deviceID)
+	}
+	if err := s.checkChatNotDeleted(ctx, t, deviceID, checkJID); err != nil {
+		return domainSend.GenericResponse{}, err
+	}
 	allowed, err := s.canManage(ctx, t, user, deviceID, scheduleID)
 	if err != nil {
 		return domainSend.GenericResponse{}, err
@@ -788,6 +850,13 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 	current, err := t.backend.Get(ctx, t.backendDeviceID, scheduleID)
 	if err != nil {
 		return domainSend.GenericResponse{}, convertGowaError(err)
+	}
+	// Ownership rows created before the chat_jid column existed have
+	// no known chat — the schedule's own recipient is authoritative.
+	if jid := normalizeWhatsAppJID(current.Phone); jid != "" && jid != checkJID {
+		if err := s.checkChatNotDeleted(ctx, t, deviceID, jid); err != nil {
+			return domainSend.GenericResponse{}, err
+		}
 	}
 	// GOWA has no PATCH: only text schedules can be recreated (Lite's
 	// fallback rejects non-text with RESCHEDULE_NOT_SUPPORTED — the
@@ -871,17 +940,23 @@ func (s *ScheduleService) scheduleAction(ctx context.Context, user *store.Sessio
 	if err != nil {
 		return err
 	}
+	// PR12: a schedule action on a deleted chat 404s before the
+	// gateway call and before the manage check (Lite
+	// schedules.ts:183). The chat comes from the ownership record
+	// (no chat in the page URL); a schedule with no known chat has
+	// no tombstone to check.
+	if chatJID == "" {
+		chatJID = s.st.GetScheduleChatJID(ctx, s.ownershipTenant(ctx, t, deviceID), t.connectionID, scheduleID, deviceID)
+	}
+	if err := s.checkChatNotDeleted(ctx, t, deviceID, chatJID); err != nil {
+		return err
+	}
 	allowed, err := s.canManage(ctx, t, user, deviceID, scheduleID)
 	if err != nil {
 		return err
 	}
 	if !allowed {
 		return ErrForbidden
-	}
-	// The chat for the broadcast/event comes from the ownership row
-	// (page routes carry no chat in the URL).
-	if chatJID == "" {
-		chatJID = s.st.GetScheduleChatJID(ctx, s.ownershipTenant(ctx, t, deviceID), t.connectionID, scheduleID, deviceID)
 	}
 	var actionErr error
 	switch action {

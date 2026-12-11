@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -175,6 +177,19 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		if evt.Message == nil {
 			return nil
 		}
+		// PR12: a late event for a deleted chat is dropped before it
+		// can cache, rate, watermark or resurrect anything (Lite
+		// chat-sync.ts:423,508, decision D6). Late means its
+		// timestamp is at or before deleted_at_ms; an event with no
+		// usable timestamp cannot prove it is newer than the
+		// deletion, so it is dropped too. A genuinely new message
+		// (after the deletion) passes through and brings the chat
+		// back as an empty shell.
+		if dropped, err := e.droppedByTombstone(ctx, tenantID, evt, evt.ChatJID, messageTimestampMs(evt.Message)); err != nil {
+			return err
+		} else if dropped {
+			return nil
+		}
 		msg := *evt.Message
 		// The cached row is keyed by the event's connection (M4): a
 		// webhook message lands under the connection that verified
@@ -197,6 +212,17 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		return nil
 	case "MESSAGE_REVOKED":
 		if evt.Revoke != nil {
+			// PR12: a late revoke for a deleted chat is dropped
+			// before markCachedMessageRevoked — its UPDATE hits no
+			// row, so the fallback upsert would recreate the message
+			// as a revoked stub (Lite chat-sync.ts:375). The
+			// broadcast is skipped with it: there is no chat to
+			// patch. An unparseable timestamp is treated as late.
+			if dropped, err := e.droppedByTombstone(ctx, tenantID, evt, evt.Revoke.ChatJID, evt.Revoke.RevokedAt.UnixMilli()); err != nil {
+				return err
+			} else if dropped {
+				return nil
+			}
 			_, _ = e.st.MarkCachedMessageRevoked(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
 				evt.Revoke.ChatJID, evt.Revoke.MessageID, evt.Revoke.RevokedBy, evt.Revoke.RevokedAt)
 			e.broadcast(tenantID, evt, map[string]any{
@@ -231,6 +257,50 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		e.broadcast(tenantID, evt, nil)
 		return nil
 	}
+}
+
+// droppedByTombstone reports whether an event for a deleted chat is
+// late: its timestamp is at or before the tombstone's deleted_at_ms
+// (Lite chat-sync.ts:375,423,508). No tombstone → not dropped. The
+// device id is the storage identity (spec D7), the same key the
+// lifecycle service writes tombstones under.
+func (e *EventIngest) droppedByTombstone(ctx context.Context, tenantID string, evt IngestEvent, chatJID string, eventMs int64) (bool, error) {
+	if chatJID == "" {
+		chatJID = evt.ChatJID
+	}
+	if chatJID == "" {
+		return false, nil
+	}
+	deleted, err := e.st.GetDeletedChat(ctx, tenantID, evt.ConnectionID, evt.DeviceID, chatJID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return eventMs <= deleted.DeletedAtMs, nil
+}
+
+// messageTimestampMs is the message's event time in ms (Lite
+// parseTimestampMs): the numeric field when present, else the RFC3339
+// string, else 0 (unparseable — treated as late by the tombstone
+// guard, exactly like Lite).
+func messageTimestampMs(msg *store.CachedMessage) int64 {
+	if msg == nil {
+		return 0
+	}
+	if msg.TimestampMs != 0 {
+		return msg.TimestampMs
+	}
+	if ts := strings.TrimSpace(msg.Timestamp); ts != "" {
+		if t, err := time.Parse(time.RFC3339, ts); err == nil {
+			return t.UnixMilli()
+		}
+		if ms, err := strconv.ParseInt(ts, 10, 64); err == nil {
+			return ms
+		}
+	}
+	return 0
 }
 
 func (e *EventIngest) broadcast(tenantID string, evt IngestEvent, result map[string]any) {

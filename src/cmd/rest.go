@@ -456,6 +456,14 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// BEFORE the admin group (which stays last).
 	groups := liteservice.NewGroupService(st, devices, groupUsecase, userUsecase, liteEmbeddedDeviceContext)
 	litehandler.RegisterGroupRoutes(authed, groups)
+
+	// Lifecycle + notes + chat state + ratings (PR12): notes, close
+	// ratings, claim/assign/close/release/reopen, archive/pin/block/
+	// clear/delete. Mounted on the shared authed group, BEFORE the
+	// admin group (which stays last).
+	lifecycle := liteservice.NewLifecycleService(st, devices, chatUsecase, liteEmbeddedDeviceContext, hub)
+	litehandler.RegisterLifecycleRoutes(authed, lifecycle)
+
 	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
 	// events. Wiring only — the sink enqueues to a bounded channel and
 	// never blocks the event loop. The device id is the storage

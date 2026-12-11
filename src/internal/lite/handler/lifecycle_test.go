@@ -1,0 +1,282 @@
+package handler_test
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"testing"
+
+	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/gofiber/fiber/v3"
+	"github.com/stretchr/testify/require"
+)
+
+// PR12 handler tests: HTTP-level auth + tenancy + error codes on the
+// lifecycle / notes / chat-state / ratings routes, with a fake chat
+// usecase for the embedded archive/pin remote sync.
+
+const (
+	hLifeDevA   = "1111111111@s.whatsapp.net"
+	hLifeChatA1 = "3333333333@s.whatsapp.net"
+	hLifeChatA2 = "4444444444@s.whatsapp.net"
+)
+
+// handlerFakeChatUsecase records embedded archive/pin calls (the
+// LiteChatStateUsecase the lifecycle service syncs through).
+type handlerFakeChatUsecase struct {
+	archived map[string]bool
+	pinned   map[string]bool
+}
+
+func (f *handlerFakeChatUsecase) ArchiveChat(_ context.Context, req domainChat.ArchiveChatRequest) (domainChat.ArchiveChatResponse, error) {
+	if f.archived == nil {
+		f.archived = map[string]bool{}
+	}
+	f.archived[req.ChatJID] = req.Archived
+	return domainChat.ArchiveChatResponse{}, nil
+}
+
+func (f *handlerFakeChatUsecase) PinChat(_ context.Context, req domainChat.PinChatRequest) (domainChat.PinChatResponse, error) {
+	if f.pinned == nil {
+		f.pinned = map[string]bool{}
+	}
+	f.pinned[req.ChatJID] = req.Pinned
+	return domainChat.PinChatResponse{}, nil
+}
+
+func testLifecycleApp(t *testing.T, st *store.Store, fake *handlerFakeDevices, chats *handlerFakeChatUsecase) *fiber.App {
+	t.Helper()
+	tenants := service.NewTenantService(st)
+	plans := service.NewPlanService(st)
+	auth := service.NewAuthService(st, tenants)
+	gateways := service.NewGatewayService(st)
+	devices := service.NewDeviceService(st, tenants, fake, gateways)
+	lifecycle := service.NewLifecycleService(st, devices, chats,
+		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil }, nil)
+	app := fiber.New()
+	api := app.Group("/api")
+	handler.RegisterAuthRoutes(api, auth)
+	authed := api.Group("", auth.RequireAuth)
+	handler.RegisterLifecycleRoutes(authed, lifecycle)
+	handler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
+	return app
+}
+
+func TestLifecycleRoutesRequireAuth(t *testing.T) {
+	st := openTestStore(t)
+	app := testLifecycleApp(t, st, newHandlerFakeDevices(), &handlerFakeChatUsecase{})
+
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/unified/assignable-agents?deviceId=dev-a"},
+		{"POST", "/api/unified/chats/bulk-lifecycle"},
+		{"GET", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/lifecycle"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/claim"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/assign"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/release"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/close"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/reopen"},
+		{"GET", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/notes"},
+		{"GET", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/notes/1/history"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/notes"},
+		{"PATCH", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/notes/1"},
+		{"DELETE", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/notes/1"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/archive"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/pin"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/block"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/clear"},
+		{"POST", "/api/unified/chats/dev-a/3333333333%40s.whatsapp.net/delete"},
+		{"GET", "/api/me/ratings"},
+		{"GET", "/api/users/ratings"},
+		{"GET", "/api/users/1/ratings"},
+	} {
+		status, _, _ := doReq(t, app, tc.method, tc.path, nil, "")
+		require.Equal(t, http.StatusUnauthorized, status, "%s %s", tc.method, tc.path)
+	}
+}
+
+func TestLifecycleHTTPFlow(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	fake := newHandlerFakeDevices()
+	chats := &handlerFakeChatUsecase{}
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
+
+	app := testLifecycleApp(t, st, fake, chats)
+	tokenA := mustTenantAdmin(t, app, st, 0, "life-a")
+	tokenB := mustTenantAdmin(t, app, st, 0, "life-b")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
+
+	chatPath := "/api/unified/chats/" + hLifeDevA + "/" + hLifeChatA1
+
+	// Claim → open; assignable-agents lists the admin.
+	status, body, _ := doReq(t, app, "POST", chatPath+"/claim", map[string]any{}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	assignment, _ := results["assignment"].(map[string]any)
+	require.Equal(t, "open", assignment["status"])
+
+	status, body, _ = doReq(t, app, "GET", "/api/unified/assignable-agents?deviceId="+hLifeDevA, nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	agents, _ := body["results"].([]any)
+	require.NotEmpty(t, agents)
+
+	// Note create + list.
+	status, body, _ = doReq(t, app, "POST", chatPath+"/notes",
+		map[string]any{"content": "http note"}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	note, _ := body["results"].(map[string]any)
+	require.Equal(t, "http note", note["content"])
+	noteID := note["id"].(float64)
+
+	status, body, _ = doReq(t, app, "GET", chatPath+"/notes", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	notes, _ := results["notes"].([]any)
+	require.Len(t, notes, 1)
+
+	// Close queues a rating (the admin is the assignee, so the row
+	// belongs to them — still unrated, so /me/ratings is empty).
+	status, body, _ = doReq(t, app, "POST", chatPath+"/close",
+		map[string]any{"reason": "done"}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, true, results["rating_queued"])
+
+	status, body, _ = doReq(t, app, "GET", "/api/me/ratings", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, float64(0), results["count"])
+
+	// Reopen, then archive/pin/block through the fake chat usecase.
+	status, body, _ = doReq(t, app, "POST", chatPath+"/reopen", map[string]any{}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	status, body, _ = doReq(t, app, "POST", chatPath+"/archive",
+		map[string]any{"archived": true}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, true, results["archived"])
+	require.Equal(t, true, results["synced_remote"])
+	require.True(t, chats.archived[hLifeChatA1])
+
+	status, body, _ = doReq(t, app, "POST", chatPath+"/pin",
+		map[string]any{"pinned": true}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.True(t, chats.pinned[hLifeChatA1])
+
+	status, body, _ = doReq(t, app, "POST", chatPath+"/block",
+		map[string]any{"blocked": true}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, true, results["is_blocked"])
+
+	// Note history is empty (no content edit yet); deleting the note
+	// works, and a second delete is a 404.
+	status, body, _ = doReq(t, app, "GET",
+		chatPath+"/notes/"+floatID(noteID)+"/history", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "DELETE",
+		chatPath+"/notes/"+floatID(noteID), nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "DELETE",
+		chatPath+"/notes/"+floatID(noteID), nil, tokenA)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+
+	// Clear + delete; every later write on the deleted chat 404s
+	// CHAT_DELETED.
+	status, body, _ = doReq(t, app, "POST", chatPath+"/clear", map[string]any{}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "POST", chatPath+"/delete", map[string]any{}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	status, body, _ = doReq(t, app, "POST", chatPath+"/claim", map[string]any{}, tokenA)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+	require.Equal(t, "CHAT_DELETED", body["code"])
+	// Reads are NOT tombstone-guarded in Lite (only writes are):
+	// the notes rows were purged with the chat, so the list is
+	// 200 with zero notes.
+	status, body, _ = doReq(t, app, "GET", chatPath+"/notes", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	notes, _ = results["notes"].([]any)
+	require.Empty(t, notes)
+
+	// Cross-tenant: tenant B's admin cannot reach tenant A's chat.
+	status, body, _ = doReq(t, app, "GET", chatPath+"/lifecycle", nil, tokenB)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+	require.Equal(t, "NOT_FOUND", body["code"])
+}
+
+// floatID formats a float64 id back to its integer path form.
+func floatID(f float64) string {
+	return strconv.FormatInt(int64(f), 10)
+}
+
+// Percent-encoded route params must decode (Lite security.ts
+// decodeRouteParam): the UI sends JIDs via encodeURIComponent, and
+// Fiber leaves route params encoded, so an undecoded %40 would
+// normalize into a phantom JID ("3333333333%40s.whatsapp.net" →
+// "333333333340@s.whatsapp.net" — caught by the PR12 smoke boot).
+func TestLifecycleEncodedJIDDecodes(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	fake := newHandlerFakeDevices()
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
+
+	app := testLifecycleApp(t, st, fake, &handlerFakeChatUsecase{})
+	tokenA := mustTenantAdmin(t, app, st, 0, "life-enc")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
+
+	encChat := "/api/unified/chats/" + hLifeDevA + "/3333333333%40s.whatsapp.net"
+	status, body, _ := doReq(t, app, "POST", encChat+"/claim", map[string]any{}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	assignment, _ := results["assignment"].(map[string]any)
+	require.Equal(t, hLifeChatA1, assignment["chat_jid"])
+
+	status, body, _ = doReq(t, app, "GET", encChat+"/lifecycle", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	assignment, _ = results["assignment"].(map[string]any)
+	require.Equal(t, hLifeChatA1, assignment["chat_jid"])
+}
+
+func TestLifecycleHTTPBulk(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	fake := newHandlerFakeDevices()
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
+
+	app := testLifecycleApp(t, st, fake, &handlerFakeChatUsecase{})
+	tokenA := mustTenantAdmin(t, app, st, 0, "life-bulk")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
+
+	status, body, _ := doReq(t, app, "POST", "/api/unified/chats/bulk-lifecycle",
+		map[string]any{
+			"action": "close",
+			"items": []map[string]any{
+				{"device_id": hLifeDevA, "chat_jid": hLifeChatA1},
+				{"device_id": hLifeDevA, "chat_jid": hLifeChatA2},
+				{"device_id": hLifeDevA, "chat_jid": "120363000000000000@g.us"},
+			},
+		}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	succeeded, _ := results["succeeded"].([]any)
+	failed, _ := results["failed"].([]any)
+	require.Len(t, succeeded, 2)
+	require.Len(t, failed, 1)
+	require.Equal(t, "UNSUPPORTED_CHAT_TYPE", failed[0].(map[string]any)["code"])
+}
