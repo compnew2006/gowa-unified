@@ -809,3 +809,17 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   settings KV for the latter), inbox-policy + close-ratings (PR15).
 - Task 13: reviewer dispatched (brief task-13-review-brief.md,
   package review-ac5b140..d7405f5.diff). Ponytail rules in the brief.
+- Task 13: review NEEDS FIXES (report task-13-review.md): 0 Critical,
+  2 Important, 7 Minors deferred to final triage. I-1: ClaimPendingAwayReply
+  is not atomic (deferred tx, no UNIQUE constraint — Lite uses
+  withImmediateTransaction; two concurrent claims can both insert).
+  I-2 (Ponytail): DeviceOwnJID never set by HandleIngestEvent or any
+  test — dead field + branch. Verified conforming: routes/gates,
+  migration 011 (exactly 6 tables), tenancy hand-traced, Lite fidelity
+  spot-checked, both rulings, wiring order, sender/idempotency,
+  surgical surface (rest.go +29/−1 only outside internal/lite).
+  Gates green except the known sandbox-only usecase failure.
+- Task 13: fix round 1/5 dispatched to the original implementer
+  (brief task-13-fix-round-1-brief.md): I-1 (BEGIN IMMEDIATE or UNIQUE
+  index + concurrency test) + I-2 (wire DeviceOwnJID or delete).
+  M-1–M-7 untouched per the fix-loop rule.
