@@ -983,3 +983,28 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   impossible per PR14). Plan Task 17 inserted, Final renumbered to
   Task 18; PROGRESS.md PR17 row TODO; migration 014. Runs after PR16,
   before Final. PR15 implementer unaffected (docs-only change on main).
+- PR18 queued (owner bug report 2026-12-11 ~22:47 EET, main @ 74824d7):
+  super-admin first-run landing. Owner found in local testing
+  (main @915de0f): after Setup the UI reports success, then opens a
+  dashboard whose numbers 403; same dashboard loads fine for a trial
+  tenant admin. Mechanism verified in code: R20 (PR9 fix round 1, I1)
+  denies the super-admin at the RequirePermission gate by design
+  (rbac.go:125-133; authority /api/admin only);
+  analytics_test.go:122-127 asserts 403 on both analytics endpoints.
+  Coordinator verified the landing side in Lite: Setup navigates
+  unconditionally to /chats (setup.tsx:62), Login the same
+  (login.tsx:45), and the UI has NO super-admin concept — zero files
+  reference /api/admin, no tenants/plans screen in src/pages/. Spec
+  §2 criterion 11 + §5 checklist + decision D23 (R-L1–R-L5): landing
+  = platform admin area (tenants/plans), NOT a platform dashboard
+  with cross-tenant numbers (deferred new feature); fix lives in the
+  Lite UI + re-vendor (new admin screen on existing /api/admin
+  endpoints; Setup/Login redirect branches on platform scope —
+  tenant_id null signal already exists; nav gating); HARD RULE R20
+  stands unchanged — the fix is the landing/UX, not the gate;
+  regression tests: keep R20 403 tests AND add Go contract tests
+  (Setup returns platform-scoped user, /api/admin reachable by the
+  super-admin session); the UI redirect itself is verified by a Lite
+  frontend test + the re-vendor check. Plan Task 18 inserted, Final
+  renumbered to Task 19; PROGRESS.md PR18 row TODO. Runs after PR17,
+  before Final. PR15 reviewer unaffected (docs-only change on main).
