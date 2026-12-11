@@ -42,13 +42,16 @@ type Tenant struct {
 
 // User is one row of users (Lite shape: INTEGER id, bcrypt password_hash).
 // TenantID is nil ONLY for the platform super-admin (role super_admin);
-// every other user belongs to exactly one tenant.
+// every other user belongs to exactly one tenant. RoleID points at the
+// roles row (migration 002, Lite's role_id column); it is NULL for the
+// super-admin, which is not a Lite role.
 type User struct {
 	ID           int64
 	TenantID     *string
 	Username     string
 	DisplayName  string
 	Role         string // admin | agent | super_admin
+	RoleID       *int64
 	PasswordHash string
 	IsActive     bool
 	CreatedAt    time.Time
@@ -137,10 +140,11 @@ func scanTenant(row rowScanner) (*Tenant, error) {
 func scanUser(row rowScanner) (*User, error) {
 	var u User
 	var tenantID sql.NullString
+	var roleID sql.NullInt64
 	var created int64
 	var active int
 	if err := row.Scan(&u.ID, &tenantID, &u.Username, &u.DisplayName,
-		&u.Role, &u.PasswordHash, &active, &created); err != nil {
+		&u.Role, &roleID, &u.PasswordHash, &active, &created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -148,6 +152,9 @@ func scanUser(row rowScanner) (*User, error) {
 	}
 	if tenantID.Valid {
 		u.TenantID = &tenantID.String
+	}
+	if roleID.Valid {
+		u.RoleID = &roleID.Int64
 	}
 	u.IsActive = active != 0
 	u.CreatedAt = fromUnix(created)
@@ -277,9 +284,9 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 		admin.TenantID = &t.ID
 		admin.CreatedAt = now
 		res, err := tx.ExecContext(ctx, `
-INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			admin.TenantID, admin.Username, admin.DisplayName, admin.Role,
+INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
+VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
+			admin.TenantID, admin.Username, admin.DisplayName, admin.Role, admin.Role,
 			admin.PasswordHash, boolInt(admin.IsActive), unix(now))
 		if err != nil {
 			return fmt.Errorf("lite store: create tenant admin: %w", err)
@@ -289,6 +296,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			return err
 		}
 		admin.ID = id
+		var roleID int64
+		if err := tx.QueryRowContext(ctx,
+			"SELECT id FROM roles WHERE slug = ?", admin.Role).Scan(&roleID); err == nil {
+			admin.RoleID = &roleID
+		}
 		return nil
 	})
 	if err != nil {
@@ -359,9 +371,9 @@ func (s *Store) CreateUser(ctx context.Context, u *User) (*User, error) {
 	}
 	u.CreatedAt = time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		nullableString(u.TenantID), u.Username, u.DisplayName, u.Role,
+INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
+VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
+		nullableString(u.TenantID), u.Username, u.DisplayName, u.Role, u.Role,
 		u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
 	if err != nil {
 		return nil, fmt.Errorf("lite store: create user: %w", err)
@@ -371,6 +383,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		return nil, err
 	}
 	u.ID = id
+	if u.Role != "super_admin" {
+		var roleID int64
+		if err := s.db.QueryRowContext(ctx,
+			"SELECT id FROM roles WHERE slug = ?", u.Role).Scan(&roleID); err == nil {
+			u.RoleID = &roleID
+		}
+	}
 	return u, nil
 }
 
@@ -436,7 +455,7 @@ func (s *Store) SetUserActive(ctx context.Context, id int64, active bool) error 
 // carries its tenant_id, which is how the tenant is resolved.
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	return scanUser(s.db.QueryRowContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
 FROM users WHERE id = ?`, id))
 }
 
@@ -445,7 +464,7 @@ FROM users WHERE id = ?`, id))
 // up before any tenant is known; the tenant comes from the returned row.
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
 	return scanUser(s.db.QueryRowContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
 FROM users WHERE username = ? COLLATE NOCASE`, username))
 }
 
@@ -455,14 +474,14 @@ FROM users WHERE username = ? COLLATE NOCASE`, username))
 // gets the same answer as for a missing user (→ 404).
 func (s *Store) GetUserByIDScoped(ctx context.Context, tenantID string, id int64) (*User, error) {
 	return scanUser(s.db.QueryRowContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
 FROM users WHERE id = ? AND tenant_id = ?`, id, tenantID))
 }
 
 // ListUsersByTenant returns the users of one tenant only.
 func (s *Store) ListUsersByTenant(ctx context.Context, tenantID string) ([]*User, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, password_hash, is_active, created_at
+SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
 FROM users WHERE tenant_id = ? ORDER BY username`, tenantID)
 	if err != nil {
 		return nil, err

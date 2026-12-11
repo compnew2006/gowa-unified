@@ -28,14 +28,15 @@ func TestMigrationsApplyOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, first.Close())
 
-	// Second open on the same file must not re-apply migration 001.
+	// Second open on the same file must not re-apply the migrations
+	// (001 tenancy + 002 auth).
 	second, err := store.OpenLiteDB(path)
 	require.NoError(t, err)
 	defer func() { _ = second.Close() }()
 
 	version, err := second.SchemaVersion(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 1, version)
+	require.Equal(t, 2, version)
 }
 
 func TestOpenLiteDBRejectsCorruptFile(t *testing.T) {

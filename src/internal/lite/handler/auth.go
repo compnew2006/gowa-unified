@@ -1,0 +1,232 @@
+package handler
+
+import (
+	"errors"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/gofiber/fiber/v3"
+)
+
+// Auth routes (PR3): login/logout/sessions, passcode bootstrap, auth
+// status, preferences, WS ticket. Response envelope mirrors Lite
+// ({code, message, results}) — the vendored UI reads results.token /
+// results.user from login and setup, and the gowa_session cookie set
+// alongside. GET /api/me/ratings is EXCLUDED here (PR12 owns it).
+
+// publicUserResponse is Lite's PublicUser wire shape (toPublicUser),
+// plus the tenant scope this repo adds: tenant_id is null for the
+// platform super-admin. The password hash is never rendered.
+// allowed_device_ids / allowed_device_pairs are always present (empty
+// arrays until a later PR implements device scoping): Lite's PublicUser
+// declares them and the vendored UI dereferences allowed_device_ids
+// unconditionally in hasSameAccessScope (src/stores/auth.ts), so
+// omitting them throws a TypeError after login (review round 1,
+// Critical 1).
+type publicUserResponse struct {
+	ID                 int64    `json:"id"`
+	TenantID           *string  `json:"tenant_id"`
+	Username           string   `json:"username"`
+	DisplayName        string   `json:"display_name"`
+	Role               string   `json:"role"`
+	RoleID             *int64   `json:"role_id"`
+	RoleSlug           string   `json:"role_slug"`
+	RoleName           string   `json:"role_name"`
+	Permissions        []string `json:"permissions"`
+	AllowedDeviceIDs   []string `json:"allowed_device_ids"`
+	AllowedDevicePairs []string `json:"allowed_device_pairs"`
+	IsActive           bool     `json:"is_active"`
+	CreatedAt          string   `json:"created_at"`
+	Theme              string   `json:"theme"`
+	Language           string   `json:"language"`
+}
+
+func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
+	perms := su.Permissions
+	if perms == nil {
+		perms = []string{}
+	}
+	return publicUserResponse{
+		ID: su.User.ID, TenantID: su.TenantID, Username: su.User.Username,
+		DisplayName: su.User.DisplayName, Role: su.User.Role, RoleID: su.User.RoleID,
+		RoleSlug: su.RoleSlug, RoleName: su.RoleName, Permissions: perms,
+		AllowedDeviceIDs: []string{}, AllowedDevicePairs: []string{},
+		IsActive: su.User.IsActive, CreatedAt: formatTime(su.User.CreatedAt),
+		Theme: su.Theme, Language: su.Language,
+	}
+}
+
+// writeAuthError maps auth errors to Lite's stable codes. Shared
+// writeError (tenancy.go) already maps TenantExpiredError → 403
+// TENANT_EXPIRED and ValidationError → 400; the auth-only cases live
+// here so tenancy.go stays free of auth imports.
+func writeAuthError(c fiber.Ctx, err error) error {
+	switch {
+	case errors.Is(err, store.ErrInvalidCredentials):
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"code": "INVALID_CREDENTIALS", "message": "invalid username or password",
+		})
+	case errors.Is(err, service.ErrAlreadyBootstrapped):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "ALREADY_INITIALIZED", "message": "the system is already set up, please log in",
+		})
+	case errors.Is(err, service.ErrInvalidPasscode):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "INVALID_PASSCODE", "message": "invalid admin passcode",
+		})
+	default:
+		return writeError(c, err)
+	}
+}
+
+// RegisterAuthRoutes mounts the auth routes on the Lite /api group (r).
+// login, setup and status are PUBLIC (no session yet); everything else
+// runs behind svc.RequireAuth. The raw session token is returned in the
+// login/setup body (results.token, like Lite) AND set as the
+// gowa_session cookie — the UI sends Bearer from its auth store and
+// the cookie via withCredentials.
+func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
+	auth := r.Group("/auth")
+	auth.Post("/login", func(c fiber.Ctx) error {
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := decodeJSON(c, &req); err != nil {
+			return err
+		}
+		if req.Username == "" || req.Password == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code": "VALIDATION_ERROR", "message": "username and password are required",
+			})
+		}
+		token, su, err := svc.Login(c.Context(), req.Username, req.Password)
+		if err != nil {
+			return writeAuthError(c, err)
+		}
+		service.SetSessionCookie(c, token)
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "logged in",
+			"results": fiber.Map{"token": token, "user": toPublicUserResponse(su)},
+		})
+	})
+
+	auth.Post("/logout", svc.RequireAuth, func(c fiber.Ctx) error {
+		_ = svc.Logout(c.Context(), service.RawTokenFromLocals(c))
+		// Expire the session cookie (Lite clearSessionCookie).
+		c.Cookie(&fiber.Cookie{
+			Name: service.SessionCookieName, Value: "", Path: "/",
+			MaxAge: 0, HTTPOnly: true, SameSite: "Lax",
+		})
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "logged out"})
+	})
+
+	auth.Post("/logout-everywhere", svc.RequireAuth, func(c fiber.Ctx) error {
+		su := service.SessionUserFromLocals(c)
+		revoked, err := svc.LogoutEverywhere(c.Context(), su.User.ID, service.RawTokenFromLocals(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "logged out everywhere else",
+			"results": fiber.Map{"revokedCount": revoked},
+		})
+	})
+
+	auth.Get("/me", svc.RequireAuth, func(c fiber.Ctx) error {
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "ok",
+			"results": toPublicUserResponse(service.SessionUserFromLocals(c)),
+		})
+	})
+
+	auth.Get("/status", func(c fiber.Ctx) error {
+		token, _ := extractToken(c)
+		initialized, su, err := svc.AuthStatus(c.Context(), token)
+		if err != nil {
+			return writeError(c, err)
+		}
+		var user any
+		if su != nil {
+			user = toPublicUserResponse(su)
+		}
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{
+				"initialized":   initialized,
+				"authenticated": su != nil,
+				"user":          user,
+				// The embedded GOWA device manager is the default
+				// connection, so GOWA is always configured here.
+				"gowaConfigured": true,
+			},
+		})
+	})
+
+	auth.Post("/setup", func(c fiber.Ctx) error {
+		var req struct {
+			Passcode    string `json:"passcode"`
+			Username    string `json:"username"`
+			Password    string `json:"password"`
+			DisplayName string `json:"display_name"`
+		}
+		if err := decodeJSON(c, &req); err != nil {
+			return err
+		}
+		token, su, err := svc.Setup(c.Context(), req.Passcode, req.Username, req.Password, req.DisplayName)
+		if err != nil {
+			return writeAuthError(c, err)
+		}
+		service.SetSessionCookie(c, token)
+		return c.Status(fiber.StatusCreated).JSON(fiber.Map{
+			"code": "SUCCESS", "message": "super-admin created",
+			"results": fiber.Map{"token": token, "user": toPublicUserResponse(su)},
+		})
+	})
+
+	auth.Post("/ws-ticket", svc.RequireAuth, func(c fiber.Ctx) error {
+		su := service.SessionUserFromLocals(c)
+		ticket, err := svc.IssueWsTicket(c.Context(), su.User.ID, service.RawTokenFromLocals(c))
+		if err != nil {
+			return writeAuthError(c, err)
+		}
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"ticket": ticket},
+		})
+	})
+
+	// PUT /api/me/preferences (Lite route, grouped under /me).
+	r.Put("/me/preferences", svc.RequireAuth, func(c fiber.Ctx) error {
+		var req struct {
+			Theme    *string `json:"theme"`
+			Language *string `json:"language"`
+		}
+		if err := decodeJSON(c, &req); err != nil {
+			return err
+		}
+		su := service.SessionUserFromLocals(c)
+		updated, err := svc.UpdatePreferences(c.Context(), su.User.ID, req.Theme, req.Language)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "preferences saved",
+			"results": toPublicUserResponse(updated),
+		})
+	})
+}
+
+// extractToken reads a session token from the request without
+// validating it (for /api/auth/status): Bearer first, cookie second.
+func extractToken(c fiber.Ctx) (string, bool) {
+	if h := c.Get("Authorization"); len(h) > 7 && h[:7] == "Bearer " {
+		if token := h[7:]; token != "" {
+			return token, true
+		}
+	}
+	if token := c.Cookies(service.SessionCookieName); token != "" {
+		return token, true
+	}
+	return "", false
+}

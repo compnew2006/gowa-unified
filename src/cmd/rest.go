@@ -305,10 +305,20 @@ var liteStore *litestore.Store
 // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
 // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
 // and mounts the Lite /api group on apiGroup. PR2 mounts the tenancy and
-// super-admin routes; every later PR extends this function with its own
-// Register*Routes call — the mount itself never moves. A failure here is
-// non-fatal by design (fix round 1, Finding 1): the caller logs it and
-// continues without the Lite /api group.
+// super-admin routes; PR3 adds the auth routes and guards /api/admin
+// with RequireAuth + RequireSuperAdmin (the single seam that closes the
+// PR2 interim where /api/admin was unauthenticated). Every later PR
+// extends this function with its own Register*Routes call — the mount
+// itself never moves. A failure here is non-fatal by design (fix round
+// 1, Finding 1): the caller logs it and continues without the Lite /api
+// group.
+//
+// Exact mount (PR3):
+//
+//	api := apiGroup.Group("/api")
+//	RegisterAuthRoutes(api, auth)                        // login/setup/status public, rest behind RequireAuth
+//	RegisterTenancyRoutes(api.Group("", auth.RequireAuth), tenants)
+//	RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 func registerLiteAPI(apiGroup fiber.Router) error {
 	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
 	if err != nil {
@@ -317,9 +327,22 @@ func registerLiteAPI(apiGroup fiber.Router) error {
 	liteStore = st
 	tenants := liteservice.NewTenantService(st)
 	plans := liteservice.NewPlanService(st)
+	auth := liteservice.NewAuthService(st, tenants)
+	// Boot guard (spec D6, Lite Task 1.4/S7): ADMIN_PASSCODE is a
+	// first-admin bootstrap credential only. Once a super-admin exists
+	// it is dead — it can neither bootstrap nor log anyone in — so a
+	// production boot with it still set warns loudly instead of
+	// silently keeping a live backdoor credential around.
+	if os.Getenv("ADMIN_PASSCODE") != "" {
+		if n, err := st.CountSuperAdmins(context.Background()); err == nil && n > 0 {
+			logrus.Warn("ADMIN_PASSCODE is set but a super-admin already exists: " +
+				"the passcode bootstrap is inert — clear ADMIN_PASSCODE")
+		}
+	}
 	api := apiGroup.Group("/api")
-	litehandler.RegisterTenancyRoutes(api, tenants)
-	litehandler.RegisterAdminRoutes(api, tenants, plans)
+	litehandler.RegisterAuthRoutes(api, auth)
+	litehandler.RegisterTenancyRoutes(api.Group("", auth.RequireAuth), tenants)
+	litehandler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 	return nil
 }
 

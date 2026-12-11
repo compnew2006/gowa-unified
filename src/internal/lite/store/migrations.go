@@ -49,6 +49,78 @@ import (
 //   - PR15 (backups/settings): settings (per-tenant: key becomes
 //     (tenant_id, key)), user_preferences.
 //
+// Auth inventory (PR3, Step 1).
+//
+// Source: Gowa-Lite @ 0814ff8 — server/db/schema.ts (users/sessions/roles/
+// role_permissions/user_preferences DDL), server/db/auth-sessions.ts,
+// server/db/auth-users.ts, server/db/auth-roles.ts,
+// server/middleware/auth.ts, server/services/auth-session-handlers.ts,
+// server/db/crypto.ts, server/rbac.ts, server/ws-bridge/tickets.ts.
+// Frontend contract: src/lib/http.ts (axios baseURL '/api',
+// withCredentials, Bearer token from the auth store) + src/stores/auth.ts.
+//
+// Tables inventoried (Lite shape → Go shape):
+//   - sessions: Lite (token_hash TEXT PK, user_id INTEGER FK users,
+//     expires_at INTEGER ms, created_at INTEGER ms). Go: same columns
+//     PLUS a denormalized tenant_id (decision: denormalize — the tenant
+//     is resolved from the session on every request without joining
+//     users, and the tenant is needed before any user row is read).
+//     tenant_id is NULLABLE, and NULL means platform scope: it is NULL
+//     ONLY for super-admin sessions, mirroring the users.tenant_id
+//     exception in migration 001 (spec R-T1). All other sessions carry
+//     a NOT NULL tenant_id (spec R-T3). Timestamps are INTEGER unix
+//     seconds (Go convention), not Lite's ms.
+//   - roles: Lite (id INTEGER PK, slug/name UNIQUE COLLATE NOCASE,
+//     description, is_system, is_default, created_at/updated_at TEXT).
+//     Go: same, INTEGER timestamps. Seeded with Lite's three system
+//     roles from server/rbac.ts SYSTEM_ROLE_DEFINITIONS: admin (all 32
+//     permission keys), manager (24 keys), agent (11 keys, is_default).
+//   - role_permissions: Lite (role_id INTEGER FK roles ON DELETE
+//     CASCADE, permission_key TEXT, PK (role_id, permission_key)).
+//     Go: identical.
+//   - user_preferences: Lite (user_id INTEGER PK FK users, theme
+//     CHECK(light/dark/system) DEFAULT 'system', language
+//     CHECK(ar/en) DEFAULT 'ar', updated_at TEXT). Go: identical
+//     shape, INTEGER updated_at. Created HERE, not in PR15: the PR3
+//     route PUT /api/me/preferences and GET /api/auth/me (which joins
+//     preferences, like Lite getSessionUser) need the table now; PR15
+//     must not re-create it.
+//   - users.role_id: Lite adds this by guarded ALTER (schema.ts:762):
+//     role_id INTEGER REFERENCES roles(id). Migration 002 adds the
+//     column the same way and backfills it from the legacy role column
+//     (admin → admin role, agent → agent role); super_admin keeps NULL.
+//     Migration 001 is NOT edited.
+//
+// Session mechanism the vendored Lite UI login expects:
+//   - Cookie name: gowa_session (server/security.ts
+//     SESSION_COOKIE_NAME). Set on login/setup: Path=/,
+//     Max-Age=604800 (7 days), HttpOnly; https → Secure + SameSite=None
+//   - Partitioned, http → SameSite=Lax (middleware/auth.ts
+//     setSessionCookie). Cleared on logout / expired session.
+//   - Token format: 32 random bytes as lowercase hex (64 chars,
+//     crypto.randomBytes(32).toString('hex')); the DB stores ONLY the
+//     SHA-256 hex of the token (db/crypto.ts hashSessionToken). The raw
+//     token is returned once, in the login/setup response body
+//     (results.token), and the UI auth store also sends it as
+//     `Authorization: Bearer <token>` (src/lib/http.ts interceptor).
+//     The server accepts Bearer first, cookie second
+//     (extractAuthToken); either is a valid session.
+//   - TTL: 7 days (SESSION_TTL_MS). Expired sessions are deleted on
+//     sight and answer 401 SESSION_EXPIRED (cookie cleared).
+//   - Passwords: bcrypt (db/crypto.ts hashPasswordAsync). Login is
+//     case-insensitive on username (UNIQUE COLLATE NOCASE).
+//   - WS ticket: POST /api/auth/ws-ticket issues a 48-hex-char ticket
+//     from the live session, 30s TTL, single-use, bound to the session
+//     hash (ws-bridge/tickets.ts). PR6 owns the WS handshake that
+//     consumes it; PR3 only issues.
+//   - Passcode bootstrap (Lite Task 1.4/S7): ADMIN_PASSCODE is a
+//     first-admin credential only — dead the moment an active admin
+//     exists. POST /api/auth/setup creates the PLATFORM super-admin
+//     (tenant_id NULL) while no super-admin exists; afterwards the
+//     passcode can neither bootstrap nor log anyone in. Boot logs a
+//     warning when ADMIN_PASSCODE is set but a super-admin already
+//     exists (see registerLiteAPI).
+//
 // Conventions for every migration in this file:
 //   - Timestamps are INTEGER unix seconds (Lite mixes TEXT datetime and
 //     INTEGER; the Go side uses INTEGER everywhere for unambiguous
@@ -121,6 +193,99 @@ CREATE TABLE IF NOT EXISTS tenant_storage_usage (
   used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes >= 0),
   updated_at INTEGER NOT NULL
 );
+`,
+	},
+	{
+		version: 2,
+		name:    "002_auth",
+		sql: `
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  -- Denormalized from users at login (PR3 decision, see the auth
+  -- inventory above). NULL ONLY for super-admin sessions (platform
+  -- scope, spec R-T1); every tenant session carries a NOT NULL
+  -- tenant_id (spec R-T3).
+  tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_tenant_id ON sessions(tenant_id);
+
+CREATE TABLE IF NOT EXISTS roles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  description TEXT NOT NULL DEFAULT '',
+  is_system INTEGER NOT NULL DEFAULT 0,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS role_permissions (
+  role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  permission_key TEXT NOT NULL,
+  PRIMARY KEY (role_id, permission_key)
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  theme TEXT NOT NULL DEFAULT 'system' CHECK(theme IN ('light', 'dark', 'system')),
+  language TEXT NOT NULL DEFAULT 'ar' CHECK(language IN ('ar', 'en')),
+  updated_at INTEGER NOT NULL
+);
+
+-- Lite's guarded ALTER (schema.ts:762): users gains role_id.
+ALTER TABLE users ADD COLUMN role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL;
+
+-- System roles, seeded from Lite server/rbac.ts SYSTEM_ROLE_DEFINITIONS.
+INSERT INTO roles (slug, name, description, is_system, is_default, created_at, updated_at) VALUES
+('admin', 'مسؤول النظام', 'صلاحيات كاملة لإدارة النظام والأدوار والمستخدمين والحسابات', 1, 0, strftime('%s','now'), strftime('%s','now')),
+('manager', 'مشرف الفريق', 'إدارة المحادثات والمجموعات والجدولة والحسابات ومراقبة الفريق', 1, 0, strftime('%s','now'), strftime('%s','now')),
+('agent', 'وكيل خدمة', 'الرد على المحادثات وإضافة الملاحظات والجدولة وقراءة الحسابات المصرح بها', 1, 1, strftime('%s','now'), strftime('%s','now'));
+
+-- admin: all 32 permission keys.
+INSERT INTO role_permissions (role_id, permission_key)
+SELECT r.id, p.column1 FROM roles r, (VALUES
+('chats:read'), ('chats:write'), ('chats:revoke'), ('chats:revoke_own'), ('chats:view_all'), ('chats:assign'), ('chats:close'),
+('notes:read'), ('notes:write'), ('notes:delete'),
+('schedules:read'), ('schedules:write'), ('schedules:manage'),
+('groups:read'), ('groups:write'), ('groups:manage'),
+('accounts:read'), ('accounts:write'), ('accounts:assign'),
+('misc:status.read'), ('misc:channels.manage'), ('misc:calls.reject'),
+('users:read'), ('users:write'), ('users:delete'),
+('roles:read'), ('roles:write'), ('roles:delete'),
+('settings:read'), ('settings:write'),
+('analytics:read')) AS p
+WHERE r.slug = 'admin';
+
+-- manager: 24 keys (Lite rbac.ts).
+INSERT INTO role_permissions (role_id, permission_key)
+SELECT r.id, p.column1 FROM roles r, (VALUES
+('chats:read'), ('chats:write'), ('chats:revoke'), ('chats:view_all'), ('chats:assign'), ('chats:close'),
+('notes:read'), ('notes:write'), ('notes:delete'),
+('schedules:read'), ('schedules:write'), ('schedules:manage'),
+('groups:read'), ('groups:write'), ('groups:manage'),
+('accounts:read'), ('accounts:write'), ('accounts:assign'),
+('misc:status.read'), ('misc:channels.manage'), ('misc:calls.reject'),
+('users:read'), ('roles:read'), ('settings:read')) AS p
+WHERE r.slug = 'manager';
+
+-- agent: 11 keys (Lite rbac.ts, the default role).
+INSERT INTO role_permissions (role_id, permission_key)
+SELECT r.id, p.column1 FROM roles r, (VALUES
+('chats:read'), ('chats:write'), ('chats:revoke_own'), ('chats:assign'), ('chats:close'),
+('notes:read'), ('notes:write'),
+('schedules:read'), ('schedules:write'), ('schedules:manage'),
+('accounts:read')) AS p
+WHERE r.slug = 'agent';
+
+-- Backfill role_id from the legacy role column. super_admin keeps NULL.
+UPDATE users SET role_id = (SELECT id FROM roles WHERE slug = 'admin') WHERE role = 'admin' AND role_id IS NULL;
+UPDATE users SET role_id = (SELECT id FROM roles WHERE slug = 'agent') WHERE role = 'agent' AND role_id IS NULL;
 `,
 	},
 }

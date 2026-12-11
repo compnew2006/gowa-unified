@@ -8,13 +8,11 @@ import (
 
 // Super-admin routes (spec D20/R-T8) — platform scope, under /api/admin.
 //
-// SECURITY NOTE (PR2): these routes are NOT authenticated yet. There is
-// no session store until PR3 (auth), and the brief's Step 6 smoke boot
-// creates the first tenant/plan/admin through these routes before any
-// login flow exists. PR3 MUST wire RequireAuth + a super-admin check in
-// front of this group; until then the routes must not be treated as
-// secured. The group is registered in one place (RegisterAdminRoutes) so
-// PR3 has a single seam to guard.
+// SECURITY (PR3): this group is guarded by RequireAuth +
+// RequireSuperAdmin, wired in registerLiteAPI (src/cmd/rest.go) — the
+// single seam that closed the PR2 interim where /api/admin was
+// unauthenticated. A request with no session gets 401; a tenant user
+// gets 403; only the platform super-admin reaches these handlers.
 
 // RegisterAdminRoutes mounts the super-admin routes on the Lite /api
 // group (r): tenant CRUD, plan CRUD, plan assignment and expiry — all
