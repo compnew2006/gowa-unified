@@ -45,8 +45,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 2 | Plan (`docs/superpowers/plans/2026-12-11-single-binary.md`) | DONE 2026-12-11 |
 | 3 | PR0 repo layout + CI gates | DONE 2026-12-11 (PR #1, merge 2a3f39d; CI green) |
 | 4 | PR1 embed Lite frontend + serve at `/` | DONE 2026-12-11 (PR #2, merge b3ebab1; CI green — Go 1m46s, frontend 18s) |
-| 5 | PR2 tenant/plan model + super-admin | IMPLEMENTED 2026-12-11 (branch feat/lite-pr2-tenancy, SHA in task-2-report.md; NOT pushed, no PR — coordinator handles after review; local gates green except pre-existing sandbox-only usecase failure) |
-| 6 | PR3 auth (admin login/sessions, passcode bootstrap) | TODO |
+| 5 | PR2 tenant/plan model + super-admin | DONE 2026-12-11 (PR #3, merge 1c25e7c; CI green — Go 2m10s, frontend 15s) |
+| 6 | PR3 auth (admin login/sessions, passcode bootstrap) | IN PROGRESS (branch feat/lite-pr3-auth) |
 | 7 | PR4 devices/accounts + gateway connections | TODO |
 | 8 | PR5 unified inbox (read) | TODO |
 | 9 | PR6 send/receive + webhooks | TODO |
@@ -167,3 +167,23 @@ serves the Lite UI + GOWA API with no extra setup.
 - PR2 idle 08:02→12:26 EET (~4.5h): implementation + review round 1 done (4522f79, 8e169a5), then the build coordinator went silent — no push, no PR, no blocker recorded. Cause: coordinator stall, not a technical blocker. Owner caught it by asking «ليه» after repeated «مفيش جديد» reports.
 - FIX (owner order 12:30 EET): (1) hourly report now has a mandatory stall check — «متوقف» after 60 min without activity, never «مفيش جديد» when stalled; (2) new 30-min stall watchdog cron (gowa-unified-stall-watchdog) reports stalls to the parent; (3) takeover rule: if a stall is confirmed twice, the parent takes over the pending mechanical step itself (gates, push, PR) instead of nudging again.
 - Update 12:35 EET (owner): watchdog interval 30m → 15m, stall threshold 60 → 30 min (interval alone wouldn't catch stalls faster).
+- 2026-12-11 (PR2 merged): PR #3, merge 1c25e7c. Unblocked by parent order
+  12:26 EET. The fix-round-1 implementer's handoff never reached the
+  coordinator — commit 8e169a5 (08:02 EET) was found in the branch with its
+  fix-report appendix (23/23 lite tests, corrupt-DB smoke OK). Scoped
+  re-review skipped per the parent's unblock order; coordinator gates + CI
+  green are the verification. Coordinator gates (worktree, 12:26–12:30 EET):
+  go build OK, go vet OK, lite+cmd tests OK, full `go test ./...` green
+  except the sandbox-only usecase failure, rebuild-lite-ui.sh --check OK,
+  smoke boot OK (`/health` 200, `/` Lite HTML, plan + tenant + admin
+  created over HTTP 201). Merge conflict vs main@6a45750 (parent's
+  stall-record commit) in PROGRESS.md only — resolved in-branch (merge
+  cdae8df, kept both blocks: PR2 decisions + stall record). CI green on
+  the merge commit (Go 2m10s, Frontend 15s). Merged main verified locally
+  (build/vet OK, lite+cmd tests pass). Worktree removed, branch deleted
+  (local + remote). Diff surface vs upstream: 2 modified GOWA-owned files
+  (`src/cmd/rest.go` +36 wiring, `src/go.mod` x/crypto indirect→direct,
+  same version) + 11 new files under
+  `src/internal/lite/{store,service,handler}` + tests. Known gap carried
+  to PR3: `/api/admin` unauthenticated until PR3 wires RequireAuth +
+  super-admin check at the RegisterAdminRoutes seam; no deploy before PR3.
