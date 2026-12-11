@@ -251,3 +251,72 @@ func TestRecordSentMessageMarksRead(t *testing.T) {
 	require.True(t, got.IsFromMe)
 	require.Equal(t, "reply", got.Content)
 }
+
+// TestPruneCachedMessagesForRemovedDevices (PR18, spec D32 R-B5):
+// rows whose device_id has no tenant_devices row for the tenant are
+// pruned; rows for a mapped (live) device are kept; another tenant's
+// rows are never touched.
+func TestPruneCachedMessagesForRemovedDevices(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	const (
+		liveA  = "live-dev-a"
+		goneA  = "gone-dev-a"
+		liveB  = "live-dev-b"
+		goneB  = "gone-dev-b"
+		groupA = "111111111111-1111111111@g.us"
+		groupB = "222222222222-2222222222@g.us"
+		chatA  = "333@s.whatsapp.net"
+	)
+	require.NoError(t, st.MapDevice(ctx, liveA, evTenantA, ""))
+	require.NoError(t, st.MapDevice(ctx, liveB, evTenantB, ""))
+
+	seed := func(tenant, device, chat, id string) {
+		_, err := st.UpsertCachedMessages(ctx, tenant, []store.CachedMessage{
+			{ConnectionID: "", DeviceID: device, ChatJID: chat, ID: id,
+				Content: "hi", TimestampMs: now.UnixMilli()},
+		}, store.UpsertCachedOptions{MarkUnreadCandidate: true})
+		require.NoError(t, err)
+	}
+	// Tenant A: live group + live 1:1, stale group + stale 1:1.
+	seed(evTenantA, liveA, groupA, "a-live-group")
+	seed(evTenantA, liveA, chatA, "a-live-dm")
+	seed(evTenantA, goneA, groupA, "a-gone-group")
+	seed(evTenantA, goneA, chatA, "a-gone-dm")
+	// Tenant B: live group + stale group (must survive A's prune).
+	seed(evTenantB, liveB, groupB, "b-live-group")
+	seed(evTenantB, goneB, groupB, "b-gone-group")
+
+	refsA, err := st.ListCachedGroupChatRefs(ctx, evTenantA, nil)
+	require.NoError(t, err)
+	require.Len(t, refsA, 2) // live + stale group refs before pruning
+
+	pruned, err := st.PruneCachedMessagesForRemovedDevices(ctx, evTenantA)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), pruned) // the stale device's 2 rows
+
+	// Stale rows gone, live rows kept (group ref + direct read).
+	refsA, err = st.ListCachedGroupChatRefs(ctx, evTenantA, nil)
+	require.NoError(t, err)
+	require.Len(t, refsA, 1)
+	require.Equal(t, liveA, refsA[0].DeviceID)
+	_, err = st.GetCachedMessage(ctx, evTenantA, "", goneA, groupA, "a-gone-group")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = st.GetCachedMessage(ctx, evTenantA, "", goneA, chatA, "a-gone-dm")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	kept, err := st.GetCachedMessage(ctx, evTenantA, "", liveA, chatA, "a-live-dm")
+	require.NoError(t, err)
+	require.Equal(t, "hi", kept.Content)
+
+	// Tenant B untouched: its stale group ref is still there.
+	refsB, err := st.ListCachedGroupChatRefs(ctx, evTenantB, nil)
+	require.NoError(t, err)
+	require.Len(t, refsB, 2)
+
+	// Second run is a no-op (idempotent).
+	pruned, err = st.PruneCachedMessagesForRemovedDevices(ctx, evTenantA)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), pruned)
+}

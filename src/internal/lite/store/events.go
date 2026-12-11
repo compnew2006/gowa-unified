@@ -263,6 +263,29 @@ ORDER BY connection_id, device_id, chat_jid`, args...)
 	return out, nil
 }
 
+// PruneCachedMessagesForRemovedDevices deletes, for one tenant,
+// every cached_messages row whose device_id no longer has a
+// tenant_devices row for that tenant — the device was removed (PR18,
+// spec D32 R-B2). Existence is by device_id only: tenant_devices has
+// no connection_id column, and the device_id is the storage identity
+// (spec D7) — the same id ingest resolves through GetDeviceTenant, so
+// a cached row can only exist while that mapping exists. Returns the
+// pruned row count. Single statement, tenant-scoped by construction.
+func (s *Store) PruneCachedMessagesForRemovedDevices(ctx context.Context, tenantID string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM cached_messages
+WHERE tenant_id = ?
+  AND NOT EXISTS (
+    SELECT 1 FROM tenant_devices
+    WHERE tenant_devices.tenant_id = cached_messages.tenant_id
+      AND tenant_devices.device_id = cached_messages.device_id
+  )`, tenantID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // CountCachedMessagesByDay counts cached messages in one direction
 // inside a [startMs, endMs) window (PR10 analytics, Lite
 // countMessagesToday in server/db/analytics-repo.ts): tenant-scoped,

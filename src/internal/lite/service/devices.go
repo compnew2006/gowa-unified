@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -1121,6 +1122,7 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 		}
 		_ = s.store.UnmapDevice(ctx, id)
 		_ = s.store.DeleteConnectionDevice(ctx, tenantID, rt.connID, id)
+		s.pruneRemovedDeviceCache(ctx, tenantID)
 		return nil
 	}
 	dev, slotID, err := s.resolveEmbedded(ctx, id)
@@ -1133,6 +1135,7 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 				_ = s.store.UnmapDevice(ctx, key)
 			}
 		}
+		s.pruneRemovedDeviceCache(ctx, tenantID)
 		return nil
 	}
 	if !errors.Is(err, store.ErrNotFound) {
@@ -1156,7 +1159,26 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 			_ = s.store.UnmapDevice(ctx, key)
 		}
 	}
+	s.pruneRemovedDeviceCache(ctx, tenantID)
 	return nil
+}
+
+// pruneRemovedDeviceCache deletes the tenant's cached_messages rows
+// for devices that no longer exist (PR18, spec D32: the removal hook
+// — every removal path funnels through DeleteDevice, and the prune is
+// tenant-wide, so it also cleans rows orphaned before this PR). It is
+// fail-silent like the UnmapDevice calls around it: a failed prune
+// must never fail a device delete. The pruned count is logged
+// (dedup-job precedent).
+func (s *DeviceService) pruneRemovedDeviceCache(ctx context.Context, tenantID string) {
+	n, err := s.store.PruneCachedMessagesForRemovedDevices(ctx, tenantID)
+	if err != nil {
+		log.Printf("lite devices: prune cached messages for tenant %s failed: %v", tenantID, err)
+		return
+	}
+	if n > 0 {
+		log.Printf("lite devices: pruned %d stale cached messages for tenant %s", n, tenantID)
+	}
 }
 
 // dedupeKeys returns the keys in order with duplicates and empties

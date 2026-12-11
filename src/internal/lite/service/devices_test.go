@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
@@ -576,4 +577,41 @@ func TestDeviceStatusAndQRImageSuperAdmin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "image/png", ct)
 	require.Equal(t, png, data)
+}
+
+// TestDeviceDeletePrunesCachedMessages (PR18, spec D32 R-B2/R-B4):
+// deleting a device prunes its cached_messages rows (the delete hook),
+// while another live device's rows survive.
+func TestDeviceDeletePrunesCachedMessages(t *testing.T) {
+	st := openTestStore(t)
+	ctx, tenant := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	svc := testDeviceService(t, st, fake)
+	bg := context.Background()
+	now := time.Now()
+
+	created, err := svc.CreateDevice(ctx, "gone", "", "")
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(bg, "kept", tenant.ID, ""))
+
+	seed := func(device, chat, id string) {
+		_, err := st.UpsertCachedMessages(bg, tenant.ID, []store.CachedMessage{
+			{ConnectionID: "", DeviceID: device, ChatJID: chat, ID: id,
+				Content: "hi", TimestampMs: now.UnixMilli()},
+		}, store.UpsertCachedOptions{MarkUnreadCandidate: true})
+		require.NoError(t, err)
+	}
+	seed(created.ID, "111111111111-1111111111@g.us", "gone-group")
+	seed(created.ID, "333@s.whatsapp.net", "gone-dm")
+	seed("kept", "111111111111-1111111111@g.us", "kept-group")
+
+	require.NoError(t, svc.DeleteDevice(ctx, created.ID, ""))
+
+	_, err = st.GetCachedMessage(bg, tenant.ID, "", created.ID, "111111111111-1111111111@g.us", "gone-group")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = st.GetCachedMessage(bg, tenant.ID, "", created.ID, "333@s.whatsapp.net", "gone-dm")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	kept, err := st.GetCachedMessage(bg, tenant.ID, "", "kept", "111111111111-1111111111@g.us", "kept-group")
+	require.NoError(t, err)
+	require.Equal(t, "hi", kept.Content)
 }
