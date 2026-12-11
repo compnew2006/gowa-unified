@@ -47,8 +47,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 4 | PR1 embed Lite frontend + serve at `/` | DONE 2026-12-11 (PR #2, merge b3ebab1; CI green — Go 1m46s, frontend 18s) |
 | 5 | PR2 tenant/plan model + super-admin | DONE 2026-12-11 (PR #3, merge 1c25e7c; CI green — Go 2m10s, frontend 15s) |
 | 6 | PR3 auth (admin login/sessions, passcode bootstrap) | DONE 2026-12-11 (PR #4, merge 3eb38f6; CI green — Go 2m39s, frontend 23s) |
-| 7 | PR4 devices/accounts + gateway connections | IN PROGRESS (branch feat/lite-pr4-devices) |
-| 8 | PR5 unified inbox (read) | TODO |
+| 7 | PR4 devices/accounts + gateway connections | DONE 2026-12-11 (PR #5, merge 6d536bd; CI green — Go 2m20s, frontend 15s) |
+| 8 | PR5 unified inbox (read) | IN PROGRESS (branch feat/lite-pr5-inbox) |
 | 9 | PR6 send/receive + webhooks | TODO |
 | 10 | PR7 schedules | TODO |
 | 11 | PR8 canned responses | TODO |
@@ -211,3 +211,28 @@ serves the Lite UI + GOWA API with no extra setup.
   deferred to final triage. PR9 carry-over: Setup counts ALL
   super-admins — PR9 must define super-admin deactivation/recovery
   semantics (a deactivated sole super-admin blocks Setup forever).
+- 2026-12-11 (PR4 merged): PR #5, merge 6d536bd. Devices + gateway
+  connections (spec D7/D8, D13–D20): migration 003 (gowa_connections +
+  user_device_access); GatewayService + remote GOWA client (Basic Auth,
+  per-connection webhook secret, AES-256-GCM enc:v1: secrets, probe on
+  save); DeviceService over GOWA's IDeviceUsecase (JID identity);
+  20 routes behind RequireAuth. Review ❌ → fix round 1/5 (c3876a8:
+  C1 DNS hostnames validate, C2 atomic MigrateDeviceMapping, I1 remote
+  devices filtered by tenant mapping, I2 remote devices in GET /devices
+  + server-side resolution, I3 no-redirect binary client, I4
+  super-admin reads via TenantFromSession) → scoped re-review GO
+  (all 6 addressed, no scope creep, no new breakage). CI green (Go
+  2m20s, Frontend 15s). Merged main verified locally (build/vet OK,
+  lite+cmd tests pass). Worktree removed, branch deleted. Diff surface
+  vs upstream: 1 modified GOWA-owned file (`src/cmd/rest.go`, mount +
+  ordering comment) + new files under `src/internal/lite/{store,
+  service,handler}` + tests. Rulings: R5 mount-order fix (admin group
+  LAST — standing rule); R6 no permission checks (PR9 owns RBAC); R7
+  no adopt/claim flow (deferred gap); R8 no CONNECTION_HAS_DEVICES
+  gate (lands with PR5 caches); R9 super-admin owns no devices (read
+  visibility only); R10 reconnect 500 pass-through; R11 mount-order
+  trap documented. Re-review observations deferred to final triage:
+  (1) zero-known comment says DEVICE_CONNECTION_UNKNOWN but code
+  returns NOT_FOUND; (2) zero-known path has no direct test; (3)
+  connection-less op on a mapped device whose gateway is down yields
+  404 rather than unreachable (disappears with PR5 caches).
