@@ -49,6 +49,11 @@ rollout a single artifact.
     itself is still delivered) and one tenant's overage never blocks
     another tenant. Existing tenants are never instantly flagged
     over-quota by the new cap.
+11. After Setup (and on login), the platform super-admin lands on the
+    platform admin area (tenants/plans) — never on a tenant screen
+    whose numbers 403 for it. R20 stands: the super-admin is never let
+    through tenant gates and never implicitly reads tenant data; the
+    fix is the landing, not the gate.
 
 ## 3. Out of scope (what we will NOT do)
 
@@ -156,6 +161,15 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   another tenant's download proceeds; deleting a file lowers the
   tenant's usage after reconciliation; a tenant with no quota set
   (0 = unlimited) is unaffected.
+- [ ] PR18 — super-admin first-run landing (owner bug report 2026-12-11):
+  after Setup/login the super-admin lands on the platform admin area
+  (tenants/plans), never on a tenant screen whose numbers 403 for it;
+  R20 stands — verify: the super-admin still gets 403 on
+  `/api/analytics/overview` and `/api/analytics/agents` (existing
+  test kept); the Setup response marks the user platform-scoped
+  (`tenant_id` null); the `/api/admin` surface the landing needs is
+  reachable by the super-admin session; the Lite redirect is covered
+  by a Lite frontend test + the re-vendor check.
 - [ ] Final — whole-branch verify + converge + archive: full gates,
   upstream-merge dry run, smoke boot, tenancy smoke, spec archive.
 
@@ -357,6 +371,65 @@ on every material claim in the plan and in review findings.
   per PR14's ruling, so backfill-by-scan is not attempted). When a
   quota is first set for a tenant, enforcement applies to new
   downloads only; existing usage is not retroactively counted.
+- **D23 — Super-admin first-run landing (owner bug report 2026-12-11
+  ~22:47 EET, found in local testing on main @915de0f; PR18, parent
+  rulings R-L1–R-L5).** The bug: after Setup the UI reports the
+  super-admin account created successfully, then opens a dashboard
+  whose numbers 403 — the same dashboard loads fine for a trial
+  tenant admin. The mechanism, verified in code [مؤكد]: R20 (PR9 fix
+  round 1, I1) denies the platform super-admin at the
+  `RequirePermission` gate by design (`rbac.go:125-133` — its session
+  carries all 31 keys, but passing would be implicit tenant
+  permission; its authority is `/api/admin` only), and
+  `analytics_test.go:122-127` explicitly asserts the super-admin gets
+  403 on BOTH `/api/analytics/overview` and `/api/analytics/agents`.
+  The landing itself is a UI decision, also verified in code: Setup
+  navigates unconditionally to `/chats` (Lite `src/pages/setup.tsx:62`)
+  and Login does the same (`src/pages/login.tsx:45`), while the UI has
+  no super-admin concept at all — zero files reference `/api/admin`
+  and no tenants/plans screen exists in Lite `src/pages/`. So the
+  super-admin has no screen built for it: every entry point sends it
+  to tenant screens whose gated endpoints 403.
+  (R-L1) First-run landing: the platform admin area (tenants/plans),
+  NOT a platform dashboard with cross-tenant numbers. The
+  super-admin's job is managing tenants + plans (R-T8, `/api/admin`
+  platform scope). A platform dashboard with cross-tenant numbers is
+  a new feature (new platform-scope analytics endpoint + new UI
+  screen) and is deferred — the bug is the landing, not missing
+  numbers; aggregate tenant numbers also edge toward the data the
+  hard rule protects, so they need their own owner decision.
+  (R-L2) Where the fix lives: the Lite UI, then re-vendor. The Go
+  backend cannot change client-side navigation or conjure a UI screen,
+  so the fix requires a Lite change (in `~/workspace/Gowa-Lite`) +
+  re-vendor via `rebuild-lite-ui.sh` into gowa-unified. The Lite
+  change: (a) a tenants/plans admin screen consuming the existing
+  `/api/admin` endpoints (PR2); (b) the Setup + Login redirect branches
+  on platform scope — the Setup/login response already carries
+  `tenant_id: null` for the super-admin (PR3), so the signal exists,
+  no backend change needed for it — super-admin → admin area, tenant
+  user → `/chats` as today; (c) nav gating so the super-admin is not
+  offered tenant screens whose gated endpoints 403.
+  (R-L3) HARD RULE: R20 stands, unchanged. The super-admin is never
+  let through tenant gates and never implicitly reads tenant data. The
+  fix is the landing/UX, not the gate. No tenant endpoint is widened
+  and no platform analytics endpoint is smuggled into the tenant
+  dashboard.
+  (R-L4) Regression tests (Go side, PR18): (i) keep the existing R20
+  403 tests (`analytics_test.go:122-127` + any other
+  super-admin-denied tests) — they must still pass; (ii) new tests
+  asserting the first-run contract the landing relies on: Setup
+  returns a platform-scoped user (`tenant_id` null) AND the
+  `/api/admin` surface (plan/tenant CRUD) is reachable by that
+  super-admin session — i.e. the landing target the UI will send it
+  to actually works. The UI redirect itself is verified by a Lite
+  frontend test in the Lite repo + the re-vendor check
+  (`rebuild-lite-ui.sh --check`), since the Go backend cannot test
+  client-side navigation.
+  (R-L5) Ponytail-full: smallest change; reuse the existing
+  `/api/admin` endpoints (no new backend routes unless the admin
+  screen needs one that does not exist — if so, record it); reuse
+  existing helpers; reviewer flags unnecessary code. One PR, gates
+  green, CI green, merge when green. No live deploy.
 
 ## Appendix — Uncomfortable truths (Expert Council)
 

@@ -409,7 +409,25 @@
 
 **Migration:** 014 (next number; PR15 is 013, PR16 has no migration): `plans.disk_quota_bytes` (INTEGER, default 0 = unlimited) + the per-tenant media-inventory table (`tenant_id` NOT NULL). Update the inventory comment block atop `src/internal/lite/store/migrations.go` (PR17 owns these; do NOT re-create tables owned by earlier PRs). `storage_quota_bytes` keeps its existing meaning — do NOT redefine it.
 
-### Task 18: Final — whole-branch verify + converge + archive
+### Task 18: PR18 — super-admin first-run landing
+
+**Files:**
+- Lite change (in `~/workspace/Gowa-Lite`, committed there first — separate repo, separate commit): a tenants/plans admin screen consuming the existing `/api/admin` endpoints (PR2); the Setup + Login redirect branches on platform scope (`tenant_id` null → admin area, else `/chats` as today); nav gating so the super-admin is not offered tenant screens whose gated endpoints 403. Update the pinned Lite HEAD the rebuild script checks (PR1 mechanism) after the Lite commit, then re-vendor with `scripts/rebuild-lite-ui.sh` (vendored `dist/` + `LICENSE-GOWA-LITE` verification as usual). Update `src/internal/lite/ui/inventory.md` if the new screen adds UI callers for `/api/admin` routes (they are currently among the server routes with no caller).
+- Go side (this repo): regression tests only — new test file(s) under `src/internal/lite/handler/` and/or `src/internal/lite/service/` asserting the first-run contract (see Interfaces). NO new backend routes unless the admin screen needs one that does not exist — if so, record it in the report and keep it minimal (Ponytail).
+
+**Interfaces:**
+- Consumes: PR2 `/api/admin` (plan/tenant CRUD, super-admin only), PR3 Setup/login (platform-scoped user, `tenant_id` null), PR9 R20 (super-admin denied at tenant gates — UNCHANGED)
+- Produces: a working first-run landing for the super-admin (Lite redirect + admin screen) + backend contract tests
+- Tenancy: R20 stands — the super-admin is never let through tenant gates and never implicitly reads tenant data. The fix is the landing/UX, not the gate. A platform dashboard with cross-tenant numbers is OUT of scope (deferred — needs its own owner decision).
+
+**Steps:**
+- [ ] Step 1: Verify the Lite redirect sites (`src/pages/setup.tsx:62`, `src/pages/login.tsx:45`) + the `/api/admin` shapes the new screen will call + the Setup response's platform-scope marker. Write failing tests: (Go) the R20 403 tests still pass (existing — keep, do not rewrite); (Go, new) Setup returns a platform-scoped user (`tenant_id` null) and the `/api/admin` surface is reachable by that super-admin session; (Lite, new frontend test) Setup/login redirects a platform-scoped user to the admin area and a tenant user to `/chats`.
+- [ ] Step 2: Run tests — expect FAIL (RED evidence: the Lite redirect test fails on the unconditional `/chats` navigation; the Go contract tests fail if the admin surface is unreachable).
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; Lite change + re-vendor + Go tests; do NOT widen any tenant endpoint; do NOT weaken R20).
+- [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check (`bash scripts/rebuild-lite-ui.sh --check`), smoke boot (super-admin Setup → admin area reachable; tenant admin dashboard numbers still load).
+- [ ] Step 5: Commit on branch `feat/lite-pr18-super-admin-landing`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks).
+
+### Task 19: Final — whole-branch verify + converge + archive
 
 **Files:**
 - Modify: `PROGRESS.md` (all items DONE, final diff surface, upstream merge result)
@@ -430,8 +448,8 @@
 
 ## Self-Review (plan vs spec)
 
-- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 18 step 4. §2.7 (gates) → per-PR gates + Task 18 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 18 step 6. §2.9 (English-only names) → PR16 (Task 16). §2.10 (real storage limit) → PR17 (Task 17).
+- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 19 step 4. §2.7 (gates) → per-PR gates + Task 19 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 19 step 6. §2.9 (English-only names) → PR16 (Task 16). §2.10 (real storage limit) → PR17 (Task 17). §2.11 (super-admin landing) → PR18 (Task 18).
 - Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; billing/payment collection (super-admin assigns plans manually); no live deploy. The silo model is a deployment option, not the product model.
 - Type/signature consistency: every task's Produces block names the exact symbols the next task Consumes; the implementer's report must record the actual signatures, and the next task's brief carries them verbatim.
 - Review Focus: all eight failure modes have owning tasks with tests (PR3, PR5, PR6, PR7, PR3/PR15, tenancy leak per PR, quotas in PR4/PR9/PR6, expiry in PR3).
-- Proportion: the plan is longer than the spec because 18 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
+- Proportion: the plan is longer than the spec because 19 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
