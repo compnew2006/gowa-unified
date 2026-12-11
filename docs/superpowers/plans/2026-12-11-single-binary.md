@@ -370,7 +370,25 @@
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
 - [ ] Step 5: Commit on branch `feat/lite-pr15-backups-settings`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 16: Final — whole-branch verify + converge + archive
+### Task 16: PR16 — English-only device/account names on creation
+
+**Files:**
+- Modify: the creation-endpoint validation in `src/internal/lite/service/` + `src/internal/lite/handler/` (exact files confirmed by the implementer from the PR4 code — device creation and account creation handlers; reuse the existing validation helper if one exists, e.g. the shared `decodeJSON`/validation path — do NOT invent a second validator).
+- Test: extend the existing handler/service tests for creation (new test file only if no suitable test file exists).
+
+**Interfaces:**
+- Consumes: PR4 devices/accounts (creation endpoints), PR9 RBAC (gates unchanged)
+- Produces: English-only name validation on creation (`^[A-Za-z][A-Za-z0-9 _-]*$` → 400 naming the rule)
+- Tenancy: creation endpoints are already tenant-scoped; the rule applies to all tenants, no per-tenant override. Cross-tenant leak test: not applicable to a validation-only change, but the existing creation tests must still pass with tenant scoping intact.
+
+**Steps:**
+- [ ] Step 1: Inventory the creation endpoints for devices and accounts from `src/internal/lite/ui/inventory.md` + the PR4 handlers; confirm which name field each creation endpoint accepts and where its validation lives today. Write failing tests: Arabic name → 400, other-script name → 400, symbol-only / empty / leading-digit / leading-space names → 400, valid English names (letters, digits, space, hyphen, underscore, leading letter) → 201/200. Include a test proving an existing non-English-named device is untouched (read/list still works — grandfathering).
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full: reuse the existing validation helper if one exists; if a rename endpoint shares the same helper it inherits the rule — record that in the report; do NOT rebuild the vendored Lite UI — the API error is the enforcement).
+- [ ] Step 4: Run tests + `go vet` — expect PASS.
+- [ ] Step 5: Commit on branch `feat/lite-pr16-english-names`, push, `gh pr create`, merge when gates are green. Record diff surface.
+
+### Task 17: Final — whole-branch verify + converge + archive
 
 **Files:**
 - Modify: `PROGRESS.md` (all items DONE, final diff surface, upstream merge result)
@@ -391,8 +409,8 @@
 
 ## Self-Review (plan vs spec)
 
-- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 16 step 4. §2.7 (gates) → per-PR gates + Task 16 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 16 step 6.
+- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 17 step 4. §2.7 (gates) → per-PR gates + Task 17 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 17 step 6. §2.9 (English-only names) → PR16 (Task 16).
 - Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; billing/payment collection (super-admin assigns plans manually); no live deploy. The silo model is a deployment option, not the product model.
 - Type/signature consistency: every task's Produces block names the exact symbols the next task Consumes; the implementer's report must record the actual signatures, and the next task's brief carries them verbatim.
 - Review Focus: all eight failure modes have owning tasks with tests (PR3, PR5, PR6, PR7, PR3/PR15, tenancy leak per PR, quotas in PR4/PR9/PR6, expiry in PR3).
-- Proportion: the plan is longer than the spec because 16 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
+- Proportion: the plan is longer than the spec because 17 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.

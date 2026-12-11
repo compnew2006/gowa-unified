@@ -59,7 +59,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 16 | PR13 business hours | DONE 2026-12-11 (PR #14, merge a4dea54; CI green — Go 2m30s, frontend 11s) |
 | 17 | PR14 dedup job | DONE 2026-12-11 (PR #15, merge 935cee9; CI green — Go 2m46s, frontend 23s) |
 | 18 | PR15 backups + settings | IN PROGRESS (branch feat/lite-pr15-backups-settings) |
-| 19 | Final verify + converge + archive | TODO |
+| 19 | PR16 English-only device/account names on creation | TODO (queued after PR15, before Final — owner order 2026-12-11 ~22:35 EET) |
+| 20 | Final verify + converge + archive | TODO |
 
 **Decisions log**
 - 2026-12-11: repo name `gowa-unified`, public (GOWA MIT; Gowa-Lite Proprietary — see NOTICE.md; corrected 2026-12-11, was wrongly "both parents public/MIT"). Fresh repo
@@ -475,3 +476,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **Ponytail adopted 2026-12-11 (owner order ~20:01 EET)**
 - Ponytail (DietrichGebert/ponytail, MIT, 209,141 stars): "lazy senior dev" rules — smallest change that fully solves the task, reuse-first ladder (existing code → stdlib/platform → installed dep → one line → minimum code), deletion beats addition, bug fix at the root cause once. Installed as workspace skill `ponytail` (verbatim SKILL.md). Adoption doc: docs/superpowers/ponytail.md (force-added, like spec/plan).
 - Level: full (default). NOT ultra (never question the owner's ordered scope), NOT lite (no questions to the owner). Applies inside the plan's task boundaries from PR12 onward; reviewer in every PR must flag unnecessary new code. Never cut: tenant isolation, auth, validation, error handling, security, tests for non-trivial logic. Benchmark claims (-53% code, -45% tokens) are the author's own, not a promise here — expected gain is smaller diffs + reuse-first reviews.
+
+**PR16 queued 2026-12-11 (owner order ~22:35 EET) — English-only device/account names on creation**
+- Queued as PR16, after PR15 merges and before Final verify. Spec §2 criterion 9 + §5 checklist + decision D21 (R-N1–R-N5); plan Task 16 inserted, Final renumbered to Task 17.
+- Parent decisions (recorded in the spec, not re-asked): (R-N1) rule `^[A-Za-z][A-Za-z0-9 _-]*$`, reject anything else with 400 naming the rule; (R-N2) scope = creation endpoints for devices and accounts, tenant-scoped, all tenants, no per-tenant override — a rename sharing the same validation helper inherits the rule; (R-N3) existing non-English names grandfathered, never renamed/blocked; (R-N4) server-side enforcement in Go only, do NOT rebuild the vendored Lite UI; (R-N5) Ponytail-full, smallest change, reuse the existing validation helper if one exists, one small test per risky path. One PR, gates green, CI green, merge when green. No live deploy.

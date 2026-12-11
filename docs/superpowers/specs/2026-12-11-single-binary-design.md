@@ -36,6 +36,12 @@ rollout a single artifact.
    (`max_devices`), user creation (`max_users`), and media upload/ingest
    (storage quota); an expired tenant's login is blocked with a renewal
    notice and its data is retained.
+9. When a device or account is created, its name is English-only: it
+   matches `^[A-Za-z][A-Za-z0-9 _-]*$` (starts with an English letter,
+   then English letters, digits, space, hyphen or underscore); anything
+   else is rejected with 400 and a clear error naming the rule. Existing
+   devices/accounts with non-English names are grandfathered — never
+   renamed, never blocked.
 
 ## 3. Out of scope (what we will NOT do)
 
@@ -127,6 +133,13 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   dry-run reports without linking.
 - [ ] PR15 — backups + settings (6h scheduled backup of `gowa-lite.db`,
   settings API) — verify: backup file appears on schedule and restores.
+- [ ] PR16 — English-only device/account names on creation (owner order
+  2026-12-11): name must match `^[A-Za-z][A-Za-z0-9 _-]*$`; anything
+  else → 400 naming the rule; existing non-English names
+  grandfathered; server-side enforcement only, no UI rebuild — verify:
+  Arabic/other-script/symbol/empty/leading-digit names are rejected
+  with 400; valid English names create fine; an existing Arabic-named
+  device still works untouched.
 - [ ] Final — whole-branch verify + converge + archive: full gates,
   upstream-merge dry run, smoke boot, tenancy smoke, spec archive.
 
@@ -248,6 +261,24 @@ on every material claim in the plan and in review findings.
   super-admin bypasses tenant scoping; tenant admins are scoped to
   their tenant. Why: platform administration and tenant administration
   are different authorities and must not share a route space.
+- **D21 — English-only device/account names on creation (owner order
+  2026-12-11 ~22:35 EET; PR16, parent rulings R-N1–R-N5):** (R-N1) Rule:
+  the name must match `^[A-Za-z][A-Za-z0-9 _-]*$` — starts with an
+  English letter, then English letters, digits, space, hyphen or
+  underscore. Anything else (Arabic/other scripts, other symbols,
+  empty, leading digit/space) is rejected with 400 and a clear error
+  naming the rule. (R-N2) Scope: creation endpoints for devices and
+  accounts (tenant-scoped, all tenants, no per-tenant override). If a
+  rename endpoint shares the same validation helper it inherits the
+  rule. (R-N3) Grandfathering: existing devices/accounts with
+  non-English names are never renamed and never blocked; only new
+  creations are constrained. (R-N4) Enforcement is server-side in Go
+  only; the vendored Lite UI is NOT rebuilt for this — the API error
+  is the enforcement and the UI surfaces it. (R-N5) Ponytail-full:
+  smallest change; reuse the existing validation helper if one exists;
+  one small test per risky path; the reviewer flags unnecessary code.
+  Why: the owner ordered English-only names for new devices/accounts;
+  server-side enforcement keeps the rule true regardless of client.
 
 ## Appendix — Uncomfortable truths (Expert Council)
 
