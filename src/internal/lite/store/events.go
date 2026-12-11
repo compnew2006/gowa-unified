@@ -215,6 +215,38 @@ func (s *Store) MaxCachedSeq(ctx context.Context) (int64, error) {
 	return max.Int64, nil
 }
 
+// CountCachedMessagesByDay counts cached messages in one direction
+// inside a [startMs, endMs) window (PR10 analytics, Lite
+// countMessagesToday in server/db/analytics-repo.ts): tenant-scoped,
+// revoked excluded, messages without a timestamp never counted
+// (timestamp_ms 0 is outside any real day window). A non-empty pairs
+// list scopes the count to those (connection_id, device_id) pairs
+// (Lite's pairClause); empty pairs mean unrestricted.
+func (s *Store) CountCachedMessagesByDay(ctx context.Context, tenantID string, pairs []DeviceAccessPair, isFromMe bool, startMs, endMs int64) (int, error) {
+	args := []any{tenantID, boolToInt(isFromMe), startMs, endMs}
+	pairSQL := ""
+	if len(pairs) > 0 {
+		var sb strings.Builder
+		sb.WriteString(" AND (connection_id, device_id) IN (")
+		for i, p := range pairs {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("(?, ?)")
+			args = append(args, p.ConnectionID, p.DeviceID)
+		}
+		sb.WriteString(")")
+		pairSQL = sb.String()
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cached_messages
+WHERE tenant_id = ? AND is_from_me = ? AND is_revoked = 0
+  AND timestamp_ms >= ? AND timestamp_ms < ?`+pairSQL, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // GetCachedMessage returns one cached message, or ErrNotFound (also
 // when the row belongs to another tenant).
 func (s *Store) GetCachedMessage(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id string) (*CachedMessage, error) {
