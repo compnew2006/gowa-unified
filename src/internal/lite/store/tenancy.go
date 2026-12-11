@@ -578,6 +578,30 @@ FROM tenant_devices WHERE tenant_id = ? ORDER BY device_id`, tenantID)
 	return out, rows.Err()
 }
 
+// ListAllDeviceMappings returns every device mapping (platform scope —
+// the super-admin device list, spec D20). Tenant callers must use
+// ListDevicesByTenant.
+func (s *Store) ListAllDeviceMappings(ctx context.Context) ([]DeviceMapping, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT device_id, tenant_id, alias, created_at
+FROM tenant_devices ORDER BY device_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeviceMapping
+	for rows.Next() {
+		var m DeviceMapping
+		var created int64
+		if err := rows.Scan(&m.DeviceID, &m.TenantID, &m.Alias, &created); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = fromUnix(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // CountDevicesByTenant returns how many devices a tenant has (quota input).
 func (s *Store) CountDevicesByTenant(ctx context.Context, tenantID string) (int, error) {
 	var n int

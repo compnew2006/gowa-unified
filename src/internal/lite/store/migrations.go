@@ -121,6 +121,57 @@ import (
 //     warning when ADMIN_PASSCODE is set but a super-admin already
 //     exists (see registerLiteAPI).
 //
+// Devices/gateways inventory (PR4, Step 1).
+//
+// Source: Gowa-Lite @ 0814ff8 — server/db/schema.ts (gowa_connections /
+// user_device_access DDL), server/gowa/{types,transport,probe,config,
+// url-validation,auth}.ts (remote client semantics), server/routes/
+// devices.ts + gateway-connections.ts, server/services/
+// device-{accounts,login,manage}-handlers.ts + connection-device-list.ts
+// + gateway-binding.ts, server/db/gateway-registry-repo.ts,
+// server/db/config-repo.ts (account aliases live in the settings JSON
+// key 'account_aliases' — NOT a table).
+//
+// Tables created by migration 003 (this PR):
+//   - gowa_connections: Lite DDL verbatim PLUS a NOT NULL tenant_id
+//     (spec D15/R-T3 — gateway connections are tenant-owned; Lite's
+//     global UNIQUE(name) becomes UNIQUE(tenant_id, name) so two
+//     tenants may both name a connection "Main"). Passwords and
+//     webhook secrets are stored AES-256-GCM encrypted (enc:v1:…,
+//     mirroring Lite server/db/crypto.ts; key from GOWA_SETTINGS_SECRET
+//     or a <dbPath>.key file, mode 0600). Timestamps are INTEGER unix
+//     seconds (Go convention), not Lite's TEXT datetimes.
+//   - user_device_access: Lite DDL verbatim (connection_id, user_id,
+//     device_id — PK on all three) PLUS a NOT NULL tenant_id (D15).
+//     PR4 creates the table only: per-user device access enforcement
+//     lands in PR9 (roles/permissions), which adds the helpers.
+//   - tenant_devices (migration 001) already carries the per-tenant
+//     device alias — Lite's settings-JSON aliases are NOT ported.
+//
+// The embedded device manager is the DEFAULT connection (spec D8): it
+// has no gowa_connections row. Its id in API responses is "" — Lite's
+// TRANSITIONAL_CONNECTION_ID (shared/gateway-identity.ts) — and its
+// display name is "Embedded".
+//
+// Remote client semantics mirrored from Lite's gowa-client.ts:
+//   - Base URL + Basic Auth (username+password both set, else no
+//     header), Accept: application/json, 15s default timeout,
+//     16 MiB JSON cap / 64 MiB asset cap.
+//   - GOWA envelope {code, message, results}: 401 → GOWA_UNAUTHORIZED
+//     (502), 504/520–524 → GOWA_UNREACHABLE (timed out), other
+//     non-2xx → upstream status when 4xx else 502, missing/invalid
+//     envelope → NOT_GOWA_SERVER (502).
+//   - Probe = GET /devices (8s) + GET /app/info (6s, best-effort).
+//   - URL validation mirrors validateGowaUrl: http/https only,
+//     metadata/link-local hosts always blocked, private hosts blocked
+//     by default (BLOCK_PRIVATE_GOWA_URL=false opts out, loopback
+//     always allowed, GOWA_URL_ALLOWLIST admits literal IPs only).
+//   - Probing is IMPLICIT on save: creating/updating an enabled
+//     connection probes it and rejects a failed probe with 400
+//     CONNECTION_PROBE_FAILED; a disabled connection is never probed.
+//     POST /:id/test probes saved values (merged with body overrides)
+//     and updates the stored status; POST /test probes candidates only.
+//
 // Conventions for every migration in this file:
 //   - Timestamps are INTEGER unix seconds (Lite mixes TEXT datetime and
 //     INTEGER; the Go side uses INTEGER everywhere for unambiguous
@@ -286,6 +337,47 @@ WHERE r.slug = 'agent';
 -- Backfill role_id from the legacy role column. super_admin keeps NULL.
 UPDATE users SET role_id = (SELECT id FROM roles WHERE slug = 'admin') WHERE role = 'admin' AND role_id IS NULL;
 UPDATE users SET role_id = (SELECT id FROM roles WHERE slug = 'agent') WHERE role = 'agent' AND role_id IS NULL;
+`,
+	},
+	{
+		version: 3,
+		name:    "003_devices_gateways",
+		sql: `
+CREATE TABLE IF NOT EXISTS gowa_connections (
+  id TEXT PRIMARY KEY,
+  -- Tenant owner (spec D15/R-T3). Lite has no tenant_id; the Go side
+  -- adds it — a connection belongs to exactly one tenant.
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL COLLATE NOCASE,
+  url TEXT NOT NULL,
+  username TEXT NOT NULL DEFAULT '',
+  -- AES-256-GCM ciphertext (enc:v1:…), see service/gateway.go. Never
+  -- plaintext, never rendered to the API (only has_password is).
+  password_enc TEXT NOT NULL DEFAULT '',
+  webhook_secret_enc TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'unknown'
+    CHECK(status IN ('unknown', 'connected', 'connecting', 'unreachable', 'auth_failed', 'disabled')),
+  last_error TEXT NOT NULL DEFAULT '',
+  last_checked_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(tenant_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_gowa_connections_tenant_id ON gowa_connections(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_gowa_connections_enabled ON gowa_connections(enabled);
+
+CREATE TABLE IF NOT EXISTS user_device_access (
+  connection_id TEXT NOT NULL DEFAULT '',
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  -- Tenant owner (spec D15/R-T3). Lite has no tenant_id; the Go side
+  -- adds it. PR9 owns the access helpers for this table.
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, user_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_device_access_user ON user_device_access(connection_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_user_device_access_tenant ON user_device_access(tenant_id);
 `,
 	},
 }
