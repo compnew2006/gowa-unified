@@ -1,0 +1,1 @@
+async function e(e){let t=await e.arrayBuffer(),n=new Uint8Array(t),r=``,i=32768;for(let e=0;e<n.length;e+=i)r+=String.fromCharCode(...n.subarray(e,e+i));return{filename:e.name||`image.png`,mimeType:e.type||`image/png`,dataBase64:btoa(r)}}export{e as t};

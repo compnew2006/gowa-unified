@@ -1,8 +1,8 @@
 name: Lite CI
 
-# Gates per PR (spec D12): go build, go vet, go test ./... from src/.
-# The frontend job is a stub until PR1 vendors the Lite UI
-# under src/internal/lite/ui/ (then: npm run build + tsc --noEmit).
+# Gates per PR (spec D12): go build, go vet, go test ./... from src/,
+# plus a vendored-frontend check: rebuild the Lite UI from the pinned
+# Lite commit and fail if src/internal/lite/ui/dist/ differs.
 on:
   pull_request:
 
@@ -31,10 +31,27 @@ jobs:
         run: go test ./...
 
   frontend:
-    name: Frontend (stub)
+    name: Frontend (vendored dist matches pinned Lite build)
     runs-on: ubuntu-latest
     steps:
-      # TODO (PR1): run `npm run build` + `tsc --noEmit` from
-      # src/internal/lite/ui once the Lite UI is vendored there.
-      - name: Frontend checks (not yet wired)
-        run: 'echo "TODO (PR1): npm run build + tsc --noEmit from src/internal/lite/ui"'
+      - uses: actions/checkout@v7
+
+      # Pinned Lite commit (spec D5) — must match PINNED_COMMIT in
+      # scripts/rebuild-lite-ui.sh and the vendored dist/.
+      - name: Check out Gowa-Lite at the pinned commit
+        uses: actions/checkout@v7
+        with:
+          repository: compnew2006/Gowa-Lite
+          ref: 0814ff83fec6672d53534e3bdee403d53b60cfa3
+          path: lite-src
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      # Rebuilds from lite-src and diffs against the vendored dist/;
+      # exits 1 when they differ. Run scripts/rebuild-lite-ui.sh
+      # locally to re-vendor after a deliberate Lite update.
+      - name: Check vendored dist matches a fresh build
+        run: scripts/rebuild-lite-ui.sh --check --lite-dir lite-src
