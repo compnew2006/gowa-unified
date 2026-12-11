@@ -1,0 +1,81 @@
+# gowa-unified — Progress Ledger
+
+**Goal:** one binary = GOWA (Go + whatsmeow) + Gowa-Lite UI **only** (frontend).
+The Lite Node backend is NOT carried over; its features are reimplemented in Go as
+new, separate files surgically injected into a GOWA fork. Zero-config: the binary
+serves the Lite UI + GOWA API with no extra setup.
+
+**Repos**
+- New repo (public): `compnew2006/gowa-unified` — https://github.com/compnew2006/gowa-unified
+- Base: upstream GOWA `main @ 586e6ca` (2026-12-11, "chore(deps): update whatsmeow and Go dependencies")
+- Remotes: `origin` = gowa-unified, `upstream` = aldinokemal/go-whatsapp-web-multidevice
+- Lite source (UI only): `~/workspace/Gowa-Lite` @ `main@0814ff8` (dedup merge)
+- Method: expert-factory-pipeline (Expert Council + OpenSpec + Superpowers SDD)
+  + `~/workspace/superpowers` (obra/superpowers) + `~/workspace/mattpocock-skills`
+
+**Owner decision record (2026-12-11 03:40 EET)**
+- Build the single binary. Spec + plan first, then build in the new repo, one PR per feature.
+- Work in silence: no questions to the owner from now on; decide by best practice,
+  record every material decision + reason here.
+- Hourly short reports to the owner (done / remaining) — via cron `gowa-unified-hourly-report`.
+- GATE OVERRIDE (recorded per the factory skill): the owner's explicit order above
+  overrides the pipeline's approval gates for this project only — spec/plan/build
+  proceed without waiting for approval, and each feature PR merges when its gates
+  are green. No deploy to any live server without a separate explicit order.
+
+**Hard constraints (non-negotiable)**
+1. From Gowa-Lite take ONLY the UI (frontend). No Lite backend code moves over.
+2. Surgical injection: do NOT modify existing GOWA files except minimal wiring
+   (main/registration). New features live in new files/packages (e.g. `internal/lite/*`).
+   `git merge upstream/main` must stay possible at all times.
+3. No feature removed from either project: GOWA's full REST/webhooks/MCP/scheduling
+   stay; Lite's UI features stay functional against the new Go backend.
+4. Test well after each change: `go build`, `go vet`, `go test ./...`, frontend
+   `npm run build` + typecheck, plus a live smoke boot (no pairing needed).
+5. Base UI = Lite `main@0814ff8` ONLY. Admin-assign cross-device (unmerged worktree
+   `fix/admin-assign-cross-device`) is OUT of scope unless a later decision adds it.
+6. No secrets/credentials in the repo, ever. Public repo.
+
+**Status**
+
+| # | Item | State |
+|---|------|-------|
+| 0 | Repo created, GOWA base pushed | DONE 2026-12-11 |
+| 1 | Spec (`docs/superpowers/specs/2026-12-11-single-binary-design.md`) | DONE 2026-12-11 |
+| 2 | Plan (`docs/superpowers/plans/2026-12-11-single-binary.md`) | DONE 2026-12-11 |
+| 3 | PR0 repo layout + CI gates | TODO |
+| 4 | PR1 embed Lite frontend + serve at `/` | TODO |
+| 5 | PR2 auth (admin login/sessions, passcode bootstrap) | TODO |
+| 6 | PR3 devices/accounts + gateway connections | TODO |
+| 7 | PR4 unified inbox (read) | TODO |
+| 8 | PR5 send/receive + webhooks | TODO |
+| 9 | PR6 schedules | TODO |
+| 10 | PR7 canned responses | TODO |
+| 11 | PR8 roles/permissions | TODO |
+| 12 | PR9 analytics | TODO |
+| 13 | PR10 groups | TODO |
+| 14 | PR11 notes/ratings/chat lifecycle | TODO |
+| 15 | PR12 business hours | TODO |
+| 16 | PR13 dedup job | TODO |
+| 17 | PR14 backups + settings | TODO |
+| 18 | Final verify + converge + archive | TODO |
+
+**Decisions log**
+- 2026-12-11: repo name `gowa-unified`, public (both parents public/MIT). Fresh repo
+  (not a GitHub fork) with `upstream` remote added, so upstream updates merge cleanly.
+- 2026-12-11: base = upstream main @ 586e6ca (latest), not the Nov 28 local clone.
+
+**Hourly log**
+- 2026-12-11 ~03:40 EET: project ordered; repo created; spec+plan coordinator started.
+- 2026-12-11 ~03:55 EET: spec written (`docs/superpowers/specs/2026-12-11-single-binary-design.md`).
+  Ruling: upstream `.gitignore:42` ignores `docs/superpowers/` — the spec/plan are
+  force-added (`git add -f`) as tracked exceptions; the ignore rule itself is
+  NOT modified (surgical rule). Commit identity: repo-local
+  `noiemany <51255434+compnew2006@users.noreply.github.com>` (same as Gowa-Lite).
+
+**Decisions log (continued)**
+- 2026-12-11: SDD ledger = this file (PROGRESS.md). The superpowers
+  `.superpowers/sdd/` workspace holds briefs/reports/review packages only.
+- 2026-12-11: spec decisions D1–D12 recorded in the spec appendix (serving,
+  layout, API base, Lite DB, vendored dist, auth, device scope, gateways,
+  dedup, backups, no-removals, gates).
