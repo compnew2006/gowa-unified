@@ -59,10 +59,12 @@ serves the Lite UI + GOWA API with no extra setup.
 | 16 | PR13 business hours | DONE 2026-12-11 (PR #14, merge a4dea54; CI green — Go 2m30s, frontend 11s) |
 | 17 | PR14 dedup job | DONE 2026-12-11 (PR #15, merge 935cee9; CI green — Go 2m46s, frontend 23s) |
 | 18 | PR15 backups + settings | IN PROGRESS (branch feat/lite-pr15-backups-settings) |
-| 19 | PR16 English-only device/account names on creation | TODO (queued after PR15, before Final — owner order 2026-12-11 ~22:35 EET) |
-| 20 | PR17 real per-tenant storage limit (disk quota) | TODO (queued after PR16, before Final — owner order 2026-12-11 ~22:37 EET) |
-| 21 | PR18 super-admin first-run landing | TODO (queued after PR17, before Final — owner bug report 2026-12-11 ~22:47 EET) |
-| 22 | Final verify + converge + archive | TODO |
+| 19 | PR16 embedded/local account from the UI (D1, TOP PRIORITY) | TODO (first fix after PR15 — owner order 2026-12-11 ~22:48 EET) |
+| 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | TODO (after PR16 — owner defect 2026-12-11 ~22:48 EET) |
+| 21 | PR18 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
+| 22 | PR19 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
+| 23 | PR20 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
+| 24 | Final verify + converge + archive | TODO |
 
 **Decisions log**
 - 2026-12-11: repo name `gowa-unified`, public (GOWA MIT; Gowa-Lite Proprietary — see NOTICE.md; corrected 2026-12-11, was wrongly "both parents public/MIT"). Fresh repo
@@ -480,19 +482,35 @@ serves the Lite UI + GOWA API with no extra setup.
 - Level: full (default). NOT ultra (never question the owner's ordered scope), NOT lite (no questions to the owner). Applies inside the plan's task boundaries from PR12 onward; reviewer in every PR must flag unnecessary new code. Never cut: tenant isolation, auth, validation, error handling, security, tests for non-trivial logic. Benchmark claims (-53% code, -45% tokens) are the author's own, not a promise here — expected gain is smaller diffs + reuse-first reviews.
 
 **PR16 queued 2026-12-11 (owner order ~22:35 EET) — English-only device/account names on creation**
-- Queued as PR16, after PR15 merges and before Final verify. Spec §2 criterion 9 + §5 checklist + decision D21 (R-N1–R-N5); plan Task 16 inserted, Final renumbered to Task 17.
+- Queued as PR16, after PR15 merges and before Final verify. Spec §2 criterion 11 + §5 checklist + decision D21 (R-N1–R-N5); plan Task 16 inserted, Final renumbered to Task 17.
 - Parent decisions (recorded in the spec, not re-asked): (R-N1) rule `^[A-Za-z][A-Za-z0-9 _-]*$`, reject anything else with 400 naming the rule; (R-N2) scope = creation endpoints for devices and accounts, tenant-scoped, all tenants, no per-tenant override — a rename sharing the same validation helper inherits the rule; (R-N3) existing non-English names grandfathered, never renamed/blocked; (R-N4) server-side enforcement in Go only, do NOT rebuild the vendored Lite UI; (R-N5) Ponytail-full, smallest change, reuse the existing validation helper if one exists, one small test per risky path. One PR, gates green, CI green, merge when green. No live deploy.
 
 **PR17 queued 2026-12-11 (owner order ~22:37 EET) — real per-tenant storage limit (disk quota)**
-- Queued as PR17, after PR16 and before Final verify. Spec §2 criterion 10 + §5 checklist + decision D22 (R-S1–R-S5); plan Task 17 inserted, Final renumbered to Task 18.
+- Queued as PR17, after PR16 and before Final verify. Spec §2 criterion 12 + §5 checklist + decision D22 (R-S1–R-S5); plan Task 17 inserted, Final renumbered to Task 18.
 - The gap, verified in code before briefing (parent): `CheckStorageQuota` (tenancy.go:259, 0 = UNLIMITED) — counter ONLY incremented on send (only check caller send.go:216; only AddStorageUsage caller send.go:261); NOTHING ever decrements it (store helper supports negative deltas, zero callers pass one). So `storage_quota_bytes` counts outbound sent media only; inbound downloads entirely uncounted. `MaxMediaUploadBytes` (20 MiB per-file send cap, send.go:47-48) stays as-is.
 - Parent decisions recorded in the spec: (R-S1) separate field `plans.disk_quota_bytes`, `storage_quota_bytes` keeps its meaning (redefining would silently change existing plans); disk quota measures inbound media recorded at download time in a per-tenant inventory; Lite DB share NOT counted (single shared file, dbstat attribution needed — excluded by design). (R-S2) computed usage (SUM over the inventory, reconciled against disk by a periodic job pruning rows for missing files), not a manual counter — every delete path honored automatically; decrement-on-delete rejected (would repeat the current counter's bug class, and the external prune script cannot touch the Lite DB). (R-S3) enforcement: primary at download time via a minimal Lite-registered guard hook in GOWA's media-download path (PR6 client_events.go precedent), skip + log when over quota, message text still delivered; secondary periodic re-measurement + logging, no auto-deletion; one tenant's overage never blocks another. (R-S4) 0 = unlimited preserved, new field defaults to 0. (R-S5) no existing tenant instantly flagged: inventory starts empty at PR17, populated only by later downloads; pre-existing files grandfathered/uncounted (backfill-by-scan impossible per PR14's ruling); quota applies to new downloads only when first set.
-- Migration 014 (PR15 is 013, PR16 has no migration). One PR, gates green, CI green, merge when green. No live deploy.
+- Migration 014 (PR15 is 013, PR16–PR18 have no migration). One PR, gates green, CI green, merge when green. No live deploy.
 
 **PR18 queued 2026-12-11 (owner bug report ~22:47 EET) — super-admin first-run landing**
 - Owner found in local testing (main @915de0f): after Setup the UI reports the super-admin created successfully, then opens a dashboard whose numbers 403; the same dashboard loads fine for a trial tenant admin. He is still testing other screens and plan limits; more reports may follow.
 - Mechanism verified in code (parent): R20 (PR9 fix round 1, I1) denies the super-admin at the RequirePermission gate by design (rbac.go:125-133; authority is /api/admin only); analytics_test.go:122-127 explicitly asserts 403 on both /api/analytics/overview and /api/analytics/agents. Design gap, not a random failure.
 - Coordinator verified the landing side in the Lite UI: Setup navigates unconditionally to /chats (Lite src/pages/setup.tsx:62), Login does the same (login.tsx:45), and the UI has NO super-admin concept — zero files reference /api/admin, no tenants/plans screen exists in src/pages/. The super-admin has no screen built for it.
-- Spec §2 criterion 11 + §5 checklist + decision D23 (R-L1–R-L5); plan Task 18 inserted, Final renumbered to Task 19.
+- Spec §2 criterion 13 + §5 checklist + decision D23 (R-L1–R-L5); plan Task 18 inserted, Final renumbered to Task 19.
 - Parent decisions recorded in the spec: (R-L1) landing = platform admin area (tenants/plans), NOT a platform dashboard with cross-tenant numbers (new feature, deferred — needs its own owner decision). (R-L2) fix lives in the Lite UI + re-vendor (new admin screen consuming existing /api/admin endpoints; Setup/Login redirect branches on platform scope — tenant_id null signal already exists; nav gating); Go backend cannot change client-side navigation. (R-L3) HARD RULE: R20 stands unchanged — never let the super-admin through tenant gates, never let it implicitly read tenant data; the fix is the landing/UX, not the gate. (R-L4) regression tests: keep the R20 403 tests AND add Go contract tests (Setup returns platform-scoped user, /api/admin surface reachable by the super-admin session); the UI redirect itself is verified by a Lite frontend test + the re-vendor check. (R-L5) Ponytail-full; reuse existing /api/admin endpoints.
 - One PR, gates green, CI green, merge when green. No live deploy.
+
+**RESEQUENCING 2026-12-11 (owner order ~22:48 EET) — D1 first fix; PR16–PR20 renumbered**
+- Owner local-test report (main @915de0f, commit 915de0f4f073b9f5d2da3ddc4cc207ef60b64e3a): Go build passed, Go tests passed in 7 packages, but 4 usage defects (D1–D4, parent verified each mechanism in code).
+- New order (owner: D1 is the first fix): PR16 = D1 embedded accounts (implement first after PR15), PR17 = D2 passcode setup, PR18 = English-only names (was PR16), PR19 = storage limit (was PR17), PR20 = super-admin landing (was PR18), Final = Task 21.
+- Spec §2 criteria renumbered 9–13 (D1=9, D2=10, English=11, storage=12, landing=13). Decision IDs D21/D22/D23 are STABLE content labels — NOT renumbered (already-pushed ledger entries cite them); only their PR refs changed (D21→PR18, D22→PR19, D23→PR20). New decisions D24 (D1, PR16, R-E1–R-E4) and D25 (D2, PR17, R-P1–R-P4). Plan Tasks 16–21; branches renamed feat/lite-pr18-english-names, feat/lite-pr19-disk-quota, feat/lite-pr20-super-admin-landing. Migration 014 stays with storage (now PR19); PR16–PR18 have no migration expected.
+- D1 (TOP PRIORITY, PR16): embedded Accounts screen stops at "choose connection", no local account creatable from the UI, although the API can create a local slot without linking a number (CreateDevice empty-connectionID → AddDevice(id, nil), devices.go:979-997; embedded = DEFAULT connection ""/"Embedded", devices.go:33-47,185; UI subscribes to ['devices', connectionId], accounts.tsx:45). Fix per owner: add AND display the local account from the UI. PR16 must also determine what the Groups "1" is (Accounts 0, Groups 1; PR11 smoke with zero devices showed groups_count 0) — expected or a symptom.
+- D2 (PR17): ADMIN_PASSCODE + empty DB shows login instead of first-admin setup. AuthStatus reports initialized = n>0 || ADMIN_PASSCODE!="" (auth.go:141); Setup allows passcode bootstrap (auth.go:157-169). Fix: status returns TWO signals — initialized = a super-admin exists, setup_available = no super-admin AND (passcode set OR zero users).
+- D3 (now PR20): super-admin setup → 403 dashboard (R20, unchanged).
+- D4 — inbox-policy 403 for tenant admin: NOT a new PR. Verify as PR15 acceptance: after PR15 merges, a tenant admin must load inbox policy; if it still fails, queue a fix then. (PR15 review 2026-12-11 ~23:00 EET: NEEDS FIXES — 0 Critical, 2 Important, 13 Minor; fix round 1 dispatched; D4 check folded into the fix round as a verify item.)
+
+**Owner local-test evidence 2026-12-11 ~22:48 EET (main @915de0f) — verified working**
+- Go build passed; Go tests passed in 7 packages.
+- Login/logout work; main screens open.
+- Via local API: tenant + plan create; business hours + away-reply text save; canned add/edit/delete.
+- Plan with 1 device + users: 2nd device refused with 409, 3rd user refused with 409; admin counts toward the user limit.
+- SCOPE CAVEAT (owner): no real number linked, so send/receive/sync/schedules/away-reply/groups/statuses NOT tested end-to-end; chat lifecycle and media NOT tested manually — opening a screen does not mean its function works.

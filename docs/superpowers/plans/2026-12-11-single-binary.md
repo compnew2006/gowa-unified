@@ -370,7 +370,49 @@
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
 - [ ] Step 5: Commit on branch `feat/lite-pr15-backups-settings`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 16: PR16 — English-only device/account names on creation
+### Task 16: PR16 — embedded/local account creatable + listed from the UI (D1, TOP PRIORITY)
+
+**Files:**
+- Lite change (in `~/workspace/Gowa-Lite`, committed there first — separate repo, separate commit): the Accounts screen — the connection list the screen reads must include the embedded connection (connection_id `""`, display name "Embedded") as a pickable entry, and the create-account flow must offer creating a local slot (no number required at creation; linking/QR comes after). Update the pinned Lite HEAD the rebuild script checks (PR1 mechanism) after the Lite commit, then re-vendor with `scripts/rebuild-lite-ui.sh`. Update `src/internal/lite/ui/inventory.md` if the UI calls change.
+- Go side (this repo): only if the investigation proves a backend gap — the create path already exists (`DeviceService.CreateDevice` with an empty connectionID creates an embedded slot via `AddDevice(id, nil)`, no phone needed; `service/devices.go:979-997`). If the backend already supports it, Go work is regression tests only. Record in the report what the Go side needed (if anything).
+
+**Interfaces:**
+- Consumes: PR4 devices (`CreateDevice` empty-connectionID path; `EmbeddedConnectionID = ""` / `EmbeddedConnectionName = "Embedded"` in `service/devices.go:33-47,185`), PR1 vendored UI (`accounts.tsx:45` shared `['devices', connectionId]` query; device-selector defaults connectionId to `''`)
+- Produces: embedded/local account creatable + listed from the Accounts UI; linking testable after that
+- Tenancy: creation stays tenant-scoped (`tenantForWrite` + `CheckDeviceQuota` unchanged); the embedded slot maps to the owning tenant (`MapDevice`). Cross-tenant test: tenant B must not see tenant A's local slot (existing 404 behavior, keep the test).
+- Investigation item: determine what the Groups "1" is (owner saw Groups count 1 while Accounts counted 0; PR11 smoke with zero devices showed `groups_count: 0`) — expected (e.g. the screen counts the embedded connection/device itself) or a symptom of the same connection-model gap. Record the answer with code citations in the report; if it is a symptom, fix it in this PR.
+
+**Steps:**
+- [ ] Step 1: Trace, from code, the connection-list source the Accounts screen reads (which query/endpoint populates the "choose connection" list) + the create-device path end to end (UI form → POST → `CreateDevice`). Write failing tests: the Accounts screen lists the embedded connection; creating a local account from the UI succeeds (slot created, listed, no number required); tenant B cannot see tenant A's local slot.
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; Lite change + re-vendor; Go change only if the investigation proves a backend gap — do NOT rebuild the backend to work around a UI gap).
+- [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check (`bash scripts/rebuild-lite-ui.sh --check`), smoke boot (Accounts screen shows the embedded/local account; create flow works; the slot itself needs no pairing).
+- [ ] Step 5: Commit on branch `feat/lite-pr16-embedded-accounts`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks).
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+
+### Task 17: PR17 — AuthStatus distinguishes "admin exists" from "passcode setup available" (D2)
+
+**Files:**
+- Modify: `src/internal/lite/service/auth.go` (`AuthStatus`) + `src/internal/lite/handler/auth.go` (status route response shape — add a field, do NOT silently change the meaning of `initialized`).
+- Lite change if needed (in `~/workspace/Gowa-Lite`, committed there first): the UI reads AuthStatus to decide setup-vs-login; if it needs the new field, that is a Lite change + re-vendor via `scripts/rebuild-lite-ui.sh` (update the pinned Lite HEAD first, PR1 mechanism). Check Lite's `getAuthStatus` response shape FIRST — if Lite already distinguishes these, mirror its field; do not invent a second vocabulary.
+
+**Interfaces:**
+- Consumes: PR3 auth (`AuthStatus`, `Setup` — Setup semantics do NOT change: passcode bootstrap while no super-admin exists; virgin-only setup when no passcode is set; `ErrAlreadyBootstrapped` once a super-admin exists)
+- Produces: a status response carrying TWO signals — `initialized` = a super-admin exists (the platform has been bootstrapped), and `setup_available` = Setup would accept a bootstrap attempt (no super-admin exists AND (`ADMIN_PASSCODE` is set OR zero users exist))
+- Tenancy: the status endpoint is unauthenticated by design (it reports whether setup is available); the new field leaks nothing — it says only whether a bootstrap is possible, never who exists.
+- Truth table the tests must pin: virgin + passcode → setup offered (fixes D2); virgin, no passcode → setup offered; super-admin exists → login; users exist but no super-admin and no passcode → login (setup correctly refused); users exist, no super-admin, passcode set → setup offered (passcode bootstrap still valid).
+
+**Steps:**
+- [ ] Step 1: Verify the current `AuthStatus` implementation + the UI's setup-vs-login branching (Lite `getAuthStatus` + `App.tsx` gating) from code. Write failing tests: passcode set + virgin DB → `setup_available` true, `initialized` false; super-admin exists → `initialized` true, `setup_available` false; users exist, no super-admin, no passcode → `initialized` false, `setup_available` false.
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; reuse the existing status endpoint, no new endpoint; Lite change only if the UI needs the new field).
+- [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check, smoke boot (passcode + virgin DB → UI offers setup; existing admin → login).
+- [ ] Step 5: Commit on branch `feat/lite-pr17-passcode-setup`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks, if any).
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+
+### Task 18: PR18 — English-only device/account names on creation
 
 **Files:**
 - Modify: the creation-endpoint validation in `src/internal/lite/service/` + `src/internal/lite/handler/` (exact files confirmed by the implementer from the PR4 code — device creation and account creation handlers; reuse the existing validation helper if one exists, e.g. the shared `decodeJSON`/validation path — do NOT invent a second validator).
@@ -386,9 +428,11 @@
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass — Ponytail-full: reuse the existing validation helper if one exists; if a rename endpoint shares the same helper it inherits the rule — record that in the report; do NOT rebuild the vendored Lite UI — the API error is the enforcement).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr16-english-names`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr18-english-names`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 17: PR17 — real per-tenant storage limit (disk quota)
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+### Task 19: PR19 — real per-tenant storage limit (disk quota)
 
 **Files:**
 - Create/modify: disk-quota enforcement in `src/internal/lite/service/` + `src/internal/lite/store/` (exact files confirmed by the implementer — likely a disk-quota check beside PR2's `CheckStorageQuota` in `service/tenancy.go`, a per-tenant media-inventory repo in `store/`, and a periodic reconciliation job in `jobs/` reusing an existing tick pattern — do NOT invent a second quota system; reuse the existing quota machinery: `planForQuota`, `QuotaError`, the `plans` table).
@@ -405,11 +449,11 @@
 - [ ] Step 2: Run tests — expect FAIL.
 - [ ] Step 3: Implement (minimal code to pass — Ponytail-full; no automatic deletion of existing media; no rebuild of the vendored Lite UI).
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
-- [ ] Step 5: Commit on branch `feat/lite-pr17-disk-quota`, push, `gh pr create`, merge when gates are green. Record diff surface.
+- [ ] Step 5: Commit on branch `feat/lite-pr19-disk-quota`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-**Migration:** 014 (next number; PR15 is 013, PR16 has no migration): `plans.disk_quota_bytes` (INTEGER, default 0 = unlimited) + the per-tenant media-inventory table (`tenant_id` NOT NULL). Update the inventory comment block atop `src/internal/lite/store/migrations.go` (PR17 owns these; do NOT re-create tables owned by earlier PRs). `storage_quota_bytes` keeps its existing meaning — do NOT redefine it.
+**Migration:** 014 (next number; PR15 is 013, PR16–PR18 have no migration): `plans.disk_quota_bytes` (INTEGER, default 0 = unlimited) + the per-tenant media-inventory table (`tenant_id` NOT NULL). Update the inventory comment block atop `src/internal/lite/store/migrations.go` (PR19 owns these; do NOT re-create tables owned by earlier PRs). `storage_quota_bytes` keeps its existing meaning — do NOT redefine it.
 
-### Task 18: PR18 — super-admin first-run landing
+### Task 20: PR20 — super-admin first-run landing
 
 **Files:**
 - Lite change (in `~/workspace/Gowa-Lite`, committed there first — separate repo, separate commit): a tenants/plans admin screen consuming the existing `/api/admin` endpoints (PR2); the Setup + Login redirect branches on platform scope (`tenant_id` null → admin area, else `/chats` as today); nav gating so the super-admin is not offered tenant screens whose gated endpoints 403. Update the pinned Lite HEAD the rebuild script checks (PR1 mechanism) after the Lite commit, then re-vendor with `scripts/rebuild-lite-ui.sh` (vendored `dist/` + `LICENSE-GOWA-LITE` verification as usual). Update `src/internal/lite/ui/inventory.md` if the new screen adds UI callers for `/api/admin` routes (they are currently among the server routes with no caller).
@@ -425,9 +469,11 @@
 - [ ] Step 2: Run tests — expect FAIL (RED evidence: the Lite redirect test fails on the unconditional `/chats` navigation; the Go contract tests fail if the admin surface is unreachable).
 - [ ] Step 3: Implement (minimal code to pass — Ponytail-full; Lite change + re-vendor + Go tests; do NOT widen any tenant endpoint; do NOT weaken R20).
 - [ ] Step 4: Run tests + `go vet` — expect PASS. Then run the full gates: `go build`, `go vet`, `go test ./...` (from `src/`), rebuild check (`bash scripts/rebuild-lite-ui.sh --check`), smoke boot (super-admin Setup → admin area reachable; tenant admin dashboard numbers still load).
-- [ ] Step 5: Commit on branch `feat/lite-pr18-super-admin-landing`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks).
+- [ ] Step 5: Commit on branch `feat/lite-pr20-super-admin-landing`, push, `gh pr create`, merge when gates are green. Record diff surface (including the re-vendored `dist/` + the Lite commit it tracks).
 
-### Task 19: Final — whole-branch verify + converge + archive
+
+**Migration:** none expected — verify; if one is needed, take the next number and record why.
+### Task 21: Final — whole-branch verify + converge + archive
 
 **Files:**
 - Modify: `PROGRESS.md` (all items DONE, final diff surface, upstream merge result)
@@ -448,8 +494,8 @@
 
 ## Self-Review (plan vs spec)
 
-- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 19 step 4. §2.7 (gates) → per-PR gates + Task 19 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 19 step 6. §2.9 (English-only names) → PR16 (Task 16). §2.10 (real storage limit) → PR17 (Task 17). §2.11 (super-admin landing) → PR18 (Task 18).
+- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 21 step 4. §2.7 (gates) → per-PR gates + Task 21 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 21 step 6. §2.9 (embedded account from the UI) → PR16 (Task 16). §2.10 (passcode setup) → PR17 (Task 17). §2.11 (English-only names) → PR18 (Task 18). §2.12 (real storage limit) → PR19 (Task 19). §2.13 (super-admin landing) → PR20 (Task 20).
 - Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; billing/payment collection (super-admin assigns plans manually); no live deploy. The silo model is a deployment option, not the product model.
 - Type/signature consistency: every task's Produces block names the exact symbols the next task Consumes; the implementer's report must record the actual signatures, and the next task's brief carries them verbatim.
 - Review Focus: all eight failure modes have owning tasks with tests (PR3, PR5, PR6, PR7, PR3/PR15, tenancy leak per PR, quotas in PR4/PR9/PR6, expiry in PR3).
-- Proportion: the plan is longer than the spec because 19 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
+- Proportion: the plan is longer than the spec because 21 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.

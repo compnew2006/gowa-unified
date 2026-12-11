@@ -959,7 +959,7 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   ^[A-Za-z][A-Za-z0-9 _-]*$, 400 naming the rule, creation endpoints
   for devices and accounts (all tenants, no per-tenant override),
   existing non-English names grandfathered, server-side enforcement
-  only (no UI rebuild), Ponytail-full. Spec §2 criterion 9 + §5
+  only (no UI rebuild), Ponytail-full. Spec §2 criterion 11 + §5
   checklist + decision D21 (R-N1–R-N5); plan Task 16 inserted, Final
   renumbered to Task 17; PROGRESS.md PR16 row TODO. Runs after PR15
   merges, before Final. PR15 implementer unaffected (branch off
@@ -970,7 +970,7 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   incremented on send (send.go:216 check, :261 AddStorageUsage) and
   never decremented (helper supports negative deltas, zero callers);
   storage_quota_bytes counts outbound sent media only, inbound
-  downloads entirely uncounted. Spec §2 criterion 10 + §5 checklist
+  downloads entirely uncounted. Spec §2 criterion 12 + §5 checklist
   + decision D22 (R-S1–R-S5): separate plans.disk_quota_bytes field
   (storage_quota_bytes keeps its meaning); computed usage from a
   per-tenant media inventory reconciled against disk (no manual
@@ -995,7 +995,7 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   unconditionally to /chats (setup.tsx:62), Login the same
   (login.tsx:45), and the UI has NO super-admin concept — zero files
   reference /api/admin, no tenants/plans screen in src/pages/. Spec
-  §2 criterion 11 + §5 checklist + decision D23 (R-L1–R-L5): landing
+  §2 criterion 13 + §5 checklist + decision D23 (R-L1–R-L5): landing
   = platform admin area (tenants/plans), NOT a platform dashboard
   with cross-tenant numbers (deferred new feature); fix lives in the
   Lite UI + re-vendor (new admin screen on existing /api/admin
@@ -1008,3 +1008,45 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   frontend test + the re-vendor check. Plan Task 18 inserted, Final
   renumbered to Task 19; PROGRESS.md PR18 row TODO. Runs after PR17,
   before Final. PR15 reviewer unaffected (docs-only change on main).
+- RESEQUENCING (owner order 2026-12-11 ~22:48 EET, main @ TBD):
+  D1 is the first fix. New order: PR16 = D1 embedded accounts
+  (implement first after PR15), PR17 = D2 passcode setup, PR18 =
+  English-only names (was PR16), PR19 = storage limit (was PR17),
+  PR20 = super-admin landing (was PR18), Final = Task 21. Spec §2
+  criteria renumbered 9–13 (D1=9, D2=10, English=11, storage=12,
+  landing=13); decision IDs D21/D22/D23 are STABLE content labels
+  (not renumbered — already-pushed entries cite them), only their PR
+  refs changed (D21→PR18, D22→PR19, D23→PR20); new decisions D24
+  (D1, PR16, R-E1–R-E4) and D25 (D2, PR17, R-P1–R-P4). Plan Tasks
+  16–21; branches renamed feat/lite-pr18-english-names,
+  feat/lite-pr19-disk-quota, feat/lite-pr20-super-admin-landing.
+  Migration 014 stays with storage (now PR19). D1 mechanism verified
+  in code: embedded = DEFAULT connection ""/"Embedded"
+  (devices.go:33-47,185); UI subscribes to ['devices', connectionId]
+  (accounts.tsx:45); CreateDevice with empty connectionID already
+  creates a slot (devices.go:979-997). D2 mechanism verified:
+  AuthStatus initialized = n>0 || ADMIN_PASSCODE!="" (auth.go:141);
+  Setup allows passcode bootstrap (auth.go:157-169); fix = two
+  signals (initialized = super-admin exists, setup_available =
+  no super-admin AND (passcode set OR zero users)). D3 = landing,
+  now PR20. D4 (inbox-policy 403 for tenant admin) is NOT a new PR —
+  PR15 acceptance: tenant admin must load inbox policy after PR15
+  merges; if it still fails, queue a fix then; D4 check folded into
+  the PR15 fix round 1 brief as a verify item. Owner test evidence
+  recorded in PROGRESS.md (login/logout, screens open, tenant+plan
+  create, business hours + away-reply save, canned CRUD, 409 on 2nd
+  device / 3rd user, admin counts toward user limit) + scope caveat
+  (no real number linked: send/receive/sync/schedules/away-reply/
+  groups/statuses NOT tested end-to-end; lifecycle + media NOT
+  tested manually).
+- PR15 review (2026-12-11 ~23:00 EET): NEEDS FIXES — 0 Critical,
+  2 Important (I1 same-origin credential reuse, I2 presence-based
+  gowaConfig), 13 Minor enumerated M1–M13 (review header says "12"
+  — count discrepancy recorded). Fix round 1/5 dispatched on
+  branch feat/lite-pr15-backups-settings: fix I1, I2, M2 (empty-patch
+  PUT → 400), M4 (real-ms backup stamp), M5 (assert zero migrations
+  after failed open). Deferred to final triage: M1, M3, M6, M7, M8,
+  M9, M10, M11, M12, M13 (M13 recommended disposition: document as
+  a known race, not fixed here). Fix brief:
+  task-15-fix-round-1-brief.md. Scoped re-review follows on the fix
+  report.

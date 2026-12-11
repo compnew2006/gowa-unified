@@ -36,20 +36,29 @@ rollout a single artifact.
    (`max_devices`), user creation (`max_users`), and media upload/ingest
    (storage quota); an expired tenant's login is blocked with a renewal
    notice and its data is retained.
-9. When a device or account is created, its name is English-only: it
-   matches `^[A-Za-z][A-Za-z0-9 _-]*$` (starts with an English letter,
-   then English letters, digits, space, hyphen or underscore); anything
-   else is rejected with 400 and a clear error naming the rule. Existing
-   devices/accounts with non-English names are grandfathered — never
-   renamed, never blocked.
-10. When inbound WhatsApp media is downloaded for a tenant's devices,
+9. In embedded mode the Accounts screen offers the local account: the
+    embedded connection (connection_id `""`, display name "Embedded")
+    is listed as a pickable connection and a local WhatsApp account
+    can be created from the UI without linking a number first (the
+    slot is created, listed, and linking/QR comes after).
+10. With `ADMIN_PASSCODE` set and a virgin DB, the UI offers
+    first-admin setup — not the login screen. The status endpoint
+    distinguishes "an admin exists" from "passcode setup is available",
+    so a passcode bootstrap is never hidden behind a login form.
+11. When a device or account is created, its name is English-only: it
+    matches `^[A-Za-z][A-Za-z0-9 _-]*$` (starts with an English letter,
+    then English letters, digits, space, hyphen or underscore); anything
+    else is rejected with 400 and a clear error naming the rule. Existing
+    devices/accounts with non-English names are grandfathered — never
+    renamed, never blocked.
+12. When inbound WhatsApp media is downloaded for a tenant's devices,
     that tenant's real disk footprint is capped: a separate
     `disk_quota_bytes` per plan (0 = unlimited) limits the tenant's
     downloaded media; over-quota downloads are skipped (the message
     itself is still delivered) and one tenant's overage never blocks
     another tenant. Existing tenants are never instantly flagged
     over-quota by the new cap.
-11. After Setup (and on login), the platform super-admin lands on the
+13. After Setup (and on login), the platform super-admin lands on the
     platform admin area (tenants/plans) — never on a tenant screen
     whose numbers 403 for it. R20 stands: the super-admin is never let
     through tenant gates and never implicitly reads tenant data; the
@@ -145,14 +154,28 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   dry-run reports without linking.
 - [ ] PR15 — backups + settings (6h scheduled backup of `gowa-lite.db`,
   settings API) — verify: backup file appears on schedule and restores.
-- [ ] PR16 — English-only device/account names on creation (owner order
+- [ ] PR16 — embedded/local account from the UI (owner defect D1,
+  top priority, 2026-12-11): the Accounts screen lists the embedded
+  connection ("Embedded") and a local account can be created from it
+  without linking a number first — verify: the embedded connection is
+  offered in the connection picker; creating a local account succeeds
+  and the slot is listed; a tenant cannot see another tenant's local
+  slot; the Groups "1" the owner saw is explained (expected or fixed
+  as a symptom — see D24).
+- [ ] PR17 — passcode setup not hidden behind login (owner defect D2,
+  2026-12-11): with `ADMIN_PASSCODE` set and a virgin DB the status
+  endpoint reports setup available (not initialized) and the UI
+  offers first-admin setup — verify: passcode + virgin DB → setup
+  offered; an existing admin → login; users exist but no super-admin
+  and no passcode → login (setup correctly refused).
+- [ ] PR18 — English-only device/account names on creation (owner order
   2026-12-11): name must match `^[A-Za-z][A-Za-z0-9 _-]*$`; anything
   else → 400 naming the rule; existing non-English names
   grandfathered; server-side enforcement only, no UI rebuild — verify:
   Arabic/other-script/symbol/empty/leading-digit names are rejected
   with 400; valid English names create fine; an existing Arabic-named
   device still works untouched.
-- [ ] PR17 — real per-tenant storage limit (owner order 2026-12-11):
+- [ ] PR19 — real per-tenant storage limit (owner order 2026-12-11):
   separate `disk_quota_bytes` caps downloaded media per tenant;
   over-quota downloads are skipped at download time; usage is
   computed from a per-tenant media inventory reconciled against disk
@@ -161,7 +184,7 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   another tenant's download proceeds; deleting a file lowers the
   tenant's usage after reconciliation; a tenant with no quota set
   (0 = unlimited) is unaffected.
-- [ ] PR18 — super-admin first-run landing (owner bug report 2026-12-11):
+- [ ] PR20 — super-admin first-run landing (owner bug report 2026-12-11):
   after Setup/login the super-admin lands on the platform admin area
   (tenants/plans), never on a tenant screen whose numbers 403 for it;
   R20 stands — verify: the super-admin still gets 403 on
@@ -292,7 +315,7 @@ on every material claim in the plan and in review findings.
   their tenant. Why: platform administration and tenant administration
   are different authorities and must not share a route space.
 - **D21 — English-only device/account names on creation (owner order
-  2026-12-11 ~22:35 EET; PR16, parent rulings R-N1–R-N5):** (R-N1) Rule:
+  2026-12-11 ~22:35 EET; PR18, parent rulings R-N1–R-N5):** (R-N1) Rule:
   the name must match `^[A-Za-z][A-Za-z0-9 _-]*$` — starts with an
   English letter, then English letters, digits, space, hyphen or
   underscore. Anything else (Arabic/other scripts, other symbols,
@@ -310,7 +333,7 @@ on every material claim in the plan and in review findings.
   Why: the owner ordered English-only names for new devices/accounts;
   server-side enforcement keeps the rule true regardless of client.
 - **D22 — Real per-tenant storage limit (owner order 2026-12-11 ~22:37
-  EET; PR17, parent rulings R-S1–R-S5).** The gap, verified in code
+  EET; PR19, parent rulings R-S1–R-S5).** The gap, verified in code
   2026-12-11 [مؤكد]: `CheckStorageQuota`
   (`src/internal/lite/service/tenancy.go:259`) refuses when
   used+bytes > `plan.StorageQuotaBytes` and 0 = UNLIMITED — but the
@@ -365,14 +388,14 @@ on every material claim in the plan and in review findings.
   defaults to 0.
   (R-S5) No existing tenant is instantly flagged: the new field
   defaults to 0 = unlimited, so no tenant is affected until the
-  super-admin sets a quota; the media inventory starts empty at PR17
-  and is populated only by downloads after PR17 — pre-existing files
+  super-admin sets a quota; the media inventory starts empty at PR19
+  and is populated only by downloads after PR19 — pre-existing files
   are grandfathered/uncounted (attribution from disk is impossible
   per PR14's ruling, so backfill-by-scan is not attempted). When a
   quota is first set for a tenant, enforcement applies to new
   downloads only; existing usage is not retroactively counted.
 - **D23 — Super-admin first-run landing (owner bug report 2026-12-11
-  ~22:47 EET, found in local testing on main @915de0f; PR18, parent
+  ~22:47 EET, found in local testing on main @915de0f; PR20, parent
   rulings R-L1–R-L5).** The bug: after Setup the UI reports the
   super-admin account created successfully, then opens a dashboard
   whose numbers 403 — the same dashboard loads fine for a trial
@@ -414,7 +437,7 @@ on every material claim in the plan and in review findings.
   fix is the landing/UX, not the gate. No tenant endpoint is widened
   and no platform analytics endpoint is smuggled into the tenant
   dashboard.
-  (R-L4) Regression tests (Go side, PR18): (i) keep the existing R20
+  (R-L4) Regression tests (Go side, PR20): (i) keep the existing R20
   403 tests (`analytics_test.go:122-127` + any other
   super-admin-denied tests) — they must still pass; (ii) new tests
   asserting the first-run contract the landing relies on: Setup
@@ -430,6 +453,81 @@ on every material claim in the plan and in review findings.
   screen needs one that does not exist — if so, record it); reuse
   existing helpers; reviewer flags unnecessary code. One PR, gates
   green, CI green, merge when green. No live deploy.
+- **D24 — Embedded/local account creatable + listed from the UI
+  (owner defect D1, TOP PRIORITY, local test report 2026-12-11 ~22:48
+  EET on main @915de0f; PR16, parent rulings R-E1–R-E4).** The bug: in
+  embedded mode the Accounts screen stops at "choose connection" and
+  the owner cannot add a WhatsApp account from it, although the API
+  can create a local slot without linking a number. Accounts counted
+  0, Groups counted 1. The mechanism, verified in code [مؤكد]: the
+  backend models the embedded manager as the DEFAULT connection —
+  connection_id `""`, display name "Embedded"
+  (`service/devices.go:33-47,185`, `EmbeddedConnectionID = ""`); the
+  UI accounts list subscribes to the shared `['devices',
+  connectionId]` query (Lite `accounts.tsx:45`) and the
+  device-selector defaults connectionId to `''`, so the screen never
+  offers the embedded connection to pick; meanwhile
+  `DeviceService.CreateDevice` with an empty connectionID already
+  creates an embedded slot (`service/devices.go:979-997`,
+  `AddDevice(id, nil)` — no phone number needed) and maps it to the
+  owning tenant. The API can; the UI cannot.
+  (R-E1) Fix per owner: add AND display the local account from the
+  UI — the connection list the Accounts screen reads must include
+  the embedded connection as a pickable entry, and the create-account
+  flow must offer creating a local slot (no number required at
+  creation; linking/QR comes after). That step comes before testing
+  linking itself.
+  (R-E2) The implementer must trace, from code, the connection-list
+  source the Accounts screen reads + the create-device path end to
+  end (UI form → POST → `CreateDevice`), and record both in the
+  report. Go change only if the investigation proves a backend gap;
+  do NOT rebuild the backend to work around a UI gap. If the fix is
+  UI-only, it is a Lite change + re-vendor (same mechanism as PR18).
+  (R-E3) Groups "1" is an open investigation item in this PR, not an
+  assumption: with zero devices the PR11 smoke boot showed
+  `groups_count: 0`, so the owner's Groups count of 1 needs an
+  explanation from code — expected (e.g. the screen counts the
+  embedded connection/device itself) or a symptom of the same
+  connection-model gap. Record the answer with citations; if it is a
+  symptom, fix it in this PR.
+  (R-E4) Tenancy unchanged: creation stays tenant-scoped
+  (`tenantForWrite` + `CheckDeviceQuota`); the embedded slot maps to
+  the owning tenant (`MapDevice`); cross-tenant visibility stays 404.
+  Ponytail-full: smallest change; reviewer flags unnecessary code.
+  One PR, gates green, CI green, merge when green. No live deploy.
+- **D25 — AuthStatus distinguishes "admin exists" from "passcode
+  setup is available" (owner defect D2, local test report 2026-12-11
+  ~22:48 EET on main @915de0f; PR17, parent rulings R-P1–R-P4).** The
+  bug: with `ADMIN_PASSCODE` set and a virgin DB the UI shows the
+  login screen instead of first-admin setup. The mechanism, verified
+  in code [مؤكد]: `AuthStatus` reports `initialized = n > 0 ||
+  ADMIN_PASSCODE != ""` (`service/auth.go:141`) — with a passcode set
+  and a virgin DB it claims initialized, so the UI never offers
+  setup; `Setup` itself allows the passcode bootstrap in exactly
+  that state (`service/auth.go:157-169`).
+  (R-P1) The status endpoint must return TWO signals: `initialized`
+  = a super-admin exists (the platform has been bootstrapped), and
+  `setup_available` = Setup would accept a bootstrap attempt (no
+  super-admin exists AND (`ADMIN_PASSCODE` is set OR zero users
+  exist)). Truth table: virgin + passcode → setup offered (fixes
+  D2); virgin, no passcode → setup offered; super-admin exists →
+  login; users exist but no super-admin and no passcode → login
+  (setup correctly refused); users exist, no super-admin, passcode
+  set → setup offered (passcode bootstrap still valid).
+  (R-P2) Do NOT silently change the meaning of `initialized`: the UI
+  and all callers must be updated together with any meaning change.
+  Check Lite's `getAuthStatus` response shape first — if Lite
+  already distinguishes these, mirror its field; do not invent a
+  second vocabulary. If the vendored UI needs to read the new field,
+  that is a Lite change + re-vendor.
+  (R-P3) `Setup` semantics themselves do NOT change (passcode
+  bootstrap while no super-admin exists; virgin-only setup when no
+  passcode is set; `ErrAlreadyBootstrapped` once a super-admin
+  exists). This PR only fixes what the status reports, so the UI
+  offers the setup that already works.
+  (R-P4) Ponytail-full: smallest change; reuse the existing status
+  endpoint (no new endpoint); reviewer flags unnecessary code. One
+  PR, gates green, CI green, merge when green. No live deploy.
 
 ## Appendix — Uncomfortable truths (Expert Council)
 
