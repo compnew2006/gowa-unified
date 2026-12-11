@@ -524,6 +524,22 @@ func (c *GowaClient) fetchWithTimeout(ctx context.Context, method, path string, 
 	return c.fetchWithTimeoutAndDevice(ctx, method, path, query, body, out, timeout, "")
 }
 
+// FetchRawForDevice fetches one device-scoped remote path and returns
+// the raw body (content type + bytes) instead of decoding a GOWA
+// envelope: the participants CSV export (PR11) is streamed by GOWA
+// as text/csv, not an envelope. A non-2xx status is reported through
+// the envelope decoder, like FetchForDevice.
+func (c *GowaClient) FetchRawForDevice(ctx context.Context, method, path string, query map[string]string, deviceID string) (string, []byte, error) {
+	status, data, header, err := c.doFetch(ctx, method, path, query, nil, defaultGowaTimeout, maxGowaJSONBytes, deviceID)
+	if err != nil {
+		return "", nil, err
+	}
+	if !isSuccess(status) {
+		return "", nil, decodeGowaEnvelope(status, data, nil)
+	}
+	return header.Get("Content-Type"), data, nil
+}
+
 // fetchWithTimeoutAndDevice is the shared JSON fetch: doFetch plus the
 // GOWA envelope parsing. deviceID, when non-empty, is sent as the
 // X-Device-Id header (Lite's gowaFetch deviceId option).

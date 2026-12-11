@@ -169,7 +169,7 @@ affected PR must re-check parity.
 | POST | `/api/devices/:deviceId/groups/announce` | auth: session; permission groups:manage |
 | GET | `/api/devices/:deviceId/groups/info` | auth: session; permission groups:read |
 | GET | `/api/devices/:deviceId/groups/info-from-link` | auth: session; permission groups:read |
-| GET | `/api/devices/:deviceId/groups/invite-link` | auth: session; permission groups:read |
+| GET | `/api/devices/:deviceId/groups/invite-link` | auth: session; permission groups:read — `reset=true` additionally requires groups:manage |
 | POST | `/api/devices/:deviceId/groups/join-with-link` | auth: session; permission groups:write |
 | POST | `/api/devices/:deviceId/groups/leave` | auth: session; permission groups:manage |
 | POST | `/api/devices/:deviceId/groups/locked` | auth: session; permission groups:manage |

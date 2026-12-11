@@ -360,6 +360,10 @@ var liteEventIngest *liteservice.EventIngest
 // analytics) joins the shared authed group, before the admin group
 // (which stays last).
 //
+// Exact mount (PR11 — added below): RegisterGroupRoutes(authed,
+// groups) joins the shared authed group, before the admin group
+// (which stays last).
+//
 //	— the admin group LAST: Fiber v3 registers group middleware as a
 //	USE route at the group's prefix, and it runs for every route
 //	registered AFTER it on the same parent (same reason the
@@ -445,6 +449,13 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// authed group, BEFORE the admin group (which stays last).
 	analytics := liteservice.NewAnalyticsService(st)
 	litehandler.RegisterAnalyticsRoutes(authed, analytics)
+
+	// Groups (PR11): per-device + unified group operations, delegating
+	// to GOWA's group usecase (embedded) or the remote gateway's
+	// /group/* endpoints (remote). Mounted on the shared authed group,
+	// BEFORE the admin group (which stays last).
+	groups := liteservice.NewGroupService(st, devices, groupUsecase, userUsecase, liteEmbeddedDeviceContext)
+	litehandler.RegisterGroupRoutes(authed, groups)
 	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
 	// events. Wiring only — the sink enqueues to a bounded channel and
 	// never blocks the event loop. The device id is the storage
