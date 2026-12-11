@@ -1,0 +1,328 @@
+package handler_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/gofiber/fiber/v3"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// handlerFakeScheduleBackend is the in-memory ScheduleBackend for the
+// HTTP tests (same shape as the service test fake; handler_test cannot
+// import service_test).
+type handlerFakeScheduleBackend struct {
+	mu    sync.Mutex
+	seq   int
+	byDev map[string]map[string]*domainSend.Schedule
+}
+
+func newHandlerFakeScheduleBackend() *handlerFakeScheduleBackend {
+	return &handlerFakeScheduleBackend{byDev: map[string]map[string]*domainSend.Schedule{}}
+}
+
+func (f *handlerFakeScheduleBackend) CreateText(_ context.Context, deviceID, phone, message string, opts domainSend.ScheduleOptions) (domainSend.GenericResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	at, _ := time.Parse(time.RFC3339, opts.ScheduledAt)
+	s := &domainSend.Schedule{
+		ID: fmt.Sprintf("sch-%d", f.seq), MessageType: "text", Phone: phone, Summary: message,
+		Status: "active", ScheduledAt: at, NextRunAt: &at, Timezone: opts.Timezone,
+		Recurrence: opts.Recurrence, Weekdays: opts.Weekdays, DayOfMonth: opts.DayOfMonth,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if opts.EndAt != "" {
+		if end, err := time.Parse(time.RFC3339, opts.EndAt); err == nil {
+			s.EndAt = &end
+		}
+	}
+	s.OccurrenceLimit = opts.OccurrenceLimit
+	if f.byDev[deviceID] == nil {
+		f.byDev[deviceID] = map[string]*domainSend.Schedule{}
+	}
+	f.byDev[deviceID][s.ID] = s
+	return domainSend.GenericResponse{Status: "Message scheduled", ScheduleID: s.ID,
+		ScheduledAt: at.Format(time.RFC3339), NextRunAt: at.Format(time.RFC3339)}, nil
+}
+
+func (f *handlerFakeScheduleBackend) CreateMedia(_ context.Context, deviceID, phone string, media jobs.MediaScheduleInput, opts domainSend.ScheduleOptions) (domainSend.GenericResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	at, _ := time.Parse(time.RFC3339, opts.ScheduledAt)
+	s := &domainSend.Schedule{
+		ID: fmt.Sprintf("sch-%d", f.seq), MessageType: media.Kind, Phone: phone, Summary: media.Caption,
+		Status: "active", ScheduledAt: at, NextRunAt: &at, Timezone: opts.Timezone,
+		Recurrence: opts.Recurrence, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if f.byDev[deviceID] == nil {
+		f.byDev[deviceID] = map[string]*domainSend.Schedule{}
+	}
+	f.byDev[deviceID][s.ID] = s
+	return domainSend.GenericResponse{Status: "Message scheduled", ScheduleID: s.ID,
+		ScheduledAt: at.Format(time.RFC3339), NextRunAt: at.Format(time.RFC3339)}, nil
+}
+
+func (f *handlerFakeScheduleBackend) List(_ context.Context, deviceID string, filter domainSend.ScheduleFilter) (domainSend.ScheduleListResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := domainSend.ScheduleListResponse{Pagination: domainSend.PaginationResponse{Limit: filter.Limit, Offset: filter.Offset}}
+	for _, s := range f.byDev[deviceID] {
+		if filter.Status != "" && s.Status != filter.Status {
+			continue
+		}
+		if filter.Search != "" && !strings.Contains(s.Phone, filter.Search) && !strings.Contains(s.Summary, filter.Search) {
+			continue
+		}
+		out.Data = append(out.Data, *s)
+	}
+	out.Pagination.Total = len(out.Data)
+	return out, nil
+}
+
+func (f *handlerFakeScheduleBackend) Get(_ context.Context, deviceID, id string) (*domainSend.Schedule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.byDev[deviceID][id]; ok {
+		cp := *s
+		return &cp, nil
+	}
+	return nil, store.ErrNotFound
+}
+
+func (f *handlerFakeScheduleBackend) setStatus(deviceID, id, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.byDev[deviceID][id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	s.Status = status
+	if status == "cancelled" {
+		s.NextRunAt = nil
+	}
+	return nil
+}
+
+func (f *handlerFakeScheduleBackend) Pause(_ context.Context, deviceID, id string) error {
+	return f.setStatus(deviceID, id, "paused")
+}
+
+func (f *handlerFakeScheduleBackend) Resume(_ context.Context, deviceID, id string) error {
+	return f.setStatus(deviceID, id, "active")
+}
+
+func (f *handlerFakeScheduleBackend) Cancel(_ context.Context, deviceID, id string) error {
+	return f.setStatus(deviceID, id, "cancelled")
+}
+
+// testSchedulesApp mirrors the registerLiteAPI mount: auth public,
+// schedules behind RequireAuth on the shared authed group.
+func testSchedulesApp(st *store.Store, fakeDevices *handlerFakeDevices, backend *handlerFakeScheduleBackend) *fiber.App {
+	tenants := service.NewTenantService(st)
+	plans := service.NewPlanService(st)
+	auth := service.NewAuthService(st, tenants)
+	gateways := service.NewGatewayService(st)
+	devices := service.NewDeviceService(st, tenants, fakeDevices, gateways)
+	schedules := service.NewScheduleService(st, devices, backend, nil)
+	app := fiber.New()
+	api := app.Group("/api")
+	handler.RegisterAuthRoutes(api, auth)
+	authed := api.Group("", auth.RequireAuth)
+	handler.RegisterTenancyRoutes(authed, tenants)
+	handler.RegisterDeviceRoutes(authed, devices)
+	handler.RegisterGatewayRoutes(authed, gateways)
+	handler.RegisterScheduleRoutes(authed, schedules)
+	handler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
+	return app
+}
+
+// mustScheduleTenant seeds one tenant + admin + one mapped fake device
+// and returns the admin token and tenant id.
+func mustScheduleTenant(t *testing.T, app *fiber.App, st *store.Store, fake *handlerFakeDevices, tag, deviceID string) (string, string) {
+	t.Helper()
+	token := mustTenantAdmin(t, app, st, 0, tag)
+	user, err := st.GetUserByUsername(context.Background(), "admin-"+tag)
+	require.NoError(t, err)
+	require.NotNil(t, user.TenantID)
+	_, err = fake.AddDevice(context.Background(), deviceID, nil)
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(context.Background(), deviceID, *user.TenantID, ""))
+	return token, *user.TenantID
+}
+
+func mustScheduleAgent(t *testing.T, app *fiber.App, st *store.Store, tenantID, username string) string {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	_, err = st.CreateUser(context.Background(), &store.User{
+		TenantID: &tenantID, Username: username, DisplayName: username,
+		Role: "agent", PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+	return loginAs(t, app, username, "agentpass")
+}
+
+func scheduleReqBody(futureHours int, phone, message string) map[string]any {
+	return map[string]any{
+		"phone": phone, "message": message,
+		"scheduled_at": time.Now().UTC().Add(time.Duration(futureHours) * time.Hour).Format(time.RFC3339),
+		"timezone":     "UTC",
+		"recurrence":   "once",
+	}
+}
+
+func TestScheduleRoutesRequireAuth(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/devices/dev-1/schedules"},
+		{"POST", "/api/devices/dev-1/schedules"},
+		{"PATCH", "/api/devices/dev-1/schedules/sch-1"},
+		{"POST", "/api/devices/dev-1/schedules/sch-1/pause"},
+		{"GET", "/api/unified/chats/dev-1/62812@s.whatsapp.net/schedules"},
+		{"POST", "/api/unified/chats/dev-1/62812@s.whatsapp.net/schedules"},
+		{"PATCH", "/api/unified/chats/dev-1/62812@s.whatsapp.net/schedules/sch-1"},
+		{"POST", "/api/unified/chats/dev-1/62812@s.whatsapp.net/schedules/sch-1/cancel"},
+	} {
+		status, _, _ := doReqRaw(t, app, tc.method, tc.path, "")
+		require.Equal(t, http.StatusUnauthorized, status, "%s %s", tc.method, tc.path)
+	}
+}
+
+func TestSchedulePageRoutes(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	token, _ := mustScheduleTenant(t, app, st, fake, "pg", "dev-pg")
+
+	// Create → 201 with the schedule id.
+	status, body, _ := doReq(t, app, "POST", "/api/devices/dev-pg/schedules", scheduleReqBody(2, "628123456789", "hello"), token)
+	require.Equal(t, http.StatusCreated, status, "create body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	scheduleID, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, scheduleID)
+
+	// List → 200, one row, manageable by its creator.
+	status, body, _ = doReq(t, app, "GET", "/api/devices/dev-pg/schedules", nil, token)
+	require.Equal(t, http.StatusOK, status, "list body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	data, _ := results["data"].([]any)
+	require.Len(t, data, 1)
+	row, _ := data[0].(map[string]any)
+	require.Equal(t, true, row["can_manage"])
+
+	// Pause / resume / cancel → 200.
+	for _, action := range []string{"pause", "resume", "cancel"} {
+		status, body, _ = doReq(t, app, "POST", "/api/devices/dev-pg/schedules/"+scheduleID+"/"+action, nil, token)
+		require.Equal(t, http.StatusOK, status, "%s body: %v", action, body)
+	}
+
+	// Unknown action → 400.
+	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-pg/schedules/"+scheduleID+"/explode", nil, token)
+	require.Equal(t, http.StatusBadRequest, status)
+
+	// PATCH reschedules: new id, old cancelled.
+	status, body, _ = doReq(t, app, "POST", "/api/devices/dev-pg/schedules", scheduleReqBody(2, "628123456789", "first"), token)
+	require.Equal(t, http.StatusCreated, status, "create body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	oldID, _ := results["schedule_id"].(string)
+	newAt := time.Now().UTC().Add(5 * time.Hour).Format(time.RFC3339)
+	status, body, _ = doReq(t, app, "PATCH", "/api/devices/dev-pg/schedules/"+oldID,
+		map[string]any{"scheduled_at": newAt, "message": "second"}, token)
+	require.Equal(t, http.StatusOK, status, "patch body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	newID, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, newID)
+	require.NotEqual(t, oldID, newID)
+}
+
+func TestScheduleCrossTenantIs404(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	tokenA, _ := mustScheduleTenant(t, app, st, fake, "xa", "dev-xa")
+	_, _ = mustScheduleTenant(t, app, st, fake, "xb", "dev-xb")
+
+	// Tenant A reads tenant B's device → 404 (never 403, spec R-T4).
+	status, _, _ := doReq(t, app, "GET", "/api/devices/dev-xb/schedules", nil, tokenA)
+	require.Equal(t, http.StatusNotFound, status)
+	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xb/schedules", scheduleReqBody(2, "62812", "hi"), tokenA)
+	require.Equal(t, http.StatusNotFound, status)
+	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xb/schedules/sch-1/pause", nil, tokenA)
+	require.Equal(t, http.StatusNotFound, status)
+}
+
+func TestScheduleNonOwnerActionIs403(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	adminToken, tenantID := mustScheduleTenant(t, app, st, fake, "ow", "dev-ow")
+	agentToken := mustScheduleAgent(t, app, st, tenantID, "agent-ow")
+
+	status, body, _ := doReq(t, app, "POST", "/api/devices/dev-ow/schedules", scheduleReqBody(2, "628123456789", "hello"), adminToken)
+	require.Equal(t, http.StatusCreated, status, "create body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	scheduleID, _ := results["schedule_id"].(string)
+
+	// Another agent in the same tenant cannot pause the admin's schedule.
+	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-ow/schedules/"+scheduleID+"/pause", nil, agentToken)
+	require.Equal(t, http.StatusForbidden, status)
+}
+
+func TestScheduleInboxRoutes(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	token, _ := mustScheduleTenant(t, app, st, fake, "ib", "dev-ib")
+	chat := "628123456789@s.whatsapp.net"
+
+	// Create in the chat drawer → 201.
+	status, body, _ := doReq(t, app, "POST", "/api/unified/chats/dev-ib/"+chat+"/schedules",
+		scheduleReqBody(2, "", "drawer msg"), token)
+	require.Equal(t, http.StatusCreated, status, "create body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	scheduleID, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, scheduleID)
+
+	// A page-level create for another chat must not leak into this drawer.
+	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-ib/schedules", scheduleReqBody(2, "628999999999", "other"), token)
+	require.Equal(t, http.StatusCreated, status)
+
+	// Drawer list shows only this chat's schedules.
+	status, body, _ = doReq(t, app, "GET", "/api/unified/chats/dev-ib/"+chat+"/schedules", nil, token)
+	require.Equal(t, http.StatusOK, status, "list body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	data, _ := results["data"].([]any)
+	require.Len(t, data, 1)
+
+	// Drawer PATCH + action.
+	newAt := time.Now().UTC().Add(5 * time.Hour).Format(time.RFC3339)
+	status, body, _ = doReq(t, app, "PATCH", "/api/unified/chats/dev-ib/"+chat+"/schedules/"+scheduleID,
+		map[string]any{"scheduled_at": newAt}, token)
+	require.Equal(t, http.StatusOK, status, "patch body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	newID, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, newID)
+	status, _, _ = doReq(t, app, "POST", "/api/unified/chats/dev-ib/"+chat+"/schedules/"+newID+"/cancel", nil, token)
+	require.Equal(t, http.StatusOK, status)
+}

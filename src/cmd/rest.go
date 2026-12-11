@@ -18,6 +18,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/uiasset"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	litehandler "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
+	litejobs "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
 	liteservice "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	litestore "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	liteui "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ui"
@@ -405,6 +406,16 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 		sendUsecase, messageUsecase, chatUsecase, hub, liteEmbeddedDeviceContext)
 	litehandler.RegisterSendRoutes(authed, sendSvc)
 	litehandler.RegisterWebhookRoutes(api, ingest, gateways)
+
+	// Schedules (PR7): the durable worker is GOWA's ScheduleService,
+	// started by cmd/root.go at boot; the lite adapter only maps Lite
+	// schedule rows to GOWA scheduled sends (no worker/lease logic
+	// duplicated). The startWorker hook is nil here — root.go owns
+	// the worker lifetime (scheduleStop). Mounted on the shared authed
+	// group, BEFORE the admin group (which stays last).
+	liteScheduler := litejobs.NewScheduler(scheduleUsecase, sendUsecase, liteEmbeddedDeviceContext, nil)
+	schedules := liteservice.NewScheduleService(st, devices, liteScheduler, hub)
+	litehandler.RegisterScheduleRoutes(authed, schedules)
 	// Event sink (PR6): the Lite ingest observes GOWA's whatsmeow
 	// events. Wiring only — the sink enqueues to a bounded channel and
 	// never blocks the event loop. The device id is the storage

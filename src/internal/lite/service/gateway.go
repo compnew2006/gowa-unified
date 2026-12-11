@@ -578,6 +578,17 @@ const mediaGowaTimeout = 45 * time.Second
 // envelope's results into out. The file is streamed from its
 // FileHeader; the 20 MiB cap is enforced by the caller.
 func (c *GowaClient) PostMultipartForDevice(ctx context.Context, path, field string, file *multipart.FileHeader, fields map[string]string, out any, deviceID string) error {
+	multi := make(map[string][]string, len(fields))
+	for k, v := range fields {
+		multi[k] = []string{v}
+	}
+	return c.PostMultipartMultiForDevice(ctx, path, field, file, multi, out, deviceID)
+}
+
+// PostMultipartMultiForDevice is PostMultipartForDevice with
+// multi-value fields (PR7: a scheduled media send may carry repeated
+// `weekdays` values, which a map[string]string cannot express).
+func (c *GowaClient) PostMultipartMultiForDevice(ctx context.Context, path, field string, file *multipart.FileHeader, fields map[string][]string, out any, deviceID string) error {
 	target, err := c.buildURL(path, nil)
 	if err != nil {
 		return err
@@ -589,9 +600,11 @@ func (c *GowaClient) PostMultipartForDevice(ctx context.Context, path, field str
 	defer func() { _ = src.Close() }()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	for k, v := range fields {
-		if err := mw.WriteField(k, v); err != nil {
-			return gatewayError(400, "INVALID_UPLOAD", "could not encode the upload fields")
+	for k, values := range fields {
+		for _, v := range values {
+			if err := mw.WriteField(k, v); err != nil {
+				return gatewayError(400, "INVALID_UPLOAD", "could not encode the upload fields")
+			}
 		}
 	}
 	fw, err := mw.CreateFormFile(field, file.Filename)

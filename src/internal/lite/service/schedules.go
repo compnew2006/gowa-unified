@@ -1,0 +1,1040 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
+)
+
+// Schedules (PR7): Lite's schedules + inbox-schedules routes
+// (server/routes/schedules.ts, server/routes/inbox-schedules.ts) over
+// GOWA's ScheduleService (jobs.Scheduler adapter). The gateway rows
+// live in GOWA's chat storage; Lite owns only the ownership rows
+// (store/schedules.go), the Lite input validation, tenancy, the
+// recreate-then-cancel reschedule, and WS broadcast.
+//
+// Permission checks (schedules:read/write/manage) are enforced by
+// PR9's RBAC middleware — until then the routes sit behind RequireAuth
+// like PR4–PR6, and this service enforces Lite's OWNERSHIP rule
+// (P0-2): an agent manages only their own schedules; admins and
+// supervisors (chats:view_all) manage all. All seeded roles carry
+// schedules:manage, so the ownership rule is the operative gate in
+// this PR.
+//
+// Tenancy (spec D15/D16/R-T4): schedules are tenant-owned through
+// the device→tenant mapping (ResolveDevice 404s cross-tenant before
+// any gateway call) and every ownership row is tenant-scoped; a
+// cross-tenant schedule read is a 404, never a 403.
+//
+// Deviations from Lite recorded here (see the task report):
+//   - GOWA has no PATCH schedule endpoint, so PATCH always takes the
+//     recreate-then-cancel path Lite only uses as a fallback.
+//   - The deleted-chat tombstone check (CHAT_DELETED) and the
+//     content-redaction reply belong to PR12 (deleted_chats /
+//     chat-lifecycle access tables do not exist yet).
+//   - scheduled_at must be RFC3339 (GOWA's rule); Lite accepted more
+//     timestamp shapes.
+
+// ErrForbidden is returned when the caller may not manage a schedule
+// (ownership rule). The handler maps it to 403 FORBIDDEN.
+var ErrForbidden = errors.New("lite service: forbidden")
+
+// ScheduleBackend is the GOWA schedule surface the lite service needs:
+// jobs.Scheduler (embedded) or remoteScheduleBackend (remote gateway)
+// in production, a fake in tests.
+type ScheduleBackend interface {
+	CreateText(ctx context.Context, deviceID, phone, message string, opts domainSend.ScheduleOptions) (domainSend.GenericResponse, error)
+	CreateMedia(ctx context.Context, deviceID, phone string, media jobs.MediaScheduleInput, opts domainSend.ScheduleOptions) (domainSend.GenericResponse, error)
+	List(ctx context.Context, deviceID string, filter domainSend.ScheduleFilter) (domainSend.ScheduleListResponse, error)
+	Get(ctx context.Context, deviceID, id string) (*domainSend.Schedule, error)
+	Pause(ctx context.Context, deviceID, id string) error
+	Resume(ctx context.Context, deviceID, id string) error
+	Cancel(ctx context.Context, deviceID, id string) error
+}
+
+// CreateScheduleInput is a validated Lite schedule create (Lite
+// ScheduleInputBody + validateAndBuildSchedulePayload).
+type CreateScheduleInput struct {
+	Phone           string
+	Message         string
+	ScheduledAt     string
+	Timezone        string
+	Recurrence      string
+	Weekdays        []int
+	DayOfMonth      int
+	EndAt           string
+	OccurrenceLimit int
+}
+
+// MediaScheduleUpload is one scheduled media send: the multipart file
+// plus its metadata (Lite's multer `file` field, 20 MiB cap).
+type MediaScheduleUpload struct {
+	File     *multipart.FileHeader
+	Filename string
+	MIMEType string
+	Caption  string
+}
+
+// AnnotatedSchedule is a GOWA schedule plus Lite's can_manage flag
+// (and, for the all-devices chat scan, the device it came from).
+type AnnotatedSchedule struct {
+	domainSend.Schedule
+	CanManage  bool   `json:"can_manage"`
+	DeviceID   string `json:"device_id,omitempty"`
+	DeviceName string `json:"device_name,omitempty"`
+}
+
+// ScheduleList is a Lite schedule list envelope (GOWA's
+// ScheduleListResponse shape + can_manage annotation).
+type ScheduleList struct {
+	Data       []AnnotatedSchedule           `json:"data"`
+	Pagination domainSend.PaginationResponse `json:"pagination"`
+}
+
+// ScheduleService serves Lite schedules for one tenant's devices.
+type ScheduleService struct {
+	st        *store.Store
+	devices   *DeviceService
+	scheduler ScheduleBackend
+	hub       ws.Broadcaster
+}
+
+// NewScheduleService builds the service. scheduler is the embedded
+// backend (jobs.Scheduler); hub may be nil (no WS broadcast).
+func NewScheduleService(st *store.Store, devices *DeviceService, scheduler ScheduleBackend, hub ws.Broadcaster) *ScheduleService {
+	return &ScheduleService{st: st, devices: devices, scheduler: scheduler, hub: hub}
+}
+
+// --- Lite input validation (schedule-service.ts) ---
+
+// validateScheduleInput mirrors Lite's validateAndBuildSchedulePayload:
+// phone + message required (unless allowEmptyMessage, i.e. a media
+// schedule), scheduled_at required and more than 30s in the future,
+// recurrence in {once,daily,weekly,monthly}, weekdays 0-6, day_of_month
+// 1-31, end_at after scheduled_at, occurrence_limit positive, and a
+// recurrence must end (end_at or occurrence_limit, Lite P1-21).
+// GOWA's own validation (RFC3339, timezone required, weekly needs
+// weekdays, monthly needs day_of_month) still runs underneath and its
+// errors are converted by convertGowaError.
+func validateScheduleInput(input CreateScheduleInput, allowEmptyMessage bool, now time.Time) (domainSend.ScheduleOptions, error) {
+	phone := strings.TrimSpace(input.Phone)
+	message := strings.TrimSpace(input.Message)
+	scheduledAtRaw := strings.TrimSpace(input.ScheduledAt)
+	if phone == "" {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "phone is required"}
+	}
+	if message == "" && !allowEmptyMessage {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "message is required"}
+	}
+	if scheduledAtRaw == "" {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "scheduled_at is required"}
+	}
+	scheduledAt, err := time.Parse(time.RFC3339, scheduledAtRaw)
+	if err != nil {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "scheduled_at must be an RFC3339 timestamp"}
+	}
+	if !scheduledAt.After(now.Add(30 * time.Second)) {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "scheduled_at must be more than 30 seconds in the future"}
+	}
+	recurrence := strings.ToLower(strings.TrimSpace(input.Recurrence))
+	if recurrence == "" {
+		recurrence = "once"
+	}
+	switch recurrence {
+	case "once", "daily", "weekly", "monthly":
+	default:
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "recurrence must be once, daily, weekly, or monthly"}
+	}
+	weekdays := make([]int, 0, len(input.Weekdays))
+	seen := map[int]bool{}
+	for _, d := range input.Weekdays {
+		if d < 0 || d > 6 || seen[d] {
+			continue
+		}
+		seen[d] = true
+		weekdays = append(weekdays, d)
+	}
+	if len(input.Weekdays) > 0 && len(weekdays) == 0 {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "weekdays must contain values from 0 to 6"}
+	}
+	if input.DayOfMonth != 0 && (input.DayOfMonth < 1 || input.DayOfMonth > 31) {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "day_of_month must be between 1 and 31"}
+	}
+	endAtRaw := strings.TrimSpace(input.EndAt)
+	if endAtRaw != "" {
+		endAt, err := time.Parse(time.RFC3339, endAtRaw)
+		if err != nil {
+			return domainSend.ScheduleOptions{}, &ValidationError{Msg: "end_at must be an RFC3339 timestamp"}
+		}
+		if !endAt.After(scheduledAt) {
+			return domainSend.ScheduleOptions{}, &ValidationError{Msg: "end_at must be after scheduled_at"}
+		}
+	}
+	if input.OccurrenceLimit < 0 {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "occurrence_limit must be a positive integer"}
+	}
+	if recurrence != "once" && endAtRaw == "" && input.OccurrenceLimit == 0 {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "recurrence requires an end date or an occurrence limit"}
+	}
+	return domainSend.ScheduleOptions{
+		ScheduledAt:     scheduledAtRaw,
+		Timezone:        strings.TrimSpace(input.Timezone),
+		Recurrence:      recurrence,
+		Weekdays:        weekdays,
+		DayOfMonth:      input.DayOfMonth,
+		EndAt:           endAtRaw,
+		OccurrenceLimit: input.OccurrenceLimit,
+	}, nil
+}
+
+// normalizePhoneSearch mirrors Lite's normalizePhoneQueryForGowa:
+// Arabic-Indic digits to ASCII, phone-like queries stripped of
+// spaces/+/()/-, leading zeros stripped.
+func normalizePhoneSearch(raw string) string {
+	s := strings.Map(arabicDigitToASCII, strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	phoneLike := true
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r == ' ' || r == '+' || r == '(' || r == ')' || r == '-' || r == '.') {
+			phoneLike = false
+			break
+		}
+	}
+	if phoneLike {
+		s = strings.Map(func(r rune) rune {
+			if r == ' ' || r == '+' || r == '(' || r == ')' || r == '-' || r == '.' {
+				return -1
+			}
+			return r
+		}, s)
+		if len(s) > 1 && s[0] == '0' {
+			if stripped := strings.TrimLeft(s, "0"); len(stripped) >= 3 {
+				return stripped
+			}
+		}
+	}
+	return s
+}
+
+func arabicDigitToASCII(r rune) rune {
+	switch {
+	case r >= '٠' && r <= '٩':
+		return '0' + (r - '٠')
+	case r >= '۰' && r <= '۹':
+		return '0' + (r - '۰')
+	default:
+		return r
+	}
+}
+
+// digitsOf strips everything but ASCII digits (Lite schedule-ownership
+// digitsOf).
+func digitsOf(s string) string {
+	var b strings.Builder
+	for _, r := range strings.Map(arabicDigitToASCII, s) {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// normalizeWhatsAppJID turns a recipient phone into a chat JID (Lite
+// normalizeWhatsAppJid, minimal form): a value that already carries a
+// domain is kept; a bare phone becomes <digits>@s.whatsapp.net.
+func normalizeWhatsAppJID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "@") {
+		return raw
+	}
+	return digitsOf(raw) + "@s.whatsapp.net"
+}
+
+// recipientMatchesChatJID reports whether a schedule's recipient phone
+// is the chat JID (Lite recipientMatchesChatJid): digit equality on
+// the JID's local part.
+func recipientMatchesChatJID(phone, chatJID string) bool {
+	local := chatJID
+	if at := strings.Index(local, "@"); at != -1 {
+		local = local[:at]
+	}
+	if i := strings.Index(local, ":"); i != -1 {
+		local = local[:i]
+	}
+	a, b := digitsOf(phone), digitsOf(local)
+	return a != "" && a == b
+}
+
+// convertGowaError maps GOWA schedule errors onto lite errors:
+// ErrScheduledSendNotFound → store.ErrNotFound (404, spec R-T4);
+// pkgError.ValidationError → *ValidationError (400). Anything else
+// passes through.
+func convertGowaError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pkgError.ErrScheduledSendNotFound) {
+		return store.ErrNotFound
+	}
+	var validationErr pkgError.ValidationError
+	if errors.As(err, &validationErr) {
+		return &ValidationError{Msg: validationErr.Error()}
+	}
+	return err
+}
+
+// --- backend resolution ---
+
+// scheduleTarget is a resolved device plus the backend that serves its
+// schedules and the device id that backend expects.
+type scheduleTarget struct {
+	tenantID        string
+	isSuperAdmin    bool
+	target          *ResolvedDevice
+	backend         ScheduleBackend
+	backendDeviceID string
+	connectionID    string
+}
+
+func (s *ScheduleService) resolveTarget(ctx context.Context, deviceID, connectionID string) (*scheduleTarget, error) {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	t := &scheduleTarget{tenantID: tenantID, isSuperAdmin: isSuper, target: target, connectionID: target.ConnectionID}
+	if target.Embedded {
+		t.backend = s.scheduler
+		t.backendDeviceID = target.StorageID
+	} else {
+		t.backend = &remoteScheduleBackend{client: target.Client}
+		t.backendDeviceID = target.GatewayID
+	}
+	return t, nil
+}
+
+// ownershipTenant is the tenant an ownership row is stamped with: the
+// caller's tenant, or — for the platform super-admin, who has none —
+// the device's owning tenant. "" means "do not record" (fail closed).
+func (s *ScheduleService) ownershipTenant(ctx context.Context, t *scheduleTarget, deviceID string) string {
+	if !t.isSuperAdmin {
+		return t.tenantID
+	}
+	if dt, err := s.st.GetDeviceTenant(ctx, t.target.StorageID); err == nil && dt != "" {
+		return dt
+	}
+	if dt, err := s.st.GetDeviceTenant(ctx, deviceID); err == nil && dt != "" {
+		return dt
+	}
+	return ""
+}
+
+// --- ownership policy (Lite canManageSchedule) ---
+
+func isScheduleSupervisor(user *store.SessionUser) bool {
+	if user == nil {
+		return false
+	}
+	if user.IsSuperAdmin {
+		return true
+	}
+	if user.RoleSlug == "admin" {
+		return true
+	}
+	if user.User != nil && user.User.Role == "admin" {
+		return true
+	}
+	for _, p := range user.Permissions {
+		if p == "chats:view_all" {
+			return true
+		}
+	}
+	return false
+}
+
+// canManage reports whether the user may pause/resume/cancel/reschedule
+// one schedule: supervisors manage all; anyone else only their own
+// (an unowned schedule — no row — is admin-only, fail closed).
+func (s *ScheduleService) canManage(ctx context.Context, t *scheduleTarget, user *store.SessionUser, deviceID, scheduleID string) (bool, error) {
+	if isScheduleSupervisor(user) {
+		return true, nil
+	}
+	if user == nil || user.User == nil || scheduleID == "" {
+		return false, nil
+	}
+	ownerTenant := s.ownershipTenant(ctx, t, deviceID)
+	if ownerTenant == "" {
+		return false, nil
+	}
+	owner, err := s.st.GetScheduleOwnership(ctx, ownerTenant, t.connectionID, scheduleID, deviceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return owner.CreatedByUserID == user.User.ID, nil
+}
+
+func (s *ScheduleService) annotate(ctx context.Context, t *scheduleTarget, user *store.SessionUser, deviceID string, items []domainSend.Schedule) []AnnotatedSchedule {
+	out := make([]AnnotatedSchedule, 0, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	supervisor := isScheduleSupervisor(user)
+	var owners map[string]int64
+	if !supervisor {
+		ownerTenant := s.ownershipTenant(ctx, t, deviceID)
+		if ownerTenant != "" {
+			owners, _ = s.st.ListScheduleOwnersByDevice(ctx, ownerTenant, t.connectionID, deviceID)
+		}
+	}
+	userID := int64(0)
+	if user != nil && user.User != nil {
+		userID = user.User.ID
+	}
+	for _, item := range items {
+		ann := AnnotatedSchedule{Schedule: item}
+		if supervisor {
+			ann.CanManage = true
+		} else if owners != nil {
+			ann.CanManage = owners[item.ID] == userID
+		}
+		out = append(out, ann)
+	}
+	return out
+}
+
+// recordCreatedOwnership stamps the creator row for a just-created
+// schedule. Never fails the creation (Lite: recordCreatedScheduleOwnership
+// never throws): an undeterminable id leaves the schedule admin-only.
+func (s *ScheduleService) recordCreatedOwnership(ctx context.Context, t *scheduleTarget, deviceID string, user *store.SessionUser, phone, message, scheduledAt string, resp domainSend.GenericResponse) {
+	if user == nil || user.User == nil {
+		return
+	}
+	ownerTenant := s.ownershipTenant(ctx, t, deviceID)
+	if ownerTenant == "" {
+		return
+	}
+	scheduleID := strings.TrimSpace(resp.ScheduleID)
+	if scheduleID == "" {
+		scheduleID = s.resolveCreatedScheduleID(ctx, t, phone, message, scheduledAt)
+		if scheduleID == "" {
+			return
+		}
+	}
+	chatJID := normalizeWhatsAppJID(phone)
+	_ = s.st.RecordScheduleOwnership(ctx, ownerTenant, t.connectionID, scheduleID, deviceID, user.User.ID, user.User.DisplayName, chatJID)
+}
+
+// resolveCreatedScheduleID is Lite's findCreatedScheduleByListMatch:
+// list the device's schedules and match phone + scheduled_at + message
+// created within ~60s. Exactly one unambiguous match wins.
+func (s *ScheduleService) resolveCreatedScheduleID(ctx context.Context, t *scheduleTarget, phone, message, scheduledAt string) string {
+	phoneDigits := digitsOf(phone)
+	scheduled, err := time.Parse(time.RFC3339, scheduledAt)
+	if err != nil || phoneDigits == "" || strings.TrimSpace(message) == "" {
+		return ""
+	}
+	list, err := t.backend.List(ctx, t.backendDeviceID, domainSend.ScheduleFilter{Search: phoneDigits, Limit: 100})
+	if err != nil {
+		return ""
+	}
+	now := time.Now().UTC()
+	var match string
+	matches := 0
+	for _, item := range list.Data {
+		if digitsOf(item.Phone) != phoneDigits {
+			continue
+		}
+		if !item.ScheduledAt.Equal(scheduled) {
+			continue
+		}
+		if strings.TrimSpace(item.Summary) != strings.TrimSpace(message) {
+			continue
+		}
+		if item.CreatedAt.After(now.Add(5*time.Second)) || now.Sub(item.CreatedAt) > time.Minute {
+			continue
+		}
+		match, matches = item.ID, matches+1
+	}
+	if matches != 1 {
+		return ""
+	}
+	return match
+}
+
+// broadcastSchedule sends a SCHEDULE_UPDATED frame to the tenant's WS
+// subscribers (Lite createScheduleViaGowa / executeScheduleAction).
+func (s *ScheduleService) broadcastSchedule(t *scheduleTarget, deviceID, action, chatJID string) {
+	if s.hub == nil {
+		return
+	}
+	result := map[string]any{}
+	if chatJID != "" {
+		result["chat_jid"] = chatJID
+	}
+	s.hub.Broadcast(t.tenantID, ws.WsEvent{
+		Code: "SCHEDULE_UPDATED", Message: action,
+		DeviceID: deviceID, ConnectionID: t.connectionID, Result: result,
+	})
+}
+
+// --- device-scoped schedules (routes/schedules.ts) ---
+
+// ListDeviceSchedules lists one device's schedules, annotated with
+// can_manage (Lite GET /api/devices/:deviceId/schedules).
+func (s *ScheduleService) ListDeviceSchedules(ctx context.Context, user *store.SessionUser, deviceID, connectionID string, filter domainSend.ScheduleFilter) (ScheduleList, error) {
+	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err != nil {
+		return ScheduleList{}, err
+	}
+	if filter.Status == "all" {
+		filter.Status = ""
+	}
+	if filter.MessageType == "all" {
+		filter.MessageType = ""
+	}
+	if filter.Search != "" {
+		filter.Search = normalizePhoneSearch(filter.Search)
+	}
+	if filter.Limit == 0 {
+		filter.Limit = 25
+	}
+	if filter.Limit < 1 {
+		filter.Limit = 1
+	}
+	if filter.Limit > 100 {
+		filter.Limit = 100
+	}
+	if filter.Offset < 0 {
+		filter.Offset = 0
+	}
+	list, err := t.backend.List(ctx, t.backendDeviceID, filter)
+	if err != nil {
+		return ScheduleList{}, convertGowaError(err)
+	}
+	return ScheduleList{
+		Data:       s.annotate(ctx, t, user, deviceID, list.Data),
+		Pagination: list.Pagination,
+	}, nil
+}
+
+// CreateDeviceSchedule creates a schedule on a device (Lite POST
+// /api/devices/:deviceId/schedules). media == nil means a text
+// schedule; otherwise a media schedule (caption may be empty).
+func (s *ScheduleService) CreateDeviceSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID string, input CreateScheduleInput, media *MediaScheduleUpload) (domainSend.GenericResponse, error) {
+	return s.createSchedule(ctx, user, deviceID, connectionID, input, media, "")
+}
+
+// RescheduleDeviceSchedule reschedules a text schedule (Lite PATCH
+// /api/devices/:deviceId/schedules/:id). message "" keeps the current
+// text. GOWA has no PATCH, so this always recreates then cancels the
+// old one (Lite's fallback path), transferring ownership.
+func (s *ScheduleService) RescheduleDeviceSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID, scheduleID, scheduledAt, message string) (domainSend.GenericResponse, error) {
+	return s.rescheduleSchedule(ctx, user, deviceID, connectionID, scheduleID, scheduledAt, message, "")
+}
+
+// ScheduleAction pauses, resumes, or cancels a schedule (Lite POST
+// /api/devices/:deviceId/schedules/:id/:action). Cancel deletes the
+// ownership row.
+func (s *ScheduleService) ScheduleAction(ctx context.Context, user *store.SessionUser, deviceID, connectionID, scheduleID, action string) error {
+	return s.scheduleAction(ctx, user, deviceID, connectionID, scheduleID, action, "")
+}
+
+// --- chat-scoped schedules (routes/inbox-schedules.ts) ---
+
+// ListChatSchedules lists one chat's schedules (Lite GET
+// /api/unified/chats/:deviceId/:jid/schedules). With scanAll it scans
+// the caller's embedded devices (current first, capped at 10 — Lite
+// P1-1, default-connection-only scan); otherwise just this device.
+func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID, status string, scanAll bool) (ScheduleList, error) {
+	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err != nil {
+		return ScheduleList{}, err
+	}
+	if status == "all" {
+		status = ""
+	}
+	at := strings.Index(chatJID, "@")
+	local := chatJID
+	if at != -1 {
+		local = chatJID[:at]
+	}
+	searchKey := strings.Split(local, ":")[0]
+	if searchKey == "" {
+		searchKey = chatJID
+	}
+
+	var items []AnnotatedSchedule
+	if !scanAll {
+		list, err := t.backend.List(ctx, t.backendDeviceID, domainSend.ScheduleFilter{Status: status, Search: searchKey, Limit: 100})
+		if err != nil {
+			return ScheduleList{}, convertGowaError(err)
+		}
+		matched := make([]domainSend.Schedule, 0, len(list.Data))
+		for _, item := range list.Data {
+			if recipientMatchesChatJID(item.Phone, chatJID) {
+				matched = append(matched, item)
+			}
+		}
+		items = s.annotate(ctx, t, user, deviceID, matched)
+		for i := range items {
+			items[i].DeviceID = deviceID
+		}
+	} else {
+		items, err = s.scanChatSchedules(ctx, user, t, deviceID, chatJID, searchKey, status)
+		if err != nil {
+			return ScheduleList{}, err
+		}
+	}
+	sortChatSchedules(items)
+	return ScheduleList{
+		Data:       items,
+		Pagination: domainSend.PaginationResponse{Limit: 100, Offset: 0, Total: len(items)},
+	}, nil
+}
+
+// scanChatSchedules fans out over the caller's embedded devices
+// (Lite's all_devices scan, capped at 10, current device first). A
+// device that fails is skipped, never fails the drawer. Remote devices
+// are not scanned (Lite scans the default connection only).
+func (s *ScheduleService) scanChatSchedules(ctx context.Context, user *store.SessionUser, t *scheduleTarget, deviceID, chatJID, searchKey, status string) ([]AnnotatedSchedule, error) {
+	devices, _, err := s.devices.ListDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ordered := []DeviceInfo{}
+	seen := map[string]bool{}
+	for _, d := range devices {
+		if d.ConnectionID != "" {
+			continue // remote: Lite scans the default connection only
+		}
+		if seen[d.ID] {
+			continue
+		}
+		seen[d.ID] = true
+		if d.ID == deviceID {
+			ordered = append([]DeviceInfo{d}, ordered...)
+		} else {
+			ordered = append(ordered, d)
+		}
+	}
+	if len(ordered) == 0 {
+		ordered = []DeviceInfo{{ID: deviceID}}
+	}
+	if len(ordered) > 10 {
+		ordered = ordered[:10]
+	}
+	merged := []AnnotatedSchedule{}
+	seenKeys := map[string]bool{}
+	for _, d := range ordered {
+		// Each scanned device resolves through the same tenant gate;
+		// a device the caller lost access to is skipped.
+		dt, err := s.resolveTarget(ctx, d.ID, "")
+		if err != nil {
+			continue
+		}
+		list, err := dt.backend.List(ctx, dt.backendDeviceID, domainSend.ScheduleFilter{Status: status, Search: searchKey, Limit: 100})
+		if err != nil {
+			continue
+		}
+		matched := make([]domainSend.Schedule, 0, len(list.Data))
+		for _, item := range list.Data {
+			if recipientMatchesChatJID(item.Phone, chatJID) {
+				matched = append(matched, item)
+			}
+		}
+		annotated := s.annotate(ctx, dt, user, d.ID, matched)
+		name := d.ResolvedName
+		if name == "" {
+			name = d.DisplayName
+		}
+		for _, item := range annotated {
+			key := d.ID + ":" + item.ID
+			if seenKeys[key] {
+				continue
+			}
+			seenKeys[key] = true
+			item.DeviceID = d.ID
+			item.DeviceName = name
+			merged = append(merged, item)
+		}
+	}
+	return merged, nil
+}
+
+// sortChatSchedules orders the drawer list like Lite: active/running
+// first by next run ascending, paused next, terminal last by next run
+// descending.
+func sortChatSchedules(items []AnnotatedSchedule) {
+	priority := func(st string) int {
+		switch st {
+		case "active", "running":
+			return 0
+		case "paused":
+			return 1
+		default:
+			return 2
+		}
+	}
+	nextRun := func(item AnnotatedSchedule) time.Time {
+		if item.NextRunAt != nil {
+			return *item.NextRunAt
+		}
+		return item.ScheduledAt
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		pi, pj := priority(items[i].Status), priority(items[j].Status)
+		if pi != pj {
+			return pi < pj
+		}
+		ti, tj := nextRun(items[i]), nextRun(items[j])
+		if pi < 2 {
+			return ti.Before(tj)
+		}
+		return tj.Before(ti)
+	})
+}
+
+// CreateChatSchedule creates a schedule in a chat drawer (Lite POST
+// /api/unified/chats/:deviceId/:jid/schedules). The phone is fixed to
+// the chat JID; media comes from the multipart `file` field.
+func (s *ScheduleService) CreateChatSchedule(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string, input CreateScheduleInput, media *MediaScheduleUpload) (domainSend.GenericResponse, error) {
+	input.Phone = chatJID
+	return s.createSchedule(ctx, user, deviceID, connectionID, input, media, chatJID)
+}
+
+// RescheduleChatSchedule reschedules a chat-drawer schedule (Lite
+// PATCH /api/unified/chats/:deviceId/:jid/schedules/:id).
+func (s *ScheduleService) RescheduleChatSchedule(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID, scheduleID, scheduledAt, message string) (domainSend.GenericResponse, error) {
+	return s.rescheduleSchedule(ctx, user, deviceID, connectionID, scheduleID, scheduledAt, message, chatJID)
+}
+
+// ChatScheduleAction pauses, resumes, or cancels a chat-drawer
+// schedule (Lite POST
+// /api/unified/chats/:deviceId/:jid/schedules/:id/:action).
+func (s *ScheduleService) ChatScheduleAction(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID, scheduleID, action string) error {
+	return s.scheduleAction(ctx, user, deviceID, connectionID, scheduleID, action, chatJID)
+}
+
+// --- shared create / reschedule / action cores ---
+
+func (s *ScheduleService) createSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID string, input CreateScheduleInput, media *MediaScheduleUpload, chatJID string) (domainSend.GenericResponse, error) {
+	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err != nil {
+		return domainSend.GenericResponse{}, err
+	}
+	opts, err := validateScheduleInput(input, media != nil, time.Now().UTC())
+	if err != nil {
+		return domainSend.GenericResponse{}, err
+	}
+	phone := strings.TrimSpace(input.Phone)
+	var resp domainSend.GenericResponse
+	if media == nil {
+		resp, err = t.backend.CreateText(ctx, t.backendDeviceID, phone, strings.TrimSpace(input.Message), opts)
+	} else {
+		if media.File != nil && media.File.Size > MaxMediaUploadBytes {
+			return domainSend.GenericResponse{}, &ValidationError{Msg: fmt.Sprintf("file exceeds the %d byte media limit", MaxMediaUploadBytes)}
+		}
+		resp, err = t.backend.CreateMedia(ctx, t.backendDeviceID, phone, jobs.MediaScheduleInput{
+			Kind: mediaKindFor(media.MIMEType), File: media.File,
+			Filename: media.Filename, MIMEType: media.MIMEType, Caption: media.Caption,
+		}, opts)
+	}
+	if err != nil {
+		return domainSend.GenericResponse{}, convertGowaError(err)
+	}
+	s.recordCreatedOwnership(ctx, t, deviceID, user, phone, strings.TrimSpace(input.Message), opts.ScheduledAt, resp)
+	if chatJID != "" {
+		s.broadcastSchedule(t, deviceID, "created", chatJID)
+	}
+	return resp, nil
+}
+
+func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID, scheduleID, scheduledAt, message, chatJID string) (domainSend.GenericResponse, error) {
+	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err != nil {
+		return domainSend.GenericResponse{}, err
+	}
+	allowed, err := s.canManage(ctx, t, user, deviceID, scheduleID)
+	if err != nil {
+		return domainSend.GenericResponse{}, err
+	}
+	if !allowed {
+		return domainSend.GenericResponse{}, ErrForbidden
+	}
+	current, err := t.backend.Get(ctx, t.backendDeviceID, scheduleID)
+	if err != nil {
+		return domainSend.GenericResponse{}, convertGowaError(err)
+	}
+	// GOWA has no PATCH: only text schedules can be recreated (Lite's
+	// fallback rejects non-text with RESCHEDULE_NOT_SUPPORTED — the
+	// asset is not recoverable from the stored row).
+	if current.MessageType != "text" {
+		return domainSend.GenericResponse{}, &ValidationError{Msg: "this schedule type cannot be rescheduled directly"}
+	}
+	finalMessage := strings.TrimSpace(message)
+	if finalMessage == "" {
+		finalMessage = current.Summary
+	}
+	endAt := ""
+	if current.EndAt != nil {
+		endAt = current.EndAt.Format(time.RFC3339)
+	}
+	input := CreateScheduleInput{
+		Phone:           current.Phone,
+		Message:         finalMessage,
+		ScheduledAt:     strings.TrimSpace(scheduledAt),
+		Timezone:        current.Timezone,
+		Recurrence:      current.Recurrence,
+		Weekdays:        current.Weekdays,
+		DayOfMonth:      current.DayOfMonth,
+		EndAt:           endAt,
+		OccurrenceLimit: current.OccurrenceLimit,
+	}
+	opts, err := validateScheduleInput(input, false, time.Now().UTC())
+	if err != nil {
+		return domainSend.GenericResponse{}, err
+	}
+	created, err := t.backend.CreateText(ctx, t.backendDeviceID, input.Phone, finalMessage, opts)
+	if err != nil {
+		return domainSend.GenericResponse{}, convertGowaError(err)
+	}
+	newID := strings.TrimSpace(created.ScheduleID)
+	if current.Status == "paused" && newID != "" {
+		// Lite re-pauses the recreated schedule; a failure here is
+		// ignored (the new schedule stays active rather than failing
+		// the whole reschedule).
+		_ = t.backend.Pause(ctx, t.backendDeviceID, newID)
+	}
+	if err := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); err != nil {
+		// Roll the new schedule back so the old and the new are never
+		// both live (Lite RESCHEDULE_CANCEL_FAILED); if the rollback
+		// itself fails, say so with both ids (Lite
+		// RESCHEDULE_ROLLBACK_FAILED).
+		rollbackOK := newID != ""
+		if newID != "" {
+			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, newID); rerr != nil {
+				rollbackOK = false
+			}
+		}
+		if !rollbackOK {
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_ROLLBACK_FAILED",
+				Msg: fmt.Sprintf("could not cancel the old schedule and could not roll back the new one — both may be active; cancel one manually (old %s, new %s)", scheduleID, newID)}
+		}
+		return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_CANCEL_FAILED",
+			Msg: fmt.Sprintf("could not cancel the old schedule; the change was rolled back (old %s, new %s)", scheduleID, newID)}
+	}
+	// Ownership follows the recreate (same owner, same chat).
+	if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" && newID != "" {
+		_ = s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, scheduleID, newID, t.connectionID)
+	}
+	broadcastChat := chatJID
+	if broadcastChat == "" {
+		broadcastChat = s.st.GetScheduleChatJID(ctx, s.ownershipTenant(ctx, t, deviceID), t.connectionID, newID, deviceID)
+	}
+	if broadcastChat != "" {
+		s.broadcastSchedule(t, deviceID, "updated", broadcastChat)
+	}
+	return created, nil
+}
+
+func (s *ScheduleService) scheduleAction(ctx context.Context, user *store.SessionUser, deviceID, connectionID, scheduleID, action, chatJID string) error {
+	switch action {
+	case "pause", "resume", "cancel":
+	default:
+		return &ValidationError{Msg: "invalid schedule action"}
+	}
+	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	allowed, err := s.canManage(ctx, t, user, deviceID, scheduleID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrForbidden
+	}
+	// The chat for the broadcast/event comes from the ownership row
+	// (page routes carry no chat in the URL).
+	if chatJID == "" {
+		chatJID = s.st.GetScheduleChatJID(ctx, s.ownershipTenant(ctx, t, deviceID), t.connectionID, scheduleID, deviceID)
+	}
+	var actionErr error
+	switch action {
+	case "pause":
+		actionErr = t.backend.Pause(ctx, t.backendDeviceID, scheduleID)
+	case "resume":
+		actionErr = t.backend.Resume(ctx, t.backendDeviceID, scheduleID)
+	case "cancel":
+		actionErr = t.backend.Cancel(ctx, t.backendDeviceID, scheduleID)
+	}
+	if actionErr != nil {
+		return convertGowaError(actionErr)
+	}
+	if action == "cancel" {
+		if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" {
+			_ = s.st.DeleteScheduleOwnership(ctx, ownerTenant, scheduleID, t.connectionID)
+		}
+	}
+	if chatJID != "" {
+		s.broadcastSchedule(t, deviceID, action, chatJID)
+	}
+	return nil
+}
+
+// --- remote gateway backend (Lite gowaFetch, PR4 client) ---
+
+// remoteScheduleBackend serves schedules on a remote GOWA connection
+// via the PR4 gateway client. deviceID is the remote gateway's device
+// id (sent as X-Device-Id, like every other remote call).
+type remoteScheduleBackend struct {
+	client *GowaClient
+}
+
+func (b *remoteScheduleBackend) CreateText(ctx context.Context, deviceID, phone, message string, opts domainSend.ScheduleOptions) (domainSend.GenericResponse, error) {
+	var out domainSend.GenericResponse
+	err := b.client.FetchForDevice(ctx, http.MethodPost, "/send/message", nil,
+		scheduleOptionsBody(phone, message, opts), &out, deviceID)
+	return out, err
+}
+
+func (b *remoteScheduleBackend) CreateMedia(ctx context.Context, deviceID, phone string, media jobs.MediaScheduleInput, opts domainSend.ScheduleOptions) (domainSend.GenericResponse, error) {
+	path, field, supportsCaption := remoteMediaTarget(media.Kind)
+	fields := map[string][]string{
+		"phone":        {phone},
+		"scheduled_at": {opts.ScheduledAt},
+		"recurrence":   {opts.Recurrence},
+	}
+	if opts.Timezone != "" {
+		fields["timezone"] = []string{opts.Timezone}
+	}
+	for _, d := range opts.Weekdays {
+		fields["weekdays"] = append(fields["weekdays"], strconv.Itoa(d))
+	}
+	if opts.DayOfMonth != 0 {
+		fields["day_of_month"] = []string{strconv.Itoa(opts.DayOfMonth)}
+	}
+	if opts.EndAt != "" {
+		fields["end_at"] = []string{opts.EndAt}
+	}
+	if opts.OccurrenceLimit != 0 {
+		fields["occurrence_limit"] = []string{strconv.Itoa(opts.OccurrenceLimit)}
+	}
+	if supportsCaption && media.Caption != "" {
+		fields["caption"] = []string{media.Caption}
+	}
+	var out domainSend.GenericResponse
+	err := b.client.PostMultipartMultiForDevice(ctx, path, field, media.File, fields, &out, deviceID)
+	return out, err
+}
+
+func (b *remoteScheduleBackend) List(ctx context.Context, deviceID string, filter domainSend.ScheduleFilter) (domainSend.ScheduleListResponse, error) {
+	query := map[string]string{}
+	if filter.Status != "" {
+		query["status"] = filter.Status
+	}
+	if filter.Search != "" {
+		query["search"] = filter.Search
+	}
+	if filter.MessageType != "" {
+		query["message_type"] = filter.MessageType
+	}
+	query["limit"] = strconv.Itoa(filter.Limit)
+	query["offset"] = strconv.Itoa(filter.Offset)
+	var out domainSend.ScheduleListResponse
+	err := b.client.FetchForDevice(ctx, http.MethodGet, "/send/schedules", query, nil, &out, deviceID)
+	return out, err
+}
+
+func (b *remoteScheduleBackend) Get(ctx context.Context, deviceID, id string) (*domainSend.Schedule, error) {
+	var out domainSend.Schedule
+	err := b.client.FetchForDevice(ctx, http.MethodGet,
+		"/send/schedules/"+url.PathEscape(id), nil, nil, &out, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (b *remoteScheduleBackend) Pause(ctx context.Context, deviceID, id string) error {
+	return b.action(ctx, deviceID, id, "pause")
+}
+
+func (b *remoteScheduleBackend) Resume(ctx context.Context, deviceID, id string) error {
+	return b.action(ctx, deviceID, id, "resume")
+}
+
+func (b *remoteScheduleBackend) Cancel(ctx context.Context, deviceID, id string) error {
+	return b.action(ctx, deviceID, id, "cancel")
+}
+
+func (b *remoteScheduleBackend) action(ctx context.Context, deviceID, id, action string) error {
+	var out domainSend.GenericResponse
+	return b.client.FetchForDevice(ctx, http.MethodPost,
+		"/send/schedules/"+url.PathEscape(id)+"/"+action, nil, nil, &out, deviceID)
+}
+
+// scheduleOptionsBody is the JSON create body for a remote text
+// schedule (Lite createScheduleViaGowa: POST /send/message).
+func scheduleOptionsBody(phone, message string, opts domainSend.ScheduleOptions) map[string]any {
+	body := map[string]any{
+		"phone": phone, "message": message,
+		"scheduled_at": opts.ScheduledAt, "recurrence": opts.Recurrence,
+	}
+	if opts.Timezone != "" {
+		body["timezone"] = opts.Timezone
+	}
+	if len(opts.Weekdays) > 0 {
+		body["weekdays"] = opts.Weekdays
+	}
+	if opts.DayOfMonth != 0 {
+		body["day_of_month"] = opts.DayOfMonth
+	}
+	if opts.EndAt != "" {
+		body["end_at"] = opts.EndAt
+	}
+	if opts.OccurrenceLimit != 0 {
+		body["occurrence_limit"] = opts.OccurrenceLimit
+	}
+	return body
+}
+
+// remoteMediaTarget maps a media kind to the remote media endpoint +
+// form field + whether it carries a caption (Lite
+// resolveGowaMediaTarget / PR6 sendMediaRemote).
+func remoteMediaTarget(kind string) (path, field string, supportsCaption bool) {
+	switch kind {
+	case "image":
+		return "/send/image", "image", true
+	case "video":
+		return "/send/video", "video", true
+	case "audio":
+		return "/send/audio", "audio", false
+	default:
+		return "/send/file", "file", true
+	}
+}
