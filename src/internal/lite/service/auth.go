@@ -129,24 +129,37 @@ func (a *AuthService) Me(ctx context.Context, rawToken string) (*store.SessionUs
 	return a.ValidateSession(ctx, rawToken)
 }
 
-// AuthStatus reports whether the system is initialized (any user exists
-// OR ADMIN_PASSCODE is set — Lite getAuthStatus) and, when a valid
+// AuthStatus reports two signals (spec D25, PR17) and, when a valid
 // session token is supplied, the authenticated user. An invalid token
 // is not an error here: it just means "not authenticated".
-func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized bool, user *store.SessionUser, err error) {
-	n, err := a.store.CountUsers(ctx)
+//   - initialized: an ACTIVE super-admin exists (the platform has
+//     been bootstrapped). A passcode in the environment does NOT count
+//     (owner defect D2: it used to, so a virgin DB with ADMIN_PASSCODE
+//     set showed login instead of first-admin setup).
+//   - setup_available: Setup would accept a bootstrap attempt — no
+//     active super-admin exists AND (ADMIN_PASSCODE is set OR zero
+//     users exist). This mirrors Setup's own gates exactly.
+func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable bool, user *store.SessionUser, err error) {
+	nSuper, err := a.store.CountSuperAdmins(ctx)
 	if err != nil {
-		return false, nil, err
+		return false, false, nil, err
 	}
-	initialized = n > 0 || os.Getenv("ADMIN_PASSCODE") != ""
+	initialized = nSuper > 0
+	if !initialized {
+		nUsers, err := a.store.CountUsers(ctx)
+		if err != nil {
+			return false, false, nil, err
+		}
+		setupAvailable = os.Getenv("ADMIN_PASSCODE") != "" || nUsers == 0
+	}
 	if rawToken == "" {
-		return initialized, nil, nil
+		return initialized, setupAvailable, nil, nil
 	}
 	su, err := a.ValidateSession(ctx, rawToken)
 	if err != nil {
-		return initialized, nil, nil
+		return initialized, setupAvailable, nil, nil
 	}
-	return initialized, su, nil
+	return initialized, setupAvailable, su, nil
 }
 
 // Setup creates the PLATFORM super-admin (tenant_id NULL, spec D13)
