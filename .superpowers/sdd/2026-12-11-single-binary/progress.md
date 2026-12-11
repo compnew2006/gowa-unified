@@ -880,3 +880,25 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   for 012 (PR15), no dedup HTTP API, no senditems/qrcode dedup.
 - Task 14: reviewer dispatched (brief task-14-review-brief.md,
   package review-960634b..b00203a.diff). Ponytail rules in the brief.
+- Task 14: review NEEDS FIXES (report task-14-review.md): 0 Critical,
+  1 Important, 1 Minor deferred. I-1 (report-only, no code change
+  demanded): report §3 media-dir verification is wrong — scheduled
+  sends write to storages/scheduled/<jobID>/ (schedule.go:193 joins
+  s.mediaRoot; root.go:860 passes PathStorages), not
+  statics/media/scheduled/; and incoming images are also downloaded
+  to storages/ flat files by handleImageMessage
+  (event_message_handler.go:150) with no cleanup — a whole class of
+  duplicate media sits outside the sweep's reach. M-1 (deferred):
+  sole-tenant pause is tick-granular, not clean; exported Sweep() has
+  no tenant check. Verified conforming: spec/plan, tenancy hand-traced,
+  Lite fidelity spot-checked, link safety hand-traced, overlap
+  guard/timers, dry-run/quota, wiring, surgical surface (rest.go
+  +49/−0 only outside internal/lite), 12/12 dedup tests, Ponytail
+  (no unnecessary new code). Gates green except the known sandbox-only
+  usecase failure.
+- Task 14: fix round 1/5 dispatched to the original implementer
+  (brief task-14-fix-round-1-brief.md): I-1 report-only — verify the
+  reviewer's claims against the code first, correct §3, record the
+  storages/ coverage gap as a deferred design decision (sweeping
+  storages/ wholesale is NOT the fix). M-1 untouched per the
+  fix-loop rule.
