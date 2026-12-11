@@ -308,6 +308,9 @@ func restServer(_ *cobra.Command, _ []string) {
 		if liteBusinessHoursStop != nil {
 			liteBusinessHoursStop()
 		}
+		if liteDedupStop != nil {
+			liteDedupStop()
+		}
 		if liteEventIngest != nil {
 			liteEventIngest.Stop()
 		}
@@ -332,6 +335,11 @@ var liteEventIngest *liteservice.EventIngest
 // (PR13). Set by registerLiteAPI, called on shutdown before the
 // ingest pipeline stops.
 var liteBusinessHoursStop func()
+
+// liteDedupStop disarms the media dedup timer (PR14). Set by
+// registerLiteAPI, called on shutdown before the ingest pipeline
+// stops.
+var liteDedupStop func()
 
 // registerLiteAPI opens the Lite store (default storages/gowa-lite.db,
 // overridable via LITE_DB_PATH; integrity-checked and migrated at boot)
@@ -448,6 +456,14 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	liteBusinessHoursStop = businessHours.Start(context.Background())
 	ingest.Start()
 
+	// Media dedup (PR14, spec D9): SHA-256 sweep over GOWA's media
+	// directory (config.PathMedia, overridable via LITE_DEDUP_DIR;
+	// dry-run via LITE_DEDUP_DRY_RUN=true). A wiring failure is
+	// NON-FATAL, like the Lite store failure above: dedup must never
+	// block startup, and the job itself never throws (a failed sweep
+	// logs and retries next round).
+	liteDedupStop = startLiteDedupJob(st)
+
 	// Schedules (PR7): the durable worker is GOWA's ScheduleService,
 	// started by cmd/root.go at boot; the lite adapter only maps Lite
 	// schedule rows to GOWA scheduled sends (no worker/lease logic
@@ -509,6 +525,39 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 
 	litehandler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 	return hub, nil
+}
+
+// startLiteDedupJob starts the media dedup job for the single tenant
+// in the store, or returns nil (logging why) when the job must stay
+// off. The job is bound to one tenant and one directory, and GOWA's
+// media directory is one shared tree with no per-tenant split — so
+// the job starts only while the store holds exactly one tenant.
+// With zero or two-plus tenants it stays off (and the timer ticks
+// re-check, so a second tenant created at runtime pauses the job
+// instead of letting it index that tenant's files under the first
+// tenant). The directory defaults to GOWA's media directory
+// (config.PathMedia, relative to the process working directory, like
+// every other GOWA runtime path); LITE_DEDUP_DIR overrides it, and
+// LITE_DEDUP_DRY_RUN=true makes the job report would-link/would-free
+// without linking anything.
+func startLiteDedupJob(st *litestore.Store) func() {
+	dir := strings.TrimSpace(os.Getenv("LITE_DEDUP_DIR"))
+	if dir == "" {
+		dir = config.PathMedia
+	}
+	dryRun := os.Getenv("LITE_DEDUP_DRY_RUN") == "true"
+	tenants, err := st.ListTenants(context.Background())
+	if err != nil {
+		logrus.Warnf("media dedup disabled: cannot list tenants: %v", err)
+		return nil
+	}
+	if len(tenants) != 1 {
+		logrus.Warnf("media dedup disabled: dedup runs only with exactly one tenant (found %d)", len(tenants))
+		return nil
+	}
+	job := litejobs.NewDedupJob(st, tenants[0].ID, dir, litejobs.WithDedupDryRun(dryRun))
+	logrus.Infof("media dedup enabled for tenant %s over %s (dry-run=%v)", tenants[0].ID, dir, dryRun)
+	return job.Start(context.Background())
 }
 
 // liteEmbeddedDeviceContext returns a context carrying the embedded

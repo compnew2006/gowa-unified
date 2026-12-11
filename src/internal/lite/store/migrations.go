@@ -47,7 +47,8 @@ import (
 //     business_hour_windows, away_reply_log, pending_away_replies,
 //     device_daily_reset_settings, call_auto_reject_logs. Created by
 //     migration 011; no later PR re-creates them.
-//   - PR14 (dedup): media_dedup.
+//   - PR14 (dedup): media_dedup. Created by migration 012; no later PR
+//     re-creates it.
 //   - PR15 (backups/settings): settings (per-tenant: key becomes
 //     (tenant_id, key)), user_preferences.
 //
@@ -1018,6 +1019,39 @@ CREATE TABLE IF NOT EXISTS call_auto_reject_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_call_auto_reject_logs_device
   ON call_auto_reject_logs(tenant_id, connection_id, device_id, created_at_ms DESC);
+`,
+	},
+	{
+		version: 12,
+		name:    "012_dedup",
+		sql: `
+-- PR14 dedup index (Lite server/db/schema.ts media_dedup DDL +
+-- server/db/media-dedup-repo.ts, PLUS a NOT NULL tenant_id per spec
+-- D15/R-T3; INTEGER unix seconds for first_seen_at/updated_at per
+-- the Go convention, while mtime_ms keeps Lite's millisecond value
+-- because the sweep compares it against the file's mtime in ms.
+--
+-- Deliberate deviation from Lite's DDL: the PRIMARY KEY is
+-- (tenant_id, path), not path alone — Lite is single-tenant, so its
+-- path PK is enough there; here two tenants' rows must coexist for
+-- the same path, and every lookup is tenant-scoped (spec D16/R-T4).
+-- The sha256 index carries tenant_id for the same reason: a hash
+-- lookup must never return another tenant's rows. first_seen_at is
+-- set on insert and kept on upsert (Lite's ON CONFLICT rule); it
+-- orders canonical promotion (oldest surviving copy wins).
+CREATE TABLE IF NOT EXISTS media_dedup (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  is_canonical INTEGER NOT NULL DEFAULT 0,
+  first_seen_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_media_dedup_tenant_sha256
+  ON media_dedup(tenant_id, sha256);
 `,
 	},
 }
