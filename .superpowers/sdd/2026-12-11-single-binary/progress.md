@@ -1051,7 +1051,7 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   task-15-fix-round-1-brief.md. Scoped re-review follows on the fix
   report.
 - UI improvements queued (owner verdict + instruction file 2026-12-11
-  ~22:55 EET, main @ TBD): keep the current look and dark identity;
+  ~22:55 EET, main @ 787f7a5): keep the current look and dark identity;
   fix usage paths before any beautification. Instruction file saved
   VERBATIM at docs/superpowers/specs/2026-12-11-ui-improvements.md;
   acceptance criteria authoritative, quoted verbatim in spec D23–D28.
