@@ -452,7 +452,7 @@ func (c *GowaClient) buildURL(path string, query map[string]string) (string, err
 	return u.String(), nil
 }
 
-func (c *GowaClient) doFetch(ctx context.Context, method, path string, query map[string]string, body any, timeout time.Duration, maxBytes int64) (int, []byte, http.Header, error) {
+func (c *GowaClient) doFetch(ctx context.Context, method, path string, query map[string]string, body any, timeout time.Duration, maxBytes int64, deviceID string) (int, []byte, http.Header, error) {
 	target, err := c.buildURL(path, query)
 	if err != nil {
 		return 0, nil, nil, err
@@ -474,6 +474,12 @@ func (c *GowaClient) doFetch(ctx context.Context, method, path string, query map
 	req.Header.Set("Accept", "application/json")
 	if auth := c.authHeader(); auth != "" {
 		req.Header.Set("Authorization", auth)
+	}
+	// Device-scoped remote calls (PR5 inbox reads): GOWA's device
+	// middleware resolves the device from this header (Lite's gowaFetch
+	// deviceId option).
+	if deviceID != "" {
+		req.Header.Set("X-Device-Id", deviceID)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -504,8 +510,24 @@ func (c *GowaClient) Fetch(ctx context.Context, method, path string, query map[s
 	return c.fetchWithTimeout(ctx, method, path, query, body, out, defaultGowaTimeout)
 }
 
+// FetchForDevice is Fetch for a device-scoped remote call: GOWA's
+// device middleware resolves the device from the X-Device-Id header
+// (Lite's gowaFetch deviceId option; PR5 inbox reads — /chats,
+// /chat/:jid/messages, /message/:id/download, /user/avatar — are all
+// device-scoped this way).
+func (c *GowaClient) FetchForDevice(ctx context.Context, method, path string, query map[string]string, body any, out any, deviceID string) error {
+	return c.fetchWithTimeoutAndDevice(ctx, method, path, query, body, out, defaultGowaTimeout, deviceID)
+}
+
 func (c *GowaClient) fetchWithTimeout(ctx context.Context, method, path string, query map[string]string, body any, out any, timeout time.Duration) error {
-	status, data, _, err := c.doFetch(ctx, method, path, query, body, timeout, maxGowaJSONBytes)
+	return c.fetchWithTimeoutAndDevice(ctx, method, path, query, body, out, timeout, "")
+}
+
+// fetchWithTimeoutAndDevice is the shared JSON fetch: doFetch plus the
+// GOWA envelope parsing. deviceID, when non-empty, is sent as the
+// X-Device-Id header (Lite's gowaFetch deviceId option).
+func (c *GowaClient) fetchWithTimeoutAndDevice(ctx context.Context, method, path string, query map[string]string, body any, out any, timeout time.Duration, deviceID string) error {
+	status, data, _, err := c.doFetch(ctx, method, path, query, body, timeout, maxGowaJSONBytes, deviceID)
 	if err != nil {
 		return err
 	}
@@ -562,6 +584,17 @@ func firstNonEmpty(values ...string) string {
 // gateway. The URL must stay on the connection's origin (mirrors Lite's
 // gowaFetchBinary origin check).
 func (c *GowaClient) FetchBinary(ctx context.Context, rawURL string) (string, []byte, error) {
+	return c.fetchBinary(ctx, rawURL, "")
+}
+
+// FetchBinaryForDevice is FetchBinary with the X-Device-Id header (the
+// device-scoped asset fetch Lite's gowaFetchBinary performs for remote
+// media bytes).
+func (c *GowaClient) FetchBinaryForDevice(ctx context.Context, rawURL, deviceID string) (string, []byte, error) {
+	return c.fetchBinary(ctx, rawURL, deviceID)
+}
+
+func (c *GowaClient) fetchBinary(ctx context.Context, rawURL, deviceID string) (string, []byte, error) {
 	raw := strings.TrimSpace(rawURL)
 	if raw == "" {
 		return "", nil, gatewayError(400, "INVALID_ASSET_PATH", "asset path is empty")
@@ -599,6 +632,9 @@ func (c *GowaClient) FetchBinary(ctx context.Context, rawURL string) (string, []
 	}
 	if auth := c.authHeader(); auth != "" {
 		req.Header.Set("Authorization", auth)
+	}
+	if deviceID != "" {
+		req.Header.Set("X-Device-Id", deviceID)
 	}
 	// Never follow redirects (Lite: redirect: 'error'): a 3xx is
 	// returned as-is and rejected below as a non-2xx, so a
@@ -1004,12 +1040,30 @@ func (s *GatewayService) UpdateConnection(ctx context.Context, id string, patch 
 // devices (CONNECTION_HAS_DEVICES); this PR keeps no per-connection
 // device rows yet (remote devices gain local rows in PR5's caches), so
 // there is nothing to gate on — the gate lands with those rows.
+// DeleteConnection deletes a gateway connection. R8 (Lite parity):
+// a connection that still has known devices — cached per-connection
+// device rows (PR5) — cannot be deleted; the caller must delete or
+// move the devices first. The gate reads the local cache, never a live
+// gateway probe. A successful delete also drops the connection's cache
+// rows so a recreated connection starts clean.
 func (s *GatewayService) DeleteConnection(ctx context.Context, id string) error {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return err
 	}
-	return s.store.DeleteGatewayConnection(ctx, tenantID, id)
+	n, err := s.store.CountConnectionDevices(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return gatewayError(400, "CONNECTION_HAS_DEVICES",
+			fmt.Sprintf("connection still has %d known device(s) — delete or move them first", n))
+	}
+	if err := s.store.DeleteGatewayConnection(ctx, tenantID, id); err != nil {
+		return err
+	}
+	_ = s.store.DeleteConnectionDevices(ctx, tenantID, id)
+	return nil
 }
 
 // SetConnectionEnabled flips enabled (status follows: 'unknown' on

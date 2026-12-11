@@ -1,0 +1,1193 @@
+// InboxService is the unified inbox (read) for the Lite UI (PR5).
+//
+// It merges the tenant's devices — the embedded manager plus every
+// enabled remote gateway — into one chat list, and reads messages and
+// media through the same device scope the DeviceService enforces:
+// every query is filtered by tenant AND device, a cross-tenant chat
+// read is 404, and a cross-device leak is invisible. Device-scoped
+// reads go through IChatStorageRepository (embedded) or the remote
+// gateway's device-scoped endpoints (remote); the global lookups
+// (GetChat/GetMessageByID) are never used for user-facing flows.
+//
+// Per-user rows (read states, preferences, chat lists) live in the
+// Lite DB (migration 004). Lifecycle state (archive/pin/block, delete)
+// lives in PR12's chat_device_states and is NOT read here: with no
+// lifecycle assignments every chat is unassigned, so tab=pending shows
+// all chats and tab=me/open/closed are empty.
+package service
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
+	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
+	"golang.org/x/image/webp"
+)
+
+// EmbeddedMediaFetcher resolves one message's downloadable media on
+// the embedded device: (mimeType, filePath, size, err). The filePath
+// is the file the message usecase download wrote (under the media
+// dir); the service reads it from disk.
+type EmbeddedMediaFetcher func(ctx context.Context, deviceID, chatJID, messageID string) (string, string, int64, error)
+
+// EmbeddedAvatarFetcher fetches one JID's avatar on the embedded
+// device: (contentType, bytes, err). Any error means "no avatar".
+type EmbeddedAvatarFetcher func(ctx context.Context, deviceID, jid string) (string, []byte, error)
+
+// InboxService is the unified inbox (read) service.
+type InboxService struct {
+	st          *store.Store
+	tenants     *TenantService
+	devices     *DeviceService
+	gateways    *GatewayService
+	chatRepo    domainChatStorage.IChatStorageRepository
+	mediaFetch  EmbeddedMediaFetcher
+	avatarFetch EmbeddedAvatarFetcher
+
+	thumbMu    sync.Mutex
+	thumbCache map[string]*thumbEntry
+	thumbBytes int64
+	thumbSeq   uint64
+}
+
+func NewInboxService(st *store.Store, tenants *TenantService, devices *DeviceService, gateways *GatewayService, chatRepo domainChatStorage.IChatStorageRepository, mediaFetcher EmbeddedMediaFetcher, avatarFetcher EmbeddedAvatarFetcher) *InboxService {
+	return &InboxService{
+		st: st, tenants: tenants, devices: devices, gateways: gateways,
+		chatRepo: chatRepo, mediaFetch: mediaFetcher, avatarFetch: avatarFetcher,
+		thumbCache: map[string]*thumbEntry{},
+	}
+}
+
+// --- Query + result types ---
+
+// ChatListQuery is the unified chat-list query (Lite's
+// parseUnifiedChatsQuery: default limit 100, max 100).
+type ChatListQuery struct {
+	Limit      int
+	Offset     int
+	Search     string
+	Tab        string // all | pending | me | open | closed
+	AssignedTo string // unassigned | <user id>
+	ListID     int64
+}
+
+// UnifiedChat is one chat in the unified list.
+type UnifiedChat struct {
+	DeviceID        string  `json:"device_id"`
+	ConnectionID    string  `json:"connection_id"`
+	ConnectionName  string  `json:"connection_name,omitempty"`
+	JID             string  `json:"jid"`
+	Name            string  `json:"name"`
+	LastMessageTime string  `json:"last_message_time,omitempty"`
+	Archived        bool    `json:"archived"`
+	UnreadCount     int     `json:"unread_count"`
+	IsFavourite     bool    `json:"is_favourite"`
+	IsMuted         bool    `json:"is_muted"`
+	MutedUntilMs    int64   `json:"muted_until_ms"`
+	ListIDs         []int64 `json:"list_ids"`
+}
+
+// UnifiedChatsResult is the unified list page.
+type UnifiedChatsResult struct {
+	Data             []UnifiedChat     `json:"data"`
+	Total            int               `json:"total"`
+	TabCounts        map[string]int    `json:"tab_counts,omitempty"`
+	MutedKeys        []string          `json:"muted_keys,omitempty"`
+	ConnectionErrors []ConnectionError `json:"connection_errors,omitempty"`
+}
+
+// UnifiedMessage is one message in a chat.
+type UnifiedMessage struct {
+	ID         string `json:"id"`
+	ChatJID    string `json:"chat_jid"`
+	DeviceID   string `json:"device_id,omitempty"`
+	SenderJID  string `json:"sender_jid"`
+	Content    string `json:"content"`
+	Timestamp  string `json:"timestamp"`
+	IsFromMe   bool   `json:"is_from_me"`
+	MediaType  string `json:"media_type"`
+	Filename   string `json:"filename"`
+	URL        string `json:"url"`
+	FileLength uint64 `json:"file_length"`
+}
+
+// Pagination is the page window of a message list.
+type Pagination struct {
+	Limit  int `json:"limit"`
+	Offset int `json:"offset"`
+	Total  int `json:"total"`
+}
+
+// ChatMessagesResult is one chat's message page.
+type ChatMessagesResult struct {
+	Data       []UnifiedMessage `json:"data"`
+	Pagination Pagination       `json:"pagination"`
+}
+
+// DownloadedMedia is the result of a media download: the file the
+// /file route streams, plus the proxy URL the UI uses to fetch it.
+// The URL is unsigned on purpose: the /file route is behind
+// RequireAuth and re-validates device access per request.
+type DownloadedMedia struct {
+	MessageID   string `json:"message_id"`
+	MediaType   string `json:"media_type"`
+	ContentType string `json:"content_type"`
+	FilePath    string `json:"file_path"`
+	FileSize    int64  `json:"file_size"`
+	ProxyURL    string `json:"proxy_url"`
+}
+
+// ImageThumbnail is a resized image for the thumbnail route.
+type ImageThumbnail struct {
+	ContentType string
+	Width       int
+	Height      int
+	Data        []byte
+}
+
+// chatEnrichment is the batched Lite-table enrichment for one device's
+// chats (preferences + read states + list memberships), fetched once
+// per device per list call so one chat never costs a query.
+type chatEnrichment struct {
+	prefs map[string]store.ChatPreferences
+	reads map[string]store.ChatReadState
+	lists map[string][]int64
+}
+
+func clampChatLimit(limit int) int {
+	if limit <= 0 {
+		return 100
+	}
+	if limit > 100 {
+		return 100
+	}
+	return limit
+}
+
+// ListChats returns the unified chat list across the caller's devices:
+// embedded chats from the chat-storage repo, remote chats from each
+// enabled gateway (device-scoped by header). A down gateway
+// contributes a connection error, never its chats.
+func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQuery) (*UnifiedChatsResult, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	limit := clampChatLimit(q.Limit)
+	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Enrichment is batched per device so one chat never costs a query.
+	enrich := map[string]*chatEnrichment{}
+	enrichKey := func(connID, deviceID string) string { return connID + "\x00" + deviceID }
+	enrichFor := func(dev ScopedDevice) *chatEnrichment {
+		key := enrichKey(dev.ConnectionID, dev.StorageID)
+		if e, ok := enrich[key]; ok {
+			return e
+		}
+		e := &chatEnrichment{
+			prefs: map[string]store.ChatPreferences{},
+			reads: map[string]store.ChatReadState{},
+			lists: map[string][]int64{},
+		}
+		if rows, err := s.st.ListChatPreferences(ctx, tenantID, userID, dev.ConnectionID, dev.StorageID); err == nil {
+			for _, r := range rows {
+				e.prefs[r.ChatJID] = r
+			}
+		}
+		if rows, err := s.st.ListChatReadStates(ctx, tenantID, userID, dev.ConnectionID, dev.StorageID); err == nil {
+			for _, r := range rows {
+				e.reads[r.ChatJID] = r
+			}
+		}
+		if m, err := s.st.ListChatListMemberships(ctx, tenantID, userID, dev.ConnectionID, dev.StorageID); err == nil {
+			e.lists = m
+		}
+		enrich[key] = e
+		return e
+	}
+
+	var chats []UnifiedChat
+	for _, dev := range scoped {
+		e := enrichFor(dev)
+		if dev.Embedded {
+			rows, err := s.chatRepo.GetChats(&domainChatStorage.ChatFilter{
+				DeviceID: dev.StorageID, Limit: limit, SearchName: q.Search,
+			})
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range rows {
+				chats = append(chats, s.enrichEmbeddedChat(ctx, dev, row, e))
+			}
+			continue
+		}
+		if dev.Client == nil {
+			continue
+		}
+		query := map[string]string{"limit": fmt.Sprint(limit), "offset": "0"}
+		if strings.TrimSpace(q.Search) != "" {
+			query["search"] = strings.TrimSpace(q.Search)
+		}
+		var resp domainChat.ListChatsResponse
+		if err := dev.Client.FetchForDevice(ctx, http.MethodGet, "/chats", query, nil, &resp, dev.GatewayID); err != nil {
+			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
+			continue
+		}
+		for _, info := range resp.Data {
+			chats = append(chats, s.enrichRemoteChat(dev, info, e))
+		}
+	}
+
+	// Newest first across devices.
+	sort.SliceStable(chats, func(i, j int) bool {
+		return chats[i].LastMessageTime > chats[j].LastMessageTime
+	})
+
+	// Tabs: no lifecycle assignments exist in PR5 (PR12 owns them), so
+	// every chat is unassigned: all/pending show everything,
+	// me/open/closed are empty.
+	filtered := chats[:0]
+	for _, c := range chats {
+		switch strings.ToLower(strings.TrimSpace(q.Tab)) {
+		case "", "all", "pending":
+		case "me", "open", "closed":
+			continue
+		default:
+			continue
+		}
+		if q.AssignedTo != "" && q.AssignedTo != "unassigned" {
+			continue
+		}
+		if q.ListID != 0 {
+			found := false
+			for _, id := range c.ListIDs {
+				if id == q.ListID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		filtered = append(filtered, c)
+	}
+	total := len(filtered)
+	n := len(filtered)
+	if q.Offset > 0 {
+		if q.Offset >= n {
+			filtered = nil
+		} else {
+			filtered = filtered[q.Offset:]
+		}
+	}
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	if filtered == nil {
+		filtered = []UnifiedChat{}
+	}
+
+	mutedKeys, _ := s.st.ListMutedChatKeys(ctx, tenantID, userID, time.Now().UnixMilli())
+	if mutedKeys == nil {
+		mutedKeys = []string{}
+	}
+	if connErrs == nil {
+		connErrs = []ConnectionError{}
+	}
+	return &UnifiedChatsResult{
+		Data:             filtered,
+		Total:            total,
+		TabCounts:        map[string]int{"all": n, "pending": n, "me": 0, "open": 0, "closed": 0},
+		MutedKeys:        mutedKeys,
+		ConnectionErrors: connErrs,
+	}, nil
+}
+
+// enrichEmbeddedChat applies the Lite-table enrichment to one
+// embedded chat row and computes its unread count.
+func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment) UnifiedChat {
+	c := UnifiedChat{
+		DeviceID: dev.StorageID, ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
+		JID: row.JID, Name: row.Name, Archived: row.Archived,
+		LastMessageTime: row.LastMessageTime.UTC().Format(time.RFC3339),
+		ListIDs:         e.lists[row.JID],
+	}
+	if c.ListIDs == nil {
+		c.ListIDs = []int64{}
+	}
+	if p, ok := e.prefs[row.JID]; ok {
+		c.IsFavourite = p.IsFavourite
+		c.MutedUntilMs = p.MutedUntilMs
+		c.IsMuted = p.MutedUntilMs == -1 || p.MutedUntilMs > time.Now().UnixMilli()
+	}
+	// Unread (interim, PR5): messages after the last read time when a
+	// read-state row exists; no row → 0; manual unread → at least 1.
+	// Exact seq-based unread lands with PR6's cached_messages
+	// population (Lite's unread machinery keys on cached seqs).
+	if rs, ok := e.reads[row.JID]; ok {
+		after := rs.LastReadAt.Add(time.Second)
+		msgs, err := s.chatRepo.GetMessages(&domainChatStorage.MessageFilter{
+			DeviceID: dev.StorageID, ChatJID: row.JID, StartTime: &after, Limit: 1000,
+		})
+		if err == nil {
+			c.UnreadCount = len(msgs)
+		}
+		if rs.ManualUnread && c.UnreadCount < 1 {
+			c.UnreadCount = 1
+		}
+	}
+	return c
+}
+
+// enrichRemoteChat applies the Lite-table enrichment to one remote
+// chat. Remote unread is 0 in PR5 (no local message rows to count
+// against; the remote gateway owns the read state until PR6).
+func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatInfo, e *chatEnrichment) UnifiedChat {
+	c := UnifiedChat{
+		DeviceID: dev.StorageID, ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
+		JID: info.JID, Name: info.Name, Archived: info.Archived,
+		LastMessageTime: info.LastMessageTime,
+		ListIDs:         e.lists[info.JID],
+	}
+	if c.ListIDs == nil {
+		c.ListIDs = []int64{}
+	}
+	if p, ok := e.prefs[info.JID]; ok {
+		c.IsFavourite = p.IsFavourite
+		c.MutedUntilMs = p.MutedUntilMs
+		c.IsMuted = p.MutedUntilMs == -1 || p.MutedUntilMs > time.Now().UnixMilli()
+	}
+	if rs, ok := e.reads[info.JID]; ok && rs.ManualUnread {
+		c.UnreadCount = 1
+	}
+	return c
+}
+
+// --- Messages ---
+
+// ListMessages reads one chat's messages, newest first. The device is
+// resolved first (tenancy enforced: a device the caller cannot see is
+// 404), then the chat is looked up device-scoped — never globally.
+func (s *InboxService) ListMessages(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.Embedded {
+		return s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+	}
+	return s.listRemoteMessages(ctx, target, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
+}
+
+// requireEmbeddedChat verifies one chat exists on one device.
+// GetChatByDevice returns (nil, nil) — not an error — when the chat
+// is absent, so the nil check is the 404.
+func (s *InboxService) requireEmbeddedChat(ctx context.Context, storageID, chatJID string) error {
+	chat, err := s.chatRepo.GetChatByDevice(storageID, chatJID)
+	if err != nil {
+		return err
+	}
+	if chat == nil {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (s *InboxService) listEmbeddedMessages(ctx context.Context, storageID, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	if err := s.requireEmbeddedChat(ctx, storageID, chatJID); err != nil {
+		return nil, err
+	}
+	if search != "" {
+		// SearchMessages has no offset; fetch limit+offset rows and
+		// slice the page out.
+		rows, err := s.chatRepo.SearchMessages(storageID, chatJID, search, limit+offset)
+		if err != nil {
+			return nil, err
+		}
+		total := len(rows)
+		if offset >= total {
+			rows = nil
+		} else {
+			rows = rows[offset:]
+		}
+		return &ChatMessagesResult{Data: mapMessages(storageID, rows), Pagination: Pagination{Limit: limit, Offset: offset, Total: total}}, nil
+	}
+	total, err := s.chatRepo.GetChatMessageCountByDevice(storageID, chatJID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.chatRepo.GetMessages(&domainChatStorage.MessageFilter{
+		DeviceID: storageID, ChatJID: chatJID, Limit: limit, Offset: offset, MediaOnly: mediaOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ChatMessagesResult{Data: mapMessages(storageID, rows), Pagination: Pagination{Limit: limit, Offset: offset, Total: int(total)}}, nil
+}
+
+func (s *InboxService) listRemoteMessages(ctx context.Context, target *ResolvedDevice, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	query := map[string]string{
+		"limit": fmt.Sprint(limit), "offset": fmt.Sprint(offset),
+	}
+	if search != "" {
+		query["search"] = search
+	}
+	if mediaOnly {
+		query["media_only"] = "true"
+	}
+	var resp domainChat.GetChatMessagesResponse
+	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/chat/"+url.PathEscape(chatJID)+"/messages", query, nil, &resp, target.GatewayID); err != nil {
+		return nil, err
+	}
+	msgs := make([]UnifiedMessage, 0, len(resp.Data))
+	for _, m := range resp.Data {
+		msgs = append(msgs, UnifiedMessage{
+			ID: m.ID, ChatJID: m.ChatJID, DeviceID: target.StorageID,
+			SenderJID: m.SenderJID, Content: m.Content, Timestamp: m.Timestamp,
+			IsFromMe: m.IsFromMe, MediaType: m.MediaType, Filename: m.Filename,
+			URL: m.URL, FileLength: m.FileLength,
+		})
+	}
+	return &ChatMessagesResult{Data: msgs, Pagination: Pagination{Limit: resp.Pagination.Limit, Offset: resp.Pagination.Offset, Total: resp.Pagination.Total}}, nil
+}
+
+func mapMessages(deviceID string, rows []*domainChatStorage.Message) []UnifiedMessage {
+	out := make([]UnifiedMessage, 0, len(rows))
+	for _, m := range rows {
+		out = append(out, UnifiedMessage{
+			ID: m.ID, ChatJID: m.ChatJID, DeviceID: deviceID,
+			SenderJID: m.Sender, Content: m.Content,
+			Timestamp: m.Timestamp.UTC().Format(time.RFC3339),
+			IsFromMe:  m.IsFromMe, MediaType: m.MediaType, Filename: m.Filename,
+			URL: m.URL, FileLength: m.FileLength,
+		})
+	}
+	return out
+}
+
+// --- Chat lists ---
+
+// ListChatLists returns the caller's own chat lists.
+func (s *InboxService) ListChatLists(ctx context.Context, userID int64) ([]store.ChatList, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lists, err := s.st.ListChatLists(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if lists == nil {
+		lists = []store.ChatList{}
+	}
+	return lists, nil
+}
+
+// CreateChatList creates one chat list for the caller. The name is
+// required; a duplicate name (case-insensitive, per user) errors.
+func (s *InboxService) CreateChatList(ctx context.Context, userID int64, name string) (*store.ChatList, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, &ValidationError{Msg: "list name is required"}
+	}
+	return s.st.CreateChatList(ctx, tenantID, userID, name)
+}
+
+// DeleteChatList deletes one of the caller's lists (false = not theirs).
+func (s *InboxService) DeleteChatList(ctx context.Context, userID int64, listID int64) (bool, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.st.DeleteChatList(ctx, tenantID, userID, listID)
+}
+
+// SetChatListMembership replaces the lists one chat belongs to. Only
+// the caller's own lists are assignable; the chat must be one the
+// caller can read (device resolution first → 404 otherwise).
+func (s *InboxService) SetChatListMembership(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, listIDs []int64) ([]int64, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.Embedded {
+		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
+			return nil, err
+		}
+	}
+	return s.st.SetChatListMembership(ctx, tenantID, userID, target.ConnectionID, target.StorageID, chatJID, listIDs)
+}
+
+// --- Read / favourite / mute ---
+
+// MarkChatRead records the chat as read (last-read time = now) and
+// returns the read seq. The seq is the message count in PR5 — a
+// monotonic proxy until PR6 populates cached_messages with real seqs.
+func (s *InboxService) MarkChatRead(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) (int64, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return 0, err
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return 0, err
+	}
+	var seq int64
+	now := time.Now().UTC()
+	if target.Embedded {
+		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
+			return 0, err
+		}
+		seq, err = s.chatRepo.GetChatMessageCountByDevice(target.StorageID, chatJID)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		// Remote: the total message count is the read seq proxy.
+		var resp domainChat.GetChatMessagesResponse
+		if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/chat/"+url.PathEscape(chatJID)+"/messages",
+			map[string]string{"limit": "1", "offset": "0"}, nil, &resp, target.GatewayID); err != nil {
+			return 0, err
+		}
+		seq = int64(resp.Pagination.Total)
+	}
+	if err := s.st.MarkChatRead(ctx, tenantID, userID, target.ConnectionID, target.StorageID, chatJID, seq, now); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+// MarkChatUnread flags the chat as manually unread (the list shows it
+// as unread until it is read again).
+func (s *InboxService) MarkChatUnread(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return err
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if target.Embedded {
+		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
+			return err
+		}
+	}
+	return s.st.MarkChatUnread(ctx, tenantID, userID, target.ConnectionID, target.StorageID, chatJID)
+}
+
+// SetChatFavourite sets or clears the favourite flag on one chat.
+func (s *InboxService) SetChatFavourite(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, favourite bool) error {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return err
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if target.Embedded {
+		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
+			return err
+		}
+	}
+	return s.st.SetChatFavourite(ctx, tenantID, userID, target.ConnectionID, target.StorageID, chatJID, favourite)
+}
+
+// SetChatMute mutes (or unmutes) one chat and returns the resulting
+// muted_until in unix milliseconds: 8h → now+8h, 1w → now+7d,
+// always → -1, unmute → 0. Any other duration is a validation error.
+func (s *InboxService) SetChatMute(ctx context.Context, userID int64, deviceID, chatJID, connectionID, duration string) (int64, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var mutedUntilMs int64
+	switch strings.ToLower(strings.TrimSpace(duration)) {
+	case "8h":
+		mutedUntilMs = time.Now().Add(8 * time.Hour).UnixMilli()
+	case "1w":
+		mutedUntilMs = time.Now().Add(7 * 24 * time.Hour).UnixMilli()
+	case "always":
+		mutedUntilMs = -1
+	case "unmute", "":
+		mutedUntilMs = 0
+	default:
+		return 0, &ValidationError{Msg: "unknown mute duration: " + duration}
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return 0, err
+	}
+	if target.Embedded {
+		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
+			return 0, err
+		}
+	}
+	if err := s.st.SetChatMute(ctx, tenantID, userID, target.ConnectionID, target.StorageID, chatJID, mutedUntilMs); err != nil {
+		return 0, err
+	}
+	return mutedUntilMs, nil
+}
+
+// --- Media ---
+
+// mediaProxyURL is the unsigned proxy URL the UI uses to fetch one
+// message's media through the /file route (which re-validates device
+// access per request — see DownloadedMedia).
+func mediaProxyURL(connectionID, deviceID, chatJID, messageID string) string {
+	q := url.Values{}
+	q.Set("connection_id", connectionID)
+	q.Set("device_id", deviceID)
+	q.Set("chat_jid", chatJID)
+	q.Set("message_id", messageID)
+	return "/api/unified/media/file?" + q.Encode()
+}
+
+// DownloadMedia resolves one message's media and returns the proxy
+// URL the UI fetches it through. The file itself is NOT downloaded
+// here (the /file route streams it via MediaFile).
+func (s *InboxService) DownloadMedia(ctx context.Context, deviceID, chatJID, messageID, connectionID string) (*DownloadedMedia, error) {
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.Embedded {
+		msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+		if err != nil {
+			return nil, err
+		}
+		if msg.MediaType == "" {
+			return nil, store.ErrNotFound
+		}
+		mimeType, filePath, size, err := s.mediaFetch(ctx, target.StorageID, chatJID, messageID)
+		if err != nil {
+			return nil, err
+		}
+		return &DownloadedMedia{
+			MessageID: messageID, MediaType: msg.MediaType, ContentType: mimeType,
+			FilePath: filePath, FileSize: size,
+			ProxyURL: mediaProxyURL(target.ConnectionID, target.StorageID, chatJID, messageID),
+		}, nil
+	}
+	msg, err := s.findRemoteMessage(ctx, target, chatJID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	if msg.MediaType == "" {
+		return nil, store.ErrNotFound
+	}
+	var resp struct {
+		FilePath string `json:"file_path"`
+		FileURL  string `json:"file_url"`
+		MIMEType string `json:"mime_type"`
+		FileSize int64  `json:"file_size"`
+	}
+	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/message/"+url.PathEscape(messageID)+"/download",
+		map[string]string{"phone": chatJID}, nil, &resp, target.GatewayID); err != nil {
+		return nil, err
+	}
+	return &DownloadedMedia{
+		MessageID: messageID, MediaType: msg.MediaType,
+		ContentType: firstNonEmpty(resp.MIMEType, "application/octet-stream"),
+		FilePath:    resp.FilePath, FileSize: resp.FileSize,
+		ProxyURL: mediaProxyURL(target.ConnectionID, target.StorageID, chatJID, messageID),
+	}, nil
+}
+
+// MediaFile streams one message's media bytes (the /file route's
+// backend). Returns (contentType, filename, bytes, err).
+func (s *InboxService) MediaFile(ctx context.Context, deviceID, chatJID, messageID, connectionID string) (string, string, []byte, error) {
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if target.Embedded {
+		msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if msg.MediaType == "" {
+			return "", "", nil, store.ErrNotFound
+		}
+		mimeType, filePath, _, err := s.mediaFetch(ctx, target.StorageID, chatJID, messageID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return firstNonEmpty(mimeType, "application/octet-stream"), firstNonEmpty(msg.Filename, messageID), data, nil
+	}
+	msg, err := s.findRemoteMessage(ctx, target, chatJID, messageID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if msg.MediaType == "" {
+		return "", "", nil, store.ErrNotFound
+	}
+	var resp struct {
+		FilePath string `json:"file_path"`
+		FileURL  string `json:"file_url"`
+		MIMEType string `json:"mime_type"`
+		FileSize int64  `json:"file_size"`
+	}
+	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/message/"+url.PathEscape(messageID)+"/download",
+		map[string]string{"phone": chatJID}, nil, &resp, target.GatewayID); err != nil {
+		return "", "", nil, err
+	}
+	if resp.FileURL == "" {
+		return "", "", nil, gatewayError(502, "GOWA_HTTP_ERROR", "remote download returned no file URL")
+	}
+	ct, data, err := target.Client.FetchBinaryForDevice(ctx, resp.FileURL, target.GatewayID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return firstNonEmpty(ct, firstNonEmpty(resp.MIMEType, "application/octet-stream")), firstNonEmpty(msg.Filename, messageID), data, nil
+}
+
+// findEmbeddedMessage loads one message device-scoped, via the
+// repo's device-scoped ID lookup (GetMessageByIDAndDevice — the
+// global GetMessageByID is not for user-facing flows), then verifies
+// it belongs to the requested chat: a message id from another chat on
+// the same device is a 404 here.
+func (s *InboxService) findEmbeddedMessage(ctx context.Context, storageID, chatJID, messageID string) (*domainChatStorage.Message, error) {
+	if err := s.requireEmbeddedChat(ctx, storageID, chatJID); err != nil {
+		return nil, err
+	}
+	msg, err := s.chatRepo.GetMessageByIDAndDevice(storageID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	if msg == nil || msg.ChatJID != chatJID {
+		return nil, store.ErrNotFound
+	}
+	return msg, nil
+}
+
+// findRemoteMessage loads one message from the remote gateway's
+// newest page (limit 100) and scans it. Same bound as the embedded
+// path, on the remote side.
+func (s *InboxService) findRemoteMessage(ctx context.Context, target *ResolvedDevice, chatJID, messageID string) (*domainChat.MessageInfo, error) {
+	var resp domainChat.GetChatMessagesResponse
+	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/chat/"+url.PathEscape(chatJID)+"/messages",
+		map[string]string{"limit": "100", "offset": "0"}, nil, &resp, target.GatewayID); err != nil {
+		return nil, err
+	}
+	for i := range resp.Data {
+		if resp.Data[i].ID == messageID {
+			return &resp.Data[i], nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+// --- Thumbnails ---
+
+const (
+	thumbMaxDimension = 320 // mirrors Lite's THUMBNAIL_MAX_DIMENSION
+	thumbJPEGQuality  = 72  // mirrors Lite's sharp quality 72
+	thumbMaxEntries   = 200
+	thumbMaxBytes     = 24 << 20 // 24 MiB, mirrors Lite's cache bounds
+	thumbTTL          = 10 * time.Minute
+)
+
+type thumbEntry struct {
+	thumb     *ImageThumbnail
+	size      int64
+	expiresAt time.Time
+	seq       uint64
+}
+
+// MediaThumbnail returns a JPEG thumbnail (max 320px, fit-inside, no
+// enlargement) for one image message. Non-image media is 415
+// THUMBNAIL_UNSUPPORTED; a text message or an unknown message is 404.
+func (s *InboxService) MediaThumbnail(ctx context.Context, deviceID, chatJID, messageID, connectionID string) (*ImageThumbnail, error) {
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	key := target.ConnectionID + "::" + target.StorageID + "::" + chatJID + "::" + messageID
+	if cached := s.thumbGet(key); cached != nil {
+		return cached, nil
+	}
+	var data []byte
+	if target.Embedded {
+		msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+		if err != nil {
+			return nil, err
+		}
+		if msg.MediaType == "" {
+			return nil, store.ErrNotFound
+		}
+		if msg.MediaType != "image" {
+			return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "only image messages have thumbnails")
+		}
+		_, filePath, _, err := s.mediaFetch(ctx, target.StorageID, chatJID, messageID)
+		if err != nil {
+			return nil, err
+		}
+		data, err = os.ReadFile(filePath)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		msg, err := s.findRemoteMessage(ctx, target, chatJID, messageID)
+		if err != nil {
+			return nil, err
+		}
+		if msg.MediaType == "" {
+			return nil, store.ErrNotFound
+		}
+		if msg.MediaType != "image" {
+			return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "only image messages have thumbnails")
+		}
+		_, _, data, err = s.MediaFile(ctx, deviceID, chatJID, messageID, connectionID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	thumb, err := makeThumbnail(data)
+	if err != nil {
+		return nil, err
+	}
+	s.thumbPut(key, thumb)
+	return thumb, nil
+}
+
+func (s *InboxService) thumbGet(key string) *ImageThumbnail {
+	s.thumbMu.Lock()
+	defer s.thumbMu.Unlock()
+	e, ok := s.thumbCache[key]
+	if !ok || time.Now().After(e.expiresAt) {
+		if ok {
+			delete(s.thumbCache, key)
+			s.thumbBytes -= e.size
+		}
+		return nil
+	}
+	return e.thumb
+}
+
+func (s *InboxService) thumbPut(key string, thumb *ImageThumbnail) {
+	s.thumbMu.Lock()
+	defer s.thumbMu.Unlock()
+	size := int64(len(thumb.Data))
+	if old, ok := s.thumbCache[key]; ok {
+		s.thumbBytes -= old.size
+	}
+	s.thumbSeq++
+	s.thumbCache[key] = &thumbEntry{thumb: thumb, size: size, expiresAt: time.Now().Add(thumbTTL), seq: s.thumbSeq}
+	s.thumbBytes += size
+	for (len(s.thumbCache) > thumbMaxEntries || s.thumbBytes > thumbMaxBytes) && len(s.thumbCache) > 0 {
+		var oldestKey string
+		var oldestSeq uint64 = ^uint64(0)
+		for k, e := range s.thumbCache {
+			if e.seq < oldestSeq {
+				oldestSeq, oldestKey = e.seq, k
+			}
+		}
+		s.thumbBytes -= s.thumbCache[oldestKey].size
+		delete(s.thumbCache, oldestKey)
+	}
+}
+
+// makeThumbnail decodes an image and scales it to fit inside
+// 320x320 (no enlargement) as JPEG q72. Supported: jpeg/png/webp/
+// gif/bmp. EXIF rotation is skipped (no EXIF dep in the module) and
+// AVIF is unsupported (Lite supports it via sharp) — both are
+// recorded gaps, and an unsupported type is 415.
+func makeThumbnail(data []byte) (*ImageThumbnail, error) {
+	format := sniffImageFormat(data)
+	var img image.Image
+	var err error
+	switch format {
+	case "jpeg", "png", "gif":
+		img, _, err = image.Decode(bytes.NewReader(data))
+	case "webp":
+		img, err = webp.Decode(bytes.NewReader(data))
+	case "bmp":
+		img, err = bmp.Decode(bytes.NewReader(data))
+	default:
+		return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "unsupported image type for thumbnail")
+	}
+	if err != nil {
+		return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "image could not be decoded for thumbnail")
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "image has no pixels")
+	}
+	scale := 1.0
+	if w > thumbMaxDimension || h > thumbMaxDimension {
+		sw := float64(thumbMaxDimension) / float64(w)
+		sh := float64(thumbMaxDimension) / float64(h)
+		scale = sw
+		if sh < sw {
+			scale = sh
+		}
+	}
+	nw := int(float64(w)*scale + 0.5)
+	nh := int(float64(h)*scale + 0.5)
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Over, nil)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: thumbJPEGQuality}); err != nil {
+		return nil, err
+	}
+	return &ImageThumbnail{ContentType: "image/jpeg", Width: nw, Height: nh, Data: buf.Bytes()}, nil
+}
+
+// sniffImageFormat returns the image format by magic bytes.
+func sniffImageFormat(data []byte) string {
+	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		return "jpeg"
+	}
+	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
+		return "png"
+	}
+	if len(data) >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' {
+		return "gif"
+	}
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "webp"
+	}
+	if len(data) >= 2 && data[0] == 'B' && data[1] == 'M' {
+		return "bmp"
+	}
+	return ""
+}
+
+// --- Avatars ---
+
+const (
+	avatarOKTTL   = 24 * time.Hour
+	avatarNoneTTL = time.Hour
+)
+
+// Avatar returns one JID's avatar (contentType, bytes, found, err).
+// status@broadcast never has one. Results are cached in
+// contact_avatars (24h for a hit, 1h for a miss); force skips the
+// cache read. A missing avatar is (found=false, err=nil) — the route
+// answers 204.
+func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID string, force bool) (string, []byte, bool, error) {
+	if jid == "status@broadcast" {
+		return "", nil, false, nil
+	}
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return "", nil, false, err
+	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	now := time.Now().UTC()
+	if !force {
+		if cached, err := s.st.GetCachedAvatar(ctx, tenantID, target.ConnectionID, target.StorageID, jid); err == nil {
+			ttl := avatarOKTTL
+			if cached.Status == "none" {
+				ttl = avatarNoneTTL
+			}
+			if now.Before(cached.UpdatedAt.Add(ttl)) {
+				if cached.Status == "ok" {
+					return cached.ContentType, cached.Image, true, nil
+				}
+				return "", nil, false, nil
+			}
+		}
+	}
+	var ct string
+	var data []byte
+	var avatarURL string
+	if target.Embedded {
+		ct, data, err = s.avatarFetch(ctx, target.StorageID, jid)
+	} else {
+		var resp struct {
+			URL string `json:"url"`
+		}
+		if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/avatar",
+			map[string]string{"phone": jid}, nil, &resp, target.GatewayID); err != nil {
+			return "", nil, false, err
+		}
+		avatarURL = resp.URL
+		if avatarURL == "" {
+			err = ErrAvatarNotSet
+		} else {
+			ct, data, err = FetchPublicImage(ctx, avatarURL)
+		}
+	}
+	if err != nil {
+		// A missing avatar is cached as a 1h miss (never an error to
+		// the caller); a fetch failure is not cached.
+		if errors.Is(err, ErrAvatarNotSet) {
+			_ = s.st.UpsertCachedAvatar(ctx, tenantID, &store.CachedAvatar{
+				ConnectionID: target.ConnectionID, DeviceID: target.StorageID, JID: jid,
+				AvatarURL: avatarURL, Status: "none", UpdatedAt: now,
+			})
+		}
+		return "", nil, false, nil
+	}
+	_ = s.st.UpsertCachedAvatar(ctx, tenantID, &store.CachedAvatar{
+		ConnectionID: target.ConnectionID, DeviceID: target.StorageID, JID: jid,
+		AvatarURL: avatarURL, Image: data, ContentType: ct, Status: "ok", UpdatedAt: now,
+	})
+	return ct, data, true, nil
+}
+
+// ErrAvatarNotSet is the sentinel an avatar fetcher returns when the
+// JID simply has no avatar (as opposed to a fetch failure, which is
+// not cached as a miss).
+var ErrAvatarNotSet = errors.New("avatar not set")
+
+// --- SSRF-safe public image fetch ---
+
+const (
+	publicFetchTimeout  = 15 * time.Second
+	publicFetchMaxBody  = 16 << 20 // 16 MiB
+	publicFetchMaxRedir = 3
+)
+
+// FetchPublicImage fetches an image URL that came from a third party
+// (an avatar CDN URL): http(s) only, public IPs only (Lite's
+// assertPublicHttpUrl), at most 3 redirects, 16 MiB cap, 15s timeout.
+// Exported so the embedded avatar fetcher wiring in cmd/rest.go can
+// reuse the same guard.
+func FetchPublicImage(ctx context.Context, rawURL string) (string, []byte, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", nil, &ValidationError{Msg: "not a public http(s) image URL"}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if !isPublicIP(ip) {
+					return nil, &ValidationError{Msg: "image host does not resolve to a public address"}
+				}
+			}
+			if len(ips) == 0 {
+				return nil, &ValidationError{Msg: "image host did not resolve"}
+			}
+			// Dial the validated IP directly (no second lookup).
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		},
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   publicFetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= publicFetchMaxRedir {
+				return errors.New("too many redirects fetching image")
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Accept", "image/*")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, gatewayError(502, "GOWA_HTTP_ERROR", fmt.Sprintf("image fetch answered %d", resp.StatusCode))
+	}
+	if resp.ContentLength > publicFetchMaxBody {
+		return "", nil, &ValidationError{Msg: "image exceeds the 16 MiB fetch limit"}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, publicFetchMaxBody+1))
+	if err != nil {
+		return "", nil, err
+	}
+	if int64(len(data)) > publicFetchMaxBody {
+		return "", nil, &ValidationError{Msg: "image exceeds the 16 MiB fetch limit"}
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return ct, data, nil
+}
+
+// isPublicIP rejects loopback, private, link-local, multicast and
+// unspecified addresses (both families, incl. CGNAT 100.64/10).
+func isPublicIP(ip net.IP) bool {
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return false // CGNAT 100.64.0.0/10
+		}
+		if v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
+			return false // 192.0.0.0/24 (incl. 192.0.0.170/171)
+		}
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return false // benchmarking 198.18.0.0/15
+		}
+	}
+	return true
+}

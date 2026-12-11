@@ -380,6 +380,178 @@ CREATE INDEX IF NOT EXISTS idx_user_device_access_user ON user_device_access(con
 CREATE INDEX IF NOT EXISTS idx_user_device_access_tenant ON user_device_access(tenant_id);
 `,
 	},
+	{
+		version: 4,
+		name:    "004_inbox_read",
+		sql: `
+-- PR5 inbox tables (Lite server/db/schema.ts shapes + NOT NULL
+-- tenant_id per spec D15; INTEGER unix seconds per the Go convention;
+-- user_chat_read_states also gains Lite's guarded-ALTER column
+-- manual_unread directly in the CREATE).
+CREATE TABLE IF NOT EXISTS cached_messages (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  sender_jid TEXT NOT NULL DEFAULT '',
+  sender_display_name TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  timestamp TEXT NOT NULL DEFAULT '',
+  timestamp_ms INTEGER NOT NULL DEFAULT 0,
+  is_from_me INTEGER NOT NULL DEFAULT 0,
+  media_type TEXT NOT NULL DEFAULT '',
+  reactions_json TEXT NOT NULL DEFAULT '[]',
+  context_metadata TEXT NOT NULL DEFAULT '',
+  filename TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  file_length INTEGER NOT NULL DEFAULT 0,
+  is_revoked INTEGER NOT NULL DEFAULT 0,
+  revoked_at TEXT,
+  revoked_by TEXT,
+  is_unread_candidate INTEGER NOT NULL DEFAULT 0,
+  cached_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, device_id, chat_jid, id)
+);
+CREATE INDEX IF NOT EXISTS idx_cached_messages_chat_ts
+  ON cached_messages(connection_id, device_id, chat_jid, timestamp_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_cached_messages_device_id
+  ON cached_messages(connection_id, device_id, id);
+CREATE INDEX IF NOT EXISTS idx_cached_messages_seq
+  ON cached_messages(seq DESC);
+CREATE INDEX IF NOT EXISTS idx_cached_messages_unread_active
+  ON cached_messages(connection_id, device_id, chat_jid, seq, cached_at)
+  WHERE is_from_me = 0 AND is_revoked = 0 AND is_unread_candidate = 1;
+
+CREATE TABLE IF NOT EXISTS chat_sync_state (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  last_message_time TEXT NOT NULL DEFAULT '',
+  last_message_ms INTEGER NOT NULL DEFAULT 0,
+  needs_catchup INTEGER NOT NULL DEFAULT 0,
+  catchup_prev_ms INTEGER NOT NULL DEFAULT 0,
+  has_messages INTEGER,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, device_id, chat_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_sync_state_needs_catchup
+  ON chat_sync_state (needs_catchup, last_message_ms);
+
+CREATE TABLE IF NOT EXISTS user_chat_read_states (
+  connection_id TEXT NOT NULL DEFAULT '',
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  last_read_at INTEGER NOT NULL DEFAULT 0,
+  manual_unread INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, user_id, device_id, chat_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_user_chat_read_states_user
+  ON user_chat_read_states(connection_id, user_id, device_id, chat_jid);
+
+CREATE TABLE IF NOT EXISTS message_reaction_changes (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  sender_jid TEXT NOT NULL,
+  sender_display_name TEXT,
+  is_from_me INTEGER NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, device_id, chat_jid, message_id, actor)
+);
+CREATE INDEX IF NOT EXISTS idx_message_reaction_changes_expiry
+  ON message_reaction_changes (received_at) WHERE is_from_me = 0;
+
+CREATE TABLE IF NOT EXISTS contact_avatars (
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL,
+  jid TEXT NOT NULL,
+  avatar_url TEXT NOT NULL DEFAULT '',
+  image_blob BLOB,
+  content_type TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK(status IN ('ok', 'none')),
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, device_id, jid)
+);
+
+CREATE TABLE IF NOT EXISTS chat_lists (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  UNIQUE (user_id, name COLLATE NOCASE)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_lists_user
+  ON chat_lists(user_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS chat_list_items (
+  connection_id TEXT NOT NULL DEFAULT '',
+  list_id INTEGER NOT NULL REFERENCES chat_lists(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  added_at INTEGER NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, list_id, device_id, chat_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_list_items_chat
+  ON chat_list_items(connection_id, device_id, chat_jid);
+
+CREATE TABLE IF NOT EXISTS user_chat_preferences (
+  connection_id TEXT NOT NULL DEFAULT '',
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  is_favourite INTEGER NOT NULL DEFAULT 0,
+  muted_until_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, user_id, device_id, chat_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_user_chat_prefs_user
+  ON user_chat_preferences(connection_id, user_id, is_favourite, muted_until_ms);
+
+-- connection_devices is NOT a Lite table: it is the Go-side
+-- per-connection device cache (PR5 carried items R8 + I2). A row is one
+-- device as last seen live on one gateway, owned by the tenant that
+-- discovered it (two tenants sharing one gateway cache their own
+-- rows). It lets connection-less resolution and the
+-- CONNECTION_HAS_DEVICES gate read local data instead of fanning out
+-- live ListDevices calls. Rows are written by list refreshes (replace-
+-- all per tenant+connection), device create/delete, and dropped when
+-- their connection is deleted.
+CREATE TABLE IF NOT EXISTS connection_devices (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  connection_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  gateway_device_id TEXT NOT NULL DEFAULT '',
+  jid TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  phone_number TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT '',
+  last_seen_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, connection_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_connection_devices_tenant_device
+  ON connection_devices(tenant_id, device_id);
+`,
+	},
 }
 
 // applyMigrations applies, in order and each inside its own transaction,
