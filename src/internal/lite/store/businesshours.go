@@ -235,16 +235,16 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 }
 
 // ClaimPendingAwayReply is Lite's claimPendingAwayReply: the cooldown
-// check + pending reservation in ONE transaction, so two concurrent
-// inbound messages for the same customer can never schedule two
-// replies. It reserves the 12h cooldown at schedule time
-// (last_sent_at = nowMs) and refuses when a pending row already
-// exists. A last_sent_at in the future (clock skew) never blocks.
-// Nil (no error) means: cooldown active, or a reply is already
-// pending for this customer.
+// check + pending reservation in ONE immediate (BEGIN IMMEDIATE)
+// transaction, so two concurrent inbound messages for the same
+// customer can never schedule two replies. It reserves the 12h
+// cooldown at schedule time (last_sent_at = nowMs) and refuses when a
+// pending row already exists. A last_sent_at in the future (clock
+// skew) never blocks. Nil (no error) means: cooldown active, or a
+// reply is already pending for this customer.
 func (s *Store) ClaimPendingAwayReply(ctx context.Context, tenantID, connectionID, deviceID, jid string, scheduledAtMs, nowMs int64) (*PendingAwayReply, error) {
 	var claimed *PendingAwayReply
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
 		var lastSentAt int64
 		err := tx.QueryRowContext(ctx, `
 SELECT last_sent_at FROM away_reply_log

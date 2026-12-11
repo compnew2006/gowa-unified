@@ -261,6 +261,11 @@ func TestBusinessHoursScheduleSkips(t *testing.T) {
 		{"status", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: "status@broadcast", SenderJID: base.SenderJID, EventTimestampMs: bhMondayMs}},
 		{"from-me", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: base.SenderJID, IsFromMe: true, EventTimestampMs: bhMondayMs}},
 		{"internal number", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: lifeDevB, EventTimestampMs: bhMondayMs}},
+		// Own-device sender via DeviceOwnJID: the sender is NOT a
+		// mapped device, so the GetDeviceTenant internal-number check
+		// would not catch it — only the DeviceOwnJID branch skips it
+		// (fix round 1, I-2).
+		{"own device JID", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net", DeviceOwnJID: "9999999999@s.whatsapp.net", EventTimestampMs: bhMondayMs}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, tc.in)
@@ -278,6 +283,30 @@ func TestBusinessHoursScheduleSkips(t *testing.T) {
 	p, err = env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, base)
 	require.NoError(t, err)
 	require.Nil(t, p)
+}
+
+// TestBusinessHoursHandleIngestEventOwnDevice (fix round 1, I-2):
+// HandleIngestEvent must pass the event's device id as DeviceOwnJID,
+// so a message whose sender IS the device never schedules — even when
+// the sender is not a mapped device (the GetDeviceTenant
+// internal-number check would not catch it). Settings are seeded at
+// the store level because the device JID is deliberately unmapped;
+// on the old code (no DeviceOwnJID wired) this schedules a row.
+func TestBusinessHoursHandleIngestEventOwnDevice(t *testing.T) {
+	env := newBHEnv(t)
+	defer env.svc.Stop()
+	own := "9999999999@s.whatsapp.net"
+	_, err := env.st.UpsertBusinessHoursSettings(context.Background(), env.tenantA.ID, "", own, bhInput())
+	require.NoError(t, err)
+	env.svc.HandleIngestEvent(context.Background(), env.tenantA.ID, service.IngestEvent{
+		DeviceID: own, ChatJID: lifeChat1, Code: "MESSAGE_RECEIVED",
+		Message: &store.CachedMessage{
+			ID: "own-1", SenderJID: own, TimestampMs: bhMondayMs,
+		},
+	})
+	rows, err := env.st.ListPendingAwayReplies(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, rows)
 }
 
 func TestBusinessHoursFireSends(t *testing.T) {

@@ -364,7 +364,10 @@ func (a SendServiceAwayReplySender) SendAwayReply(ctx context.Context, tenantID,
 // InboundAwayReply is one inbound 1:1 message offered to the
 // away-reply hook (Lite InboundMessageInput, minus the fields the Go
 // ingest path already owns: internal JIDs are resolved from the
-// device mapping, the device's own JID from the sink's is_from_me).
+// device mapping). DeviceOwnJID carries the event's device id
+// (storage JID on the sink path, possibly an alias on the webhook
+// path): an additional own-device guard only — the GetDeviceTenant
+// check still runs after it.
 type InboundAwayReply struct {
 	DeviceID     string
 	ChatJID      string
@@ -796,7 +799,7 @@ func (s *BusinessHoursService) HandleIngestEvent(ctx context.Context, tenantID s
 	msg := evt.Message
 	_, err := s.MaybeScheduleAwayReply(ctx, tenantID, InboundAwayReply{
 		DeviceID: evt.DeviceID, ChatJID: evt.ChatJID, SenderJID: msg.SenderJID,
-		ConnectionID: evt.ConnectionID, IsFromMe: msg.IsFromMe,
+		ConnectionID: evt.ConnectionID, DeviceOwnJID: evt.DeviceID, IsFromMe: msg.IsFromMe,
 		EventTimestampMs: messageTimestampMs(msg),
 	})
 	if err != nil {

@@ -1116,6 +1116,36 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	return nil
 }
 
+// withImmediateTx runs fn inside a BEGIN IMMEDIATE transaction (Lite's
+// withImmediateTransaction): the write lock is taken before the first
+// read, so two concurrent claims for the same key cannot both read
+// "no row" and both insert. A deferred transaction (withTx) takes no
+// lock until its first write — in WAL mode the second writer then
+// fails with SQLITE_BUSY_SNAPSHOT ("database is locked") instead of
+// waiting. database/sql has no TxOptions for this, so the transaction
+// is driven explicitly on one dedicated connection; the DSN's 30s
+// busy timeout lets a second BEGIN IMMEDIATE wait for the first
+// writer to commit.
+func (s *Store) withImmediateTx(ctx context.Context, fn func(*sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	if err := fn(conn); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		return err
+	}
+	return nil
+}
+
 // withTx runs fn inside a transaction, committing on success and rolling
 // back on error. Used by multi-row service operations (e.g. tenant +
 // its admin must appear together or not at all).
