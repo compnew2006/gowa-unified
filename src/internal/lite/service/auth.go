@@ -1,0 +1,484 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/gofiber/fiber/v3"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// AuthService owns login, sessions, the passcode bootstrap, preferences,
+// and WS tickets (spec D6/D13/D18). It is the single session authority
+// for the Lite API: RequireAuth validates the session token (Bearer or
+// the gowa_session cookie) and resolves the tenant, so every later PR
+// guards its routes with it.
+//
+// Session cookie name and lifetime mirror Lite
+// (server/security.ts SESSION_COOKIE_NAME, server/middleware/auth.ts):
+// the cookie is set by the handler on login/setup, read here.
+const (
+	// SessionCookieName is the cookie the vendored Lite UI login expects.
+	SessionCookieName = "gowa_session"
+	// SessionCookieMaxAgeSec is the 7-day cookie lifetime.
+	SessionCookieMaxAgeSec = 7 * 24 * 60 * 60
+)
+
+// wsTicketTTL mirrors Lite's TICKET_TTL_MS (ws-bridge/tickets.ts): a
+// ticket is single-use and lives 30 seconds.
+const wsTicketTTL = 30 * time.Second
+
+type wsTicket struct {
+	userID      int64
+	sessionHash string
+	expiresAt   time.Time
+}
+
+// AuthService is the Lite auth authority: login/logout/sessions, the
+// passcode bootstrap (platform super-admin), preferences, WS tickets,
+// and the RequireAuth / RequireSuperAdmin middleware.
+type AuthService struct {
+	store   *store.Store
+	tenants *TenantService
+
+	ticketsMu sync.Mutex
+	tickets   map[string]wsTicket
+}
+
+// NewAuthService builds an AuthService over a Lite store. tenants is the
+// PR2 TenantService (tenant expiry validation + super-admin bootstrap).
+func NewAuthService(s *store.Store, tenants *TenantService) *AuthService {
+	return &AuthService{store: s, tenants: tenants, tickets: make(map[string]wsTicket)}
+}
+
+// Login authenticates a user and opens a session. The user is resolved
+// globally by username (before any tenant is known); the tenant comes
+// from the user row. An expired tenant blocks login with
+// *TenantExpiredError (spec D18/R-T6, data retained); a super-admin
+// login is platform-scoped (tenant_id NULL, spec D13). The raw passcode
+// is never a login password — only bcrypt-hashed user passwords open a
+// session (Lite Task 1.4/S7).
+func (a *AuthService) Login(ctx context.Context, username, password string) (string, *store.SessionUser, error) {
+	user, err := a.store.AuthenticateUser(ctx, username, password)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := a.tenants.ValidateUserSession(ctx, user.ID); err != nil {
+		return "", nil, err
+	}
+	token, err := a.store.CreateSession(ctx, user.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	su, err := a.store.GetSessionUser(ctx, token)
+	if err != nil {
+		return "", nil, err
+	}
+	return token, su, nil
+}
+
+// Logout revokes one session (by raw token) and drops its WS tickets.
+func (a *AuthService) Logout(ctx context.Context, rawToken string) error {
+	a.revokeWsTickets(store.HashSessionToken(rawToken))
+	return a.store.DeleteSession(ctx, rawToken)
+}
+
+// LogoutEverywhere revokes every session of a user except the one that
+// made the call (keepRawToken ""; pass "" to revoke all). It returns
+// how many sessions were revoked. Scoped to the user: another tenant's
+// sessions are never touched (spec D16/R-T4).
+func (a *AuthService) LogoutEverywhere(ctx context.Context, userID int64, keepRawToken string) (int64, error) {
+	keep := ""
+	if keepRawToken != "" {
+		keep = store.HashSessionToken(keepRawToken)
+	}
+	return a.store.DeleteAllSessionsForUser(ctx, userID, keep)
+}
+
+// ValidateSession resolves a raw token to its session user, re-checking
+// the tenant expiry on every call (spec D18): an expired tenant's
+// sessions stop working until the super-admin renews. It is what
+// RequireAuth calls, and what Me delegates to.
+func (a *AuthService) ValidateSession(ctx context.Context, rawToken string) (*store.SessionUser, error) {
+	su, err := a.store.GetSessionUser(ctx, rawToken)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.tenants.ValidateUserSession(ctx, su.User.ID); err != nil {
+		return nil, err
+	}
+	return su, nil
+}
+
+// Me returns the session user for a raw token (GET /api/auth/me).
+func (a *AuthService) Me(ctx context.Context, rawToken string) (*store.SessionUser, error) {
+	return a.ValidateSession(ctx, rawToken)
+}
+
+// AuthStatus reports whether the system is initialized (any user exists
+// OR ADMIN_PASSCODE is set — Lite getAuthStatus) and, when a valid
+// session token is supplied, the authenticated user. An invalid token
+// is not an error here: it just means "not authenticated".
+func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized bool, user *store.SessionUser, err error) {
+	n, err := a.store.CountUsers(ctx)
+	if err != nil {
+		return false, nil, err
+	}
+	initialized = n > 0 || os.Getenv("ADMIN_PASSCODE") != ""
+	if rawToken == "" {
+		return initialized, nil, nil
+	}
+	su, err := a.ValidateSession(ctx, rawToken)
+	if err != nil {
+		return initialized, nil, nil
+	}
+	return initialized, su, nil
+}
+
+// Setup creates the PLATFORM super-admin (tenant_id NULL, spec D13)
+// from the bootstrap passcode. It works only while NO super-admin
+// exists (spec D6, Lite Task 1.4/S7): afterwards the passcode is dead —
+// Setup refuses with ErrAlreadyBootstrapped and Login never accepts
+// the passcode as a password. Two credential modes, mirroring Lite:
+//   - ADMIN_PASSCODE is set: the passcode must match it.
+//   - ADMIN_PASSCODE is unset: setup is allowed only on a virgin
+//     database (no users at all), i.e. Lite's first-admin setup.
+func (a *AuthService) Setup(ctx context.Context, passcode, username, password, displayName string) (string, *store.SessionUser, error) {
+	if n, err := a.store.CountSuperAdmins(ctx); err != nil {
+		return "", nil, err
+	} else if n > 0 {
+		return "", nil, ErrAlreadyBootstrapped
+	}
+	envPasscode := os.Getenv("ADMIN_PASSCODE")
+	if envPasscode != "" {
+		if passcode != envPasscode {
+			return "", nil, ErrInvalidPasscode
+		}
+	} else {
+		if n, err := a.store.CountUsers(ctx); err != nil {
+			return "", nil, err
+		} else if n > 0 {
+			return "", nil, ErrAlreadyBootstrapped
+		}
+	}
+	if strings.TrimSpace(username) == "" {
+		return "", nil, &ValidationError{Msg: "super-admin username is required"}
+	}
+	if len(password) < 8 {
+		return "", nil, &ValidationError{Msg: "super-admin password must be at least 8 characters"}
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", nil, err
+	}
+	user, err := a.store.CreateSuperAdmin(ctx, &store.User{
+		Username: username, DisplayName: displayName,
+		PasswordHash: string(hash), IsActive: true,
+	})
+	if errors.Is(err, store.ErrSuperAdminExists) {
+		return "", nil, ErrAlreadyBootstrapped
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	token, err := a.store.CreateSession(ctx, user.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	su, err := a.store.GetSessionUser(ctx, token)
+	if err != nil {
+		return "", nil, err
+	}
+	return token, su, nil
+}
+
+// UpdatePreferences stores a user's theme/language (Lite
+// updatePreferencesSchema: theme light/dark/system, language ar/en, at
+// least one field required). It returns the refreshed session user.
+func (a *AuthService) UpdatePreferences(ctx context.Context, userID int64, theme, language *string) (*store.SessionUser, error) {
+	if theme == nil && language == nil {
+		return nil, &ValidationError{Msg: "at least one preference is required"}
+	}
+	if theme != nil {
+		switch *theme {
+		case "light", "dark", "system":
+		default:
+			return nil, &ValidationError{Msg: "theme must be light, dark, or system"}
+		}
+	}
+	if language != nil {
+		switch *language {
+		case "ar", "en":
+		default:
+			return nil, &ValidationError{Msg: "language must be ar or en"}
+		}
+	}
+	user, err := a.store.GetUserByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	t, l := "", ""
+	if theme != nil {
+		t = *theme
+	}
+	if language != nil {
+		l = *language
+	}
+	if err := a.store.SetUserPreferences(ctx, userID, t, l); err != nil {
+		return nil, err
+	}
+	return a.store.SessionUserForUser(ctx, user)
+}
+
+// IssueWsTicket issues a single-use, 30s WS ticket bound to a live
+// session (Lite ws-bridge/tickets.ts). PR6 owns the WS handshake that
+// consumes it; PR3 only issues. The ticket is validated against the
+// session that issued it, so revoking the session kills the ticket.
+func (a *AuthService) IssueWsTicket(ctx context.Context, userID int64, rawToken string) (string, error) {
+	su, err := a.ValidateSession(ctx, rawToken)
+	if err != nil {
+		return "", err
+	}
+	if su.User.ID != userID {
+		return "", store.ErrInvalidCredentials
+	}
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	ticket := hex.EncodeToString(raw[:])
+	a.ticketsMu.Lock()
+	defer a.ticketsMu.Unlock()
+	now := time.Now()
+	for k, entry := range a.tickets {
+		if entry.expiresAt.Before(now) {
+			delete(a.tickets, k)
+		}
+	}
+	a.tickets[ticket] = wsTicket{
+		userID:      userID,
+		sessionHash: store.HashSessionToken(rawToken),
+		expiresAt:   now.Add(wsTicketTTL),
+	}
+	return ticket, nil
+}
+
+// ConsumeWsTicket consumes a ticket (single-use, PR6's WS handshake).
+// It returns the user the ticket was issued to, or ok=false when the
+// ticket is unknown, expired, or its session is gone.
+func (a *AuthService) ConsumeWsTicket(ticket string) (userID int64, ok bool) {
+	a.ticketsMu.Lock()
+	entry, exists := a.tickets[ticket]
+	if exists {
+		delete(a.tickets, ticket)
+	}
+	a.ticketsMu.Unlock()
+	if !exists {
+		return 0, false
+	}
+	if time.Now().After(entry.expiresAt) {
+		return 0, false
+	}
+	if !a.store.HasActiveSession(context.Background(), entry.sessionHash, entry.userID) {
+		return 0, false
+	}
+	return entry.userID, true
+}
+
+func (a *AuthService) revokeWsTickets(sessionHash string) {
+	a.ticketsMu.Lock()
+	defer a.ticketsMu.Unlock()
+	for ticket, entry := range a.tickets {
+		if entry.sessionHash == sessionHash {
+			delete(a.tickets, ticket)
+		}
+	}
+}
+
+// --- Middleware (Fiber) ---
+
+type tokenSource string
+
+const (
+	tokenBearer tokenSource = "bearer"
+	tokenCookie tokenSource = "cookie"
+	tokenNone   tokenSource = "none"
+)
+
+// extractAuthToken reads the session token like Lite's extractAuthToken:
+// Authorization: Bearer first, the gowa_session cookie second.
+func extractAuthToken(c fiber.Ctx) (string, tokenSource) {
+	if h := c.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		if token := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); token != "" {
+			return token, tokenBearer
+		}
+	}
+	if token := strings.TrimSpace(c.Cookies(SessionCookieName)); token != "" {
+		return token, tokenCookie
+	}
+	return "", tokenNone
+}
+
+// isSafeCookieMutationRequest is Lite's CSRF guard for cookie-auth
+// mutations (middleware/auth.ts): a cookie-authenticated state-changing
+// request must carry an Origin/Referer whose host matches the request
+// host. Bearer-authenticated requests are not cookie-bound and skip it.
+func isSafeCookieMutationRequest(c fiber.Ctx) bool {
+	origin := c.Get("Origin")
+	if origin == "" {
+		origin = c.Get("Referer")
+	}
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), c.Hostname())
+}
+
+// RequireAuth is the session middleware for all Lite API routes (usable
+// by every later PR). It validates the session, resolves the tenant
+// (platform scope for the super-admin), and records both on the request
+// locals + context. No/invalid session → 401; expired tenant → 403
+// TENANT_EXPIRED.
+func (a *AuthService) RequireAuth(c fiber.Ctx) error {
+	token, source := extractAuthToken(c)
+	if token == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"code": "UNAUTHORIZED", "message": "authentication required",
+		})
+	}
+	if source == tokenCookie {
+		switch c.Method() {
+		case fiber.MethodPost, fiber.MethodPut, fiber.MethodPatch, fiber.MethodDelete:
+			if !isSafeCookieMutationRequest(c) {
+				return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+					"code": "CSRF_CHECK_FAILED", "message": "request rejected for security reasons",
+				})
+			}
+		}
+	}
+	su, err := a.ValidateSession(c.Context(), token)
+	if err != nil {
+		var expErr *TenantExpiredError
+		if errors.As(err, &expErr) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"code": "TENANT_EXPIRED", "message": expErr.Error(),
+			})
+		}
+		if source == tokenCookie {
+			clearSessionCookie(c)
+		}
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"code": "SESSION_EXPIRED", "message": "session expired, please log in again",
+		})
+	}
+	tenantID := ""
+	if su.TenantID != nil {
+		tenantID = *su.TenantID
+	}
+	SetTenantLocals(c, tenantID, su.IsSuperAdmin)
+	c.Locals("lite_user", su)
+	c.Locals("lite_user_id", su.User.ID)
+	c.Locals("lite_raw_token", token)
+	c.SetContext(WithTenant(c.Context(), tenantID, su.IsSuperAdmin))
+	return c.Next()
+}
+
+// RequireSuperAdmin allows only the platform super-admin through (spec
+// D20/R-T8). It must run after RequireAuth: no session → 401, a tenant
+// user → 403 FORBIDDEN (the route exists; the caller is not platform).
+func (a *AuthService) RequireSuperAdmin(c fiber.Ctx) error {
+	su, _ := c.Locals("lite_user").(*store.SessionUser)
+	if su == nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"code": "UNAUTHORIZED", "message": "authentication required",
+		})
+	}
+	if !su.IsSuperAdmin {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "FORBIDDEN", "message": "super-admin only",
+		})
+	}
+	return c.Next()
+}
+
+// SessionUserFromLocals returns the session user RequireAuth stored on
+// the request, or nil when the request is unauthenticated.
+func SessionUserFromLocals(c fiber.Ctx) *store.SessionUser {
+	su, _ := c.Locals("lite_user").(*store.SessionUser)
+	return su
+}
+
+// SetSessionCookie writes the gowa_session cookie the vendored Lite UI
+// login expects (middleware/auth.ts setSessionCookie): Path=/,
+// 7-day Max-Age, HttpOnly; https adds Secure + SameSite=None +
+// Partitioned, http uses SameSite=Lax.
+func SetSessionCookie(c fiber.Ctx, token string) {
+	cookie := &fiber.Cookie{
+		Name:     SessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   SessionCookieMaxAgeSec,
+		HTTPOnly: true,
+	}
+	if c.Protocol() == "https" {
+		cookie.Secure = true
+		cookie.SameSite = "None"
+		// Fiber's Cookie has no Partitioned field in v3.7; the
+		// attribute is appended via the raw Set-Cookie header below.
+		c.Set("Set-Cookie", sessionCookieHeader(token, true))
+		return
+	}
+	cookie.SameSite = "Lax"
+	c.Cookie(cookie)
+}
+
+// sessionCookieHeader renders the full Set-Cookie line (used for the
+// https variant, which needs the Partitioned attribute Fiber cannot
+// express as a struct field).
+func sessionCookieHeader(token string, secure bool) string {
+	h := SessionCookieName + "=" + url.QueryEscape(token) +
+		"; Path=/; Max-Age=" + strconv.Itoa(SessionCookieMaxAgeSec) + "; HttpOnly"
+	if secure {
+		h += "; Secure; SameSite=None; Partitioned"
+	} else {
+		h += "; SameSite=Lax"
+	}
+	return h
+}
+
+// clearSessionCookie expires the gowa_session cookie (logout / expired
+// session, Lite clearSessionCookie).
+func clearSessionCookie(c fiber.Ctx) {
+	c.Cookie(&fiber.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   0,
+		HTTPOnly: true,
+		SameSite: "Lax",
+	})
+}
+
+// RawTokenFromLocals returns the raw session token of the current
+// request (stored by the handler after RequireAuth). Handlers that
+// need it (logout, ws-ticket) read it from here; it is never logged.
+func RawTokenFromLocals(c fiber.Ctx) string {
+	token, _ := c.Locals("lite_raw_token").(string)
+	return token
+}

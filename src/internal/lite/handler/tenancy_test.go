@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/gofiber/fiber/v3"
@@ -25,14 +24,20 @@ func openTestStore(t *testing.T) *store.Store {
 	return st
 }
 
+// testApp mounts the full Lite /api group (see testAuthApp in
+// auth_test.go — the same mount registerLiteAPI builds): auth routes,
+// tenancy behind RequireAuth, /api/admin behind RequireAuth +
+// RequireSuperAdmin.
 func testApp(st *store.Store) *fiber.App {
-	tenants := service.NewTenantService(st)
-	plans := service.NewPlanService(st)
-	app := fiber.New()
-	api := app.Group("/api")
-	handler.RegisterTenancyRoutes(api, tenants)
-	handler.RegisterAdminRoutes(api, tenants, plans)
-	return app
+	return testAuthApp(st)
+}
+
+// doJSONAs is doJSON with a Bearer session token (super-admin token
+// from setupSuperAdmin for the /api/admin calls below).
+func doJSONAs(t *testing.T, app *fiber.App, method, path string, body any, token string) (int, map[string]any) {
+	t.Helper()
+	status, decoded, _ := doReq(t, app, method, path, body, token)
+	return status, decoded
 }
 
 func doJSON(t *testing.T, app *fiber.App, method, path string, body any) (int, map[string]any) {
@@ -59,13 +64,14 @@ func TestAdminPlanWithOmittedLimitsIsUnlimited(t *testing.T) {
 	st := openTestStore(t)
 	app := testApp(st)
 	ctx := context.Background()
+	token := setupSuperAdmin(t, app, "test-passcode")
 
 	// A plan created with only a name decodes every limit as 0 — and 0
 	// means UNLIMITED (coordinator ruling, fix round 1, Finding 2), so
 	// the plan must be usable, not silently dead.
-	status, plan := doJSON(t, app, "POST", "/api/admin/plans", map[string]any{
+	status, plan := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Bare",
-	})
+	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	planID, _ := plan["id"].(string)
 	require.NotEmpty(t, planID)
@@ -73,9 +79,9 @@ func TestAdminPlanWithOmittedLimitsIsUnlimited(t *testing.T) {
 	require.Equal(t, float64(0), plan["max_users"])
 	require.Equal(t, float64(0), plan["storage_quota_bytes"])
 
-	status, tenant := doJSON(t, app, "POST", "/api/admin/tenants", map[string]any{
+	status, tenant := doJSONAs(t, app, "POST", "/api/admin/tenants", map[string]any{
 		"name": "Bare Co", "plan_id": planID,
-	})
+	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	tenantID, _ := tenant["id"].(string)
 
@@ -88,47 +94,49 @@ func TestAdminPlanWithOmittedLimitsIsUnlimited(t *testing.T) {
 
 func TestAdminPlanCRUD(t *testing.T) {
 	app := testApp(openTestStore(t))
+	token := setupSuperAdmin(t, app, "test-passcode")
 
-	status, created := doJSON(t, app, "POST", "/api/admin/plans", map[string]any{
+	status, created := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Starter", "max_devices": 2, "max_users": 5,
 		"storage_quota_bytes": 1073741824, "duration_days": 365,
-	})
+	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	planID, _ := created["id"].(string)
 	require.NotEmpty(t, planID)
 	require.Equal(t, "Starter", created["name"])
 
-	status, got := doJSON(t, app, "GET", "/api/admin/plans/"+planID, nil)
+	status, got := doJSONAs(t, app, "GET", "/api/admin/plans/"+planID, nil, token)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, float64(2), got["max_devices"])
 
-	status, list := doJSON(t, app, "GET", "/api/admin/plans", nil)
+	status, list := doJSONAs(t, app, "GET", "/api/admin/plans", nil, token)
 	require.Equal(t, http.StatusOK, status)
 	plans, _ := list["plans"].([]any)
 	require.Len(t, plans, 1)
 
 	// Unknown plan → 404 (never a 500, never another tenant's data).
-	status, _ = doJSON(t, app, "GET", "/api/admin/plans/no-such-plan", nil)
+	status, _ = doJSONAs(t, app, "GET", "/api/admin/plans/no-such-plan", nil, token)
 	require.Equal(t, http.StatusNotFound, status)
 }
 
 func TestAdminTenantCRUDWithAdmin(t *testing.T) {
 	st := openTestStore(t)
 	app := testApp(st)
+	token := setupSuperAdmin(t, app, "test-passcode")
 
 	// A plan first, then a tenant + its admin in one call.
-	status, plan := doJSON(t, app, "POST", "/api/admin/plans", map[string]any{
+	status, plan := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Pro", "max_devices": 5, "max_users": 10,
 		"storage_quota_bytes": 5368709120, "duration_days": 365,
-	})
+	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	planID, _ := plan["id"].(string)
 
-	status, tenant := doJSON(t, app, "POST", "/api/admin/tenants", map[string]any{
+	status, tenant := doJSONAs(t, app, "POST", "/api/admin/tenants", map[string]any{
 		"name": "Acme", "plan_id": planID,
 		"admin_username": "acme-admin", "admin_password": "admin-password",
 		"admin_display_name": "Acme Admin",
-	})
+	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	tenantObj, _ := tenant["tenant"].(map[string]any)
 	tenantID, _ := tenantObj["id"].(string)
@@ -143,33 +151,32 @@ func TestAdminTenantCRUDWithAdmin(t *testing.T) {
 	require.Equal(t, tenantID, *admin.TenantID)
 
 	// Assign a different plan + extend expiry through the admin routes.
-	status, plan2 := doJSON(t, app, "POST", "/api/admin/plans", map[string]any{
+	status, plan2 := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Enterprise", "max_devices": 50, "max_users": 100,
 		"storage_quota_bytes": 107374182400, "duration_days": 730,
-	})
+	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	plan2ID, _ := plan2["id"].(string)
 
-	status, updated := doJSON(t, app, "PUT", "/api/admin/tenants/"+tenantID+"/plan",
-		map[string]any{"plan_id": plan2ID})
+	status, updated := doJSONAs(t, app, "PUT", "/api/admin/tenants/"+tenantID+"/plan",
+		map[string]any{"plan_id": plan2ID}, token)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, plan2ID, updated["plan_id"])
 
-	status, updated = doJSON(t, app, "PUT", "/api/admin/tenants/"+tenantID+"/expiry",
-		map[string]any{"expires_at": "2027-12-31T00:00:00Z"})
+	status, updated = doJSONAs(t, app, "PUT", "/api/admin/tenants/"+tenantID+"/expiry",
+		map[string]any{"expires_at": "2027-12-31T00:00:00Z"}, token)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, "2027-12-31T00:00:00Z", updated["expires_at"])
 
 	// Unknown tenant → 404.
-	status, _ = doJSON(t, app, "GET", "/api/admin/tenants/no-such-tenant", nil)
+	status, _ = doJSONAs(t, app, "GET", "/api/admin/tenants/no-such-tenant", nil, token)
 	require.Equal(t, http.StatusNotFound, status)
 }
 
 func TestTenancyRouteRequiresTenant(t *testing.T) {
 	app := testApp(openTestStore(t))
 
-	// No tenant context at all → 401 (there is no session yet in PR2;
-	// PR3's auth middleware will set the tenant locals).
+	// No session at all → 401 (RequireAuth runs before RequireTenant).
 	req := httptest.NewRequest("GET", "/api/tenancy", nil)
 	resp, err := app.Test(req)
 	require.NoError(t, err)
