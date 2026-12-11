@@ -66,6 +66,28 @@ func TestBackupCreatesRestorableFile(t *testing.T) {
 	require.Contains(t, val, "require_claim")
 }
 
+// TestBackupFilenameUsesRealMilliseconds (fix round 1, M4): the stamp
+// carries the real milliseconds (Lite backup-db.ts) — two backups in
+// the same second with the same label must not collide.
+func TestBackupFilenameUsesRealMilliseconds(t *testing.T) {
+	st, _ := openDedupStore(t, "Tenant")
+	dbPath := st.Path()
+	destDir := filepath.Join(filepath.Dir(dbPath), "backups")
+
+	at := func(ms int) func() time.Time {
+		return func() time.Time {
+			return time.Date(2026, 12, 11, 10, 0, 0, ms*int(time.Millisecond), time.UTC)
+		}
+	}
+	first, err := jobs.BackupDatabase(dbPath, destDir, jobs.WithBackupLabel("periodic"), jobs.WithBackupNow(at(123)))
+	require.NoError(t, err)
+	require.Contains(t, filepath.Base(first.Path), "2026-12-11T10-00-00-123Z")
+	second, err := jobs.BackupDatabase(dbPath, destDir, jobs.WithBackupLabel("periodic"), jobs.WithBackupNow(at(456)))
+	require.NoError(t, err, "same-second backup with different ms must not collide")
+	require.Contains(t, filepath.Base(second.Path), "2026-12-11T10-00-00-456Z")
+	require.NotEqual(t, first.Path, second.Path)
+}
+
 var errTestHookFailed = errors.New("test hook failed")
 
 func copyFile(t *testing.T, src, dst string) error {
@@ -234,6 +256,14 @@ func TestPreMigrationHookRunsBeforeMigrations(t *testing.T) {
 	}
 	_, err = store.OpenLiteDB(dbPath2)
 	require.Error(t, err)
+	// The failed open applied zero migrations: the file still holds
+	// an empty schema_migrations table (fix round 1, M5).
+	failed, err := sql.Open(sqlite.DriverName, sqlite.FormatChatStorageURI("file:"+dbPath2, true, true))
+	require.NoError(t, err)
+	var applied int
+	require.NoError(t, failed.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&applied))
+	require.NoError(t, failed.Close())
+	require.Equal(t, 0, applied, "failing hook must leave zero migrations applied")
 	// Re-open with no hook: the failed open applied nothing, so the
 	// full migration run still succeeds from scratch.
 	store.MigrationBackupHook = nil

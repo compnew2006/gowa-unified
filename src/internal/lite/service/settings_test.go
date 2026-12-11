@@ -9,6 +9,10 @@ package service_test
 
 import (
 	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -148,6 +152,83 @@ func TestSettingsGowaWriteThroughConnection(t *testing.T) {
 	require.True(t, got.HasPassword)
 }
 
+// TestSettingsGowaTestReusesSavedCredentialsOnSameOrigin (fix round 1,
+// I1): Lite reuses the saved credentials when the tested URL has the
+// same origin as the saved one (server/security.ts,
+// canReuseSavedGowaCredentials) — a trailing slash must not drop them,
+// and a different origin must not reuse them.
+func TestSettingsGowaTestReusesSavedCredentialsOnSameOrigin(t *testing.T) {
+	env, svc := newSettingsEnv(t)
+
+	// Fake GOWA servers: record the Authorization header seen on
+	// /devices and answer like an empty gateway.
+	var mu sync.Mutex
+	seen := map[string]string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen["fake"] = r.Header.Get("Authorization")
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/devices":
+			_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":[]}`))
+		case "/app/info":
+			_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fake.Close()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen["other"] = r.Header.Get("Authorization")
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":[]}`))
+	}))
+	defer other.Close()
+
+	_, err := svc.UpdateGowaSettings(env.ctxA, service.GowaSettingsInput{
+		URL: strptr(fake.URL), Username: strptr("admin"), Password: strptr("s3cret"),
+	})
+	require.NoError(t, err)
+
+	// Same origin, trailing slash only: the probe must carry the
+	// saved credentials.
+	res, err := svc.TestGowaSettings(env.ctxA, service.GowaSettingsInput{URL: strptr(fake.URL + "/")})
+	require.NoError(t, err)
+	require.True(t, res.OK, "probe error: %s", res.Error)
+	mu.Lock()
+	require.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:s3cret")), seen["fake"])
+	mu.Unlock()
+
+	// A different origin must NOT reuse them.
+	res, err = svc.TestGowaSettings(env.ctxA, service.GowaSettingsInput{URL: strptr(other.URL)})
+	require.NoError(t, err)
+	require.True(t, res.OK, "probe error: %s", res.Error)
+	mu.Lock()
+	require.Equal(t, "", seen["other"], "different-origin probe must not send the saved credentials")
+	mu.Unlock()
+}
+
+// TestSettingsGowaStoredEmptyWinsOverEnv (fix round 1, I2): Lite
+// uses presence (??), not non-emptiness — a stored empty gowa_url /
+// gowa_username stays empty even when GOWA_URL / GOWA_USERNAME are
+// set in the environment.
+func TestSettingsGowaStoredEmptyWinsOverEnv(t *testing.T) {
+	env, svc := newSettingsEnv(t)
+	t.Setenv("GOWA_URL", "http://127.0.0.1:3000")
+	t.Setenv("GOWA_USERNAME", "envuser")
+
+	_, err := svc.UpdateGowaSettings(env.ctxA, service.GowaSettingsInput{
+		URL: strptr(""), Username: strptr(""),
+	})
+	require.NoError(t, err)
+
+	got, err := svc.GetGowaSettings(env.ctxA)
+	require.NoError(t, err)
+	require.Equal(t, "", got.URL, "stored empty URL must win over GOWA_URL")
+	require.Equal(t, "", got.Username, "stored empty username must win over GOWA_USERNAME")
+}
+
 // TestSettingsGowaTest: the test endpoint reuses the gateway probe
 // (PR4) — an unreachable candidate reports ok:false, never an error.
 func TestSettingsGowaTest(t *testing.T) {
@@ -254,4 +335,26 @@ func TestSettingsCallAutoReject(t *testing.T) {
 
 	_, err = svc.GetCallAutoReject(env.ctxB, lifeDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestSettingsCloseRatingsEmptyPatch (fix round 1, M2): an empty
+// patch is a 400 (Lite closeRatingSettingsSchema refine), not a
+// silent no-op 200.
+func TestSettingsCloseRatingsEmptyPatch(t *testing.T) {
+	env, svc := newSettingsEnv(t)
+	_, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, nil)
+	var valErr *service.ValidationError
+	require.ErrorAs(t, err, &valErr)
+	require.Equal(t, "يرجى تحديد إعداد واحد على الأقل للتحديث", valErr.Msg)
+}
+
+// TestSettingsCallAutoRejectEmptyPatch (fix round 1, M2): an empty
+// patch is a 400 (Lite callAutoRejectSettingsSchema refine), not a
+// silent no-op 200.
+func TestSettingsCallAutoRejectEmptyPatch(t *testing.T) {
+	env, svc := newSettingsEnv(t)
+	_, err := svc.UpdateCallAutoReject(env.ctxA, lifeDevA, "", nil, nil, false)
+	var valErr *service.ValidationError
+	require.ErrorAs(t, err, &valErr)
+	require.Equal(t, "يرجى تحديد إعداد واحد على الأقل للتحديث", valErr.Msg)
 }

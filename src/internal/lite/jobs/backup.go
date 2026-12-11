@@ -116,7 +116,7 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return BackupResult{}, fmt.Errorf("lite backup: create backup directory %s: %w", destDir, err)
 	}
-	stamp := o.now().UTC().Format("2006-01-02T15-04-05-000Z")
+	stamp := strings.ReplaceAll(o.now().UTC().Format("2006-01-02T15-04-05.000Z"), ".", "-")
 	base := filepath.Base(dbPath)
 	backupPath := filepath.Join(destDir, base+"."+stamp+".bak.db")
 	if label := strings.TrimSpace(o.label); label != "" {

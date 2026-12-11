@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 
@@ -162,8 +163,16 @@ func (s *SettingsService) gowaConfig(ctx context.Context, tenantID string) (url,
 		return "", "", "", false, err
 	}
 	if hasURL || hasUsername || hasPasswordKey {
-		url = strings.TrimRight(strings.TrimSpace(firstNonEmpty(storedURL, os.Getenv("GOWA_URL"))), "/")
-		username = strings.TrimSpace(firstNonEmpty(storedUsername, os.Getenv("GOWA_USERNAME")))
+		url = storedURL
+		if !hasURL {
+			url = os.Getenv("GOWA_URL")
+		}
+		url = strings.TrimRight(strings.TrimSpace(url), "/")
+		username = storedUsername
+		if !hasUsername {
+			username = os.Getenv("GOWA_USERNAME")
+		}
+		username = strings.TrimSpace(username)
 		password = os.Getenv("GOWA_PASSWORD")
 		if hasPasswordKey && storedPassword != "" {
 			if plain, decErr := decryptSecret(storedPassword, s.gateways.keyPath); decErr != nil {
@@ -299,9 +308,9 @@ func (s *SettingsService) TestGowaSettings(ctx context.Context, in GowaSettingsI
 	}
 	url := savedURL
 	if in.URL != nil && strings.TrimSpace(*in.URL) != "" {
-		url = strings.TrimSpace(*in.URL)
+		url = strings.TrimRight(strings.TrimSpace(*in.URL), "/")
 	}
-	canReuse := url == savedURL
+	canReuse := sameOrigin(url, savedURL)
 	username := ""
 	if in.Username != nil {
 		username = *in.Username
@@ -319,6 +328,37 @@ func (s *SettingsService) TestGowaSettings(ctx context.Context, in GowaSettingsI
 		return ProbeResult{OK: false, Error: err.Error(), Code: "PROBE_FAILED"}, nil
 	}
 	return probe, nil
+}
+
+// sameOrigin mirrors Lite's hasSameOrigin (server/security.ts):
+// the URL origins are equal; true when either side is empty, so a
+// missing URL never blocks credential reuse.
+func sameOrigin(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return true
+	}
+	ua, err := url.Parse(a)
+	if err != nil {
+		return false
+	}
+	ub, err := url.Parse(b)
+	if err != nil {
+		return false
+	}
+	return urlOrigin(ua) == urlOrigin(ub)
+}
+
+// urlOrigin is the URL origin (scheme + host, default ports dropped),
+// the way Lite's URL.origin compares two URLs.
+func urlOrigin(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" &&
+		!((u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443")) {
+		host += ":" + port
+	}
+	return strings.ToLower(u.Scheme) + "://" + host
 }
 
 // --- Inbox policy ---
@@ -490,6 +530,9 @@ func (s *SettingsService) UpdateCloseRatings(ctx context.Context, deviceID, conn
 	if err != nil {
 		return nil, err
 	}
+	if enabled == nil && prompt == nil {
+		return nil, &ValidationError{Msg: "يرجى تحديد إعداد واحد على الأقل للتحديث"}
+	}
 	if enabled != nil {
 		val := "false"
 		if *enabled {
@@ -588,6 +631,9 @@ func (s *SettingsService) UpdateCallAutoReject(ctx context.Context, deviceID, co
 	connID, storageID, err := s.resolveSettingsDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err
+	}
+	if enabled == nil && replyMessage == nil && !resetMessage {
+		return nil, &ValidationError{Msg: "يرجى تحديد إعداد واحد على الأقل للتحديث"}
 	}
 	if enabled != nil {
 		val := "false"
