@@ -51,8 +51,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 8 | PR5 unified inbox (read) | DONE 2026-12-11 (PR #6, merge 3c0a8c4; CI green — Go 1m58s, frontend 18s; branch feat/lite-pr5-inbox-read) |
 | 9 | PR6 send/receive + webhooks | DONE 2026-12-11 (PR #7, merge c39bd08; CI green — Go 2m47s, frontend 16s) |
 | 10 | PR7 schedules | DONE 2026-12-11 (PR #8, merge f54b19d; CI green — Go 2m8s, frontend 21s) |
-| 11 | PR8 canned responses | IN PROGRESS (branch feat/lite-pr8-canned) |
-| 12 | PR9 roles/permissions | TODO |
+| 11 | PR8 canned responses | DONE 2026-12-11 (PR #9, merge fe649cf; CI green — Go 2m1s, frontend 13s) |
+| 12 | PR9 roles/permissions | IN PROGRESS (branch feat/lite-pr9-rbac) |
 | 13 | PR10 analytics | TODO |
 | 14 | PR11 groups | TODO |
 | 15 | PR12 notes/ratings/chat lifecycle | TODO |
@@ -301,3 +301,25 @@ serves the Lite UI + GOWA API with no extra setup.
   wiring) + new files under `src/internal/lite/{store,service,handler,
   jobs}` + tests. Deferred: live fire needs a paired device (lease-level
   exactly-once proven); CHAT_DELETED/redaction → PR12; permissions → PR9.
+- 2026-12-11 (PR8 merged): PR #9, merge fe649cf. Canned responses (spec
+  §2.2/§2.3, D7, D13–D20): store repo + CannedService (tenant-scoped CRUD,
+  title 1–100 / body 1–4000 validation, author stamping) + 4 inventory
+  routes; migration 007 (canned_responses). R19 (coordinator ruling):
+  canned responses are team-global within the tenant per Lite's verified
+  source — GET open to any logged-in user, no owner filter; only writes
+  gated (settings:write, PR9); the plan's "not visible without
+  permission" line superseded. Review GO (0 Critical, 0 Important,
+  6 Minor — M1 report wording on empty-patch PUT (Lite is 400, not 404,
+  so Go 400 is exactly right), M2 validate-after-fetch order, M3 unused
+  agent var in test, M4 no author-deletion test, M5 super-admin list-empty
+  undocumented, M6 shared decodeJSON double-write quirk; all deferred to
+  final triage). Reviewer verified the R19 Lite citations directly.
+  Coordinator gates: one scoped-run flake on cmd TestMcpDocumentUpload
+  (i/o timeout) — passes standalone; sandbox load contention. Full suite
+  green except the sandbox-only usecase failure. CI green (Go 2m1s,
+  Frontend 13s). Merged main verified locally (build/vet OK, lite+cmd
+  tests pass). Worktree removed, branch deleted. Diff surface vs
+  upstream: 1 modified GOWA-owned file (`src/cmd/rest.go`, +6 lines
+  wiring) + new files under `src/internal/lite/{store,service,handler}`.
+  Writes stay open to any authenticated user until PR9 enforces
+  settings:write (brief-sanctioned interim, same as PR4–PR7).
