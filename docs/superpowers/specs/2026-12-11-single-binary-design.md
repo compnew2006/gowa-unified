@@ -177,6 +177,12 @@ on every material claim in the plan and in review findings.
   Task 1.4/S7 guard, reimplemented in Go). Passwords bcrypt-hashed; the
   Dec 2 bootstrap trap applies: set a DB password before clearing the
   passcode.
+  **Amended 2026-12-11 (ruling R-A1, PR3 review):** boot WARNS (does not
+  refuse) when `ADMIN_PASSCODE` is set with an active super-admin. The
+  passcode is structurally inert after bootstrap — no passcode-login
+  path exists (ruling R3) and Setup refuses 409 — so refusing boot
+  would risk gateway downtime for zero security gain, and "production"
+  has no clean signal in the Go binary.
 - **D7 — Device scope:** storage uses
   `client.Store.ID.ToNonAD().String()`, never the user-facing alias
   (per `src/infrastructure/whatsapp/AGENTS.md` and

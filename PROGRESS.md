@@ -46,8 +46,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 3 | PR0 repo layout + CI gates | DONE 2026-12-11 (PR #1, merge 2a3f39d; CI green) |
 | 4 | PR1 embed Lite frontend + serve at `/` | DONE 2026-12-11 (PR #2, merge b3ebab1; CI green — Go 1m46s, frontend 18s) |
 | 5 | PR2 tenant/plan model + super-admin | DONE 2026-12-11 (PR #3, merge 1c25e7c; CI green — Go 2m10s, frontend 15s) |
-| 6 | PR3 auth (admin login/sessions, passcode bootstrap) | IN PROGRESS (branch feat/lite-pr3-auth) |
-| 7 | PR4 devices/accounts + gateway connections | TODO |
+| 6 | PR3 auth (admin login/sessions, passcode bootstrap) | DONE 2026-12-11 (PR #4, merge 3eb38f6; CI green — Go 2m39s, frontend 23s) |
+| 7 | PR4 devices/accounts + gateway connections | IN PROGRESS (branch feat/lite-pr4-devices) |
 | 8 | PR5 unified inbox (read) | TODO |
 | 9 | PR6 send/receive + webhooks | TODO |
 | 10 | PR7 schedules | TODO |
@@ -187,3 +187,27 @@ serves the Lite UI + GOWA API with no extra setup.
   `src/internal/lite/{store,service,handler}` + tests. Known gap carried
   to PR3: `/api/admin` unauthenticated until PR3 wires RequireAuth +
   super-admin check at the RegisterAdminRoutes seam; no deploy before PR3.
+- 2026-12-11 (PR3 merged): PR #4, merge 3eb38f6. Auth (spec D6,
+  D13–D20): migration 002 (sessions/roles/role_permissions/
+  user_preferences + users.role_id ALTER + backfill; roles seeded with
+  Lite's exact sets); AuthService (Login/Logout/LogoutEverywhere/Me/
+  ValidateSession/AuthStatus/Setup/UpdatePreferences/IssueWsTicket/
+  ConsumeWsTicket) + RequireAuth/RequireSuperAdmin; 8 routes;
+  `/api/admin` now guarded (closes the PR2 interim); boot warns on
+  stale ADMIN_PASSCODE. Review ❌ → fix round 1/5 (84faa2b: Critical 1
+  `allowed_device_ids`/`allowed_device_pairs` as `[]` in the shared
+  user-response builder, all five endpoints, + test) → scoped re-review
+  GO. CI green (Go 2m39s, Frontend 23s). Merged main verified locally
+  (build/vet OK, lite+cmd tests pass). Worktree removed, branch deleted.
+  Diff surface vs upstream: 1 modified GOWA-owned file (`src/cmd/
+  rest.go`, registerLiteAPI wiring + boot guard) + new files under
+  `src/internal/lite/{store,service,handler}` + tests. Rulings: R1
+  sessions.tenant_id NULLABLE (platform marker); R2 user_preferences in
+  002 — PR15 must not re-create it (recorded in the migrations.go
+  inventory comment; the plan's Task 15 text never named the table, so
+  no plan edit was needed); R3 no passcode-login path (deliberate —
+  Lite's version is the Dec 2 bootstrap trap; UI never calls it); R-A1
+  D6 downgraded to warn-only (spec amended above). 8 review minors
+  deferred to final triage. PR9 carry-over: Setup counts ALL
+  super-admins — PR9 must define super-admin deactivation/recovery
+  semantics (a deactivated sole super-admin blocks Setup forever).
