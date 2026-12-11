@@ -1086,7 +1086,7 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   separated from pairing + send/receive/sync (last three untested
   end-to-end). PR15 fix round 1 implementer unaffected (docs-only
   change on main).
-- STANDING RULE restated (owner, 2026-12-11 ~23:04 EET, main @ TBD):
+- STANDING RULE restated (owner, 2026-12-11 ~23:04 EET, main @ 0e6bbfc):
   NO touching the original GOWA project. Recorded in spec §3 +
   decision D30; plan Global Constraints updated. Governs PR16 onward
   + the Instinct review loop fixes; does NOT rewrite PR0–PR14
