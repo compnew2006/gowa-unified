@@ -83,6 +83,7 @@ func rbacTestApp(su *store.SessionUser, guard fiber.Handler) *fiber.App {
 
 func TestRequirePermissionMiddleware(t *testing.T) {
 	st := openTestStore(t)
+	ctx := context.Background()
 	tenant, admin := mustTenantAdmin(t, st, "RBAC Co", "rbac-admin", nil)
 	adminSU := mustSessionUser(t, st, admin)
 	agentSU := mustAgentUser(t, st, tenant.ID, "rbac-agent")
@@ -97,6 +98,21 @@ func TestRequirePermissionMiddleware(t *testing.T) {
 
 	// Agent (no users:write) → 403 FORBIDDEN.
 	app = rbacTestApp(agentSU, guard)
+	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/guarded", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	// The platform super-admin is denied at the gate even though its
+	// session carries all 31 keys (R20 — fix round 1, I1): passing
+	// the gate on all-keys merits IS implicit tenant permission.
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	superUser, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "rbac-root", DisplayName: "Root",
+		PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+	app = rbacTestApp(mustSessionUser(t, st, superUser), guard)
 	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/guarded", nil))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
@@ -133,6 +149,21 @@ func TestRequireAnyPermissionMiddleware(t *testing.T) {
 	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/guarded", nil))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// The platform super-admin is denied at the gate even though its
+	// session carries all 31 keys (R20 — fix round 1, I1).
+	ctx := context.Background()
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	superUser, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "rbac-any-root", DisplayName: "Root",
+		PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+	app = rbacTestApp(mustSessionUser(t, st, superUser), guard)
+	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/guarded", nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
 
 	// No session user → 401 even for any-of.
 	app = rbacTestApp(nil, guard)
@@ -343,6 +374,133 @@ func TestRoleServiceTenantScoping(t *testing.T) {
 	require.Error(t, err)
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
+}
+
+func TestRoleServiceDefaultRoleIsPerTenant(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenantA, adminA := mustTenantAdmin(t, st, "Default A Co", "default-a-admin", nil)
+	tenantB, adminB := mustTenantAdmin(t, st, "Default B Co", "default-b-admin", nil)
+	roles := service.NewRoleService(st)
+	ctxA := service.WithTenant(ctx, tenantA.ID, false)
+	ctxB := service.WithTenant(ctx, tenantB.ID, false)
+	users := service.NewUserService(st, service.NewTenantService(st))
+
+	// Tenant B sets its own default first.
+	defB, err := roles.CreateRole(ctxB, mustSessionUser(t, st, adminB), service.RoleInput{
+		Name: "B Default", Permissions: []string{"chats:read"}, IsDefault: true,
+	})
+	require.NoError(t, err)
+	require.True(t, defB.IsDefault)
+
+	// Tenant A setting its own default must not clear B's.
+	defA, err := roles.CreateRole(ctxA, mustSessionUser(t, st, adminA), service.RoleInput{
+		Name: "A Default", Permissions: []string{"chats:read"}, IsDefault: true,
+	})
+	require.NoError(t, err)
+	require.True(t, defA.IsDefault)
+
+	gotB, err := st.GetDefaultRole(ctx, tenantB.ID)
+	require.NoError(t, err)
+	require.Equal(t, defB.ID, gotB.ID)
+	gotA, err := st.GetDefaultRole(ctx, tenantA.ID)
+	require.NoError(t, err)
+	require.Equal(t, defA.ID, gotA.ID)
+
+	// Tenant B creating a user without a role gets B's default (not
+	// A's, and not a 400 from resolving a foreign default role).
+	created, err := users.CreateUser(ctxB, mustSessionUser(t, st, adminB), service.UserCreateInput{
+		Username: "b-default-user", DisplayName: "B Default User", Password: "password123",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created.User.RoleID)
+	require.Equal(t, defB.ID, *created.User.RoleID)
+}
+
+func TestRoleServiceUserCountsAreTenantScoped(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenantA, adminA := mustTenantAdmin(t, st, "Counts A Co", "counts-a-admin", nil)
+	tenantB, _ := mustTenantAdmin(t, st, "Counts B Co", "counts-b-admin", nil)
+	roles := service.NewRoleService(st)
+	ctxA := service.WithTenant(ctx, tenantA.ID, false)
+
+	adminRole, err := st.GetRoleBySlug(ctx, "admin")
+	require.NoError(t, err)
+	// Tenant A gains a second admin; tenant B keeps its one.
+	mustUserWithRole(t, st, tenantA.ID, "counts-a-admin-2", adminRole.ID)
+
+	listA, err := roles.ListRoles(ctxA)
+	require.NoError(t, err)
+	require.Len(t, listA, 3)
+	var adminRow *store.RoleRecord
+	for _, r := range listA {
+		if r.Slug == "admin" {
+			adminRow = r
+		}
+	}
+	require.NotNil(t, adminRow)
+	// Only tenant A's two admins — not the global three.
+	require.Equal(t, 2, adminRow.UserCount)
+	_ = adminA
+	_ = tenantB
+}
+
+func TestRoleServicePerTenantRoleNames(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenantA, adminA := mustTenantAdmin(t, st, "Names A Co", "names-a-admin", nil)
+	tenantB, adminB := mustTenantAdmin(t, st, "Names B Co", "names-b-admin", nil)
+	roles := service.NewRoleService(st)
+	ctxA := service.WithTenant(ctx, tenantA.ID, false)
+	ctxB := service.WithTenant(ctx, tenantB.ID, false)
+
+	// Tenant A and tenant B can both create a role named "Support"
+	// (fix round 1, I3 — names are unique per tenant, not globally).
+	createdA, err := roles.CreateRole(ctxA, mustSessionUser(t, st, adminA), service.RoleInput{
+		Name: "Support", Permissions: []string{"chats:read"},
+	})
+	require.NoError(t, err)
+	createdB, err := roles.CreateRole(ctxB, mustSessionUser(t, st, adminB), service.RoleInput{
+		Name: "Support", Permissions: []string{"chats:read"},
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, createdA.ID, createdB.ID)
+
+	// ... but a duplicate name within the same tenant still 409s,
+	// case-insensitively.
+	_, err = roles.CreateRole(ctxA, mustSessionUser(t, st, adminA), service.RoleInput{
+		Name: "Support", Permissions: []string{"chats:read"},
+	})
+	require.ErrorIs(t, err, service.ErrRoleNameTaken)
+	_, err = roles.CreateRole(ctxA, mustSessionUser(t, st, adminA), service.RoleInput{
+		Name: "support", Permissions: []string{"chats:read"},
+	})
+	require.ErrorIs(t, err, service.ErrRoleNameTaken)
+
+	// Renaming B's role to A's other role name is fine (different
+	// tenant); renaming it to a name B already uses 409s.
+	otherB, err := roles.CreateRole(ctxB, mustSessionUser(t, st, adminB), service.RoleInput{
+		Name: "Escalations", Permissions: []string{"chats:read"},
+	})
+	require.NoError(t, err)
+	_, err = roles.UpdateRole(ctxB, mustSessionUser(t, st, adminB), otherB.ID, service.RolePatch{
+		Name: strPtr("Support"),
+	})
+	require.ErrorIs(t, err, service.ErrRoleNameTaken)
+	renamed, err := roles.UpdateRole(ctxA, mustSessionUser(t, st, adminA), createdA.ID, service.RolePatch{
+		Name: strPtr("Escalations"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "Escalations", renamed.Name)
+
+	// Foreign keys are live again after the 009 rebuild (the runner
+	// re-enables them): deleting a role cascades its role_permissions
+	// rows away instead of orphaning them.
+	require.NoError(t, roles.DeleteRole(ctxB, mustSessionUser(t, st, adminB), createdB.ID))
+	perms, err := st.GetRolePermissions(ctx, createdB.ID)
+	require.NoError(t, err)
+	require.Empty(t, perms)
 }
 
 func TestRoleServicePrivilegeEscalation(t *testing.T) {

@@ -25,8 +25,9 @@ import (
 // deleted (Lite: SYSTEM_ROLE_PROTECTED — clone it instead).
 var ErrSystemRoleProtected = errors.New("lite store: system roles cannot be modified")
 
-// ErrRoleNameTaken is returned when a role name is already used (Lite:
-// ROLE_NAME_TAKEN; names are globally unique, see migration 008).
+// ErrRoleNameTaken is returned when a role name is already used in
+// the caller's tenant scope (system roles + the tenant's own custom
+// roles — names are unique per tenant since migration 009).
 var ErrRoleNameTaken = errors.New("lite store: role name already taken")
 
 // ErrRoleInUse is returned when a role assigned to users is deleted
@@ -65,9 +66,9 @@ func (s *Store) ListRoles(ctx context.Context, tenantID string) ([]*RoleRecord, 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT r.id, r.slug, r.name, r.description, r.is_system, r.is_default,
   r.created_at, r.updated_at, r.tenant_id, COUNT(u.id) AS user_count
-FROM roles r LEFT JOIN users u ON u.role_id = r.id
+FROM roles r LEFT JOIN users u ON u.role_id = r.id AND u.tenant_id = ?
 WHERE r.tenant_id IS NULL OR r.tenant_id = ?
-GROUP BY r.id ORDER BY r.is_system DESC, r.id ASC`, tenantID)
+GROUP BY r.id ORDER BY r.is_system DESC, r.id ASC`, tenantID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -203,12 +204,26 @@ SELECT id, slug, name, description, is_system, is_default, created_at, updated_a
 FROM roles WHERE id = ? AND (tenant_id IS NULL OR tenant_id = ?)`, id, tenantID))
 }
 
-// GetDefaultRole returns the default role (is_default = 1, else the
-// agent role) — Lite getDefaultRoleRow.
-func (s *Store) GetDefaultRole(ctx context.Context) (*Role, error) {
+// GetDefaultRole returns the default role for a tenant: the tenant's
+// own is_default role first, then the shared system default, then
+// the agent role by slug (Lite getDefaultRoleRow fallback — the agent
+// row is the system default when no is_default=1 row survives, e.g.
+// after another tenant scoped its own default and cleared the system
+// flag). is_default is per-tenant (fix round 1, I2): one tenant's
+// default choice must never break another tenant's user creation.
+func (s *Store) GetDefaultRole(ctx context.Context, tenantID string) (*Role, error) {
 	role, err := scanRole(s.db.QueryRowContext(ctx, `
 SELECT id, slug, name, description, is_system, is_default, created_at, updated_at, tenant_id
-FROM roles WHERE is_default = 1 ORDER BY id ASC LIMIT 1`))
+FROM roles WHERE is_default = 1 AND tenant_id = ? ORDER BY id ASC LIMIT 1`, tenantID))
+	if err == nil {
+		return role, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	role, err = scanRole(s.db.QueryRowContext(ctx, `
+SELECT id, slug, name, description, is_system, is_default, created_at, updated_at, tenant_id
+FROM roles WHERE is_default = 1 AND tenant_id IS NULL ORDER BY id ASC LIMIT 1`))
 	if err == nil {
 		return role, nil
 	}
@@ -273,14 +288,17 @@ func (s *Store) CreateRole(ctx context.Context, tenantID, name, description, slu
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var dup int
 		if err := tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM roles WHERE name = ? COLLATE NOCASE", name).Scan(&dup); err != nil {
+			"SELECT COUNT(*) FROM roles WHERE name = ? COLLATE NOCASE AND (tenant_id IS NULL OR tenant_id = ?)", name, tenantID).Scan(&dup); err != nil {
 			return err
 		}
 		if dup > 0 {
 			return ErrRoleNameTaken
 		}
 		if isDefault {
-			if _, err := tx.ExecContext(ctx, "UPDATE roles SET is_default = 0"); err != nil {
+			// Per-tenant default (fix round 1, I2): clear the
+			// system default and this tenant's own defaults only —
+			// never another tenant's.
+			if _, err := tx.ExecContext(ctx, "UPDATE roles SET is_default = 0 WHERE tenant_id IS NULL OR tenant_id = ?", tenantID); err != nil {
 				return err
 			}
 		}
@@ -307,7 +325,7 @@ VALUES (?, ?, ?, 0, ?, ?, ?, ?)`,
 	if err != nil {
 		return nil, err
 	}
-	return s.roleRecordByID(ctx, createdID)
+	return s.roleRecordByID(ctx, createdID, tenantID)
 }
 
 // UpdateRole applies a partial update to a role visible to the tenant.
@@ -329,7 +347,7 @@ func (s *Store) UpdateRole(ctx context.Context, tenantID string, id int64, patch
 			nextName = strings.TrimSpace(*patch.Name)
 			var dup int
 			if err := tx.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM roles WHERE name = ? COLLATE NOCASE AND id != ?", nextName, id).Scan(&dup); err != nil {
+				"SELECT COUNT(*) FROM roles WHERE name = ? COLLATE NOCASE AND id != ? AND (tenant_id IS NULL OR tenant_id = ?)", nextName, id, tenantID).Scan(&dup); err != nil {
 				return err
 			}
 			if dup > 0 {
@@ -344,7 +362,8 @@ func (s *Store) UpdateRole(ctx context.Context, tenantID string, id int64, patch
 			nextDefault = *patch.IsDefault
 		}
 		if patch.IsDefault != nil && *patch.IsDefault {
-			if _, err := tx.ExecContext(ctx, "UPDATE roles SET is_default = 0 WHERE id != ?", id); err != nil {
+			// Per-tenant default (fix round 1, I2): as in CreateRole.
+			if _, err := tx.ExecContext(ctx, "UPDATE roles SET is_default = 0 WHERE id != ? AND (tenant_id IS NULL OR tenant_id = ?)", id, tenantID); err != nil {
 				return err
 			}
 		} else if patch.IsDefault != nil && !*patch.IsDefault && existing.IsDefault {
@@ -374,7 +393,7 @@ UPDATE roles SET name = ?, description = ?, is_default = ?, updated_at = ? WHERE
 	if err != nil {
 		return nil, err
 	}
-	return s.roleRecordByID(ctx, id)
+	return s.roleRecordByID(ctx, id, tenantID)
 }
 
 // DeleteRole deletes a custom role visible to the tenant. System roles
@@ -432,19 +451,21 @@ SELECT id, slug, name, description, is_system, is_default, created_at, updated_a
 FROM roles WHERE id = ? AND (tenant_id IS NULL OR tenant_id = ?)`, id, tenantID))
 }
 
-// roleRecordByID returns a role with its permissions + user count.
-func (s *Store) roleRecordByID(ctx context.Context, id int64) (*RoleRecord, error) {
+// roleRecordByID returns a role with its permissions + the caller's
+// tenant user count (fix round 1, M1 — a tenant sees only its own
+// users on a role, never the global total).
+func (s *Store) roleRecordByID(ctx context.Context, id int64, tenantID string) (*RoleRecord, error) {
 	var rec RoleRecord
 	var created, updated int64
 	var isSystem, isDefault, userCount int
-	var tenantID sql.NullString
+	var tenantIDCol sql.NullString
 	err := s.db.QueryRowContext(ctx, `
 SELECT r.id, r.slug, r.name, r.description, r.is_system, r.is_default,
   r.created_at, r.updated_at, r.tenant_id, COUNT(u.id) AS user_count
-FROM roles r LEFT JOIN users u ON u.role_id = r.id
-WHERE r.id = ? GROUP BY r.id`, id).Scan(
+FROM roles r LEFT JOIN users u ON u.role_id = r.id AND u.tenant_id = ?
+WHERE r.id = ? GROUP BY r.id`, tenantID, id).Scan(
 		&rec.ID, &rec.Slug, &rec.Name, &rec.Description,
-		&isSystem, &isDefault, &created, &updated, &tenantID, &userCount)
+		&isSystem, &isDefault, &created, &updated, &tenantIDCol, &userCount)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -455,8 +476,8 @@ WHERE r.id = ? GROUP BY r.id`, id).Scan(
 	rec.IsDefault = isDefault != 0
 	rec.CreatedAt = fromUnix(created)
 	rec.UpdatedAt = fromUnix(updated)
-	if tenantID.Valid {
-		rec.TenantID = &tenantID.String
+	if tenantIDCol.Valid {
+		rec.TenantID = &tenantIDCol.String
 	}
 	rec.UserCount = userCount
 	perms, err := s.GetRolePermissions(ctx, id)

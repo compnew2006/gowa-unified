@@ -3,7 +3,9 @@
 // registerLiteAPI in cmd/rest.go) — every route is tenant-scoped by
 // the session, and cross-tenant reads are 404, never 403.
 // Permission gates (PR9) apply per the inventory: the chat/list
-// routes are chats:read; the media/avatar routes are any-permission
+// routes are chats:read, except the messages route, which is
+// any-permission chats:read | groups:read (Lite inbox-messages.ts:77
+// — fix round 1, I5); the media/avatar routes are any-permission
 // (they serve the chat view, groups, and status surfaces).
 package handler
 
@@ -35,7 +37,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
 	})
 
-	r.Get("/unified/chats/:deviceId/:jid/messages", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
+	r.Get("/unified/chats/:deviceId/:jid/messages", service.RequireAnyPermission("chats:read", "groups:read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		res, err := svc.ListMessages(c.Context(), userID,
 			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),

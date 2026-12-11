@@ -319,6 +319,33 @@ func TestReactionRevokeForwardHistoryHTTP(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
 }
 
+// Fix round 1 (concern 5): limited-role HTTP probes for the send
+// gates — history is any-of chats:read | groups:read, revoke is
+// any-of chats:revoke | chats:revoke_own.
+func TestSendRevokeHistoryGatesLimitedRole(t *testing.T) {
+	st, _, _, _, app, tokenA, _ := seedSendEnv(t)
+	history := "/api/unified/chats/" + hInboxDevA + "/" + hInboxChatA1 + "/history"
+	revoke := "/api/unified/chats/" + hInboxDevA + "/" + hInboxChatA1 + "/messages/ghost/revoke"
+
+	// History: groups:read without chats:read → 200; neither → 403.
+	groupsToken := mustLimitedToken(t, app, st, tokenA, "Send Groups", "send-groups", []string{"groups:read"})
+	status, _, _ := doReq(t, app, "POST", history, map[string]any{"count": 10}, groupsToken)
+	require.Equal(t, http.StatusOK, status)
+	neitherToken := mustLimitedToken(t, app, st, tokenA, "Send Notes", "send-notes", []string{"notes:read"})
+	status, _, _ = doReq(t, app, "POST", history, map[string]any{"count": 10}, neitherToken)
+	require.Equal(t, http.StatusForbidden, status)
+
+	// Revoke: neither revoke key → 403; chats:revoke_own alone passes
+	// the gate (the service then fail-closes the uncached message
+	// with 400, exactly as for the agent in
+	// TestReactionRevokeForwardHistoryHTTP).
+	status, _, _ = doReq(t, app, "POST", revoke, map[string]any{}, neitherToken)
+	require.Equal(t, http.StatusForbidden, status)
+	ownToken := mustLimitedToken(t, app, st, tokenA, "Revoke Own", "send-revoke-own", []string{"chats:revoke_own"})
+	status, _, _ = doReq(t, app, "POST", revoke, map[string]any{}, ownToken)
+	require.Equal(t, http.StatusBadRequest, status)
+}
+
 // mustAgentTokenForSend creates an agent user in the tenant that owns
 // tokenA and returns a login token for it. The send test app mounts no
 // user routes, so the user is created directly in the store.

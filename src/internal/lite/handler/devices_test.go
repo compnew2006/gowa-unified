@@ -442,9 +442,11 @@ func TestDeviceHTTPRemoteDevicesEndToEnd(t *testing.T) {
 	status, body, _ = doReq(t, app, "POST", "/api/devices/"+jid+"/logout", nil, tokenA)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 
-	// Super-admin status read is 200 (I4).
+	// Super-admin status read is 403 at the gate (R20 — fix round 1,
+	// I1): the platform super-admin holds no tenant permissions, even
+	// though its session carries all 31 keys.
 	status, body, _ = doReq(t, app, "GET", "/api/devices/"+jid+"/status", nil, superToken)
-	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
 
 	// Tenant B still gets 404 for the device (cross-tenant, R-T4).
 	status, body, _ = doReq(t, app, "GET", "/api/devices/"+jid+"/status", nil, tokenB)

@@ -326,3 +326,40 @@ func TestScheduleInboxRoutes(t *testing.T) {
 	status, _, _ = doReq(t, app, "POST", "/api/unified/chats/dev-ib/"+chat+"/schedules/"+newID+"/cancel", nil, token)
 	require.Equal(t, http.StatusOK, status)
 }
+
+// Fix round 1 (concern 5): limited-role HTTP probes for the schedules
+// gates — read (schedules:read), write (schedules:write), manage
+// (schedules:manage, PATCH + :action).
+func TestScheduleGatesLimitedRole(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	adminToken, _ := mustScheduleTenant(t, app, st, fake, "gate", "dev-gate")
+	list := "/api/devices/dev-gate/schedules"
+
+	// schedules:read only: list 200; create/patch/action 403.
+	readToken := mustLimitedToken(t, app, st, adminToken, "Sched Reader", "sched-reader", []string{"schedules:read"})
+	status, _, _ := doReq(t, app, "GET", list, nil, readToken)
+	require.Equal(t, http.StatusOK, status)
+	status, _, _ = doReq(t, app, "POST", list, scheduleReqBody(2, "628123456789", "hello"), readToken)
+	require.Equal(t, http.StatusForbidden, status)
+
+	// An admin-created schedule to PATCH/act on.
+	status, body, _ := doReq(t, app, "POST", list, scheduleReqBody(2, "628123456789", "hello"), adminToken)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	scheduleID, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, scheduleID)
+	newAt := time.Now().UTC().Add(5 * time.Hour).Format(time.RFC3339)
+	status, _, _ = doReq(t, app, "PATCH", list+"/"+scheduleID,
+		map[string]any{"scheduled_at": newAt, "message": "second"}, readToken)
+	require.Equal(t, http.StatusForbidden, status)
+	status, _, _ = doReq(t, app, "POST", list+"/"+scheduleID+"/pause", nil, readToken)
+	require.Equal(t, http.StatusForbidden, status)
+
+	// No schedules keys at all: list 403.
+	noneToken := mustLimitedToken(t, app, st, adminToken, "Sched None", "sched-none", []string{"notes:read"})
+	status, _, _ = doReq(t, app, "GET", list, nil, noneToken)
+	require.Equal(t, http.StatusForbidden, status)
+}

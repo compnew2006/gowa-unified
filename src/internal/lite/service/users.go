@@ -14,10 +14,11 @@ import (
 // they belong to PR12). Gates (users:read / users:write /
 // users:delete) are applied by the route middleware; this service
 // enforces the remaining Lite rules: validation, plan quota,
-// tenancy, last-admin protection, admin-role privilege-escalation
-// (set-based: an admin-equivalent role holds all 31 keys — R21), the
-// self-delete guard, and session revocation on password / role /
-// device / deactivation change (Lite Task 1.1/S4).
+// tenancy, last-admin protection, privilege-escalation on role
+// assignment (the target role's permission set must be a subset of
+// the caller's own — R21 set form, fix round 1 C1), the self-delete
+// guard, and session revocation on password / role / device /
+// deactivation change (Lite Task 1.1/S4).
 
 // UserService owns tenant user CRUD.
 type UserService struct {
@@ -114,13 +115,14 @@ func (s *UserService) CreateUser(ctx context.Context, caller *store.SessionUser,
 		legacy = "admin"
 	}
 	// Device grants are permission-checked BEFORE the user is created,
-	// so a refused grant leaves no stray user behind.
-	var pairs []store.DeviceAccessPair
-	if len(input.AllowedDeviceIDs) > 0 {
-		pairs, err = checkDeviceGrant(caller, input.AllowedDeviceIDs)
-		if err != nil {
-			return nil, err
-		}
+	// so a refused grant leaves no stray user behind. The check runs
+	// even for an absent/empty list (fix round 1, C2): a
+	// device-restricted granter granting nothing would mint an
+	// unrestricted user, so Lite 403s that case
+	// (auth-users-handlers.ts:168-173).
+	pairs, err := checkDeviceGrant(caller, input.AllowedDeviceIDs)
+	if err != nil {
+		return nil, err
 	}
 	user := &store.User{
 		TenantID:     &tenantID,
@@ -329,11 +331,9 @@ func (s *UserService) isAdmin(ctx context.Context, user *store.User) (bool, erro
 
 // resolveRoleForUser resolves the role for a create/update: an
 // explicit role_id wins (unknown → ErrInvalidRole); else the legacy
-// role enum (admin/agent); else the tenant default role. Assigning
-// an admin-equivalent role (all 31 keys) requires holding all keys
-// itself (Lite's non-admin escalation guard, in set form — R21);
-// any other role may be assigned by anyone the route gate lets
-// through.
+// role enum (admin/agent); else the tenant default role. Assigning a
+// role whose permission set is not a subset of the caller's own is
+// refused (Lite's non-admin escalation guard — fix round 1, C1).
 func (s *UserService) resolveRoleForUser(ctx context.Context, caller *store.SessionUser, roleID *int64, legacyRole *string) (*store.Role, error) {
 	if roleID != nil {
 		role, err := s.st.GetRoleByID(ctx, *roleID)
@@ -362,7 +362,11 @@ func (s *UserService) resolveRoleForUser(ctx context.Context, caller *store.Sess
 		}
 		return role, nil
 	}
-	role, err := s.st.GetDefaultRole(ctx)
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	role, err := s.st.GetDefaultRole(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -372,15 +376,16 @@ func (s *UserService) resolveRoleForUser(ctx context.Context, caller *store.Sess
 	return role, nil
 }
 
-// assertMayAssignRole refuses when the caller would assign an
-// admin-equivalent role (a role holding all 31 keys — the R21
-// set-based form of Lite's "non-admin cannot assign the admin role")
-// without holding all keys itself. Any other role may be assigned by
-// anyone the route gate lets through: Lite's user endpoints guard the
-// admin role specifically, while the subset rule applies to ROLE
-// creation (RoleService.assertMayGrant). Custom roles are
-// tenant-scoped: a role owned by another tenant does not resolve here
-// at all (ErrInvalidRole).
+// assertMayAssignRole refuses when the caller would assign a role
+// whose permission set is not a subset of the caller's own — Lite's
+// user-handler rule (auth-users-handlers.ts:148-154, 233-254): a
+// non-admin caller is refused when the target role is the admin role
+// OR holds any key the caller lacks. The admin-equivalence refusal
+// is the special case of the subset rule (the admin role holds all
+// 31 keys — R21 set form). The subset rule (not admin-equivalence
+// alone) is what stops a 2-key caller minting a manager (fix round
+// 1, C1). Custom roles are tenant-scoped: a role owned by another
+// tenant does not resolve here at all (ErrInvalidRole).
 func (s *UserService) assertMayAssignRole(ctx context.Context, caller *store.SessionUser, role *store.Role) error {
 	if caller == nil {
 		return ErrPrivilegeEscalation
@@ -396,8 +401,10 @@ func (s *UserService) assertMayAssignRole(ctx context.Context, caller *store.Ses
 	if err != nil {
 		return err
 	}
-	if holdsAllPermissions(perms) && !holdsAllPermissions(caller.Permissions) {
-		return ErrPrivilegeEscalation
+	for _, key := range perms {
+		if !HasPermission(caller, key) {
+			return ErrPrivilegeEscalation
+		}
 	}
 	return nil
 }
@@ -443,16 +450,23 @@ func (s *UserService) targetPermissions(ctx context.Context, target *store.User)
 
 // checkDeviceGrant validates a device grant against the caller's
 // permissions (no DB write — the caller writes the returned pairs
-// after its own row is written). Granting requires accounts:assign
-// (else ErrForbidden). An admin-equivalent caller (all 31 keys) may
-// grant any ids, bare included; any other granter must grant scoped
-// ids (connection::device) only, each pair it already holds, and a
-// non-empty list (Lite assertUserDeviceAccess: a restricted granter
-// granting nothing is the way around the restriction). All failures
-// are ErrForbidden — the grant is a permission check, not a
-// privilege-escalation check.
+// after its own row is written). An admin-equivalent caller (all 31
+// keys) may grant any ids, bare included. Otherwise (Lite
+// assertUserDeviceAccess / nonAdminDeviceGrantError,
+// auth-users-handlers.ts:51-71, 140-173, 274-296):
+//   - granting nothing is refused ONLY when the granter itself is
+//     device-restricted (its allow-list is non-empty) — granting
+//     nothing would mint an unrestricted user (fix round 1, C2);
+//     an unrestricted granter may grant nothing, and may clear a
+//     user's list via PATCH (fix round 1, M2);
+//   - a non-empty grant requires accounts:assign, scoped ids
+//     (connection::device) only, and each pair already held by the
+//     granter.
+//
+// All failures are ErrForbidden — the grant is a permission check,
+// not a privilege-escalation check.
 func checkDeviceGrant(caller *store.SessionUser, ids []string) ([]store.DeviceAccessPair, error) {
-	if caller == nil || !HasPermission(caller, "accounts:assign") {
+	if caller == nil {
 		return nil, ErrForbidden
 	}
 	pairs := store.NormalizeDeviceAccessEntries(ids)
@@ -460,6 +474,12 @@ func checkDeviceGrant(caller *store.SessionUser, ids []string) ([]store.DeviceAc
 		return pairs, nil
 	}
 	if len(pairs) == 0 {
+		if len(caller.AllowedDeviceIDs) > 0 {
+			return nil, ErrForbidden
+		}
+		return pairs, nil
+	}
+	if !HasPermission(caller, "accounts:assign") {
 		return nil, ErrForbidden
 	}
 	for _, p := range pairs {

@@ -191,11 +191,29 @@ func TestUserServicePrivilegeEscalation(t *testing.T) {
 	})
 	require.ErrorIs(t, err, service.ErrPrivilegeEscalation)
 
-	// ... but creating an agent is fine.
+	// ... and creating an agent is NOT fine either: the agent role's
+	// 11 keys are not a subset of the caller's two (Lite
+	// auth-users-handlers.ts:148-154 — fix round 1, C1).
 	_, err = users.CreateUser(tctx, limitedSU, service.UserCreateInput{
-		Username: "ok-agent", DisplayName: "Ok", Password: "password123",
+		Username: "no-agent", DisplayName: "No", Password: "password123",
 	})
+	require.ErrorIs(t, err, service.ErrPrivilegeEscalation)
+
+	// Explicit agent or manager role ids 403 the same way.
+	agentRole, err := st.GetRoleBySlug(ctx, "agent")
 	require.NoError(t, err)
+	_, err = users.CreateUser(tctx, limitedSU, service.UserCreateInput{
+		Username: "no-agent-2", DisplayName: "No", Password: "password123",
+		RoleID: &agentRole.ID,
+	})
+	require.ErrorIs(t, err, service.ErrPrivilegeEscalation)
+	managerRole, err := st.GetRoleBySlug(ctx, "manager")
+	require.NoError(t, err)
+	_, err = users.CreateUser(tctx, limitedSU, service.UserCreateInput{
+		Username: "no-manager", DisplayName: "No", Password: "password123",
+		RoleID: &managerRole.ID,
+	})
+	require.ErrorIs(t, err, service.ErrPrivilegeEscalation)
 
 	// Cannot promote a user to a role with permissions the caller lacks,
 	// and cannot delete an admin user.
@@ -260,8 +278,15 @@ func TestUserServiceDeviceAccessGrants(t *testing.T) {
 	require.Equal(t, []string{"::dev-2", "conn-1::dev-1"}, created.AllowedDevicePairs)
 
 	// A caller without accounts:assign cannot grant device access.
+	// The role holds the agent's 11 keys + users:write, so it passes
+	// the C1 subset check for the default agent role and the failure
+	// below is the device-grant rule itself, not role assignment.
 	limited, err := roles.CreateRole(tctx, adminSU, service.RoleInput{
-		Name: "No Assign", Permissions: []string{"chats:read", "users:write"},
+		Name: "No Assign", Permissions: []string{
+			"chats:read", "chats:write", "chats:revoke_own", "chats:assign", "chats:close",
+			"notes:read", "notes:write",
+			"schedules:read", "schedules:write", "schedules:manage",
+			"accounts:read", "users:write"},
 	})
 	require.NoError(t, err)
 	limitedUser := mustUserWithRole(t, st, tenant.ID, "no-assign", limited.ID)
@@ -272,6 +297,79 @@ func TestUserServiceDeviceAccessGrants(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.ErrorIs(t, err, service.ErrForbidden)
+}
+
+func TestUserServiceDeviceGrantEmptyAndClear(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenant, admin := mustTenantAdmin(t, st, "GrantEmpty Co", "grant-empty-admin", nil)
+	adminSU := mustSessionUser(t, st, admin)
+	tctx := service.WithTenant(ctx, tenant.ID, false)
+	users := service.NewUserService(st, service.NewTenantService(st))
+	roles := service.NewRoleService(st)
+
+	// User-manager role: the agent's 11 keys + users:write +
+	// accounts:assign, so it may assign the default agent role and
+	// manage device grants — but it is NOT admin-equivalent.
+	managerKeys := []string{
+		"chats:read", "chats:write", "chats:revoke_own", "chats:assign", "chats:close",
+		"notes:read", "notes:write",
+		"schedules:read", "schedules:write", "schedules:manage",
+		"accounts:read", "users:write", "accounts:assign"}
+	mgrRole, err := roles.CreateRole(tctx, adminSU, service.RoleInput{
+		Name: "User Manager", Permissions: managerKeys,
+	})
+	require.NoError(t, err)
+
+	// Unrestricted granter granting nothing: allowed (C2 — the empty
+	// grant is only refused for a restricted granter).
+	freeUser := mustUserWithRole(t, st, tenant.ID, "grant-free", mgrRole.ID)
+	freeSU := mustSessionUser(t, st, freeUser)
+	_, err = users.CreateUser(tctx, freeSU, service.UserCreateInput{
+		Username: "free-created", DisplayName: "Free", Password: "password123",
+	})
+	require.NoError(t, err)
+
+	// Restricted granter (holds conn-1::dev-1 only) granting nothing:
+	// 403 — granting nothing would mint an unrestricted user (Lite
+	// auth-users-handlers.ts:168-173 — fix round 1, C2).
+	restrictedSU, err := users.CreateUser(tctx, adminSU, service.UserCreateInput{
+		Username: "grant-restricted", DisplayName: "Restricted", Password: "password123",
+		RoleID: &mgrRole.ID, AllowedDeviceIDs: []string{"conn-1::dev-1"},
+	})
+	require.NoError(t, err)
+	_, err = users.CreateUser(tctx, restrictedSU, service.UserCreateInput{
+		Username: "no-grant", DisplayName: "No", Password: "password123",
+	})
+	require.ErrorIs(t, err, service.ErrForbidden)
+
+	// ... while granting a pair it holds is fine.
+	_, err = users.CreateUser(tctx, restrictedSU, service.UserCreateInput{
+		Username: "ok-grant", DisplayName: "Ok", Password: "password123",
+		AllowedDeviceIDs: []string{"conn-1::dev-1"},
+	})
+	require.NoError(t, err)
+
+	// M2: an unrestricted user-manager may clear a user's device list
+	// via PATCH (empty list → no false 403); a restricted granter may
+	// not.
+	withDevices, err := users.CreateUser(tctx, adminSU, service.UserCreateInput{
+		Username: "has-devices", DisplayName: "Has", Password: "password123",
+		AllowedDeviceIDs: []string{"conn-1::dev-1"},
+	})
+	require.NoError(t, err)
+	_, err = users.UpdateUser(tctx, restrictedSU, withDevices.User.ID, service.UserUpdateInput{
+		AllowedDeviceIDs: &[]string{},
+	})
+	require.ErrorIs(t, err, service.ErrForbidden)
+	_, err = users.UpdateUser(tctx, freeSU, withDevices.User.ID, service.UserUpdateInput{
+		AllowedDeviceIDs: &[]string{},
+	})
+	require.NoError(t, err)
+	ids, pairs, err := st.GetUserDeviceAccess(ctx, withDevices.User.ID)
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Empty(t, pairs)
 }
 
 func int64Ptr(n int64) *int64 { return &n }

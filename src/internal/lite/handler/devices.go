@@ -11,7 +11,8 @@ import (
 // Device routes (PR4, inventory devices.ts): the Lite devices/accounts
 // surface. All routes are mounted behind RequireAuth (see
 // registerLiteAPI); permission checks (accounts:read/write, PR9) apply
-// per the inventory — GET /unified/accounts stays auth-only (R19),
+// per the inventory — GET /unified/accounts is Lite's ten-key any-of
+// gate (fix round 1, I4, NOT R19 auth-only),
 // GET /users/assignable-accounts is any-permission users:read |
 // users:write | accounts:assign.
 //
@@ -205,7 +206,13 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		return c.Send(data)
 	})
 
-	r.Get("/unified/accounts", func(c fiber.Ctx) error {
+	// Lite devices.ts:37-50 — the ten-key any-of gate (fix round 1,
+	// I4). A user holding none of the ten keys gets 403; any one
+	// passes.
+	r.Get("/unified/accounts", service.RequireAnyPermission(
+		"accounts:read", "accounts:assign", "chats:read", "schedules:read", "groups:read",
+		"misc:status.read", "misc:channels.manage", "misc:calls.reject", "users:read", "users:write",
+	), func(c fiber.Ctx) error {
 		accounts, err := svc.ListUnifiedAccounts(c.Context())
 		if err != nil {
 			return writeError(c, err)

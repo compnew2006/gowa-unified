@@ -29,11 +29,11 @@ import (
 //     never a hardcoded role-name list. The seeded admin role holds
 //     all 31 keys in the DB, so the outcome for admins is identical.
 //   - R20: the platform super-admin does NOT bypass RequirePermission
-//     on tenant routes. Its session carries all keys (PR3), so it
-//     passes the gate — and the tenant services then fail closed for
-//     it exactly as in PR4–PR8 (create 400 / list empty / by-id 404),
-//     because it owns no tenant. The gate grants it no ability: its
-//     authority stays the /api/admin platform routes.
+//     on tenant routes — it is denied AT THE GATE (403). Its session
+//     carries all keys (PR3), but passing the gate on those merits
+//     would be implicit tenant permission; its authority stays the
+//     /api/admin platform routes (fix round 1, I1, coordinator
+//     ruling — the pre-R20 fail-closed outcomes do not constrain R20).
 //   - requireDeviceParamAccess / requireInboxChatAccess (device- and
 //     chat-scoped access) stay as they are — RequirePermission is an
 //     additional gate, not a replacement (C3).
@@ -122,7 +122,11 @@ func RequirePermission(resource, action string) fiber.Handler {
 				"code": "UNAUTHORIZED", "message": "authentication required",
 			})
 		}
-		if !HasPermission(su, key) {
+		// R20 (fix round 1, I1): the platform super-admin is denied
+		// at the gate — its session carries all 31 keys, but passing
+		// the gate on those merits would be implicit tenant
+		// permission. Its authority is /api/admin only.
+		if su.IsSuperAdmin || !HasPermission(su, key) {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 				"code": "FORBIDDEN", "message": "you do not have permission to perform this action",
 			})
@@ -142,7 +146,9 @@ func RequireAnyPermission(keys ...string) fiber.Handler {
 				"code": "UNAUTHORIZED", "message": "authentication required",
 			})
 		}
-		if !HasAnyPermission(su, keys...) {
+		// R20 (fix round 1, I1): the platform super-admin is denied
+		// at the gate, as in RequirePermission.
+		if su.IsSuperAdmin || !HasAnyPermission(su, keys...) {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 				"code": "FORBIDDEN", "message": "you do not have permission to access this resource",
 			})
