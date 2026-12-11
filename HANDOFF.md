@@ -2,8 +2,10 @@
 
 > **إيه الملف ده:** كل اللي اتفق عليه المالك، والتقدم، واللي تم، واللي باقي — مكتوب عشان أي وكيل يكمل من غير ما يسأل المالك من الأول. لو بتكمل الشغل، اقرأ الملف ده الأول، وبعدها المواصفة والخطة والسجل (الروابط تحت)، وبعدها تحقق من الحالة الحية بالأوامر في قسم «إزاي تكمل».
 >
-> **آخر تحديث:** 11 ديسمبر 2026 ~23:12 EET — main عند `7ae3192`.
+> **آخر تحديث:** 11 ديسمبر 2026 ~23:13 EET — main عند `fb5f7d5`.
 > **الحالة وقتها:** PR0–PR14 مدمجة، PR15: fix round 1 خلص (`e72076d`) والمراجعة المحدودة (re-review) اتبعتت ومستنية الحكم، PR16–PR23 في الطابور، ثم التحقق النهائي.
+>
+> **تحديث 11 ديسمبر ~23:13 EET (قرار المالك):** الـ hook بتاع PR19 **اتوافق عليه** — استثناء D30 بقى ممنوح، يتنفذ حسب R-S3 + اختبار regression إلزامي. وأُضيف للملف ده قسم 9 (الدستور الكامل) وقسم 10 (سجل الـ PRs بالتفصيل من PR0) وقسم 11 (checklist اللي باقي).
 >
 > **الملف ده جوه المشروع (أكده المالك 11 ديسمبر ~23:11 EET):** الملف ده متcommit في الريبو نفسه — المالك عايزه كده صراحة، مش ملف بينه وبين Muse. التصحيحات اللي اتعملت فيه متسجلة تحت.
 >
@@ -34,7 +36,7 @@
 **Ponytail (أمر 11 ديسمبر 20:01 EET):** مطبق **full** من PR12 وطالع (skill في `~/workspace/custom-skills/ponytail/`، وثيقة الاعتماد `docs/superpowers/ponytail.md`). القاعدة: أصغر تغيير يحل المهمة كاملة؛ لا تجريد ولا كود «للمستقبل»؛ الحذف أحسن من الإضافة. **أبدًا ultra** (متشككش في نطاق المالك) و**أبدًا lite** (مفيش أسئلة للمالك). لا تقطع أبدًا: عزل المستأجرين، المصادقة، التحقق عند الحدود، معالجة الأخطاء اللي تمنع فقدان بيانات، الأمان، الاختبارات.
 
 **قاعدة D30 — لا مساس بـ GOWA (أمر 11 ديسمبر ~23:04 EET، أعيد تأكيده):** لا مساس بالمشروع الأصلي GOWA؛ **كل التعديلات على Gowa-Lite**. الواجهة من مصدر Gowa-Lite بس (مش الـ dist المجمّع، مش واجهة GOWA). الكود الجديد في ملفات منفصلة `src/internal/lite/*` بس. لو أي PR احتاج يلمس ملف مملوك لـ GOWA (زي التوصيلة في `src/cmd/rest.go`)، **لا يتعمل في صمت** — يتسجل في المواصفة كاستثناء ويستنى قرار المالك.
-- **استثناء معلّق (مسجل 11 ديسمبر ~23:05 EET):** تنفيذ حد التخزين الحقيقي (PR19) حسب التصميم يحتاج hook صغير في مسار تنزيل الوسائط بتاع GOWA — متسجل كاستثناء لقاعدة D30، **مستني قرار المالك** (السماح بالـ hook أو إيجاد طريقة تانية).
+- **استثناء ممنوح (قرار المالك 11 ديسمبر ~23:13 EET):** تنفيذ حد التخزين الحقيقي (PR19) حسب التصميم يحتاج hook صغير في مسار تنزيل الوسائط بتاع GOWA — **المالك وافق عليه**. يتنفذ حسب R-S3 (نقطة اتصال صغيرة، القرار في طبقة Lite) + **اختبار regression إلزامي** يمر من مسار التنزيل الحقيقي (D22 R-S3 + D31). أي لمس تاني لملف مملوك لـ GOWA لسه محتاج استثناء مسجل + قرار المالك.
 
 **workflow الدمج مع upstream — ثابت من 11 ديسمبر ~23:11 EET (D31، أكده المالك):** دمج upstream (`aldinokemal/go-whatsapp-web-multidevice`) في gowa-unified **بانتظام** — فحص أسبوعي **و** عند كل release جديد من upstream؛ دمج `upstream/main`، حل أي تعارضات (الأب/المنسق مسؤول عن حلها)، والـ CI لازم يفضل أخضر بعد كل دمج؛ مينفعش upstream يبعد كتير.
 - **سؤال المالك — والإجابة المتسجلة:** هل الدمج + حل التعارضات يحل مشكلة كسر الـ hook؟ **نعم** للتعارضات وكسور البناء (صاخبة، ظاهرة، قابلة للإصلاح) — **لكن مش لوحده** للتجاوز الصامت (upstream ينقل التنزيل لمسار جديد يتخطى الـ hook: الدمج نظيف، الـ CI أخضر، والحصة ميتة في صمت). عشان كده **PR19 لازم يتضمن اختبار regression يثبت إن حارس التنزيل بيتستدعى** — تنزيل فوق الحصة من خلال مسار التنزيل الحقيقي لازم يتخطى. الاختبار ده هو اللي بيحوّل التجاوز الصامت لـ CI أحمر. اختبار وحدة للحارس لوحده **لا يكفي** (D22 R-S3).
@@ -110,7 +112,7 @@
 | PR16 | إضافة/عرض الحساب المحلي من الواجهة في المدمج (عيب D1 — **الأولوية الأولى**) | TODO — أول إصلاح بعد PR15 |
 | PR17 | `AuthStatus`: يفرّق بين «أدمن موجود» و«إعداد بالـ passcode متاح» (عيب D2) | TODO — بعد PR16 |
 | PR18 | الاسم الإنجليزي بس عند إنشاء جهاز/حساب | TODO |
-| PR19 | حد تخزين حقيقي per-tenant (حصة الديسك) — **الـ hook استثناء معلق لقاعدة D30** | TODO |
+| PR19 | حد تخزين حقيقي per-tenant (حصة الديسك) — **الـ hook اتوافق عليه (11 ديسمبر ~23:13 EET)** | TODO — يتنفذ حسب R-S3 + اختبار regression إلزامي |
 | PR20 | صفحة وصول أول دخول للـ super-admin (بدل لوحة 403) | TODO |
 | PR21 | تسمية التنقل + الإعدادات حسب المهمة (بند UI رقم 4، P1) | TODO |
 | PR22 | حالات الصندوق الفارغة + شاشتين على الموبايل (بند UI رقم 5، P1) | TODO |
@@ -155,7 +157,7 @@
 
 ## 7. المعلق / القرارات المطلوبة من المالك
 
-- **استثناء PR19 (hook في مسار تنزيل الوسائط بتاع GOWA)** — مستني قراره (السماح أو طريقة تانية). ولو اتسمح: PR19 لازم يتضمن اختبار regression يمر من مسار التنزيل الحقيقي (مش الحارس لوحده) — هو اللي بيحوّل أي تجاوز صامت من upstream لـ CI أحمر (D22 R-S3 + D31).
+- **PR19 hook — اتوافق عليه (11 ديسمبر ~23:13 EET).** شوف قسم 1 (D30) وقسم 10 (PR19).
 - **D4** — تحقق من «سياسة الصندوق» لمسؤول العميل بعد دمج PR15.
 - **من شغل Gowa-Lite الأصلي (مش gowa-unified، بس متسجل هنا عشان متضيعش):** تأكيد دخول الأدمن بالباسورد الجديدة (من 2 ديسمبر، لسه غير مؤكد)؛ branch الـ admin-assign (`06a7529` + `6f52f28`) مش مدفوع/مدمج/منشور؛ badge «من حساب آخر» لسه قراره مفتوح؛ الـ webhook legacy من غير secret (قرار المالك معلق)؛ التحقق الحي مع GOWA server تاني (لسه متعملش).
 
@@ -169,3 +171,197 @@
 4. اعمل stall check (التلات إشارات) قبل ما تدعي أي تقدم.
 5. كمّل من أول TODO في جدول قسم 4 — PR واحد في المرة، منفذ + مراجع، gates خضرا، دمج لما الـ CI يخضر.
 6. **حدّث الملف ده + PROGRESS.md بعد كل PR مدمج وقرار جوهري** (الملف ده بيتcommit مع الريبو — هو في الـ root فمش محتاج force-add). **لو أي حاجة في الملف ده اتعارضت مع المواصفة/الخطة/السجل، المواصفة/الخطة/السجل هي اللي تكسب** — صلّح الملف ده ليطابقهم وسجّل التصحيح في سطر «تصحيحات» تحت سطر «آخر تحديث».
+
+---
+
+## 9. الدستور (Constitution) — القواعد الثابتة للمشروع
+
+دي كل القواعد اللي اتفق عليها المالك من أول يوم. أي وكيل يكمل لازم يلتزم بيها؛ لو تعارضت مع أي حاجة تانية، دي اللي تكسب (بعد أوامر المالك المباشرة). التفاصيل الكاملة في المواصفة (`specs/2026-12-11-single-binary-design.md`) — الأرقام D/R المذكورة هنا هي مراجع ليها.
+
+**C1 — الهدف:** بيناري واحد فيه GOWA + واجهة Gowa-Lite. المالك: Noiemany Mostafa Mohamed (@compnew2006). الريبو public. لا نشر حي ولا توزيع من غير أمر صريح منفصل.
+
+**C2 — أمر التأسيس (03:40 EET):** مواصفة → خطة → بناء. كل خاصية PR لوحدها. استخدام superpowers + mattpocock skills. من Gowa-Lite **الواجهة بس**. الحقن في GOWA جراحي بملفات منفصلة، لا يمنع تحديثات المطور ولا يلغي أي خاصية. اختبار بعد كل تعديل. **لا أسئلة للمالك — شغل في صمت** على المعطيات والخبرات. تقرير مختصر كل ساعة (خلص/باقي/معطّل).
+
+**C3 — الترخيص (قرار 20:00 EET):** GOWA MIT (© 2022 Aldino Kemal). واجهة Gowa-Lite **Proprietary** (© 2026 Noiemany) — تقييم بس، لا إنتاج ولا تجاري ولا توزيع ولا استضافة من غير ترخيص تجاري مكتوب منه. التقسيم في `NOTICE.md` + `readme.md` + `src/internal/lite/ui/LICENSE-GOWA-LITE`. **لا تكتب «الاتنين MIT» أبدًا.** مفيش releases ولا tags. `scripts/rebuild-lite-ui.sh` بينسخ/يتحقق من `LICENSE-GOWA-LITE` عند كل rebuild (اتنفذ في PR15).
+
+**C4 — تعدد المستأجرين (أمر 05:30 EET، R-T1–R-T8):** multitenancy حقيقي في عملية واحدة. `tenant_id` على كل جداول Lite (NOT NULL إلا super-admin). super-admin (tenant_id NULL) يدير المستأجرين والخطط؛ كل مستأجر ليه أدمن. passcode bootstrap يعمل الـ super-admin. كل استعلام scoped للمستأجر؛ الوصول العابر → **404** (مش 403). الحدود عند إنشاء الجهاز / المستخدم / رفع الوسائط. المستأجر المنتهي: دخول مرفوض بـ `TENANT_EXPIRED` + البيانات محفوظة. `whatsapp.db` مش scoped (الربط جهاز↔مستأجر في DB بتاع Lite). routes السوبر أدمن تحت `/api/admin`. **مفيش تحصيل مدفوعات** — تعيين يدوي للخطط والانتهاء.
+
+**C5 — الحصص (0 = غير محدود):** `max_devices` (حسابات واتساب)، `max_users` (مستخدمي اللوحة، الأدمن محسوب ضمنهم)، `storage_quota_bytes` (المرسل من Lite بس — ناقص، انظر C6). الرفض: `409` للأجهزة/المستخدمين. حد منفصل **20 MiB لكل ملف مرسل** (`MaxMediaUploadBytes`).
+
+**C6 — حد التخزين الحقيقي (D22، R-S1–R-S5):** العداد الحالي بيعد المرسل بس، مفيش نقص عند الحذف، الوارد مش محسوب — عميل واحد يقدر يملأ الديسك. الإصلاح: حقل منفصل `plans.disk_quota_bytes` (مش إعادة تعريف القديم)؛ usage محسوب من inventory للوسائط الواردة عند التنزيل + تسوية دورية؛ التنفيذ عند التنزيل بـ guard hook + تسوية دورية من غير حذف تلقائي؛ 0 = غير محدود؛ الملفات القديمة grandfathered. **الـ hook اتوافق عليه من المالك (11 ديسمبر ~23:13 EET)** — استثناء ممنوح لقاعدة D30. **اختبار regression إلزامي:** تنزيل فوق الحصة من مسار التنزيل الحقيقي لازم يتخطى — الاختبار يمر من نقطة الـ hook الفعلية، مش من دالة الحارس لوحدها.
+
+**C7 — الاسم الإنجليزي (D21، R-N1–R-N5):** اسم الجهاز/الحساب الجديد لازم يطابق `^[A-Za-z][A-Za-z0-9 _-]*$`. الموجود grandfathered. التنفيذ server-side في Go.
+
+**C8 — لا مساس بـ GOWA (D30، أمر ~23:04 EET):** كل التعديلات على Gowa-Lite. الواجهة من مصدر Gowa-Lite بس (مش dist المجمّع، مش واجهة GOWA). الكود الجديد بس في `src/internal/lite/*`. أي لمس جديد لملف مملوك لـ GOWA يتسجل استثناء + قرار المالك — لا يتعمل في صمت. الاستثناءات الممنوحة: توصيلات PR0–PR15 الموجودة (grandfathered، منها `src/cmd/rest.go` و`src/infrastructure/whatsapp/client_events.go` بتاع PR6) + **hook التنزيل بتاع PR19 (ممنوح 23:13 EET)**.
+
+**C9 — R20 (من PR9):** الـ super-admin مرفوض عند بوابة `RequirePermission` على أي route خاص بعميل — صلاحيته `/api/admin` بس. **لا تضعّف القاعدة دي أبدًا** — أي إصلاح لواجهة أول دخول (PR20) يكون في الـ landing/UX مش في الصلاحيات.
+
+**C10 — Ponytail full (من PR12):** أصغر تغيير يحل المهمة كاملة؛ لا تجريد ولا كود «للمستقبل»؛ الحذف أحسن من الإضافة. أبدًا ultra، أبدًا lite. لا تقطع أبدًا: عزل المستأجرين، المصادقة، التحقق عند الحدود، معالجة الأخطاء اللي تمنع فقدان بيانات، الأمان، الاختبارات.
+
+**C11 — الواجهة:** الحفاظ على الهوية والمظهر الداكن؛ إصلاح مسارات الاستخدام قبل أي تجميل. التعديل من **مصدر** Gowa-Lite، تحديث الـ pin، إعادة بناء بـ `scripts/rebuild-lite-ui.sh` — مش ترقيع للـ JS المجمّع. الأساس المُختبَر: `915de0f` — أي بند يتتحقق على الفرع المستهدف قبل التعديل.
+
+**C12 — التحقق قبل التبليغ:** تقارير الـ workers دليل مش حقيقة — اتأكد من `git log` + `gh pr view` + `PROGRESS.md` + mtimes قبل أي تقرير للمالك. اللقطات الساعية بتقدم خلال الساعة.
+
+**C13 — قواعد التوقف (Stall):** تقرير الساعة فيه stall check إجباري (تلات إشارات: آخر commit على الـ branch، أحدث mtime في الـ worktree، آخر تعديل لـ PROGRESS.md). لو التلاتة أقدم من 60 دقيقة → التقرير يبدأ بـ «⚠️ متوقف» + من إمتى + عند أي خطوة؛ «مفيش جديد» بس لما يكون فيه نشاط في آخر ساعة ومفيش دمج. watchdog كل 15 دقيقة / threshold 30 دقيقة. توقف مؤكد مرتين ورا بعض → الأب يتولى الخطوة الميكانيكية بنفسه (gates، push، PR).
+
+**C14 — حلقة Instinct:** كل 30 دقيقة، Muse يبعت لـ Instinct اللي اتغير للاختبار وياخد تقييمه ويحوّله لإصلاحات — لحد ما المشروع يبقى على مستوى عالمي وصالح للإنتاج. واتساب `@textinstinct` لحد **14 ديسمبر 2026**، بعدها (أو عند فشل الإرسال) Telegram `@instinct_telegram_bot`. الحلقة متموتش في صمت. تقف بس لما التحقق النهائي يخلص + آخر تقييم مفيهوش معوقات + المالك يأكد الجاهزية للإنتاج — أو لما المالك يقول وقف.
+
+**C15 — الدمج مع upstream (D31، أكده المالك ~23:11 EET):** فحص أسبوعي + عند كل release من upstream؛ دمج `upstream/main`، حل التعارضات (الأب/المنسق)، والـ CI أخضر بعد كل دمج؛ مينفعش upstream يبعد كتير. الدمج بيصلح التعارضات وكسور البناء؛ التجاوز الصامت بيكشفه اختبار regression بتاع PR19 (C6).
+
+**C16 — البوابات (Gates):** كل PR: `go build` + `go vet` + `go test ./...` من `src/`؛ وعند لمس الواجهة `npm run build` + `tsc --noEmit` + `scripts/rebuild-lite-ui.sh --check`. `gh pr list` دايمًا بـ `--repo compnew2006/gowa-unified` (العادي بيرجع PRs بتاع upstream). فشل sandbox-only معروف: `usecase/TestStickerGIFConversionFailureCleansUp` — الـ CI على GitHub هو الحكم؛ **لا تضعف** `lite-ci.yml`. كل PR بعد PR2 فيه اختبار تسرّب عبر-المستأجرين (بيانات مستأجر B مخفية عن A → 404).
+
+**C17 — صيانة الملف ده:** يتحدث بعد كل PR مدمج وقرار جوهري، ويتcommit مع السجل. **لو اتعارض مع المواصفة/الخطة/السجل، المواصفة/الخطة/السجل هي اللي تكسب** — يتصلح ويتسجل التصحيح فوق.
+
+---
+
+## 10. سجل الـ PRs بالتفصيل (PR0 → الحالة الحالية)
+
+**ترقيم GitHub:** Plan PR رقم N = GitHub PR رقم (N+1). أرقام الملفات من `git diff <merge>^1 <merge>` (متحقق منها 11 ديسمبر ~23:13 EET). الـ `+N/−M` = سطور مضافة/محذوفة في الدمج.
+
+### PR0 — بنية الريبو + CI gates ✅
+- **GitHub #1** — merge `2a3f39d`، ~04:05 EET — **CI أخضر** (Go على الـ runner 2m36s).
+- **حصل فيه إيه:** تأسيس بنية Lite داخل GOWA + CI gates. صفر تعديلات على ملفات مملوكة لـ GOWA.
+- **الملفات (6، +50):** `src/internal/lite/{store,service,handler,ws,jobs}/doc.go` (جديدة) + `.github/workflows/lite-ci.yml` (جديد).
+- **اللي باقي:** لا شيء. ملحوظة مسجلة: `usecase/TestStickerGIFConversionFailureCleansUp` بيفشل في الـ sandbox بس — الـ CI هو الحكم (C16).
+
+### PR1 — تضمين واجهة Lite + خدمتها على `/` ✅
+- **GitHub #2** — merge `b3ebab1`، 05:34 EET (حسب `git log`) — **CI أخضر** (Go 1m46s، frontend 18s).
+- **حصل فيه إيه:** واجهة Lite مضمّنة ومتخدمة على `/`؛ واجهة GOWA الأصلية اتنقلت لـ `/gowa` (مش اتمسحت). جولة مراجعة 1/5: حارس staged-change في سكربت البناء + تقييد mount الواجهة على `AppUIEnabled`.
+- **الملفات (65، +1130/−15):** `src/cmd/rest.go` (توصيلة الـ mount) + `src/cmd/lite_ui_mount_test.go` (جديد) + `src/cmd/stored_static_test.go` + `src/internal/lite/ui/embed.go` + `embed_test.go` + `inventory.md` (جديد) + `src/internal/lite/ui/dist/` (index.html + 55 asset، 1.7M — مخرجات بناء Lite `@0814ff8`) + `scripts/rebuild-lite-ui.sh` (جديد) + `.github/workflows/lite-ci.yml` (الـ frontend stub اتبدل بفحص حقيقي: checkout Gowa-Lite@0814ff8 + rebuild + فشل عند أي diff) + `PROGRESS.md`.
+- **قرارات:** قائمة الـ reserved prefixes اتوسعت (GOWA REST أولًا)؛ تعارض `GET /chats` اتحل بـ Accept header (`text/html` → SPA، غيره → API). جرد: 151 endpoint في Lite.
+- **اللي باقي:** لا شيء مفتوح من PR1 نفسه. الـ pin `0814ff8` هو أساس كل شغل الواجهة اللي بعد كده.
+
+### PR2 — نموذج المستأجر/الخطة + super-admin ✅
+- **GitHub #3** — merge `1c25e7c`، 12:35 EET — **CI أخضر** (Go 2m10s، frontend 15s).
+- **حصل فيه إيه:** جداول tenants/plans/users/tenant_devices/tenant_storage_usage (migration 001) + خدمات وroutes الخطط والمستأجرين + super-admin. جولة مراجعة 1/5 (boot غير قاتل لـ Lite، 0 = غير محدود، super-admin غير نشط، عدد الـ inventory). **توقف ~4.5 ساعات بعد انتهاء التنفيذ** (تقرير المنفذ موصلش للمنسق) — اتحل بأمر فك التوقف من الأب، واتسجلت قواعد الـ stall (C13).
+- **الملفات (13، +2675/−2):** `src/cmd/rest.go` (+36 توصيلة) + `src/go.mod` (`golang.org/x/crypto v0.61.0` indirect → direct، نفس الإصدار، bcrypt للباسوردات) + `src/internal/lite/store/migrations.go` + `store.go` + `tenancy.go` (+ tests) + `service/tenancy.go` + `tenant_context.go` (+ tests) + `handler/tenancy.go` + `admin.go` (+ tests) + `PROGRESS.md`.
+- **قرارات:** `users.tenant_id` NULLABLE بس للـ super-admin (CHECK constraint)؛ جرد 35 جدول في Lite@0814ff8 مسجل كتعليق فوق `migrations.go` مع الـ PR المالك لكل جدول.
+- **اللي باقي:** `/api/admin` كان من غير مصادقة مؤقتًا لحد PR3 — **اتقفل في PR3**. PR3 ممنوع يعيد إنشاء users (migration 002 بس للجلسات/الأدوار).
+
+### PR3 — المصادقة (دخول/جلسات، passcode bootstrap) ✅
+- **GitHub #4** — merge `3eb38f6`، 13:04 EET — **CI أخضر** (Go 2m39s، frontend 23s).
+- **حصل فيه إيه:** migration 002 (sessions/roles/role_permissions/user_preferences + users.role_id + backfill) + AuthService (Login/Logout/LogoutEverywhere/Me/ValidateSession/AuthStatus/Setup/UpdatePreferences/IssueWsTicket/ConsumeWsTicket) + RequireAuth/RequireSuperAdmin + 8 routes + `/api/admin` بقى محمي (بيقفل الفجوة المؤقتة من PR2). جولة مراجعة 1/5: `allowed_device_ids`/`allowed_device_pairs` كـ `[]` في builder الرد المشترك.
+- **الملفات (12، +2152/−57):** `src/cmd/rest.go` + `src/internal/lite/store/auth.go` + `migrations.go` + `tenancy.go` (+ tests) + `service/auth.go` (+ tests) + `handler/auth.go` + `admin.go` (+ tests).
+- **قرارات:** R1 sessions.tenant_id NULLABLE (علامة المنصة)؛ R2 user_preferences في 002 — PR15 ممنوع يعيد إنشاءه؛ R3 مفيش مسار دخول بالـ passcode (متعمد — فخ bootstrap بتاع 2 ديسمبر)؛ R-A1: D6 اتخفض لـ warn-only (المواصفة اتعدلت).
+- **اللي باقي:** 8 ملاحظات مراجعة صغيرة مؤجلة للفرز النهائي؛ سؤال مسلَّم لـ PR9: معاني تعطيل الـ super-admin الوحيد (لو اتعطل الوحيد، الـ Setup يتقفل للأبد) — **تأكد من حسمه في السجل قبل Final**.
+
+### PR4 — الأجهزة/الحسابات + اتصالات البوابة ✅
+- **GitHub #5** — merge `6d536bd`، 13:55 EET — **CI أخضر** (Go 2m20s، frontend 15s).
+- **حصل فيه إيه:** نموذج الأجهزة + اتصالات GOWA (URL + Basic Auth لكل اتصال) + unified accounts. جولة مراجعة 1/5: hostnames في الـ URL، alias migration، عزل remote، server-side resolution، binary redirects، قراءات الـ super-admin.
+- **الملفات (16، +4970/−6):** `src/cmd/rest.go` + `src/internal/lite/store/gateway.go` + `migrations.go` + `tenancy.go` (+ tests) + `service/devices.go` + `gateway.go` (+ tests) + `handler/devices.go` + `gateway.go` + `tenancy.go` (+ tests).
+- **قرارات:** الاتصال المدمج هو الافتراضي — `connection_id ""`، الاسم الظاهر «Embedded» (`service/devices.go:33-47,185`).
+- **اللي باقي:** الـ gate (الكاشات) بينزل مع PR5؛ R9: الـ super-admin مبيملكش أجهزة (قراءة بس).
+
+### PR5 — الصندوق الموحد (قراءة) ✅
+- **GitHub #6** — merge `3c0a8c4`، 14:34 EET — **CI أخضر** (Go 1m58s، frontend 18s).
+- **حصل فيه إيه:** قائمة المحادثات + الرسائل + القوائم + قراءة/مفضلة/كتم + وسائط + أفاتار. جولة مراجعة 1/5: مفاتيح camelCase لـ media proxy؛ تقييد حذف عضوية القائمة بالمستخدم.
+- **الملفات (13، +3850/−21):** `src/cmd/rest.go` + `src/internal/lite/store/inbox.go` + `gateway.go` + `migrations.go` (+ tests) + `service/inbox.go` + `devices.go` + `gateway.go` (+ tests) + `handler/inbox.go` (+ tests).
+- **اللي باقي:** R13 نص آخر رسالة محذوف (PR6 بيكمله من cached_messages)؛ R14 unread/seq بروكسيات مؤقتة (PR6 بيصلحها)؛ R15 التعديلات الـ remote بتتخطى فحص الوجود (قرار PR6/12)؛ R16 رابط media proxy من غير توقيع؛ R17 ملاحظات صغيرة → الفرز النهائي؛ clear/delete → PR12.
+
+### PR6 — إرسال/استقبال + webhooks + WebSocket حي ✅
+- **GitHub #7** — merge `c39bd08`، 15:46 EET — **CI أخضر** (Go 2m47s، frontend 16s).
+- **حصل فيه إيه:** إرسال نص/وسائط عبر whatsmeow بنطاق الجهاز الصح + استقبال حي + webhooks + WebSocket. جولة مراجعة 1/5: presence fail-closed + checker موصّل، فحص مستأجر جهاز اتصال الـ webhook، legacy route بيختم أول اتصال مفعّل.
+- **الملفات (27، +5670/−44):** `src/cmd/rest.go` + **`src/infrastructure/whatsapp/client_events.go` (ملف مملوك لـ GOWA — سجل الـ hook بتاع PR6، سابقة التصميم)** + `src/internal/lite/ws/hub.go` (+ tests) + `store/events.go` + `send.go` (+ tests) + `service/events.go` + `presence.go` + `send.go` (+ tests) + `handler/send.go` + `webhook.go` (+ tests) + تعديلات `gateway.go`/`inbox.go`/`migrations.go`.
+- **قرارات:** حد الإرسال 20 MiB؛ فحص `CheckStorageQuota` قبل مكالمة البوابة (`send.go:216`) وإضافة الاستخدام بعد النجاح (`send.go:261`) — الكاتب الوحيد لعداد الاستخدام.
+- **اللي باقي:** exact-once مثبوت لمسار الجدولة؛ CHAT_DELETED/redaction → PR12؛ الصلاحيات → PR9.
+
+### PR7 — الجدولة ✅
+- **GitHub #8** — merge `f54b19d`، 16:12 EET — **CI أخضر** (Go 2m8s، frontend 21s).
+- **حصل فيه إيه:** جدولة الرسائل + مهمة الـ scheduler (إرسال مرة واحدة بالظبط لكل occurrence عبر إعادة التشغيل). من غير commit إصلاح منفصل.
+- **الملفات (17، +2862/−9):** `src/cmd/rest.go` + `src/internal/lite/jobs/scheduler.go` (+ tests) + `store/schedules.go` (+ tests) + `service/schedules.go` (+ tests) + `handler/schedules.go` (+ tests) + تعديلات `gateway.go`/`migrations.go`/tests.
+- **اللي باقي:** لا شيء مسجل.
+
+### PR8 — الردود الجاهزة ✅
+- **GitHub #9** — merge `fe649cf`، 16:38 EET — **CI أخضر** (Go 2m1s، frontend 13s).
+- **حصل فيه إيه:** CRUD للردود الجاهزة (tenant-scoped). من غير commit إصلاح منفصل.
+- **الملفات (13، +948/−5):** `src/cmd/rest.go` + `src/internal/lite/store/canned.go` (+ tests) + `service/canned.go` (+ tests) + `handler/canned.go` (+ tests) + تعديلات `migrations.go`/tests.
+- **اللي باقي:** الكتابة مقيدة بـ `settings:write` (PR9).
+
+### PR9 — الأدوار/الصلاحيات (RBAC) ✅
+- **GitHub #10** — merge `55fa3c3`، 17:51 EET — **CI أخضر** (Go 2m10s، frontend 17s).
+- **حصل فيه إيه:** الأدوار + الصلاحيات (31 مفتاح) + إدارة المستخدمين + منح الأجهزة. جولة مراجعة 1/5: فحص subset عند تعيين دور؛ فحص منح الجهاز عند الإنشاء (حتى القوائم الفارغة، للمقيد بس)؛ رفض الـ super-admin عند البوابة؛ per-tenant is_default؛ فرادة اسم/ slug الدور per-tenant (migration 009 rebuild)؛ بوابة ten-key any-of على `GET /api/unified/accounts`؛ any-of `chats:read|groups:read` على الرسائل؛ عدد مستخدمي الدور scoped للمستأجر؛ probes HTTP لدور محدود.
+- **الملفات (38، +4084/−144):** `src/cmd/rest.go` + `src/internal/lite/store/rbac.go` + `auth.go` + `migrations.go` + `tenancy.go` (+ tests) + `service/rbac.go` + `users.go` + `auth.go` + `send.go` (+ tests) + `handler/roles.go` + `users.go` + `auth.go` + `canned.go` + `devices.go` + `gateway.go` + `inbox.go` + `schedules.go` + `send.go` + `tenancy.go` (+ tests) + `src/internal/lite/ui/inventory.md`.
+- **قرارات:** **R20** — الـ super-admin مرفوض عند بوابة `RequirePermission` بالتصميم (`service/rbac.go:125-133`)؛ صلاحيته `/api/admin` بس (C9).
+- **اللي باقي:** تأكيد حسم سؤال PR3 (معاني تعطيل الـ super-admin الوحيد) — شوف PR3.
+
+### PR10 — التحليلات ✅
+- **GitHub #11** — merge `d057f9d`، 18:25 EET — **CI أخضر** (Go 2m22s، frontend 16s).
+- **حصل فيه إيه:** نظرة عامة + تحليلات الوكلاء. من غير commit إصلاح منفصل.
+- **الملفات (6، +721):** `src/cmd/rest.go` + `src/internal/lite/store/events.go` + `service/analytics.go` (+ tests) + `handler/analytics.go` (+ tests).
+- **اللي باقي:** لا شيء مسجل. ملحوظة: `analytics_test.go:122-127` بيثبت إن الـ super-admin بياخد 403 على المسارين (R20).
+
+### PR11 — الجروبات ✅
+- **GitHub #12** — merge `0e5e835`، 19:18 EET — **CI أخضر** (Go 2m9s، frontend 12s).
+- **حصل فيه إيه:** usecase الجروبات بتاع GOWA + gateway `/group/*` (tenant-scoped) + دمج موحد. جولة مراجعة 1/5: مزامنة اسم الدمج الموحد + ملحوظة inventory.
+- **الملفات (8، +3404/−1):** `src/cmd/rest.go` + `src/internal/lite/store/events.go` + `service/groups.go` (+ tests) + `service/gateway.go` + `handler/groups.go` (+ tests) + `src/internal/lite/ui/inventory.md`.
+- **اللي باقي:** DG-1 (فجوة مؤجلة: openChats/waitingChats/… — النص الكامل في PROGRESS.md حوالي السطر 355) — المالك: **PR12**.
+
+### PR12 — الملاحظات/التقييمات/دورة حياة المحادثة ✅
+- **GitHub #13** — merge `e9429b7`، 20:28 EET — **CI أخضر** (Go 2m53s، frontend 16s).
+- **حصل فيه إيه:** إسناد المحادثة لموظف، إغلاق/إعادة فتح، ملاحظات، تقييم بعد الإغلاق، أرشفة/تثبيت/حظر/مسح/حذف. **Ponytail full مطبق من هنا** (C10).
+- **الملفات (20، +4839/−33):** `src/cmd/rest.go` + `src/internal/lite/store/lifecycle.go` (+ tests) + `service/lifecycle.go` (+ tests) + `handler/lifecycle.go` (+ tests) + تعديلات `inbox.go`/`analytics.go`/`events.go`/`schedules.go`/`migrations.go`/tests.
+- **اللي باقي:** routes سياسة الصندوق + إعدادات تقييم الإغلاق per-device **متأجلة لـ PR15** (`handler/lifecycle.go:14-15`)؛ DG-1 من PR11 كان مملوك لـ PR12 — تأكد من إغلاقه في السجل.
+
+### PR13 — ساعات العمل ✅
+- **GitHub #14** — merge `a4dea54`، 21:23 EET — **CI أخضر** (Go 2m30s، frontend 11s).
+- **حصل فيه إيه:** نوافذ ساعات العمل + الرد التلقائي خارجها + hook التنفيذ. جولة مراجعة 1/5 (I-1, I-2) — commit الإصلاح `ad031a2`.
+- **الملفات (16، +2207/−9):** `src/cmd/rest.go` + `src/internal/lite/store/businesshours.go` (+ tests) + `service/businesshours.go` (+ tests) + `handler/businesshours.go` (+ tests) + تعديلات `events.go`/`migrations.go`/tests.
+- **اللي باقي:** routes الرفض التلقائي للمكالمات (الإعدادات في KV بتاع PR15) + سياسة الصندوق + تقييم الإغلاق (PR15).
+
+### PR14 — مهمة dedup للوسائط ✅
+- **GitHub #15** — merge `935cee9`، 22:09 EET — **CI أخضر** (Go 2m46s، frontend 23s).
+- **حصل فيه إيه:** فحص SHA-256 دوري للوسائط المكررة، per-tenant، **report-only من غير حذف ملفات**. جولة مراجعة 1/5 (I-1 report-only).
+- **الملفات (14، +1277/−10):** `src/cmd/rest.go` + `src/internal/lite/jobs/dedup.go` (+ tests) + `store/dedup.go` (+ tests) + تعديلات `migrations.go`/tests.
+- **اللي باقي:** لا HTTP API للـ dedup؛ لا حذف تلقائي (بالتصميم — report-only).
+
+### PR15 — النسخ الاحتياطي + الإعدادات 🔄 (قيد التنفيذ)
+- **Branch:** `feat/lite-pr15-backups-settings` — worktree `~/workspace/gowa-unified-pr15` عند `e72076d` — **لا GitHub PR لسه.**
+- **حصل فيه إيه (لحد الآن):** التنفيذ `2bf7c6d` (migration 013، مهمة النسخ الاحتياطي، settings API، تنفيذ سياسة الصندوق، إرسال prompt تقييم الإغلاق) + fix round 1 `e72076d` (إعادة استخدام credentials same-origin، gowaConfig مبني على الـ presence، 400s للـ empty-patch، مللي ثواني نسخ احتياطي حقيقية، assertion إن الـ hook مش migration صفر). المراجعة المحدودة (re-review) اتبعتت ومستنية الحكم.
+- **الملفات لحد الآن (31 ملف):** جديد: `handler/settings.go` (+ tests)، `jobs/backup.go` (+ tests)، `service/settings.go` (+ tests)، `service/lifecycle_pr15.go` (+ tests)، `store/settings.go` (+ tests). معدل: `src/cmd/rest.go`، `scripts/rebuild-lite-ui.sh` (نسخ/تحقق `LICENSE-GOWA-LITE` عند كل rebuild — متابعة الترخيص)، `store/migrations.go`، `store/store.go`، `store/lifecycle.go`، `service/lifecycle.go`، `service/send.go`، `service/events.go`، `store/businesshours.go`، `handler/tenancy.go`، `handler/lifecycle_test.go` + تحديثات tests تانية.
+- **اللي باقي:** حكم الـ re-review → فتح GitHub PR → CI أخضر → دمج. **بعد الدمج مباشرة: تحقق D4** — مسؤول العميل لازم يقدر يحمّل `GET /api/settings/inbox-policy`؛ لو لسه بيفشل، يتسجل إصلاح لوحده.
+
+### PR16 — الحساب المحلي من الواجهة (عيب D1 — الأولوية الأولى) ⬜
+- **المواصفة:** D1/D24. **الهدف:** الاتصال المدمج («Embedded») يظهر كحساب قابل للإضافة والعرض من شاشة الحسابات، مع خطوة «ربط واتساب» واضحة. **اللي باقي:** التنفيذ كله (أول إصلاح بعد PR15).
+
+### PR17 — `AuthStatus`: أدمن موجود vs إعداد بالـ passcode (عيب D2) ⬜
+- **المواصفة:** D2. **الهدف:** الحالة تفرّق بين «أدمن موجود» و«إعداد بالـ passcode متاح». **اللي باقي:** التنفيذ كله (بعد PR16).
+
+### PR18 — الاسم الإنجليزي بس عند الإنشاء ⬜
+- **المواصفة:** D21 (R-N1–R-N5). **الهدف:** `^[A-Za-z][A-Za-z0-9 _-]*$` على إنشاء الأجهزة/الحسابات، server-side في Go، الموجود grandfathered. **اللي باقي:** التنفيذ كله.
+
+### PR19 — حد تخزين حقيقي per-tenant (حصة الديسك) ⬜ — **الـ hook اتوافق عليه**
+- **المواصفة:** D22 (R-S1–R-S5). **الهدف:** حقل `plans.disk_quota_bytes` + inventory للوارد عند التنزيل + guard hook في مسار التنزيل + تسوية دورية. **الـ hook اتوافق عليه من المالك (11 ديسمبر ~23:13 EET)** — استثناء ممنوح لـ D30. **اختبار regression إلزامي** من مسار التنزيل الحقيقي (C6/C15). **اللي باقي:** التنفيذ كله.
+
+### PR20 — صفحة وصول أول دخول للـ super-admin ⬜
+- **المواصفة:** D3/D23. **الهدف:** بعد الإعداد/الدخول، «مسؤول المنصة» يفتح صفحة إدارة المنصة (المستأجرين والباقات)، و«مسؤول العميل» يفتح لوحة عميله — من غير ما R20 يتضعّف. **اللي باقي:** التنفيذ كله.
+
+### PR21 — تسمية التنقل + الإعدادات حسب المهمة (بند UI 4، P1) ⬜
+- **المواصفة:** D26–D29 (الجزء الخاص بالبند 4). **الهدف:** sidebar قابل للتوسيع بأسماء عربية + ترتيب الإعدادات حسب المهمة («اتصالات الخوادم»، «الردود الجاهزة»، «ساعات العمل والرد التلقائي»، «الصندوق»، «الفريق والصلاحيات») بدل «اتصال gowa». **اللي باقي:** التنفيذ كله (بعد PR20).
+
+### PR22 — حالات الصندوق الفارغة + شاشتين على الموبايل (بند UI 5، P1) ⬜
+- **المواصفة:** D26–D29 (الجزء الخاص بالبند 5). **الهدف:** «مفيش حساب مرتبط» / «مفيش محادثات لسه» / «مفيش نتائج» بخطوة مناسبة لكل حالة؛ القائمة والمحادثة شاشتين على الموبايل. **اللي باقي:** التنفيذ كله (بعد PR21).
+
+### PR23 — جدول المستخدمين + شاشة الأدوار (بند UI 6، P2) ⬜
+- **المواصفة:** D26–D29 (الجزء الخاص بالبند 6). **الهدف:** إجراءات مسماة بدل أيقونات؛ «دور نظامي • للقراءة فقط» + «نسخ لدور مخصص»؛ تأكيد الحذف باسم المستخدم. **اللي باقي:** التنفيذ كله (بعد PR22).
+
+### Final — تحقق نهائي + تجميع + أرشفة ⬜
+- **الخطة:** Task 24. **الهدف:** `go build` + `go vet` + `go test ./...` أخضر؛ smoke boot (`/` + `/health`)؛ `git merge upstream/main` dry-run نضيف؛ tenancy smoke؛ أرشفة المواصفة. **اللي باقي:** كل حاجة (بعد PR23 + إشارة Instinct + تأكيد المالك للجاهزية للإنتاج).
+
+---
+
+## 11. اللي باقي — Checklist
+
+- [ ] PR15: حكم الـ re-review → GitHub PR → CI أخضر → دمج → **تحقق D4** (سياسة الصندوق لمسؤول العميل)
+- [ ] PR16: الحساب المحلي من الواجهة (D1 — الأولوية الأولى)
+- [ ] PR17: `AuthStatus` يفرّق أدمن موجود vs إعداد passcode (D2)
+- [ ] PR18: الاسم الإنجليزي بس (D21)
+- [ ] PR19: حد التخزين الحقيقي + الـ hook (موافق عليه) + **اختبار regression إلزامي** (D22)
+- [ ] PR20: صفحة وصول أول دخول للـ super-admin من غير ما R20 يتضعّف (D3)
+- [ ] PR21: تسمية التنقل + الإعدادات حسب المهمة (بند UI 4)
+- [ ] PR22: حالات الصندوق الفارغة + شاشتين على الموبايل (بند UI 5)
+- [ ] PR23: جدول المستخدمين + شاشة الأدوار (بند UI 6)
+- [ ] Final: تحقق نهائي + تجميع + أرشفة (Task 24)
+- [ ] Instinct: آخر تقييم من غير معوقات مفتوحة (حلقة الـ 30 دقيقة، cutoff واتساب 14 ديسمبر → Telegram)
+- [ ] المالك: تأكيد الجاهزية للإنتاج (بعد Final + تقييم Instinct)
+- [ ] تأكيد حسم سؤال PR3/PR9: معاني تعطيل الـ super-admin الوحيد (قبل Final)
+- [ ] تأكيد إغلاق DG-1 (من PR11/PR12) في السجل (قبل Final)
