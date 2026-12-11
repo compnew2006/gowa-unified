@@ -823,3 +823,20 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   (brief task-13-fix-round-1-brief.md): I-1 (BEGIN IMMEDIATE or UNIQUE
   index + concurrency test) + I-2 (wire DeviceOwnJID or delete).
   M-1–M-7 untouched per the fix-loop rule.
+- Task 13: fix round 1/5 DONE (commit ad031a2, 5 files +142/−10):
+  I-1 fixed via new withImmediateTx helper (dedicated connection,
+  explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK; 30s busy timeout lets
+  a second claim wait); new TestClaimPendingAwayReplyConcurrent (two
+  Store handles, 8 goroutines, 10 rounds, exactly one pending row;
+  RED evidenced on stashed old code: SQLITE_BUSY_SNAPSHOT). I-2 fixed
+  by wiring DeviceOwnJID: evt.DeviceID in HandleIngestEvent (additional
+  guard only; GetDeviceTenant check still runs); new wiring test with
+  RED evidence. M-1–M-7 untouched. Gates green except the known
+  sandbox-only usecase failure; rebuild check OK; smoke skipped per
+  brief (no runtime wiring change). Note: in production the store's
+  MaxOpenConns(1) pool currently serializes claims, so the fix is
+  defence-in-depth as well as real — the guarantee now holds at the
+  transaction level regardless.
+- Task 13: scoped re-review dispatched (brief
+  task-13-re-review-brief.md, package
+  review-d7405f5..ad031a2.diff).

@@ -349,3 +349,51 @@ daily-reset or call-reject behaviour (schema-only tables by design).
 | Inbox-policy + close-ratings settings routes | PR12 carry-over, explicitly not this PR | PR15 (per PR12 report) |
 | Close-rating prompt send | PR12 carry-over (needs PR15 settings table) | PR15 |
 | Away-reply send on remote (non-embedded) connections | Wired through the same `SendService` remote path as any send (gateway `POST /send/message`); no live remote gateway existed in the smoke env, so only the embedded path was exercised live — the remote path is the already-tested `SendText` remote branch | Covered by existing send tests; live remote verification needs a gateway (out of scope) |
+
+---
+
+## Appendix — Fix round 1/5 (review NEEDS FIXES → I-1, I-2)
+
+- **Branch:** `feat/lite-pr13-business-hours`, worktree `~/workspace/gowa-unified-pr13`, base commit `d7405f5` (reviewed). Fix commit: `ad031a2` ("PR13 fix round 1: atomic away-reply claim (I-1), wire DeviceOwnJID (I-2)"). Not pushed, no PR created.
+- **Scope:** I-1 and I-2 ONLY. Minors M-1–M-7 left untouched (no changes to `parseHHMM`, fire error paths, variant guard, JID normalization, PUT zero-values, `Start()` re-arm logging, or the schema-only tables). `git diff --stat` at fix time: 5 files, all inside the two findings.
+- **Live smoke boot:** skipped per the brief — neither fix changes runtime wiring (I-1 is store-internal transaction mechanics; I-2 fills one field on an existing call path). Both are covered by the new tests below.
+
+### I-1 — `ClaimPendingAwayReply` atomicity (reviewer's preferred fix: BEGIN IMMEDIATE)
+
+**What changed**
+
+- `src/internal/lite/store/migrations.go` — new `withImmediateTx` helper (next to `withTx`): grabs one dedicated connection via `db.Conn`, executes `BEGIN IMMEDIATE`, runs the closure, then `COMMIT` (or `ROLLBACK` on error / failed commit). `database/sql` has no `TxOptions` for this, so the transaction is driven explicitly. Comment records why: a deferred transaction takes no lock until its first write, and in WAL mode the second writer then fails with `SQLITE_BUSY_SNAPSHOT` ("database is locked") instead of waiting. The DSN's 30s busy timeout lets a second `BEGIN IMMEDIATE` wait for the first writer to commit.
+- `src/internal/lite/store/businesshours.go:245` — `ClaimPendingAwayReply` now runs through `withImmediateTx` (closure parameter type `*sql.Tx` → `*sql.Conn`; body statements unchanged, same signatures). Doc comment updated to "ONE immediate (BEGIN IMMEDIATE) transaction". No UNIQUE index added (the reviewer's preferred mechanism was chosen; no schema change, no migration-version churn). Fire-time re-check and all other behaviour untouched.
+- `src/internal/lite/store/businesshours_test.go` — new `TestClaimPendingAwayReplyConcurrent`: two `Store` handles on the SAME file DB (each owns a single-connection pool, so the claims run on two real SQLite connections), 8 goroutines behind a start barrier, half per store, 10 rounds with a fresh customer JID each; asserts exactly one non-nil claim and exactly one stored pending row per round.
+
+**Why two stores:** a single store's `MaxOpenConns(1)` pool serializes transactions at the pool level, so a concurrency test through one handle would pass even on the old code and hide the race. The test exercises transaction-level atomicity — the property Lite guarantees and the fix restores — independent of the pool setting. (In production the pool currently serializes too, so the fix is defence-in-depth: the guarantee now holds at the transaction level regardless of pool size.)
+
+**RED evidence (old code, test only, fix stashed):** `TestClaimPendingAwayReplyConcurrent` FAILS on the pre-fix code — `database is locked` from a concurrent claim (round 1, `businesshours_test.go:109`), reproduced twice: once on the first run, once with `-count=3` after `git stash push` of the two production files only. The failure mode is the `SQLITE_BUSY_SNAPSHOT` path described above: a deferred tx that has read, then tries to write after the other connection committed, errors immediately instead of waiting. After restoring the fix: PASS, `-count=3` (3/3).
+
+### I-2 — `DeviceOwnJID` dead code (wired, not deleted)
+
+**What changed**
+
+- `src/internal/lite/service/businesshours.go:802` — `HandleIngestEvent` now passes `DeviceOwnJID: evt.DeviceID` (one line). The branch at :580 was kept as-is. The `GetDeviceTenant` internal-number check still runs after it, so wiring weakens nothing: it is an additional guard only. On the sink path `evt.DeviceID` is the storage JID (`cmd/rest.go` sink comment: "the storage identity, never the alias"); on the webhook path it may be an alias, which can never equal a sender JID, so no false skip is possible there.
+- `src/internal/lite/service/businesshours.go:364-369` — `InboundAwayReply` doc comment updated: it previously claimed the own JID came "from the sink's is_from_me"; it now states `DeviceOwnJID` carries the event's device id and is an additional guard only.
+- `src/internal/lite/service/businesshours_test.go` —
+  - New sub-case `"own device JID"` in `TestBusinessHoursScheduleSkips`: `DeviceOwnJID` = sender = `9999999999@s.whatsapp.net`, an UNMAPPED JID, so only the `DeviceOwnJID` branch can skip it (the `GetDeviceTenant` check would not catch it). This passes on old code too (the branch existed) — it is the branch regression test.
+  - New `TestBusinessHoursHandleIngestEventOwnDevice`: drives the production entry point — settings seeded at store level for the deliberately unmapped device JID `9999999999@s.whatsapp.net`, `HandleIngestEvent` with `DeviceID == SenderJID ==` that JID, asserts zero pending rows. This is the decisive wiring test.
+
+**RED evidence (old code):** `TestBusinessHoursHandleIngestEventOwnDevice` FAILS before the wiring fix — one pending row was scheduled for the own-device sender (`Should be empty, but was [0x...]`), i.e. the dead-code bug reproduced. After the fix: PASS.
+
+### Gates (all run from `src/`, Go 1.26.0 via `$HOME/go/bin/go`)
+
+| Gate | Result |
+| --- | --- |
+| `go build ./...` | PASS |
+| `go vet ./internal/lite/... ./cmd/` | PASS (clean) |
+| `gofmt -l` on the 5 touched files | clean (no output) |
+| Scoped Lite tests `go test ./internal/lite/... -count=1` | PASS — all 6 packages (handler 42.2s, service 66.9s, store 5.7s, jobs, ui, ws) |
+| Full suite `go test ./... -count=1` | Only failure: `usecase/TestStickerGIFConversionFailureCleansUp` — the known out-of-scope sandbox-only ffmpeg failure (same as the reviewer's runs). No other failure, no load flake. |
+| `bash scripts/rebuild-lite-ui.sh --check` | PASS — "vendored dist/ matches a fresh build of Lite@0814ff8" |
+| Live smoke boot | Skipped per brief (no runtime-wiring change; see above) |
+
+### Minors M-1–M-7 — confirmation untouched
+
+No edits to `parseHHMM` (M-1), `FirePendingAwayReply` error paths (M-2), variant indexing (M-3), `normalizeWhatsAppJID` (M-4), handler PUT decoding (M-5), `Start()` re-arm error handling (M-6), or migration 011 schema-only tables (M-7). Full diff files: `store/migrations.go` (helper only), `store/businesshours.go` (claim only), `store/businesshours_test.go` (concurrency test only), `service/businesshours.go` (wiring line + struct comment), `service/businesshours_test.go` (two tests only).

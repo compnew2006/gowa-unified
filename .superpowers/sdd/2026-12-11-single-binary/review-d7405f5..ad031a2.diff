@@ -1,0 +1,227 @@
+diff --git a/src/internal/lite/service/businesshours.go b/src/internal/lite/service/businesshours.go
+index 7f10985..7e74cb5 100644
+--- a/src/internal/lite/service/businesshours.go
++++ b/src/internal/lite/service/businesshours.go
+@@ -364,7 +364,10 @@ func (a SendServiceAwayReplySender) SendAwayReply(ctx context.Context, tenantID,
+ // InboundAwayReply is one inbound 1:1 message offered to the
+ // away-reply hook (Lite InboundMessageInput, minus the fields the Go
+ // ingest path already owns: internal JIDs are resolved from the
+-// device mapping, the device's own JID from the sink's is_from_me).
++// device mapping). DeviceOwnJID carries the event's device id
++// (storage JID on the sink path, possibly an alias on the webhook
++// path): an additional own-device guard only — the GetDeviceTenant
++// check still runs after it.
+ type InboundAwayReply struct {
+ 	DeviceID     string
+ 	ChatJID      string
+@@ -796,7 +799,7 @@ func (s *BusinessHoursService) HandleIngestEvent(ctx context.Context, tenantID s
+ 	msg := evt.Message
+ 	_, err := s.MaybeScheduleAwayReply(ctx, tenantID, InboundAwayReply{
+ 		DeviceID: evt.DeviceID, ChatJID: evt.ChatJID, SenderJID: msg.SenderJID,
+-		ConnectionID: evt.ConnectionID, IsFromMe: msg.IsFromMe,
++		ConnectionID: evt.ConnectionID, DeviceOwnJID: evt.DeviceID, IsFromMe: msg.IsFromMe,
+ 		EventTimestampMs: messageTimestampMs(msg),
+ 	})
+ 	if err != nil {
+diff --git a/src/internal/lite/service/businesshours_test.go b/src/internal/lite/service/businesshours_test.go
+index 63cdc80..170c718 100644
+--- a/src/internal/lite/service/businesshours_test.go
++++ b/src/internal/lite/service/businesshours_test.go
+@@ -261,6 +261,11 @@ func TestBusinessHoursScheduleSkips(t *testing.T) {
+ 		{"status", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: "status@broadcast", SenderJID: base.SenderJID, EventTimestampMs: bhMondayMs}},
+ 		{"from-me", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: base.SenderJID, IsFromMe: true, EventTimestampMs: bhMondayMs}},
+ 		{"internal number", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: lifeDevB, EventTimestampMs: bhMondayMs}},
++		// Own-device sender via DeviceOwnJID: the sender is NOT a
++		// mapped device, so the GetDeviceTenant internal-number check
++		// would not catch it — only the DeviceOwnJID branch skips it
++		// (fix round 1, I-2).
++		{"own device JID", service.InboundAwayReply{DeviceID: lifeDevA, ChatJID: lifeChat1, SenderJID: "9999999999@s.whatsapp.net", DeviceOwnJID: "9999999999@s.whatsapp.net", EventTimestampMs: bhMondayMs}},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			p, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, tc.in)
+@@ -280,6 +285,30 @@ func TestBusinessHoursScheduleSkips(t *testing.T) {
+ 	require.Nil(t, p)
+ }
+ 
++// TestBusinessHoursHandleIngestEventOwnDevice (fix round 1, I-2):
++// HandleIngestEvent must pass the event's device id as DeviceOwnJID,
++// so a message whose sender IS the device never schedules — even when
++// the sender is not a mapped device (the GetDeviceTenant
++// internal-number check would not catch it). Settings are seeded at
++// the store level because the device JID is deliberately unmapped;
++// on the old code (no DeviceOwnJID wired) this schedules a row.
++func TestBusinessHoursHandleIngestEventOwnDevice(t *testing.T) {
++	env := newBHEnv(t)
++	defer env.svc.Stop()
++	own := "9999999999@s.whatsapp.net"
++	_, err := env.st.UpsertBusinessHoursSettings(context.Background(), env.tenantA.ID, "", own, bhInput())
++	require.NoError(t, err)
++	env.svc.HandleIngestEvent(context.Background(), env.tenantA.ID, service.IngestEvent{
++		DeviceID: own, ChatJID: lifeChat1, Code: "MESSAGE_RECEIVED",
++		Message: &store.CachedMessage{
++			ID: "own-1", SenderJID: own, TimestampMs: bhMondayMs,
++		},
++	})
++	rows, err := env.st.ListPendingAwayReplies(context.Background())
++	require.NoError(t, err)
++	require.Empty(t, rows)
++}
++
+ func TestBusinessHoursFireSends(t *testing.T) {
+ 	env := newBHEnv(t)
+ 	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+diff --git a/src/internal/lite/store/businesshours.go b/src/internal/lite/store/businesshours.go
+index 1f15d46..c96348d 100644
+--- a/src/internal/lite/store/businesshours.go
++++ b/src/internal/lite/store/businesshours.go
+@@ -235,16 +235,16 @@ VALUES (?, ?, ?, ?, ?, ?)`,
+ }
+ 
+ // ClaimPendingAwayReply is Lite's claimPendingAwayReply: the cooldown
+-// check + pending reservation in ONE transaction, so two concurrent
+-// inbound messages for the same customer can never schedule two
+-// replies. It reserves the 12h cooldown at schedule time
+-// (last_sent_at = nowMs) and refuses when a pending row already
+-// exists. A last_sent_at in the future (clock skew) never blocks.
+-// Nil (no error) means: cooldown active, or a reply is already
+-// pending for this customer.
++// check + pending reservation in ONE immediate (BEGIN IMMEDIATE)
++// transaction, so two concurrent inbound messages for the same
++// customer can never schedule two replies. It reserves the 12h
++// cooldown at schedule time (last_sent_at = nowMs) and refuses when a
++// pending row already exists. A last_sent_at in the future (clock
++// skew) never blocks. Nil (no error) means: cooldown active, or a
++// reply is already pending for this customer.
+ func (s *Store) ClaimPendingAwayReply(ctx context.Context, tenantID, connectionID, deviceID, jid string, scheduledAtMs, nowMs int64) (*PendingAwayReply, error) {
+ 	var claimed *PendingAwayReply
+-	err := s.withTx(ctx, func(tx *sql.Tx) error {
++	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+ 		var lastSentAt int64
+ 		err := tx.QueryRowContext(ctx, `
+ SELECT last_sent_at FROM away_reply_log
+diff --git a/src/internal/lite/store/businesshours_test.go b/src/internal/lite/store/businesshours_test.go
+index 8a5bba4..90780e9 100644
+--- a/src/internal/lite/store/businesshours_test.go
++++ b/src/internal/lite/store/businesshours_test.go
+@@ -6,6 +6,9 @@ package store_test
+ 
+ import (
+ 	"context"
++	"fmt"
++	"path/filepath"
++	"sync"
+ 	"testing"
+ 
+ 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+@@ -56,3 +59,70 @@ func TestMigration011CreatesBusinessHoursTables(t *testing.T) {
+ 	require.NoError(t, err)
+ 	require.True(t, deleted)
+ }
++
++// TestClaimPendingAwayReplyConcurrent (fix round 1, I-1): the claim
++// must be atomic — N concurrent claims for the same customer schedule
++// exactly one reply. Two Store handles on the SAME file DB: each
++// handle owns a single-connection pool, so the claims run on two real
++// SQLite connections. (One handle's MaxOpenConns(1) pool would
++// serialize the claims and hide the race entirely.) Ten rounds with a
++// fresh customer each: a single round can pass on the racy code when
++// the goroutines happen to serialize, so the rounds together make a
++// duplicate row near-certain on the old deferred transaction.
++func TestClaimPendingAwayReplyConcurrent(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "gowa-lite.db")
++	st1, err := store.OpenLiteDB(path)
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = st1.Close() })
++	st2, err := store.OpenLiteDB(path)
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = st2.Close() })
++
++	ctx := context.Background()
++	tenant, err := st1.CreateTenant(ctx, &store.Tenant{Name: "Tenant A"})
++	require.NoError(t, err)
++
++	for round := 0; round < 10; round++ {
++		jid := fmt.Sprintf("900000000%d@s.whatsapp.net", round)
++		const n = 8
++		claims := make([]*store.PendingAwayReply, n)
++		errs := make([]error, n)
++		ready := make(chan struct{})
++		var wg sync.WaitGroup
++		for i := 0; i < n; i++ {
++			wg.Add(1)
++			go func(i int) {
++				defer wg.Done()
++				<-ready
++				st := st1
++				if i%2 == 1 {
++					st = st2
++				}
++				p, err := st.ClaimPendingAwayReply(ctx, tenant.ID, "", "1111111111@s.whatsapp.net", jid, 1_000_000, 900_000)
++				claims[i] = p
++				errs[i] = err
++			}(i)
++		}
++		close(ready)
++		wg.Wait()
++		for _, err := range errs {
++			require.NoError(t, err)
++		}
++		claimed := 0
++		for _, p := range claims {
++			if p != nil {
++				claimed++
++			}
++		}
++		require.Equal(t, 1, claimed, "round %d: concurrent claims must yield exactly one pending row", round)
++		rows, err := st1.ListPendingAwayReplies(ctx)
++		require.NoError(t, err)
++		forJID := 0
++		for _, r := range rows {
++			if r.JID == jid {
++				forJID++
++			}
++		}
++		require.Equal(t, 1, forJID, "round %d: exactly one pending row stored for the customer", round)
++	}
++}
+diff --git a/src/internal/lite/store/migrations.go b/src/internal/lite/store/migrations.go
+index 8e3a347..4f7f890 100644
+--- a/src/internal/lite/store/migrations.go
++++ b/src/internal/lite/store/migrations.go
+@@ -1116,6 +1116,36 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
+ 	return nil
+ }
+ 
++// withImmediateTx runs fn inside a BEGIN IMMEDIATE transaction (Lite's
++// withImmediateTransaction): the write lock is taken before the first
++// read, so two concurrent claims for the same key cannot both read
++// "no row" and both insert. A deferred transaction (withTx) takes no
++// lock until its first write — in WAL mode the second writer then
++// fails with SQLITE_BUSY_SNAPSHOT ("database is locked") instead of
++// waiting. database/sql has no TxOptions for this, so the transaction
++// is driven explicitly on one dedicated connection; the DSN's 30s
++// busy timeout lets a second BEGIN IMMEDIATE wait for the first
++// writer to commit.
++func (s *Store) withImmediateTx(ctx context.Context, fn func(*sql.Conn) error) error {
++	conn, err := s.db.Conn(ctx)
++	if err != nil {
++		return err
++	}
++	defer conn.Close()
++	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
++		return err
++	}
++	if err := fn(conn); err != nil {
++		_, _ = conn.ExecContext(ctx, "ROLLBACK")
++		return err
++	}
++	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
++		_, _ = conn.ExecContext(ctx, "ROLLBACK")
++		return err
++	}
++	return nil
++}
++
+ // withTx runs fn inside a transaction, committing on success and rolling
+ // back on error. Used by multi-row service operations (e.g. tenant +
+ // its admin must appear together or not at all).
