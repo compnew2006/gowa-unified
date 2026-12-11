@@ -840,3 +840,22 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
 - Task 13: scoped re-review dispatched (brief
   task-13-re-review-brief.md, package
   review-d7405f5..ad031a2.diff).
+- Task 13: scoped re-review GO (report task-13-re-review.md): I-1
+  ADDRESSED (withImmediateTx correct on every path; RED reproduced
+  independently in a /tmp copy; 30s busy timeout real in both SQLite
+  drivers); I-2 ADDRESSED (branch can fire; wiring cannot weaken the
+  GetDeviceTenant check; RED reproduced). Scope clean (M-1–M-7
+  untouched); withImmediateTx minimal, no existing helper could serve
+  it. Gates green except the known sandbox-only usecase failure.
+  Incident: re-reviewer's /tmp RED copy (cp -a of a linked worktree)
+  shared the real worktree's gitdir and staged pre-fix versions in
+  the shared index — caught via git status, repaired with git reset,
+  worktree verified clean, HEAD ad031a2.
+- Task 13: PR #14 merged (merge a4dea54). Coordinator gates: build/vet
+  OK, lite+cmd tests OK, full suite green except the sandbox-only
+  usecase failure, rebuild check OK. CI green (Go 2m30s, Frontend
+  11s). Merged main verified locally (build/vet OK, lite+cmd tests
+  pass). Worktree removed, branch deleted (local + remote). PROGRESS.md
+  updated (PR13 DONE, PR14 IN PROGRESS).
+- Task 14: brief written (task-14-brief.md, Ponytail rules included);
+  implementer + reviewer to be dispatched.
