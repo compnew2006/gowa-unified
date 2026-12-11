@@ -8,6 +8,15 @@
 // service.ErrForbidden → 403 FORBIDDEN (schedule ownership rule, PR7);
 // *service.GatewayError → its status + code (gateway registry / remote
 // calls); anything else → 500.
+// PR9 adds: *service.InvalidPermissionError → 400 INVALID_PERMISSION;
+// service.ErrRoleNameTaken → 409 ROLE_NAME_TAKEN; service.ErrRoleInUse →
+// 409 ROLE_IN_USE; store.ErrUsernameTaken → 409 USERNAME_TAKEN;
+// service.ErrSystemRoleProtected → 403 SYSTEM_ROLE_PROTECTED;
+// service.ErrPrivilegeEscalation → 403 PRIVILEGE_ESCALATION_FORBIDDEN;
+// service.ErrInvalidRole → 400 INVALID_ROLE;
+// service.ErrCannotDeleteSelf → 400 CANNOT_DELETE_SELF;
+// service.ErrLastAdminProtected → 400 LAST_ADMIN_PROTECTED;
+// store.ErrLastActiveSuperAdmin → 400 LAST_SUPER_ADMIN_PROTECTED.
 package handler
 
 import (
@@ -26,6 +35,7 @@ func writeError(c fiber.Ctx, err error) error {
 	var expErr *service.TenantExpiredError
 	var valErr *service.ValidationError
 	var gwErr *service.GatewayError
+	var invPermErr *service.InvalidPermissionError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
@@ -55,9 +65,52 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"code": "VALIDATION_ERROR", "message": valErr.Error(),
 		})
+	case errors.As(err, &invPermErr):
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"code": "INVALID_PERMISSION", "message": invPermErr.Error(),
+		})
+	case errors.Is(err, service.ErrRoleNameTaken):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "ROLE_NAME_TAKEN", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrRoleInUse):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "ROLE_IN_USE", "message": err.Error(),
+		})
+	case errors.Is(err, store.ErrUsernameTaken):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "USERNAME_TAKEN", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrSystemRoleProtected):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "SYSTEM_ROLE_PROTECTED", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrPrivilegeEscalation):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "PRIVILEGE_ESCALATION_FORBIDDEN", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrInvalidRole):
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"code": "INVALID_ROLE", "message": err.Error(),
+		})
+	// CANNOT_DELETE_SELF is checked before LAST_ADMIN_PROTECTED:
+	// deleting yourself as the sole admin returns an error wrapping
+	// both, and the self-delete code is the more specific one.
+	case errors.Is(err, service.ErrCannotDeleteSelf):
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"code": "CANNOT_DELETE_SELF", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrLastAdminProtected):
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"code": "LAST_ADMIN_PROTECTED", "message": err.Error(),
+		})
+	case errors.Is(err, store.ErrLastActiveSuperAdmin):
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"code": "LAST_SUPER_ADMIN_PROTECTED", "message": err.Error(),
+		})
 	case errors.Is(err, service.ErrForbidden):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"code": "FORBIDDEN", "message": "not allowed to manage this schedule",
+			"code": "FORBIDDEN", "message": "forbidden",
 		})
 	case errors.Is(err, service.ErrSendInProgress):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{

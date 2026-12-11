@@ -22,6 +22,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // PR6 (send/WS) send-route tests: the Lite inbox send endpoints
@@ -280,10 +281,19 @@ func TestReactionRevokeForwardHistoryHTTP(t *testing.T) {
 		map[string]any{}, tokenA)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 
-	// Revoke of a message with no cached row: refused (fail closed).
+	// Revoke of a message with no cached row: the tenant admin holds
+	// chats:revoke, so C2 (PR9) bypasses the ownership proof → 200.
 	status, body, _ = doReq(t, app, "POST",
 		"/api/unified/chats/"+hInboxDevA+"/"+hInboxChatA1+"/messages/ghost/revoke",
 		map[string]any{}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	// ... while an agent (chats:revoke_own only) keeps the PR6
+	// fail-closed rule on the same uncached message → 400.
+	agentToken := mustAgentTokenForSend(t, st, app, tokenA)
+	status, body, _ = doReq(t, app, "POST",
+		"/api/unified/chats/"+hInboxDevA+"/"+hInboxChatA1+"/messages/ghost/revoke",
+		map[string]any{}, agentToken)
 	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
 
 	// Forward: 200 with the forwarded message id.
@@ -307,4 +317,20 @@ func TestReactionRevokeForwardHistoryHTTP(t *testing.T) {
 		"/api/unified/chats/"+hInboxDevA+"/9999999999%40s.whatsapp.net/send",
 		map[string]any{"message": "hi"}, tokenA)
 	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+}
+
+// mustAgentTokenForSend creates an agent user in the tenant that owns
+// tokenA and returns a login token for it. The send test app mounts no
+// user routes, so the user is created directly in the store.
+func mustAgentTokenForSend(t *testing.T, st *store.Store, app *fiber.App, adminToken string) string {
+	t.Helper()
+	tenantID := tenantIDForToken(t, app, adminToken)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	_, err = st.CreateUser(context.Background(), &store.User{
+		TenantID: &tenantID, Username: "send-agent", DisplayName: "Send Agent",
+		Role: "agent", PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+	return loginAs(t, app, "send-agent", "password123")
 }

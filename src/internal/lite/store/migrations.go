@@ -73,8 +73,9 @@ import (
 //   - roles: Lite (id INTEGER PK, slug/name UNIQUE COLLATE NOCASE,
 //     description, is_system, is_default, created_at/updated_at TEXT).
 //     Go: same, INTEGER timestamps. Seeded with Lite's three system
-//     roles from server/rbac.ts SYSTEM_ROLE_DEFINITIONS: admin (all 32
-//     permission keys), manager (24 keys), agent (11 keys, is_default).
+//     roles from server/rbac.ts SYSTEM_ROLE_DEFINITIONS: admin (all 31
+//     permission keys — Lite has 31 keys in total, not 32; the "32"
+//     figure in the plan/brief is a miscount, the seed is Lite-exact),
 //   - role_permissions: Lite (role_id INTEGER FK roles ON DELETE
 //     CASCADE, permission_key TEXT, PK (role_id, permission_key)).
 //     Go: identical.
@@ -298,7 +299,7 @@ INSERT INTO roles (slug, name, description, is_system, is_default, created_at, u
 ('manager', 'مشرف الفريق', 'إدارة المحادثات والمجموعات والجدولة والحسابات ومراقبة الفريق', 1, 0, strftime('%s','now'), strftime('%s','now')),
 ('agent', 'وكيل خدمة', 'الرد على المحادثات وإضافة الملاحظات والجدولة وقراءة الحسابات المصرح بها', 1, 1, strftime('%s','now'), strftime('%s','now'));
 
--- admin: all 32 permission keys.
+-- admin: all 31 permission keys (Lite's ALL_PERMISSION_KEYS).
 INSERT INTO role_permissions (role_id, permission_key)
 SELECT r.id, p.column1 FROM roles r, (VALUES
 ('chats:read'), ('chats:write'), ('chats:revoke'), ('chats:revoke_own'), ('chats:view_all'), ('chats:assign'), ('chats:close'),
@@ -665,6 +666,26 @@ CREATE INDEX IF NOT EXISTS idx_canned_responses_tenant_id
   ON canned_responses(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_canned_responses_title
   ON canned_responses(title COLLATE NOCASE);
+`,
+	},
+	{
+		version: 8,
+		name:    "008_roles_tenant_id",
+		sql: `
+-- PR9 roles tenancy (plan Task 9: "roles/permissions are
+-- tenant-scoped"). roles gains a tenant_id: NULL = a shared system
+-- role (admin/manager/agent, seeded by 002 — one shared set, looked
+-- up by slug); a custom role carries its creator tenant, and a tenant
+-- sees the system roles plus its own custom roles only. This is the
+-- same deliberate NULL exception as users.tenant_id for the platform
+-- super-admin (migration 001): a NOT NULL tenant_id would force a
+-- copy of the three system roles per tenant. role_permissions follows
+-- the role (keyed by role_id) and needs no change. The name/slug
+-- UNIQUE constraints stay global (SQLite cannot ALTER them without a
+-- table rebuild): two tenants cannot both name a custom role
+-- "Support" — the second create fails with ROLE_NAME_TAKEN.
+ALTER TABLE roles ADD COLUMN tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_roles_tenant_id ON roles(tenant_id);
 `,
 	},
 }

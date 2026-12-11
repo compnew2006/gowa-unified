@@ -256,3 +256,29 @@ func TestWsTicketIssueAndConsume(t *testing.T) {
 	_, ok = auth.ConsumeWsTicket(ticket2)
 	require.False(t, ok)
 }
+
+func TestSetupReopensWhenNoActiveSuperAdmin(t *testing.T) {
+	// C1(a): Setup counts only ACTIVE super-admins — a zero-active
+	// state re-opens Setup as the recovery path.
+	_, auth := openAuthService(t)
+	ctx := context.Background()
+	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
+
+	_, first, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root Admin")
+	require.NoError(t, err)
+
+	// While an active super-admin exists, Setup refuses.
+	_, _, err = auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2")
+	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
+
+	// Deactivate the sole super-admin out-of-band (the app-level
+	// guard refuses this through SetUserActive — see the store test),
+	// then Setup must succeed again: the recovery path.
+	st := auth.Store()
+	_, err = st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", first.User.ID)
+	require.NoError(t, err)
+	_, second, err := auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2")
+	require.NoError(t, err)
+	require.NotEqual(t, first.User.ID, second.User.ID)
+	require.True(t, second.IsSuperAdmin)
+}

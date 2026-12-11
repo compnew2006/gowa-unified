@@ -7,12 +7,23 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // ErrSuperAdminExists is returned when a platform super-admin already
 // exists and another bootstrap is attempted.
 var ErrSuperAdminExists = errors.New("lite store: a super-admin already exists")
+
+// ErrUsernameTaken is returned when a username is already used (Lite:
+// USERNAME_TAKEN; usernames are globally unique, COLLATE NOCASE).
+var ErrUsernameTaken = errors.New("lite store: username already taken")
+
+// isUniqueViolation reports whether err is a SQLite UNIQUE constraint
+// failure.
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
 
 // Plan is one row of plans: the four super-admin knobs (spec D14/R-T2) —
 // max WhatsApp devices/accounts, max Lite users, storage quota in bytes,
@@ -364,18 +375,33 @@ func (s *Store) DeleteTenant(ctx context.Context, id string) error {
 // CreateUser inserts a user. The password_hash must already be set by the
 // caller (service hashes with bcrypt). A nil TenantID is rejected for any
 // role other than super_admin — the DB CHECK enforces the same rule, this
-// check just fails with a clearer error first.
+// check just fails with a clearer error first. An explicit RoleID (PR9:
+// assigning a custom role) is used as-is; otherwise role_id resolves
+// from the legacy role column's system role (admin/agent).
 func (s *Store) CreateUser(ctx context.Context, u *User) (*User, error) {
 	if u.TenantID == nil && u.Role != "super_admin" {
 		return nil, fmt.Errorf("lite store: user %q needs a tenant_id (only super_admin may have none)", u.Username)
 	}
 	u.CreatedAt = time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
+	var res sql.Result
+	var err error
+	if u.RoleID != nil {
+		res, err = s.db.ExecContext(ctx, `
+INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			nullableString(u.TenantID), u.Username, u.DisplayName, u.Role, *u.RoleID,
+			u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
+	} else {
+		res, err = s.db.ExecContext(ctx, `
 INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
 VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
-		nullableString(u.TenantID), u.Username, u.DisplayName, u.Role, u.Role,
-		u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
+			nullableString(u.TenantID), u.Username, u.DisplayName, u.Role, u.Role,
+			u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
+	}
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrUsernameTaken
+		}
 		return nil, fmt.Errorf("lite store: create user: %w", err)
 	}
 	id, err := res.LastInsertId()
@@ -383,7 +409,7 @@ VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 		return nil, err
 	}
 	u.ID = id
-	if u.Role != "super_admin" {
+	if u.RoleID == nil && u.Role != "super_admin" {
 		var roleID int64
 		if err := s.db.QueryRowContext(ctx,
 			"SELECT id FROM roles WHERE slug = ?", u.Role).Scan(&roleID); err == nil {
@@ -393,16 +419,70 @@ VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 	return u, nil
 }
 
+// UpdateUser applies a full-row update to a tenant-scoped user (the
+// service resolves "keep current" for unset fields before calling).
+// Unknown id or another tenant's user → ErrNotFound. Sessions are NOT
+// revoked here — the service revokes them when the password, role, or
+// device access changed or the user was deactivated (Lite Task 1.1/S4).
+func (s *Store) UpdateUser(ctx context.Context, tenantID string, id int64, u *User) (*User, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE users
+SET display_name = ?, role = ?, role_id = ?, password_hash = ?, is_active = ?
+WHERE id = ? AND tenant_id = ?`,
+		u.DisplayName, u.Role, u.RoleID, u.PasswordHash, boolInt(u.IsActive), id, tenantID)
+	if err != nil {
+		return nil, fmt.Errorf("lite store: update user: %w", err)
+	}
+	if err := expectOneRow(res, "user"); err != nil {
+		return nil, err
+	}
+	return s.GetUserByIDScoped(ctx, tenantID, id)
+}
+
+// DeleteUser deletes a tenant-scoped user. Sessions, preferences, and
+// device grants cascade (FKs are on). Unknown id or another tenant's
+// user → false, nil — the service maps it to ErrNotFound.
+func (s *Store) DeleteUser(ctx context.Context, tenantID string, id int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		"DELETE FROM users WHERE id = ? AND tenant_id = ?", id, tenantID)
+	if err != nil {
+		return false, fmt.Errorf("lite store: delete user: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// CountActiveAdmins counts a tenant's active users on the admin system
+// role (Lite countActiveAdmins, tenant-scoped): the last-admin
+// protection's input.
+func (s *Store) CountActiveAdmins(ctx context.Context, tenantID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM users u
+LEFT JOIN roles r ON r.id = u.role_id
+WHERE u.tenant_id = ? AND u.is_active = 1
+  AND (r.slug = 'admin' OR (u.role_id IS NULL AND u.role = 'admin'))`, tenantID).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // CreateSuperAdmin inserts a platform super-admin (NULL tenant_id) only
-// when no super-admin exists yet; otherwise ErrSuperAdminExists. The
-// check and the insert run in one transaction.
+// when no ACTIVE super-admin exists yet (C1(a): the check counts active
+// rows only, so a zero-active state re-opens Setup as the recovery
+// path); otherwise ErrSuperAdminExists. The check and the insert run
+// in one transaction.
 func (s *Store) CreateSuperAdmin(ctx context.Context, u *User) (*User, error) {
 	u.Role = "super_admin"
 	u.TenantID = nil
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var n int
 		if err := tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM users WHERE role = 'super_admin'").Scan(&n); err != nil {
+			"SELECT COUNT(*) FROM users WHERE role = 'super_admin' AND is_active = 1").Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
@@ -429,11 +509,13 @@ VALUES (NULL, ?, ?, 'super_admin', ?, ?, ?)`,
 	return u, nil
 }
 
-// CountSuperAdmins returns how many platform super-admins exist.
+// CountSuperAdmins returns how many ACTIVE platform super-admins
+// exist (C1(a): inactive rows do not count — a zero-active state
+// re-opens Setup as the recovery path).
 func (s *Store) CountSuperAdmins(ctx context.Context) (int, error) {
 	var n int
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM users WHERE role = 'super_admin'").Scan(&n); err != nil {
+		"SELECT COUNT(*) FROM users WHERE role = 'super_admin' AND is_active = 1").Scan(&n); err != nil {
 		return 0, err
 	}
 	return n, nil
@@ -441,13 +523,49 @@ func (s *Store) CountSuperAdmins(ctx context.Context) (int, error) {
 
 // SetUserActive activates or deactivates a user by ID. Deactivation is
 // enforced by ValidateUserSession for every role, super-admin included.
+// C1(b): deactivating the last active super-admin is refused with
+// ErrLastActiveSuperAdmin — unless another active super-admin exists.
+// (No HTTP route can target a super-admin today — tenant user routes
+// are tenant-scoped and /api/admin has no user management — so this
+// guard is defense-in-depth at the lowest layer where deactivation is
+// possible; any future super-admin management route inherits it.)
 func (s *Store) SetUserActive(ctx context.Context, id int64, active bool) error {
+	if !active {
+		if err := s.assertNotLastActiveSuperAdmin(ctx, id); err != nil {
+			return err
+		}
+	}
 	res, err := s.db.ExecContext(ctx,
 		"UPDATE users SET is_active = ? WHERE id = ?", boolInt(active), id)
 	if err != nil {
 		return fmt.Errorf("lite store: set user active: %w", err)
 	}
 	return expectOneRow(res, "user")
+}
+
+// assertNotLastActiveSuperAdmin refuses when id is the last active
+// super-admin. Non-super-admin users and re-activations always pass.
+func (s *Store) assertNotLastActiveSuperAdmin(ctx context.Context, id int64) error {
+	var role string
+	var isActive int
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT role, is_active FROM users WHERE id = ?", id).Scan(&role, &isActive); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if role != "super_admin" || isActive == 0 {
+		return nil
+	}
+	n, err := s.CountSuperAdmins(ctx)
+	if err != nil {
+		return err
+	}
+	if n <= 1 {
+		return ErrLastActiveSuperAdmin
+	}
+	return nil
 }
 
 // GetUserByID returns a user by ID, or ErrNotFound. This is the

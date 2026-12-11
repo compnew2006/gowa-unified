@@ -395,17 +395,21 @@ func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID
 	return SendResult{MessageID: messageID, Status: "ok", IdempotencyKey: ""}, nil
 }
 
-// RevokeMessage revokes an own message. Fail-closed (Lite
+// RevokeMessage revokes a message. Fail-closed (Lite
 // assertCanRevokeMessage): the cached message must prove is_from_me;
 // a message that was never cached (or is not ours) is refused without
-// calling the gateway.
-func (s *SendService) RevokeMessage(ctx context.Context, userID int64, deviceID, chatJID, connectionID, messageID string) (SendResult, error) {
+// calling the gateway — UNLESS the caller holds chats:revoke (C2 /
+// PR9): that permission bypasses the ownership proof entirely, the
+// way Lite returns early for it in assertCanRevokeMessage.
+func (s *SendService) RevokeMessage(ctx context.Context, caller *store.SessionUser, deviceID, chatJID, connectionID, messageID string) (SendResult, error) {
 	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
 	if err != nil {
 		return SendResult{}, err
 	}
-	if err := s.verifyRevokeOwnership(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID); err != nil {
-		return SendResult{}, err
+	if !HasPermission(caller, "chats:revoke") {
+		if err := s.verifyRevokeOwnership(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID); err != nil {
+			return SendResult{}, err
+		}
 	}
 	if target.Embedded {
 		sendCtx, err := s.deviceCtx(ctx, target.StorageID)

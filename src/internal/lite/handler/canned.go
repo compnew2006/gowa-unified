@@ -11,11 +11,11 @@ import (
 
 // Canned response routes (PR8): the Lite canned-responses surface
 // (server/routes/canned-responses.ts). All behind RequireAuth (the
-// shared authed group); permission checks (settings:write on the
-// write routes) land in PR9 — until then any authenticated user may
-// call them, the same interim PR4–PR7 used. GET is open to any
-// logged-in user in Lite; responses are team-global within the tenant
-// (no owner filter — see service/canned.go).
+// shared authed group); the write routes carry the settings:write
+// gate (PR9). GET is open to any logged-in user in Lite (R19: no
+// permission gate — the inventory column is "auth: session" only);
+// responses are team-global within the tenant (no owner filter — see
+// service/canned.go).
 //
 // Envelopes mirror Lite: {code: "SUCCESS", message, results} — list
 // results are a JSON array (never null); create 201s; update/delete
@@ -33,7 +33,7 @@ func RegisterCannedRoutes(r fiber.Router, svc *service.CannedService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": toCannedResponses(list)})
 	})
 
-	r.Post("/canned-responses", func(c fiber.Ctx) error {
+	r.Post("/canned-responses", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		var body cannedBody
 		if err := decodeJSON(c, &body); err != nil {
 			return err
@@ -54,7 +54,7 @@ func RegisterCannedRoutes(r fiber.Router, svc *service.CannedService) {
 		})
 	})
 
-	r.Put("/canned-responses/:id", func(c fiber.Ctx) error {
+	r.Put("/canned-responses/:id", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		id, err := parseCannedID(c.Params("id"))
 		if err != nil {
 			return writeError(c, err)
@@ -72,7 +72,7 @@ func RegisterCannedRoutes(r fiber.Router, svc *service.CannedService) {
 		})
 	})
 
-	r.Delete("/canned-responses/:id", func(c fiber.Ctx) error {
+	r.Delete("/canned-responses/:id", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		id, err := parseCannedID(c.Params("id"))
 		if err != nil {
 			return writeError(c, err)

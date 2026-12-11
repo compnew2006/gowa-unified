@@ -1,0 +1,517 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strings"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+)
+
+// User service (PR9): tenant user CRUD — Lite server/routes/auth.ts +
+// server/services/auth-users-handlers.ts (ratings routes are EXCLUDED;
+// they belong to PR12). Gates (users:read / users:write /
+// users:delete) are applied by the route middleware; this service
+// enforces the remaining Lite rules: validation, plan quota,
+// tenancy, last-admin protection, admin-role privilege-escalation
+// (set-based: an admin-equivalent role holds all 31 keys — R21), the
+// self-delete guard, and session revocation on password / role /
+// device / deactivation change (Lite Task 1.1/S4).
+
+// UserService owns tenant user CRUD.
+type UserService struct {
+	st      *store.Store
+	tenants *TenantService
+}
+
+// NewUserService builds a UserService over a Lite store and the
+// tenant service (for plan quota).
+func NewUserService(st *store.Store, tenants *TenantService) *UserService {
+	return &UserService{st: st, tenants: tenants}
+}
+
+// UserCreateInput is a user create body (Lite createUserBodySchema).
+type UserCreateInput struct {
+	Username         string
+	DisplayName      string
+	Password         string
+	Role             *string  // legacy "admin" | "agent", when RoleID is unset
+	RoleID           *int64   // preferred
+	AllowedDeviceIDs []string // granted device ids (scoped "conn::dev" or bare)
+}
+
+// UserUpdateInput is a user update body (Lite updateUserBodySchema).
+type UserUpdateInput struct {
+	DisplayName      *string
+	Role             *string
+	RoleID           *int64
+	AllowedDeviceIDs *[]string
+	IsActive         *bool
+	Password         *string
+}
+
+var (
+	// usernameRegexp is Lite's username rule: 3–32 chars, letters,
+	// digits, "." "_" "-".
+	usernameRegexp = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,32}$`)
+)
+
+// ListUsers returns the caller's tenant users. The super-admin owns
+// no tenant: an empty list (R20 fail-closed, as in PR4–PR8).
+func (s *UserService) ListUsers(ctx context.Context) ([]*store.SessionUser, error) {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if isSuper {
+		return []*store.SessionUser{}, nil
+	}
+	users, err := s.st.ListUsersByTenant(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*store.SessionUser, 0, len(users))
+	for _, u := range users {
+		su, err := s.st.SessionUserForUser(ctx, u)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, su)
+	}
+	return out, nil
+}
+
+// CreateUser creates a tenant user. Validation errors are
+// ValidationError (400); a duplicate username is ErrUsernameTaken
+// (409); the plan quota is 409 QUOTA_EXCEEDED; an unknown role is
+// ErrInvalidRole (400); a role the caller may not grant is
+// ErrPrivilegeEscalation (403).
+func (s *UserService) CreateUser(ctx context.Context, caller *store.SessionUser, input UserCreateInput) (*store.SessionUser, error) {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if isSuper {
+		return nil, &ValidationError{Msg: "the platform super-admin cannot create tenant users"}
+	}
+	if err := validateUserCreate(input); err != nil {
+		return nil, err
+	}
+	role, err := s.resolveRoleForUser(ctx, caller, input.RoleID, input.Role)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.tenants.CheckUserQuota(ctx, tenantID); err != nil {
+		return nil, err
+	}
+	hash, err := hashPassword(input.Password)
+	if err != nil {
+		return nil, err
+	}
+	legacy := "agent"
+	if role.Slug == "admin" {
+		legacy = "admin"
+	}
+	// Device grants are permission-checked BEFORE the user is created,
+	// so a refused grant leaves no stray user behind.
+	var pairs []store.DeviceAccessPair
+	if len(input.AllowedDeviceIDs) > 0 {
+		pairs, err = checkDeviceGrant(caller, input.AllowedDeviceIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	user := &store.User{
+		TenantID:     &tenantID,
+		Username:     strings.TrimSpace(input.Username),
+		DisplayName:  strings.TrimSpace(input.DisplayName),
+		Role:         legacy,
+		RoleID:       &role.ID,
+		PasswordHash: hash,
+		IsActive:     true,
+	}
+	created, err := s.st.CreateUser(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	if pairs != nil {
+		if err := s.st.SetUserDeviceAccess(ctx, tenantID, created.ID, pairs); err != nil {
+			return nil, err
+		}
+	}
+	return s.st.SessionUserForUser(ctx, created)
+}
+
+// UpdateUser applies a partial update to a tenant user (by id; a
+// cross-tenant id is ErrNotFound → 404). Password, role, device, or
+// deactivation changes revoke ALL of the target's sessions. Demoting
+// or deactivating the last active admin is refused
+// (ErrLastAdminProtected, 400); assigning a role the caller may not
+// grant is ErrPrivilegeEscalation (403).
+func (s *UserService) UpdateUser(ctx context.Context, caller *store.SessionUser, id int64, input UserUpdateInput) (*store.SessionUser, error) {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if isSuper {
+		return nil, store.ErrNotFound
+	}
+	current, err := s.st.GetUserByIDScoped(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.assertMayModifyTarget(ctx, caller, current); err != nil {
+		return nil, err
+	}
+	if err := validateUserUpdate(input); err != nil {
+		return nil, err
+	}
+	// A device grant is permission-checked BEFORE the update, so a
+	// refused grant leaves no partial update behind.
+	var pairs []store.DeviceAccessPair
+	if input.AllowedDeviceIDs != nil {
+		pairs, err = checkDeviceGrant(caller, *input.AllowedDeviceIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	next := *current
+	changedRole, changedDevices, changedPassword, changedActive := false, false, false, false
+	if input.DisplayName != nil {
+		next.DisplayName = strings.TrimSpace(*input.DisplayName)
+	}
+	if input.RoleID != nil || input.Role != nil {
+		role, err := s.resolveRoleForUser(ctx, caller, input.RoleID, input.Role)
+		if err != nil {
+			return nil, err
+		}
+		if current.RoleID == nil || *current.RoleID != role.ID {
+			changedRole = true
+		}
+		next.RoleID = &role.ID
+		next.Role = "agent"
+		if role.Slug == "admin" {
+			next.Role = "admin"
+		}
+	}
+	if input.Password != nil {
+		hash, err := hashPassword(*input.Password)
+		if err != nil {
+			return nil, err
+		}
+		next.PasswordHash = hash
+		changedPassword = true
+	}
+	if input.IsActive != nil {
+		if current.IsActive && !*input.IsActive {
+			changedActive = true
+		}
+		next.IsActive = *input.IsActive
+	}
+	if changedRole || changedActive {
+		if err := s.guardLastAdmin(ctx, tenantID, current, &next); err != nil {
+			return nil, err
+		}
+	}
+	updated, err := s.st.UpdateUser(ctx, tenantID, id, &next)
+	if err != nil {
+		return nil, err
+	}
+	if input.AllowedDeviceIDs != nil {
+		if err := s.st.SetUserDeviceAccess(ctx, tenantID, id, pairs); err != nil {
+			return nil, err
+		}
+		changedDevices = true
+	}
+	if changedRole || changedPassword || changedDevices || changedActive {
+		if _, err := s.st.DeleteAllSessionsForUser(ctx, id, ""); err != nil {
+			return nil, err
+		}
+	}
+	return s.st.SessionUserForUser(ctx, updated)
+}
+
+// DeleteUser deletes a tenant user (by id; cross-tenant → 404).
+// Modifying/deleting an admin-equivalent user without holding all
+// permissions is refused (ErrPrivilegeEscalation, 403). Deleting
+// yourself is refused (ErrCannotDeleteSelf, 400); deleting the last
+// active admin is refused (ErrLastAdminProtected, 400) — when both
+// apply (deleting yourself as the sole admin) the returned error
+// wraps both, so callers can match either. The target's sessions
+// cascade away with the user row.
+func (s *UserService) DeleteUser(ctx context.Context, caller *store.SessionUser, id int64) error {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return err
+	}
+	if isSuper {
+		return store.ErrNotFound
+	}
+	target, err := s.st.GetUserByIDScoped(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if err := s.assertMayModifyTarget(ctx, caller, target); err != nil {
+		return err
+	}
+	var errs []error
+	if caller != nil && caller.User != nil && caller.User.ID == id {
+		errs = append(errs, ErrCannotDeleteSelf)
+	}
+	if err := s.guardLastAdmin(ctx, tenantID, target, nil); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	deleted, err := s.st.DeleteUser(ctx, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// guardLastAdmin refuses when the change would leave the tenant with
+// no active admin: next == nil means "delete target" (the check runs
+// only when the target is active); next != nil means "update target
+// to next" (the check runs only when the target is currently active
+// and next would no longer be an active admin). Non-admin targets
+// always pass.
+func (s *UserService) guardLastAdmin(ctx context.Context, tenantID string, current, next *store.User) error {
+	if !current.IsActive {
+		return nil
+	}
+	currentAdmin, err := s.isAdmin(ctx, current)
+	if err != nil {
+		return err
+	}
+	if !currentAdmin {
+		return nil
+	}
+	if next != nil && next.IsActive {
+		nextAdmin, err := s.isAdmin(ctx, next)
+		if err != nil {
+			return err
+		}
+		if nextAdmin {
+			return nil // still an active admin: fine
+		}
+	}
+	// Otherwise: deactivation, demotion, or deletion of an active
+	// admin — refuse when it would leave no active admin.
+	n, err := s.st.CountActiveAdmins(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if n <= 1 {
+		return ErrLastAdminProtected
+	}
+	return nil
+}
+
+// isAdmin reports whether a user row resolves to the admin system
+// role — read from its role row, never from a hardcoded name alone
+// (R21): the role's slug comes from the DB.
+func (s *UserService) isAdmin(ctx context.Context, user *store.User) (bool, error) {
+	if user.RoleID == nil {
+		return user.Role == "admin", nil
+	}
+	role, err := s.st.GetRoleByID(ctx, *user.RoleID)
+	if err != nil {
+		return false, err
+	}
+	return role.Slug == "admin", nil
+}
+
+// resolveRoleForUser resolves the role for a create/update: an
+// explicit role_id wins (unknown → ErrInvalidRole); else the legacy
+// role enum (admin/agent); else the tenant default role. Assigning
+// an admin-equivalent role (all 31 keys) requires holding all keys
+// itself (Lite's non-admin escalation guard, in set form — R21);
+// any other role may be assigned by anyone the route gate lets
+// through.
+func (s *UserService) resolveRoleForUser(ctx context.Context, caller *store.SessionUser, roleID *int64, legacyRole *string) (*store.Role, error) {
+	if roleID != nil {
+		role, err := s.st.GetRoleByID(ctx, *roleID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, ErrInvalidRole
+			}
+			return nil, err
+		}
+		if err := s.assertMayAssignRole(ctx, caller, role); err != nil {
+			return nil, err
+		}
+		return role, nil
+	}
+	if legacyRole != nil {
+		slug := strings.ToLower(strings.TrimSpace(*legacyRole))
+		if slug != "admin" && slug != "agent" {
+			return nil, ErrInvalidRole
+		}
+		role, err := s.st.GetRoleBySlug(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.assertMayAssignRole(ctx, caller, role); err != nil {
+			return nil, err
+		}
+		return role, nil
+	}
+	role, err := s.st.GetDefaultRole(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.assertMayAssignRole(ctx, caller, role); err != nil {
+		return nil, err
+	}
+	return role, nil
+}
+
+// assertMayAssignRole refuses when the caller would assign an
+// admin-equivalent role (a role holding all 31 keys — the R21
+// set-based form of Lite's "non-admin cannot assign the admin role")
+// without holding all keys itself. Any other role may be assigned by
+// anyone the route gate lets through: Lite's user endpoints guard the
+// admin role specifically, while the subset rule applies to ROLE
+// creation (RoleService.assertMayGrant). Custom roles are
+// tenant-scoped: a role owned by another tenant does not resolve here
+// at all (ErrInvalidRole).
+func (s *UserService) assertMayAssignRole(ctx context.Context, caller *store.SessionUser, role *store.Role) error {
+	if caller == nil {
+		return ErrPrivilegeEscalation
+	}
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return err
+	}
+	if !isSuper && role.TenantID != nil && *role.TenantID != tenantID {
+		return ErrInvalidRole
+	}
+	perms, err := s.st.GetRolePermissions(ctx, role.ID)
+	if err != nil {
+		return err
+	}
+	if holdsAllPermissions(perms) && !holdsAllPermissions(caller.Permissions) {
+		return ErrPrivilegeEscalation
+	}
+	return nil
+}
+
+// assertMayModifyTarget refuses when the caller would modify or delete
+// an admin-equivalent user (holding all 31 keys) without holding all
+// keys itself — the R21 set-based form of Lite's "non-admin cannot
+// modify or delete an admin user".
+func (s *UserService) assertMayModifyTarget(ctx context.Context, caller *store.SessionUser, target *store.User) error {
+	if caller == nil {
+		return ErrPrivilegeEscalation
+	}
+	if holdsAllPermissions(caller.Permissions) {
+		return nil
+	}
+	perms, err := s.targetPermissions(ctx, target)
+	if err != nil {
+		return err
+	}
+	if holdsAllPermissions(perms) {
+		return ErrPrivilegeEscalation
+	}
+	return nil
+}
+
+// targetPermissions resolves a user row's effective permission keys
+// from its role row (legacy rows without role_id resolve through the
+// legacy role column's system role, as store.resolveRole does).
+func (s *UserService) targetPermissions(ctx context.Context, target *store.User) ([]string, error) {
+	if target.RoleID == nil {
+		slug := target.Role
+		if slug != "admin" {
+			slug = "agent"
+		}
+		role, err := s.st.GetRoleBySlug(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		return s.st.GetRolePermissions(ctx, role.ID)
+	}
+	return s.st.GetRolePermissions(ctx, *target.RoleID)
+}
+
+// checkDeviceGrant validates a device grant against the caller's
+// permissions (no DB write — the caller writes the returned pairs
+// after its own row is written). Granting requires accounts:assign
+// (else ErrForbidden). An admin-equivalent caller (all 31 keys) may
+// grant any ids, bare included; any other granter must grant scoped
+// ids (connection::device) only, each pair it already holds, and a
+// non-empty list (Lite assertUserDeviceAccess: a restricted granter
+// granting nothing is the way around the restriction). All failures
+// are ErrForbidden — the grant is a permission check, not a
+// privilege-escalation check.
+func checkDeviceGrant(caller *store.SessionUser, ids []string) ([]store.DeviceAccessPair, error) {
+	if caller == nil || !HasPermission(caller, "accounts:assign") {
+		return nil, ErrForbidden
+	}
+	pairs := store.NormalizeDeviceAccessEntries(ids)
+	if holdsAllPermissions(caller.Permissions) {
+		return pairs, nil
+	}
+	if len(pairs) == 0 {
+		return nil, ErrForbidden
+	}
+	for _, p := range pairs {
+		if p.ConnectionID == "" {
+			return nil, ErrForbidden
+		}
+		held := false
+		for _, heldKey := range caller.AllowedDevicePairs {
+			if heldKey == p.ScopedKey() {
+				held = true
+				break
+			}
+		}
+		if !held {
+			return nil, ErrForbidden
+		}
+	}
+	return pairs, nil
+}
+
+// validateUserCreate checks a create body (Lite createUserBodySchema).
+func validateUserCreate(input UserCreateInput) error {
+	if !usernameRegexp.MatchString(input.Username) {
+		return &ValidationError{Msg: "username must be 3-32 characters and contain only letters, digits, '.', '_' or '-'"}
+	}
+	if len(strings.TrimSpace(input.DisplayName)) < 2 {
+		return &ValidationError{Msg: "display name must be at least 2 characters"}
+	}
+	if len(input.Password) < 8 {
+		return &ValidationError{Msg: "password must be at least 8 characters"}
+	}
+	if input.RoleID != nil && *input.RoleID <= 0 {
+		return &ValidationError{Msg: "role_id must be a positive integer"}
+	}
+	return nil
+}
+
+// validateUserUpdate checks an update body (Lite updateUserBodySchema):
+// at least one field, each present field valid.
+func validateUserUpdate(input UserUpdateInput) error {
+	if input.DisplayName == nil && input.Role == nil && input.RoleID == nil &&
+		input.AllowedDeviceIDs == nil && input.IsActive == nil && input.Password == nil {
+		return &ValidationError{Msg: "at least one field must be provided"}
+	}
+	if input.DisplayName != nil && len(strings.TrimSpace(*input.DisplayName)) < 2 {
+		return &ValidationError{Msg: "display name must be at least 2 characters"}
+	}
+	if input.Password != nil && len(*input.Password) < 8 {
+		return &ValidationError{Msg: "password must be at least 8 characters"}
+	}
+	if input.RoleID != nil && *input.RoleID <= 0 {
+		return &ValidationError{Msg: "role_id must be a positive integer"}
+	}
+	return nil
+}
