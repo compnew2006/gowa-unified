@@ -42,6 +42,13 @@ rollout a single artifact.
    else is rejected with 400 and a clear error naming the rule. Existing
    devices/accounts with non-English names are grandfathered — never
    renamed, never blocked.
+10. When inbound WhatsApp media is downloaded for a tenant's devices,
+    that tenant's real disk footprint is capped: a separate
+    `disk_quota_bytes` per plan (0 = unlimited) limits the tenant's
+    downloaded media; over-quota downloads are skipped (the message
+    itself is still delivered) and one tenant's overage never blocks
+    another tenant. Existing tenants are never instantly flagged
+    over-quota by the new cap.
 
 ## 3. Out of scope (what we will NOT do)
 
@@ -140,6 +147,15 @@ maps GOWA device storage IDs to tenants in the Lite DB.
   Arabic/other-script/symbol/empty/leading-digit names are rejected
   with 400; valid English names create fine; an existing Arabic-named
   device still works untouched.
+- [ ] PR17 — real per-tenant storage limit (owner order 2026-12-11):
+  separate `disk_quota_bytes` caps downloaded media per tenant;
+  over-quota downloads are skipped at download time; usage is
+  computed from a per-tenant media inventory reconciled against disk
+  (no manual counter); existing tenants never instantly flagged —
+  verify: an over-quota tenant's new download is skipped while
+  another tenant's download proceeds; deleting a file lowers the
+  tenant's usage after reconciliation; a tenant with no quota set
+  (0 = unlimited) is unaffected.
 - [ ] Final — whole-branch verify + converge + archive: full gates,
   upstream-merge dry run, smoke boot, tenancy smoke, spec archive.
 
@@ -279,6 +295,68 @@ on every material claim in the plan and in review findings.
   one small test per risky path; the reviewer flags unnecessary code.
   Why: the owner ordered English-only names for new devices/accounts;
   server-side enforcement keeps the rule true regardless of client.
+- **D22 — Real per-tenant storage limit (owner order 2026-12-11 ~22:37
+  EET; PR17, parent rulings R-S1–R-S5).** The gap, verified in code
+  2026-12-11 [مؤكد]: `CheckStorageQuota`
+  (`src/internal/lite/service/tenancy.go:259`) refuses when
+  used+bytes > `plan.StorageQuotaBytes` and 0 = UNLIMITED — but the
+  usage counter is ONLY incremented on send (only caller of the check
+  is `send.go:216`; only caller of `AddStorageUsage` is `send.go:261`,
+  after a successful send) and NOTHING ever decrements it (the store
+  helper supports negative deltas, but zero callers pass one). So
+  `storage_quota_bytes` today counts outbound sent media only, not
+  real disk usage, and inbound downloads are entirely uncounted — one
+  tenant can fill the server disk with inbound WhatsApp downloads.
+  `MaxMediaUploadBytes` (20 MiB per-file send cap, `send.go:47-48`)
+  is separate and stays as-is.
+  (R-S1) Separate field, not a redefinition: the new cap is
+  `plans.disk_quota_bytes`; `storage_quota_bytes` keeps its existing
+  meaning (outbound sent media only). Redefining it would silently
+  change existing plans' meaning — a plan's quota would suddenly also
+  count inbound downloads, potentially flagging tenants over-quota
+  overnight. The disk quota measures inbound media downloaded for the
+  tenant's devices, recorded at download time in a per-tenant media
+  inventory. The Lite DB share is NOT counted in `disk_quota_bytes`:
+  the DB is one shared file (tens of MB vs GBs of media) and
+  per-tenant attribution would need SQLite dbstat; excluded by design,
+  revisit only if DB growth ever matters (separate follow-up).
+  (R-S2) Computed usage, not a manual counter: usage is derived as
+  SUM(size_bytes) over the per-tenant media inventory (path → tenant
+  + size, recorded at download time), reconciled against disk by a
+  periodic job that prunes inventory rows for files no longer on
+  disk. No manual increment/decrement: every delete path (prune
+  script, dedup, manual rm, message delete) is honored automatically
+  at the next reconciliation, because a deleted file's row is pruned
+  and the sum falls. Rejected alternative: decrement-on-delete — the
+  store helper already supports negative deltas yet zero callers use
+  them, and wiring a decrement into every delete path (including the
+  external shell prune script, which cannot touch the Lite DB) would
+  repeat the exact bug class the current counter already has: a
+  missed path inflates usage forever.
+  (R-S3) Enforcement points: primary = at download time, via a
+  minimal Lite-registered guard hook in GOWA's media-download path
+  (same hook-registry precedent as PR6's `client_events.go` — minimal
+  wiring in GOWA-owned code, Lite layer owns the decision). Consulted
+  before bytes are written; when the tenant's computed usage +
+  incoming size would exceed `disk_quota_bytes`, the download is
+  skipped (the message text is still stored/delivered; the media is
+  marked unavailable) and logged. Secondary = periodic enforcement: a
+  periodic job re-measures per-tenant usage from the inventory and
+  logs over-quota tenants (no automatic deletion of existing media).
+  One tenant's overage never blocks another: the guard resolves the
+  tenant from the device and checks only that tenant's usage/quota;
+  the skip applies only to that tenant's devices.
+  (R-S4) 0 = unlimited preserved (same convention as PR2: 0 =
+  unlimited for max_devices, max_users, storage quota). The new field
+  defaults to 0.
+  (R-S5) No existing tenant is instantly flagged: the new field
+  defaults to 0 = unlimited, so no tenant is affected until the
+  super-admin sets a quota; the media inventory starts empty at PR17
+  and is populated only by downloads after PR17 — pre-existing files
+  are grandfathered/uncounted (attribution from disk is impossible
+  per PR14's ruling, so backfill-by-scan is not attempted). When a
+  quota is first set for a tenant, enforcement applies to new
+  downloads only; existing usage is not retroactively counted.
 
 ## Appendix — Uncomfortable truths (Expert Council)
 

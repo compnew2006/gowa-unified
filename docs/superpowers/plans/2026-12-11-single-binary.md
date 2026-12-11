@@ -388,7 +388,28 @@
 - [ ] Step 4: Run tests + `go vet` — expect PASS.
 - [ ] Step 5: Commit on branch `feat/lite-pr16-english-names`, push, `gh pr create`, merge when gates are green. Record diff surface.
 
-### Task 17: Final — whole-branch verify + converge + archive
+### Task 17: PR17 — real per-tenant storage limit (disk quota)
+
+**Files:**
+- Create/modify: disk-quota enforcement in `src/internal/lite/service/` + `src/internal/lite/store/` (exact files confirmed by the implementer — likely a disk-quota check beside PR2's `CheckStorageQuota` in `service/tenancy.go`, a per-tenant media-inventory repo in `store/`, and a periodic reconciliation job in `jobs/` reusing an existing tick pattern — do NOT invent a second quota system; reuse the existing quota machinery: `planForQuota`, `QuotaError`, the `plans` table).
+- Modify (minimal wiring only): the GOWA media-download path — a Lite-registered guard hook consulted before bytes are written, same hook-registry precedent as PR6's `src/infrastructure/whatsapp/client_events.go` (Lite layer owns the allow/skip decision; GOWA-owned code only calls the hook). The implementer must verify the exact download call sites first (PR14 report §3 lists the writers: `event_message.go` ExtractMedia → `statics/media`; `handleImageMessage` → `storages/` flat files; scheduled/newsletter writers) and the size information available at each site.
+- Test: `src/internal/lite/service/` + `src/internal/lite/store/` + `src/internal/lite/jobs/` tests for the quota check, the inventory, and reconciliation (new test files only where no suitable file exists).
+
+**Interfaces:**
+- Consumes: PR2 plans/tenancy (`plans` table, `planForQuota`, `QuotaError`), PR4 devices (device → tenant mapping), PR6 ingest (message/device context), PR14 dedup (media dir + inventory precedent)
+- Produces: `plans.disk_quota_bytes` enforcement at download time + computed per-tenant disk usage + periodic reconciliation
+- Tenancy: the media inventory is tenant-scoped (`tenant_id` NOT NULL); the guard resolves the tenant from the device and checks only that tenant's usage/quota; one tenant's overage never blocks another tenant. Cross-tenant test: tenant A over quota → A's download skipped, B's download proceeds; A's inventory rows invisible to B.
+
+**Steps:**
+- [ ] Step 1: Verify the GOWA media-download call sites from code (do not guess) + the size information available at each site + the existing quota machinery to reuse. Write failing tests: over-quota download skipped (message still stored); other tenant unaffected; deleting a file lowers usage after reconciliation; pre-existing (grandfathered) files uncounted; 0 = unlimited unaffected. Include the cross-tenant test.
+- [ ] Step 2: Run tests — expect FAIL.
+- [ ] Step 3: Implement (minimal code to pass — Ponytail-full; no automatic deletion of existing media; no rebuild of the vendored Lite UI).
+- [ ] Step 4: Run tests + `go vet` — expect PASS.
+- [ ] Step 5: Commit on branch `feat/lite-pr17-disk-quota`, push, `gh pr create`, merge when gates are green. Record diff surface.
+
+**Migration:** 014 (next number; PR15 is 013, PR16 has no migration): `plans.disk_quota_bytes` (INTEGER, default 0 = unlimited) + the per-tenant media-inventory table (`tenant_id` NOT NULL). Update the inventory comment block atop `src/internal/lite/store/migrations.go` (PR17 owns these; do NOT re-create tables owned by earlier PRs). `storage_quota_bytes` keeps its existing meaning — do NOT redefine it.
+
+### Task 18: Final — whole-branch verify + converge + archive
 
 **Files:**
 - Modify: `PROGRESS.md` (all items DONE, final diff surface, upstream merge result)
@@ -409,8 +430,8 @@
 
 ## Self-Review (plan vs spec)
 
-- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 17 step 4. §2.7 (gates) → per-PR gates + Task 17 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 17 step 6. §2.9 (English-only names) → PR16 (Task 16).
+- Spec §2.1 (zero-config boot) → PR1 + smoke steps. §2.2 (auth) → PR3 + PR9. §2.3 (inbox live) → PR5 + PR6. §2.4 (send) → PR6. §2.5 (schedules/canned/groups/notes/analytics/hours) → PR7, PR8, PR10, PR11, PR12, PR13. §2.6 (upstream merge) → per-PR diff surface + Task 18 step 4. §2.7 (gates) → per-PR gates + Task 18 step 3. §2.8 (tenancy) → PR2 (model + super-admin) + PR3 (expiry block) + per-PR leak tests + Task 18 step 6. §2.9 (English-only names) → PR16 (Task 16). §2.10 (real storage limit) → PR17 (Task 17).
 - Spec §3 out-of-scope items have no task (by design): no Lite Node code moves; no admin-assign; no gowa-ui removal; billing/payment collection (super-admin assigns plans manually); no live deploy. The silo model is a deployment option, not the product model.
 - Type/signature consistency: every task's Produces block names the exact symbols the next task Consumes; the implementer's report must record the actual signatures, and the next task's brief carries them verbatim.
 - Review Focus: all eight failure modes have owning tasks with tests (PR3, PR5, PR6, PR7, PR3/PR15, tenancy leak per PR, quotas in PR4/PR9/PR6, expiry in PR3).
-- Proportion: the plan is longer than the spec because 17 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
+- Proportion: the plan is longer than the spec because 18 PRs need exact file paths; no task transcribes implementation bodies — bodies are the implementer's job.
