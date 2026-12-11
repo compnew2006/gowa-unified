@@ -215,6 +215,54 @@ func (s *Store) MaxCachedSeq(ctx context.Context) (int64, error) {
 	return max.Int64, nil
 }
 
+// ListCachedGroupChatRefs lists the distinct group chats
+// (chat_jid LIKE '%@g.us') with cached messages for one tenant (PR11
+// groups unread: Lite getGroupUnreadSummaryForUser counts group chats
+// from the message cache, never from a live WhatsApp call). A
+// non-empty pairs list scopes to those (connection_id, device_id)
+// pairs (same pairClause shape as CountCachedMessagesByDay); empty
+// pairs mean unrestricted. Ordered for deterministic tests.
+func (s *Store) ListCachedGroupChatRefs(ctx context.Context, tenantID string, pairs []DeviceAccessPair) ([]CachedChatRef, error) {
+	args := []any{tenantID}
+	pairSQL := ""
+	if len(pairs) > 0 {
+		var sb strings.Builder
+		sb.WriteString(" AND (connection_id, device_id) IN (")
+		for i, p := range pairs {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("(?, ?)")
+			args = append(args, p.ConnectionID, p.DeviceID)
+		}
+		sb.WriteString(")")
+		pairSQL = sb.String()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT connection_id, device_id, chat_jid
+FROM cached_messages
+WHERE tenant_id = ? AND chat_jid LIKE '%@g.us'`+pairSQL+`
+ORDER BY connection_id, device_id, chat_jid`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []CachedChatRef
+	for rows.Next() {
+		var ref CachedChatRef
+		if err := rows.Scan(&ref.ConnectionID, &ref.DeviceID, &ref.ChatJID); err != nil {
+			return nil, err
+		}
+		out = append(out, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []CachedChatRef{}
+	}
+	return out, nil
+}
+
 // CountCachedMessagesByDay counts cached messages in one direction
 // inside a [startMs, endMs) window (PR10 analytics, Lite
 // countMessagesToday in server/db/analytics-repo.ts): tenant-scoped,
