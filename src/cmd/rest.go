@@ -307,7 +307,8 @@ var liteStore *litestore.Store
 // and mounts the Lite /api group on apiGroup. PR2 mounts the tenancy and
 // super-admin routes; PR3 adds the auth routes and guards /api/admin
 // with RequireAuth + RequireSuperAdmin (the single seam that closes the
-// PR2 interim where /api/admin was unauthenticated). Every later PR
+// PR2 interim where /api/admin was unauthenticated). PR4 adds the device
+// + gateway-connection routes, also behind RequireAuth. Every later PR
 // extends this function with its own Register*Routes call — the mount
 // itself never moves. A failure here is non-fatal by design (fix round
 // 1, Finding 1): the caller logs it and continues without the Lite /api
@@ -319,6 +320,19 @@ var liteStore *litestore.Store
 //	RegisterAuthRoutes(api, auth)                        // login/setup/status public, rest behind RequireAuth
 //	RegisterTenancyRoutes(api.Group("", auth.RequireAuth), tenants)
 //	RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
+//
+// Exact mount (PR4 — added below):
+//
+//	authed := api.Group("", auth.RequireAuth)
+//	RegisterTenancyRoutes(authed, tenants)
+//	RegisterDeviceRoutes(authed, devices)
+//	RegisterGatewayRoutes(authed, gateways)
+//	RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
+//	  — the admin group LAST: Fiber v3 registers group middleware as a
+//	  USE route at the group's prefix, and it runs for every route
+//	  registered AFTER it on the same parent (same reason the
+//	  device-scoped group must stay last in restServer). Any route
+//	  mounted after the admin group would silently require super-admin.
 func registerLiteAPI(apiGroup fiber.Router) error {
 	st, err := litestore.OpenLiteDB(litestore.DefaultLiteDBPath())
 	if err != nil {
@@ -328,6 +342,8 @@ func registerLiteAPI(apiGroup fiber.Router) error {
 	tenants := liteservice.NewTenantService(st)
 	plans := liteservice.NewPlanService(st)
 	auth := liteservice.NewAuthService(st, tenants)
+	gateways := liteservice.NewGatewayService(st)
+	devices := liteservice.NewDeviceService(st, tenants, deviceUsecase, gateways)
 	// Boot guard (spec D6, Lite Task 1.4/S7): ADMIN_PASSCODE is a
 	// first-admin bootstrap credential only. Once a super-admin exists
 	// it is dead — it can neither bootstrap nor log anyone in — so a
@@ -341,7 +357,13 @@ func registerLiteAPI(apiGroup fiber.Router) error {
 	}
 	api := apiGroup.Group("/api")
 	litehandler.RegisterAuthRoutes(api, auth)
-	litehandler.RegisterTenancyRoutes(api.Group("", auth.RequireAuth), tenants)
+	// One shared authed group for the tenant-scoped routes; the admin
+	// group is mounted LAST (see the comment above — its middleware
+	// would otherwise leak onto routes registered after it).
+	authed := api.Group("", auth.RequireAuth)
+	litehandler.RegisterTenancyRoutes(authed, tenants)
+	litehandler.RegisterDeviceRoutes(authed, devices)
+	litehandler.RegisterGatewayRoutes(authed, gateways)
 	litehandler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 	return nil
 }

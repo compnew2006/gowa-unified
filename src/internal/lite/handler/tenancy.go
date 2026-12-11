@@ -4,7 +4,9 @@
 // 404 (spec D16/R-T4 — cross-tenant access is a 404, never a 403);
 // *service.QuotaError → 409 QUOTA_EXCEEDED; *service.TenantExpiredError →
 // 403 TENANT_EXPIRED; service.ErrNoPlan → 409 NO_PLAN;
-// *service.ValidationError → 400 VALIDATION_ERROR; anything else → 500.
+// *service.ValidationError → 400 VALIDATION_ERROR;
+// *service.GatewayError → its status + code (gateway registry / remote
+// calls); anything else → 500.
 package handler
 
 import (
@@ -22,6 +24,7 @@ func writeError(c fiber.Ctx, err error) error {
 	var qErr *service.QuotaError
 	var expErr *service.TenantExpiredError
 	var valErr *service.ValidationError
+	var gwErr *service.GatewayError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
@@ -30,6 +33,14 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.As(err, &qErr):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "QUOTA_EXCEEDED", "message": qErr.Error(),
+		})
+	case errors.As(err, &gwErr):
+		status := gwErr.Status
+		if status == 0 {
+			status = fiber.StatusBadGateway
+		}
+		return c.Status(status).JSON(fiber.Map{
+			"code": gwErr.Code, "message": gwErr.Msg,
 		})
 	case errors.As(err, &expErr):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
