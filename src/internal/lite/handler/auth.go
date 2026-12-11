@@ -17,20 +17,28 @@ import (
 // publicUserResponse is Lite's PublicUser wire shape (toPublicUser),
 // plus the tenant scope this repo adds: tenant_id is null for the
 // platform super-admin. The password hash is never rendered.
+// allowed_device_ids / allowed_device_pairs are always present (empty
+// arrays until a later PR implements device scoping): Lite's PublicUser
+// declares them and the vendored UI dereferences allowed_device_ids
+// unconditionally in hasSameAccessScope (src/stores/auth.ts), so
+// omitting them throws a TypeError after login (review round 1,
+// Critical 1).
 type publicUserResponse struct {
-	ID          int64    `json:"id"`
-	TenantID    *string  `json:"tenant_id"`
-	Username    string   `json:"username"`
-	DisplayName string   `json:"display_name"`
-	Role        string   `json:"role"`
-	RoleID      *int64   `json:"role_id"`
-	RoleSlug    string   `json:"role_slug"`
-	RoleName    string   `json:"role_name"`
-	Permissions []string `json:"permissions"`
-	IsActive    bool     `json:"is_active"`
-	CreatedAt   string   `json:"created_at"`
-	Theme       string   `json:"theme"`
-	Language    string   `json:"language"`
+	ID                 int64    `json:"id"`
+	TenantID           *string  `json:"tenant_id"`
+	Username           string   `json:"username"`
+	DisplayName        string   `json:"display_name"`
+	Role               string   `json:"role"`
+	RoleID             *int64   `json:"role_id"`
+	RoleSlug           string   `json:"role_slug"`
+	RoleName           string   `json:"role_name"`
+	Permissions        []string `json:"permissions"`
+	AllowedDeviceIDs   []string `json:"allowed_device_ids"`
+	AllowedDevicePairs []string `json:"allowed_device_pairs"`
+	IsActive           bool     `json:"is_active"`
+	CreatedAt          string   `json:"created_at"`
+	Theme              string   `json:"theme"`
+	Language           string   `json:"language"`
 }
 
 func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
@@ -42,6 +50,7 @@ func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
 		ID: su.User.ID, TenantID: su.TenantID, Username: su.User.Username,
 		DisplayName: su.User.DisplayName, Role: su.User.Role, RoleID: su.User.RoleID,
 		RoleSlug: su.RoleSlug, RoleName: su.RoleName, Permissions: perms,
+		AllowedDeviceIDs: []string{}, AllowedDevicePairs: []string{},
 		IsActive: su.User.IsActive, CreatedAt: formatTime(su.User.CreatedAt),
 		Theme: su.Theme, Language: su.Language,
 	}

@@ -78,7 +78,20 @@ func setupSuperAdmin(t *testing.T, app *fiber.App, passcode string) string {
 	results, _ := body["results"].(map[string]any)
 	token, _ := results["token"].(string)
 	require.NotEmpty(t, token)
+	user, _ := results["user"].(map[string]any)
+	requireDeviceScopeFields(t, user)
 	return token
+}
+
+// requireDeviceScopeFields asserts Lite's PublicUser device-scope
+// fields are present as empty arrays (review round 1, Critical 1):
+// the vendored UI dereferences allowed_device_ids unconditionally in
+// hasSameAccessScope, so a missing field throws after login. Device
+// scoping itself lands in a later PR; until then both are [].
+func requireDeviceScopeFields(t *testing.T, user map[string]any) {
+	t.Helper()
+	require.Equal(t, []any{}, user["allowed_device_ids"])
+	require.Equal(t, []any{}, user["allowed_device_pairs"])
 }
 
 func mustTenantAdminHTTP(t *testing.T, st *store.Store, name, username string, expiresAt *time.Time) {
@@ -106,6 +119,7 @@ func TestAuthLoginFlow(t *testing.T) {
 	user, _ := results["user"].(map[string]any)
 	require.Equal(t, "login-admin", user["username"])
 	require.NotContains(t, user, "password_hash")
+	requireDeviceScopeFields(t, user)
 	// The vendored Lite UI login expects the gowa_session cookie
 	// (Lite server/middleware/auth.ts) AND the token in the body
 	// (src/lib/http.ts sends Bearer from the auth store).
@@ -119,6 +133,7 @@ func TestAuthLoginFlow(t *testing.T) {
 	require.Equal(t, "login-admin", meUser["username"])
 	require.NotNil(t, meUser["tenant_id"])
 	require.NotContains(t, meUser, "password_hash")
+	requireDeviceScopeFields(t, meUser)
 
 	// Wrong password → 401 INVALID_CREDENTIALS (Lite semantics).
 	status, body, _ = doReq(t, app, "POST", "/api/auth/login",
