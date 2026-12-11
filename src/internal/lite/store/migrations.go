@@ -50,7 +50,9 @@ import (
 //   - PR14 (dedup): media_dedup. Created by migration 012; no later PR
 //     re-creates it.
 //   - PR15 (backups/settings): settings (per-tenant: key becomes
-//     (tenant_id, key)), user_preferences.
+//     (tenant_id, key)). Created by migration 013; no later PR
+//     re-creates it. user_preferences is NOT re-created here — PR3
+//     created it in migration 002 (PR3 R2).
 //
 // Auth inventory (PR3, Step 1).
 //
@@ -1054,14 +1056,48 @@ CREATE INDEX IF NOT EXISTS idx_media_dedup_tenant_sha256
   ON media_dedup(tenant_id, sha256);
 `,
 	},
+	{
+		version: 13,
+		name:    "013_settings",
+		sql: `
+-- PR15 settings KV (Lite server/db/schema.ts:136-140 settings DDL:
+-- key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT).
+-- Adapted per-tenant (spec D15/R-T3): the PRIMARY KEY is
+-- (tenant_id, key), so two tenants may hold the same key with
+-- different values and every read/write is tenant-scoped (R-T4).
+-- updated_at is INTEGER unix seconds per the Go convention.
+-- user_preferences is deliberately NOT re-created here: PR3
+-- created it in migration 002 (PR3 R2).
+CREATE TABLE IF NOT EXISTS settings (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_settings_tenant_id ON settings(tenant_id);
+`,
+	},
 }
+
+// MigrationBackupHook, when set, runs once before the first pending
+// migration transaction (PR15: the pre-migration backup — Lite
+// server/db/migrate-multi-gateway.ts makeBackup). It receives the
+// database path and the first pending migration's version/name. A
+// hook error aborts the open before any migration applies, so a
+// failed migration can never run without its backup already on disk.
+// Set by cmd/rest.go at boot (jobs.BackupBeforeMigration); nil in
+// tests and in any other opener, where migrations run unbacked.
+var MigrationBackupHook func(dbPath string, version int, name string) error
 
 // applyMigrations applies, in order and each inside its own transaction,
 // every migration whose version is not recorded in schema_migrations.
 // It is idempotent: re-opening an up-to-date database applies nothing.
-// (Backup-before-migration lands in PR15; until then a failed migration
-// leaves the database untouched because its transaction rolls back.)
-func applyMigrations(db *sql.DB) error {
+// Before the first pending migration, MigrationBackupHook (when set)
+// takes the pre-migration backup; a failed migration still leaves
+// that backup file in place, and a failed hook aborts before any
+// migration transaction starts.
+func applyMigrations(db *sql.DB, dbPath string) error {
 	if _, err := db.Exec(`
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -1070,6 +1106,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 )`); err != nil {
 		return fmt.Errorf("lite store: create schema_migrations: %w", err)
 	}
+	// Collect the pending migrations first: the backup hook runs
+	// once per open, before the first of them — not once per
+	// migration (a fresh install would otherwise write 13 backups
+	// of an empty database).
+	var pending []migration
 	for _, m := range migrations {
 		var exists int
 		err := db.QueryRow(
@@ -1078,9 +1119,17 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if err != nil {
 			return fmt.Errorf("lite store: check migration %d: %w", m.version, err)
 		}
-		if exists > 0 {
-			continue
+		if exists == 0 {
+			pending = append(pending, m)
 		}
+	}
+	if len(pending) > 0 && MigrationBackupHook != nil {
+		if err := MigrationBackupHook(dbPath, pending[0].version, pending[0].name); err != nil {
+			return fmt.Errorf("lite store: pre-migration backup before migration %d (%s): %w",
+				pending[0].version, pending[0].name, err)
+		}
+	}
+	for _, m := range pending {
 		if m.disableFK {
 			// Step 1 of the 12-step rebuild: foreign keys OFF
 			// BEFORE the transaction starts — the pragma is a

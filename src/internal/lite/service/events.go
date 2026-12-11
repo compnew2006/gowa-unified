@@ -103,6 +103,14 @@ type EventIngest struct {
 	// once at boot, before the worker starts.
 	BusinessHoursHook func(ctx context.Context, tenantID string, evt IngestEvent)
 
+	// CloseRatingHook, when set, is called after a MESSAGE_RECEIVED
+	// is persisted and broadcast (PR15: Lite captureChatCloseRating
+	// via chat-sync.ts — a customer's 1–5 reply to a sent prompt
+	// records the rating). Same fail-silent contract as
+	// BusinessHoursHook (see
+	// LifecycleService.HandleCloseRatingIngest).
+	CloseRatingHook func(ctx context.Context, tenantID string, evt IngestEvent)
+
 	queueSize int
 	queue     chan IngestEvent
 	done      chan struct{}
@@ -224,6 +232,12 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		// acts on MESSAGE_RECEIVED, and is fail-silent by contract.
 		if e.BusinessHoursHook != nil {
 			e.BusinessHoursHook(ctx, tenantID, evt)
+		}
+		// PR15: the close-rating capture hook runs after the message
+		// was persisted (Lite chat-sync.ts — a "5" reply to a sent
+		// prompt records the rating). Fail-silent by contract.
+		if e.CloseRatingHook != nil {
+			e.CloseRatingHook(ctx, tenantID, evt)
 		}
 		return nil
 	case "MESSAGE_REVOKED":

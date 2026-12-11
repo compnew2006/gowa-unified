@@ -84,7 +84,7 @@ func OpenLiteDB(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := applyMigrations(db); err != nil {
+	if err := applyMigrations(db, path); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

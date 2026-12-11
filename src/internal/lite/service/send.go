@@ -107,6 +107,26 @@ type SendService struct {
 	chatter   LiteChatter
 	hub       ws.Broadcaster
 	deviceCtx EmbeddedDeviceContext
+
+	// policyEnforcer, when set, enforces the inbox policy before
+	// a user send (PR15: Lite enforceInboxPolicyBeforeSend, wired
+	// from cmd/rest.go to LifecycleService.EnforceSendPolicy).
+	// System sends (rating prompts) bypass it via SendSystemText.
+	policyEnforcer func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error
+}
+
+// SetPolicyEnforcer wires the inbox-policy hook (nil disables it).
+func (s *SendService) SetPolicyEnforcer(fn func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error) {
+	s.policyEnforcer = fn
+}
+
+// SendSystemText sends one text message as the system (PR15: the
+// close-rating prompt). It skips the inbox-policy enforcement —
+// the prompt goes to a closed chat, which the policy blocks for
+// users by design — but keeps idempotency, tenancy and caching.
+// The caller passes a fresh idempotency key per attempt.
+func (s *SendService) SendSystemText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error) {
+	return s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, "", idempotencyKey, false)
 }
 
 // NewSendService builds the send service. sender/messenger/chatter are
@@ -122,6 +142,12 @@ func NewSendService(st *store.Store, tenants *TenantService, devices *DeviceServ
 // A gateway timeout returns status "unknown" with no error (the
 // message may already have gone out).
 func (s *SendService) SendText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey string) (SendResult, error) {
+	return s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey, true)
+}
+
+// sendText is SendText with the policy switch: user sends enforce
+// the inbox policy (PR15), system sends do not.
+func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey string, enforcePolicy bool) (SendResult, error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return SendResult{}, &ValidationError{Msg: "message is required"}
@@ -129,6 +155,11 @@ func (s *SendService) SendText(ctx context.Context, userID int64, deviceID, chat
 	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
 	if err != nil {
 		return SendResult{}, err
+	}
+	if enforcePolicy && s.policyEnforcer != nil {
+		if err := s.policyEnforcer(ctx, userID, deviceID, chatJID, connectionID); err != nil {
+			return SendResult{}, err
+		}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
 	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text"}
@@ -212,6 +243,11 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
 	if err != nil {
 		return SendResult{}, err
+	}
+	if s.policyEnforcer != nil {
+		if err := s.policyEnforcer(ctx, userID, deviceID, chatJID, connectionID); err != nil {
+			return SendResult{}, err
+		}
 	}
 	if err := s.tenants.CheckStorageQuota(ctx, tenantID, size); err != nil {
 		return SendResult{}, err

@@ -323,6 +323,11 @@ func TestRatingsRecordedOnce(t *testing.T) {
 	svc := env.svc
 	now := time.Now()
 
+	// PR15: a close queues a rating only when the close-rating
+	// setting is enabled (Lite queueChatCloseRating) — enable it
+	// first, or the closes below queue nothing.
+	enableCloseRating(t, env)
+
 	_, err := svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
 	closed, err := svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})

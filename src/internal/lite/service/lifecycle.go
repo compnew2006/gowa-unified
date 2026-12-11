@@ -52,13 +52,14 @@ import (
 // Stage 6/F3).
 //
 // Ratings: closing a chat queues a close rating (48h window, Lite
-// RATING_WINDOW_MS) unless the chat is blocked. The WhatsApp prompt
-// send itself is DEFERRED (see QueueCloseRating note in the service
-// below): it needs the close-rating settings (enabled flag +
-// prompt text) that live in the PR15 settings table, so until PR15
-// the queued row stays dormant and no prompt goes out. Recording a
-// rating is idempotent — one rating per close, a second record for
-// the same close answers "duplicate" and creates no second row.
+// RATING_WINDOW_MS) when the close-rating setting is enabled for the
+// device (PR15: queueChatCloseRating reads
+// close_rating_enabled:<pair>), unless the chat is blocked — and the
+// prompt itself is then sent over the gateway
+// (sendChatCloseRatingPrompt), with the 1m/5m/15m/1h retry backoff
+// until 24h. Recording a rating is idempotent — one rating per
+// close, a second record for the same close answers "duplicate" and
+// creates no second row.
 //
 // Remote sync (Lite chat-state-sync.ts applyChatStateWithRemoteSync
 // + gowa-guards.ts trySyncRemoteChatState): archive/pin attempt the
@@ -117,6 +118,10 @@ type LifecycleService struct {
 	chats     LiteChatStateUsecase
 	deviceCtx EmbeddedDeviceContext
 	hub       ws.Broadcaster
+
+	// ratingPromptSender sends the close-rating prompt (PR15);
+	// nil = no prompt goes out (queued rows stay dormant).
+	ratingPromptSender RatingPromptSender
 }
 
 // NewLifecycleService builds the service. chats is GOWA's chat
@@ -691,18 +696,10 @@ func (s *LifecycleService) ReleaseChat(ctx context.Context, user *store.SessionU
 // CloseChat closes a chat (Lite closeChat). A second close of an
 // already-closed chat is a no-op returning the assignment (no new
 // event, no new rating — Lite returns the existing row). Closing
-// queues a close rating for the chat (48h window) unless it is
-// blocked.
-//
-// Rating prompt send: DEFERRED to PR15. Lite queues only when the
-// close-rating setting is enabled for the device
-// (queueChatCloseRating reads close_rating_enabled:<pair>), and the
-// prompt itself is a WhatsApp message sent over the gateway. The
-// setting lives in the PR15 settings table, which does not exist
-// yet — so this PR queues the row (dormant: no prompt goes out, the
-// row expires after 48h) and the prompt-send step claims queued
-// rows when it lands. The queue is the durable part; nothing is
-// presented to the customer until the send exists.
+// queues a close rating for the chat (48h window) when the
+// close-rating setting is enabled for the device, and sends the
+// WhatsApp prompt (PR15: sendChatCloseRatingPrompt); a failed send
+// re-queues with backoff and never fails the close itself.
 func (s *LifecycleService) CloseChat(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string, opts LifecycleActionOptions) (*CloseResult, error) {
 	tenantID, err := s.tenantForLifecycle(ctx)
 	if err != nil {
@@ -768,29 +765,43 @@ func (s *LifecycleService) CloseChat(ctx context.Context, user *store.SessionUse
 	}
 	queued := false
 	if event != nil && isIndividualChat(chatJID) {
-		blocked, err := s.st.IsChatBlocked(ctx, tenantID, connID, storageID, chatJID)
+		// PR15: Lite queues only when the close-rating setting is
+		// enabled for the device (queueChatCloseRating reads
+		// close_rating_enabled:<pair>).
+		enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, connID, storageID)
 		if err != nil {
 			return nil, err
 		}
-		if !blocked {
-			ratedID := ratedUserID
-			err := s.st.QueueCloseRating(ctx, tenantID, &store.CloseRating{
-				ClosedEventID:  event.ID,
-				ConnectionID:   connID,
-				DeviceID:       storageID,
-				ChatJID:        chatJID,
-				RatedUserID:    &ratedID,
-				RatedUserName:  ratedUserName,
-				ClosedByUserID: &actorID,
-				ExpiresAtMs:    now.Add(RatingWindow).UnixMilli(),
-			})
+		if enabled {
+			blocked, err := s.st.IsChatBlocked(ctx, tenantID, connID, storageID, chatJID)
 			if err != nil {
 				return nil, err
 			}
-			queued = true
+			if !blocked {
+				ratedID := ratedUserID
+				err := s.st.QueueCloseRating(ctx, tenantID, &store.CloseRating{
+					ClosedEventID:  event.ID,
+					ConnectionID:   connID,
+					DeviceID:       storageID,
+					ChatJID:        chatJID,
+					RatedUserID:    &ratedID,
+					RatedUserName:  ratedUserName,
+					ClosedByUserID: &actorID,
+					ExpiresAtMs:    now.Add(RatingWindow).UnixMilli(),
+				})
+				if err != nil {
+					return nil, err
+				}
+				queued = true
+			}
 		}
 	}
 	s.broadcastLifecycle(tenantID, saved, event)
+	if queued && event != nil {
+		// PR15: send the prompt now (best-effort — a failed send
+		// re-queues with backoff and never fails the close).
+		s.sendQueuedRatingPrompt(ctx, tenantID, event.ID, actorID)
+	}
 	return &CloseResult{Assignment: saved, Event: event, RatingQueued: queued}, nil
 }
 

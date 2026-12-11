@@ -37,6 +37,7 @@ func writeError(c fiber.Ctx, err error) error {
 	var valErr *service.ValidationError
 	var gwErr *service.GatewayError
 	var invPermErr *service.InvalidPermissionError
+	var polErr *service.PolicyError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
@@ -131,6 +132,16 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.Is(err, store.ErrLastActiveSuperAdmin):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"code": "LAST_SUPER_ADMIN_PROTECTED", "message": err.Error(),
+		})
+	case errors.As(err, &polErr):
+		// PR15 inbox-policy refusal (Lite chat-lifecycle-policy.ts
+		// codes): the policy error carries its own code + status.
+		status := polErr.Status
+		if status == 0 {
+			status = fiber.StatusConflict
+		}
+		return c.Status(status).JSON(fiber.Map{
+			"code": polErr.Code, "message": polErr.Error(),
 		})
 	case errors.Is(err, service.ErrForbidden):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
