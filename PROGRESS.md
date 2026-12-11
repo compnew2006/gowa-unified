@@ -57,8 +57,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 14 | PR11 groups | DONE 2026-12-11 (PR #12, merge 0e5e835; CI green — Go 2m9s, frontend 12s) |
 | 15 | PR12 notes/ratings/chat lifecycle | DONE 2026-12-11 (PR #13, merge e9429b7; CI green — Go 2m53s, frontend 16s) |
 | 16 | PR13 business hours | DONE 2026-12-11 (PR #14, merge a4dea54; CI green — Go 2m30s, frontend 11s) |
-| 17 | PR14 dedup job | IN PROGRESS (branch feat/lite-pr14-dedup) |
-| 18 | PR15 backups + settings | TODO |
+| 17 | PR14 dedup job | DONE 2026-12-11 (PR #15, merge 935cee9; CI green — Go 2m46s, frontend 23s) |
+| 18 | PR15 backups + settings | IN PROGRESS (branch feat/lite-pr15-backups-settings) |
 | 19 | Final verify + converge + archive | TODO |
 
 **Decisions log**
@@ -436,6 +436,34 @@ serves the Lite UI + GOWA API with no extra setup.
   files under `src/internal/lite/*`. Deferred: daily-reset routes,
   call auto-reject routes (settings in PR15 KV), inbox-policy +
   close-ratings (PR15), close-rating prompt send (PR15).
+- 2026-12-11 (PR14 merged): PR #15, merge 935cee9. Media dedup job
+  (spec §2.2/§2.3, D9, D13–D20): DedupJob (Start/Stop/Sweep) +
+  tenant-scoped media_dedup repo + migration 012; SHA-256 streaming
+  hash, backup-rename-then-link, never delete the last copy, skip
+  files < 60s, 15-min sweep, first run 5 min after boot,
+  LITE_DEDUP_DRY_RUN, overlap guard. Media dir verified from code:
+  statics/media (config.PathMedia), whole tree recursively. Tenant
+  ruling: a file's tenant cannot be decided from disk, so the job is
+  bound to one (tenantID, dir) pair and wiring starts it only while
+  exactly one tenant exists (boot + per-tick re-check; second tenant
+  pauses it). Review NEEDS FIXES (0 Critical, 1 Important
+  report-only, 1 Minor deferred) → fix round 1/5 (report-only:
+  §3 was wrong — scheduled sends live in
+  storages/scheduled/<jobID>/ and incoming images are also
+  downloaded to storages/ flat files with no cleanup; §3 corrected,
+  storages/ coverage gap recorded as a deferred design decision) →
+  scoped re-review GO (both claims confirmed independently against
+  the code; 4 non-blocking nits recorded for final triage, incl. the
+  appendix's wrong worktree location for the report diff). CI green
+  (Go 2m46s, Frontend 23s). Merged main verified locally (build/vet
+  OK, lite+cmd tests pass on rerun — one merged-main run flaked on
+  a handler load flake, passes standalone; sandbox load contention).
+  Worktree removed, branch deleted. Diff surface vs upstream:
+  1 modified GOWA-owned file (`src/cmd/rest.go`, +49/−0 wiring
+  only) + new/changed files under `src/internal/lite/*`. Deferred:
+  per-tenant media roots (needs an owner decision on media layout),
+  pre-migration backup hook for 012 (PR15), no dedup HTTP API, no
+  senditems/qrcode dedup.
 
 **License fix 2026-12-11 (owner order — most important)**
 - CONTRADICTION FOUND (owner): GitHub shows the repo as MIT (GOWA LICENCE.txt), but the vendored Gowa-Lite UI (Lite @0814ff8) is Proprietary — evaluation only, no commercial/production/distribution/hosting use without a written commercial license from @compnew2006 (the owner himself). PROGRESS.md wrongly said "both parents public/MIT" — corrected above.

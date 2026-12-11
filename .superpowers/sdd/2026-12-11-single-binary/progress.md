@@ -928,3 +928,29 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   review-report-only-b00203a..fix1.diff) — report-only verification
   of both claims + exhaustiveness + deferred decision + report-only
   proof.
+- Task 14: scoped re-review GO (report task-14-re-review.md): both
+  claims CONFIRMED independently against the code (scheduled sends in
+  storages/, incoming images to storages/ with no cleanup — re-reviewer
+  grepped every os.Remove site in src/); exhaustiveness CONFIRMED;
+  deferred decision CONFIRMED in §10. 4 non-blocking nits recorded for
+  final triage (appendix wrongly locates the report diff in the
+  worktree; garbageCollectAssets cited :404, defined :403; "no cleanup"
+  enumeration incomplete; "Further sweep" omits root.go:823
+  CreateFolder). Scope confirmed report-only; M-1 untouched.
+- Task 14: PR #15 merged (merge 935cee9). Coordinator gates: build/vet
+  OK, lite+cmd tests OK, full suite green except the sandbox-only
+  usecase failure + one TestScheduleInboxRoutes load flake (passes
+  standalone), rebuild check OK. CI green (Go 2m46s, Frontend 23s).
+  Merged main verified locally (build/vet OK, lite+cmd tests pass on
+  rerun — one merged-main run flaked on a handler load flake, passes
+  standalone; sandbox load contention). Worktree removed, branch
+  deleted (local + remote). PROGRESS.md updated (PR14 DONE, PR15 IN
+  PROGRESS).
+- Task 15: brief written (task-15-brief.md, Ponytail rules included);
+  implementer + reviewer to be dispatched. PR15 carries: backups
+  (6h + pre-migration, VACUUM INTO semantics) + settings KV/API,
+  PR12 carry-overs (inbox-policy routes + send-path enforcement,
+  close-ratings routes, close-rating prompt send), PR13 call
+  auto-reject settings/routes, PR14 pre-migration hook, and the
+  LICENSE-GOWA-LITE rebuild freshness item. Daily-reset routes
+  explicitly NOT PR15 (later account-routes PR).
