@@ -54,8 +54,8 @@ serves the Lite UI + GOWA API with no extra setup.
 | 11 | PR8 canned responses | DONE 2026-12-11 (PR #9, merge fe649cf; CI green — Go 2m1s, frontend 13s) |
 | 12 | PR9 roles/permissions | DONE 2026-12-11 (PR #10, merge 55fa3c3; CI green — Go 2m10s, frontend 17s) |
 | 13 | PR10 analytics | DONE 2026-12-11 (PR #11, merge d057f9d; CI green — Go 2m22s, frontend 16s) |
-| 14 | PR11 groups | IN PROGRESS (branch feat/lite-pr11-groups) |
-| 15 | PR12 notes/ratings/chat lifecycle | TODO |
+| 14 | PR11 groups | DONE 2026-12-11 (PR #12, merge 0e5e835; CI green — Go 2m9s, frontend 12s) |
+| 15 | PR12 notes/ratings/chat lifecycle | IN PROGRESS (branch feat/lite-pr12-lifecycle) |
 | 16 | PR13 business hours | TODO |
 | 17 | PR14 dedup job | TODO |
 | 18 | PR15 backups + settings | TODO |
@@ -365,3 +365,28 @@ serves the Lite UI + GOWA API with no extra setup.
   branch deleted. Diff surface vs upstream: 1 modified GOWA-owned
   file (`src/cmd/rest.go`, +10 lines wiring) + new files under
   `src/internal/lite/{store,service,handler}`.
+- 2026-12-11 (PR11 merged): PR #12, merge 0e5e835. Groups (spec
+  §2.2/§2.3, D7, D13–D20): GroupService delegating to GOWA's group
+  usecase (embedded) / gateway /group/* (remote); all 20 inventory
+  routes (`groups.ts`) behind RequireAuth + groups:read/write/manage;
+  mount in rest.go only (+11 lines); FetchRawForDevice (remote CSV
+  export), ListCachedGroupChatRefs; no migration; 24 new tests.
+  Review ❌ (0 Critical, 1 Important, 7 Minor) → fix round 1/5
+  (b5c3613: I1 unified merge syncs the embedded record's name/topic
+  with the merged values per Lite group-directory.ts:343-368 — M2
+  resolved by the same sync; M7 inventory note) → scoped re-review
+  GO (RED→GREEN independently reproduced on both new tests; gates
+  green; no scope creep). Coordinator gates: build/vet OK, lite+cmd
+  tests OK, full suite green except the sandbox-only usecase failure
+  + one TestScheduleInboxRoutes load flake (passes standalone),
+  rebuild check OK. CI green (Go 2m9s, Frontend 12s). Merged main
+  verified locally (build/vet OK, lite+cmd tests pass). Worktree
+  removed, branch deleted. Diff surface vs upstream: 1 modified
+  GOWA-owned file (`src/cmd/rest.go`, +11 lines wiring) + new files
+  under `src/internal/lite/{service,handler,store,ui}`. Deferred to
+  final triage: M1 (unconnected list 500 vs Lite 502), M3 (photo
+  filename-only 400 vs Lite remove-photo), M4 (no panic recovery in
+  unified lister), M5 (account sort byte order vs Arabic
+  localeCompare), M6 (export filename computed but discarded by
+  handler). Smoke: unconnected device → 500 ErrWaCLI; cross-tenant
+  → 404; unified groups → 200 empty. No pairing performed.
