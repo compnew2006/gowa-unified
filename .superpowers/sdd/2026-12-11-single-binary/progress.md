@@ -1157,3 +1157,12 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   with an empty connection list — required test), D27 provenance
   (PR22 mobile two-screens is a PROPOSED improvement, not a
   confirmed bug). Spec D23/D24/D27 + plan Tasks 16/20/22 updated.
+- Task 16: PR16 DONE (PR #17, merge 2a13335, 2026-12-12 00:12 EET;
+  CI green Go 2m29s, Frontend 16s). Review GO (0 Critical, 0
+  Important, 3 deferred minors M1–M3). Diff 40 files +47/−47 (pin
+  spots + dist/ only; no Go change, no GOWA touch). R-E5 verified;
+  R-E3 answered ([مرجح] stale-badge, not fixed — needs owner
+  decision, recorded in HANDOFF.md §7). Screenshots (D29) WAIVED
+  explicitly by the coordinator for this dialog-only PR (reviewer:
+  not a blocker; jsdom + --check are the proof). PR17 IN PROGRESS
+  next (D2).
