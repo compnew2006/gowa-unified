@@ -23,6 +23,9 @@ import (
 type testUsers struct {
 	mu    sync.Mutex
 	users map[int64]*WsUser
+	// revoke kills every live session of a user (L-11: logout /
+	// deactivation / password change as the hub sees them).
+	revoke func(userID int64)
 }
 
 func (u *testUsers) resolve(_ context.Context, id int64) (*WsUser, error) {
@@ -41,28 +44,64 @@ func testHub(t *testing.T) (*Hub, *testUsers, func(int64) string) {
 		2: {ID: 2, Username: "bob", DisplayName: "Bob", TenantID: strptr("tnt_b"), IsActive: true},
 		3: {ID: 3, Username: "root", DisplayName: "Root", TenantID: nil, IsSuperAdmin: true, IsActive: true},
 	}}
-	// Single-use tickets, like the real AuthService.IssueWsTicket /
-	// ConsumeWsTicket (30s TTL, one use).
+	// Single-use tickets bound to a session, like the real
+	// AuthService.IssueWsTicket / ConsumeWsTicket (30s TTL, one
+	// use): consuming returns the L-11 SessionCheck for that
+	// session, and users.revoke kills a user's sessions.
 	var mu sync.Mutex
-	tickets := map[string]int64{"good-a": 1, "good-b": 2, "good-root": 3}
+	type testTicket struct{ userID, session int64 }
+	live := map[int64]bool{} // session id -> live
+	var sessionSeq int64
+	newSession := func() int64 {
+		sessionSeq++
+		live[sessionSeq] = true
+		return sessionSeq
+	}
+	tickets := map[string]testTicket{
+		"good-a": {1, newSession()}, "good-b": {2, newSession()}, "good-root": {3, newSession()},
+	}
 	seq := 0
 	issue := func(userID int64) string {
 		mu.Lock()
 		defer mu.Unlock()
 		seq++
 		ticket := fmt.Sprintf("ticket-%d-%d", userID, seq)
-		tickets[ticket] = userID
+		tickets[ticket] = testTicket{userID, newSession()}
 		return ticket
 	}
+	liveSessions := map[int64]int64{} // session id -> user id
+	users.revoke = func(userID int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, tk := range tickets {
+			if tk.userID == userID {
+				live[tk.session] = false
+			}
+		}
+		// Sessions already consumed are tracked by the check
+		// closures below via liveSessions.
+		for session, owner := range liveSessions {
+			if owner == userID {
+				live[session] = false
+			}
+		}
+	}
 	hub := NewHub(
-		func(ticket string) (int64, bool) {
+		func(ticket string) (int64, SessionCheck, bool) {
 			mu.Lock()
 			defer mu.Unlock()
-			id, ok := tickets[ticket]
-			if ok {
-				delete(tickets, ticket)
+			tk, ok := tickets[ticket]
+			if !ok {
+				return 0, nil, false
 			}
-			return id, ok
+			delete(tickets, ticket)
+			liveSessions[tk.session] = tk.userID
+			check := func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return live[tk.session]
+			}
+			return tk.userID, check, true
 		},
 		users.resolve,
 		func(_ context.Context, _ *WsUser) (BridgeStatus, error) {
@@ -72,6 +111,7 @@ func testHub(t *testing.T) (*Hub, *testUsers, func(int64) string) {
 		},
 	)
 	hub.FlushInterval = 20 * time.Millisecond
+	hub.RevalidateInterval = 20 * time.Millisecond
 	hub.BatchMax = 50
 	hub.ClientQueueSize = 16
 	hub.ViewerTTL = time.Minute
@@ -435,4 +475,61 @@ func TestHubHandlerStillRejectsInvalidTicket(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
 	require.Equal(t, 0, hostHits)
+}
+
+// L-11: revoking the session behind an open socket (logout,
+// deactivation, password/role/device change — all delete the
+// session rows) closes the socket within one RevalidateInterval;
+// no further events reach it, and other tenants' sockets are
+// unaffected. On the old code the revoked socket received events
+// indefinitely.
+func TestWsRevokedSessionClosesConn(t *testing.T) {
+	hub, users, _ := testHub(t)
+	url, _ := testApp(t, hub)
+
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+	connB := dialWS(t, url, "good-b")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connB).Code)
+	require.Equal(t, 2, hub.ClientCount())
+
+	users.revoke(1)
+
+	// Closed within the bound (20ms interval in tests; 30s in prod).
+	require.Eventually(t, func() bool { return hub.ClientCount() == 1 },
+		5*time.Second, 10*time.Millisecond, "revoked socket must be closed")
+
+	// No further events reach the revoked socket.
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", Result: map[string]any{"id": "after-revoke"}})
+	_ = connA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err := connA.ReadMessage()
+	require.Error(t, err, "revoked socket must not receive events")
+
+	// The other tenant's socket is unaffected and still receives.
+	hub.Broadcast("tnt_b", WsEvent{Code: "MESSAGE_RECEIVED", Result: map[string]any{"id": "for-b"}})
+	require.Equal(t, "MESSAGE_RECEIVED", readFrame(t, connB).Code)
+	require.Equal(t, 1, hub.ClientCount())
+}
+
+// L-11 fail-closed: a ticket consumer that returns no SessionCheck
+// must not open an unrevocable socket.
+func TestWsNilSessionCheckRejected(t *testing.T) {
+	_, users, _ := testHub(t)
+	hub := NewHub(
+		func(string) (int64, SessionCheck, bool) { return 1, nil, true },
+		users.resolve,
+		func(_ context.Context, _ *WsUser) (BridgeStatus, error) {
+			return BridgeStatus{Message: "connected"}, nil
+		},
+	)
+	t.Cleanup(func() { hub.Stop() })
+	url, _ := testApp(t, hub)
+
+	dialer := fws.Dialer{HandshakeTimeout: 5 * time.Second}
+	_, resp, err := dialer.Dial(url+"?ticket=whatever", nil)
+	require.Error(t, err)
+	if resp != nil {
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	}
+	require.Equal(t, 0, hub.ClientCount())
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
 	"github.com/gofiber/fiber/v3"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -353,7 +354,16 @@ func (a *AuthService) IssueWsTicket(ctx context.Context, userID int64, rawToken 
 // ConsumeWsTicket consumes a ticket (single-use, PR6's WS handshake).
 // It returns the user the ticket was issued to, or ok=false when the
 // ticket is unknown, expired, or its session is gone.
-func (a *AuthService) ConsumeWsTicket(ticket string) (userID int64, ok bool) {
+//
+// The returned check is the hub's L-11 session revalidation: it
+// stays true only while the issuing session row is live AND the
+// user/tenant still validate. Every revocation path funnels into
+// one of the two — logout, logout-everywhere, password/role/
+// device-access change, and deactivation delete the session rows
+// (UpdateUser), deletion cascades them, session expiry fails
+// HasActiveSession, and tenant expiry (which leaves the row) fails
+// ValidateUserSession, which also re-checks IsActive.
+func (a *AuthService) ConsumeWsTicket(ticket string) (userID int64, check ws.SessionCheck, ok bool) {
 	a.ticketsMu.Lock()
 	entry, exists := a.tickets[ticket]
 	if exists {
@@ -361,15 +371,19 @@ func (a *AuthService) ConsumeWsTicket(ticket string) (userID int64, ok bool) {
 	}
 	a.ticketsMu.Unlock()
 	if !exists {
-		return 0, false
+		return 0, nil, false
 	}
 	if time.Now().After(entry.expiresAt) {
-		return 0, false
+		return 0, nil, false
 	}
-	if !a.store.HasActiveSession(context.Background(), entry.sessionHash, entry.userID) {
-		return 0, false
+	check = func() bool {
+		return a.store.HasActiveSession(context.Background(), entry.sessionHash, entry.userID) &&
+			a.tenants.ValidateUserSession(context.Background(), entry.userID) == nil
 	}
-	return entry.userID, true
+	if !check() {
+		return 0, nil, false
+	}
+	return entry.userID, check, true
 }
 
 func (a *AuthService) revokeWsTickets(sessionHash string) {
