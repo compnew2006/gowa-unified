@@ -51,8 +51,8 @@ func TestBackupCopiesKeyAlongsideDatabase(t *testing.T) {
 
 // TestBackupWithEnvSecretCopiesNoKey: with GOWA_SETTINGS_SECRET set
 // the env secret is never written into a backup and no key sibling
-// is produced, even when a stale key file exists — restore needs the
-// same env secret (documented behaviour).
+// is produced, even when a stale key file exists — restoring
+// enc:v1: rows needs the same env secret (documented behaviour).
 func TestBackupWithEnvSecretCopiesNoKey(t *testing.T) {
 	t.Setenv("GOWA_SETTINGS_SECRET", "env-secret")
 	st, _ := openDedupStore(t, "Tenant")
