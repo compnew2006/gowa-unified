@@ -1356,15 +1356,28 @@ WHERE tenant_id = ? AND closed_event_id = ?`,
 	return &r, nil
 }
 
+// ratingSendingLeaseMs is how long a claimed ('sending') row may
+// sit before the resume tick treats the claim as abandoned (L-16:
+// crash/restart or a post-claim error between claim and mark/fail
+// otherwise leaves the row 'sending' forever — nothing else ever
+// transitions it out). The lease rides in next_retry_at, which has
+// no other meaning while 'sending': claim stamps it now+lease,
+// MarkRatingPromptSent/FailRatingPrompt overwrite it on the way
+// out. Generous vs a gateway send so a slow-but-live send is not
+// reclaimed (and re-sent) underneath itself; still far inside the
+// 48h rating window.
+const ratingSendingLeaseMs = 15 * 60_000
+
 // ClaimQueuedRating claims one queued rating for sending (Lite
 // claimQueuedRating): the row moves queued → sending, only when it
 // is unexpired, its retry is due, and the chat is still closed.
+// The claim stamps the sending lease into next_retry_at (L-16).
 // It returns ErrNotFound when there is nothing to claim. SQLite has
 // no RETURNING support in the mattn driver path used here, so the
 // claim is an UPDATE followed by a read of the claimed row.
 func (s *Store) ClaimQueuedRating(ctx context.Context, tenantID string, closedEventID int64, nowMs int64) (*CloseRating, error) {
 	res, err := s.db.ExecContext(ctx, `
-UPDATE chat_close_ratings SET status = 'sending'
+UPDATE chat_close_ratings SET status = 'sending', next_retry_at = ?
 WHERE tenant_id = ? AND closed_event_id = ? AND status = 'queued'
   AND expires_at > ? AND next_retry_at <= ?
   AND EXISTS (
@@ -1374,7 +1387,7 @@ WHERE tenant_id = ? AND closed_event_id = ? AND status = 'queued'
       AND a.device_id = chat_close_ratings.device_id
       AND a.chat_jid = chat_close_ratings.chat_jid AND a.status = 'closed'
   )`,
-		tenantID, closedEventID, nowMs, nowMs)
+		nowMs+ratingSendingLeaseMs, tenantID, closedEventID, nowMs, nowMs)
 	if err != nil {
 		return nil, err
 	}
@@ -1433,6 +1446,49 @@ WHERE tenant_id = ? AND closed_event_id = ? AND status = 'sending'`,
 		return "", err
 	}
 	return "retried", nil
+}
+
+// ReclaimStaleSendingRatings unsticks one tenant's abandoned
+// claims (L-16): 'sending' rows whose lease (next_retry_at, stamped
+// by ClaimQueuedRating) has lapsed — the send that claimed them
+// crashed, restarted, or errored before mark/fail, and no other
+// path ever moves them out of 'sending'. Each goes through
+// FailRatingPrompt, so a reclaim counts as a failed attempt:
+// re-queued with the usual backoff, terminal 'failed' after 24h of
+// retries. A fresh claim (lease still running) is untouched.
+// Rows claimed before the lease existed carry a due next_retry_at,
+// so they reclaim on the first tick after upgrade.
+func (s *Store) ReclaimStaleSendingRatings(ctx context.Context, tenantID string, nowMs int64) error {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT closed_event_id FROM chat_close_ratings
+WHERE tenant_id = ? AND status = 'sending' AND next_retry_at <= ?
+ORDER BY closed_event_id`,
+		tenantID, nowMs)
+	if err != nil {
+		return err
+	}
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := s.FailRatingPrompt(ctx, tenantID, id, nowMs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListQueuedRatingEvents returns the closed event ids whose prompt

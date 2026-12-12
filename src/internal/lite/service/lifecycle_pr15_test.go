@@ -240,3 +240,91 @@ func TestSendPolicyEnforcerBlocksClosedChat(t *testing.T) {
 	text, _, _ = env.sender.calls()
 	require.Equal(t, 1, text)
 }
+
+// TestLifecycleCloseRatingStuckSendingReclaimed (L-16): a rating row
+// claimed into 'sending' whose send never completes (crash/restart
+// between claim and mark/fail, or a post-claim read error) must not
+// stay 'sending' forever — the resume tick reclaims it once its
+// claim lease lapses and re-queues it with the normal retry backoff.
+// A fresh claim (lease still running, send plausibly in flight) is
+// left alone, and reclaim is tenant-scoped.
+func TestLifecycleCloseRatingStuckSendingReclaimed(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	ctx := context.Background()
+	staleClaimMs := time.Now().Add(-20 * time.Minute).UnixMilli()
+
+	// Tenant A: close queues a rating (no sender wired); claiming it
+	// 20m ago with no mark/fail after simulates a crash mid-send.
+	enableCloseRating(t, env)
+	_, err := svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	closedA, err := svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	require.True(t, closedA.RatingQueued)
+	_, err = env.st.ClaimQueuedRating(ctx, env.tenantA.ID, closedA.Event.ID, staleClaimMs)
+	require.NoError(t, err)
+
+	// Tenant B: same stuck row, to prove reclaim stays tenant-scoped.
+	_, err = service.NewSettingsService(env.st, env.gateways, env.devices).
+		UpdateCloseRatings(env.ctxB, lifeDevB, "", boolptr(true), nil)
+	require.NoError(t, err)
+	_, err = svc.ClaimChat(env.ctxB, env.adminB, lifeDevB, lifeChat2, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	closedB, err := svc.CloseChat(env.ctxB, env.adminB, lifeDevB, lifeChat2, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	require.True(t, closedB.RatingQueued)
+	_, err = env.st.ClaimQueuedRating(ctx, env.tenantB.ID, closedB.Event.ID, staleClaimMs)
+	require.NoError(t, err)
+
+	sends := 0
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+		sends++
+		return "wamid.prompt", nil
+	})
+
+	// A's resume tick reclaims A's stuck row: back to queued with
+	// backoff (not resent in the same tick), B's row untouched.
+	svc.ResumeQueuedRatings(env.ctxA, env.tenantA.ID)
+	rowA, err := env.st.GetCloseRatingByEvent(ctx, env.tenantA.ID, closedA.Event.ID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", rowA.Status, "stuck 'sending' row must be reclaimed, not left forever")
+	require.Equal(t, 1, rowA.RetryCount)
+	require.Greater(t, rowA.NextRetryAtMs, time.Now().UnixMilli())
+	rowB, err := env.st.GetCloseRatingByEvent(ctx, env.tenantB.ID, closedB.Event.ID)
+	require.NoError(t, err)
+	require.Equal(t, "sending", rowB.Status, "tenant A's resume must not touch tenant B's row")
+	require.Equal(t, 0, rowB.RetryCount)
+	require.Equal(t, 0, sends)
+
+	// B's own tick reclaims B's row.
+	svc.ResumeQueuedRatings(env.ctxB, env.tenantB.ID)
+	rowB, err = env.st.GetCloseRatingByEvent(ctx, env.tenantB.ID, closedB.Event.ID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", rowB.Status)
+	require.Equal(t, 1, rowB.RetryCount)
+
+	// A fresh claim is not reclaimed: the send may still be in
+	// flight, so the row stays 'sending' under its lease.
+	svc.SetRatingPromptSender(nil)
+	_, err = svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat3, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	closedFresh, err := svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	require.True(t, closedFresh.RatingQueued)
+	claimed, err := env.st.ClaimQueuedRating(ctx, env.tenantA.ID, closedFresh.Event.ID, time.Now().UnixMilli())
+	require.NoError(t, err)
+	require.Equal(t, "sending", claimed.Status)
+	require.Greater(t, claimed.NextRetryAtMs, time.Now().UnixMilli(),
+		"claim must stamp a lease so a later tick can tell fresh from stuck")
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+		sends++
+		return "wamid.prompt", nil
+	})
+	svc.ResumeQueuedRatings(env.ctxA, env.tenantA.ID)
+	rowFresh, err := env.st.GetCloseRatingByEvent(ctx, env.tenantA.ID, closedFresh.Event.ID)
+	require.NoError(t, err)
+	require.Equal(t, "sending", rowFresh.Status, "fresh 'sending' row must be left alone")
+	require.Equal(t, 0, rowFresh.RetryCount)
+	require.Equal(t, 0, sends)
+}
