@@ -468,7 +468,8 @@ func TestDeviceHTTPRemoteDevicesEndToEnd(t *testing.T) {
 		case r.URL.Path == "/devices" && r.Method == http.MethodPost:
 			writeEnv(remote)
 		case r.URL.Path == "/devices":
-			writeEnv([]map[string]any{remote})
+			writeEnv(map[string]any{"data": []map[string]any{remote},
+				"pagination": map[string]any{"limit": 0, "offset": 0, "total": 1}})
 		case r.URL.Path == "/app/info":
 			writeEnv(map[string]any{"version": "1.0.0", "os": "linux"})
 		case r.URL.Path == "/devices/remote-1/status":

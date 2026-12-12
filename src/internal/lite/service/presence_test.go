@@ -50,10 +50,10 @@ func TestPresenceCheckerRemote(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
-		writeGowaEnvelope(w, []map[string]any{
+		writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{
 			{"id": "remote-1", "phone_number": "966500000001", "state": "logged_in",
 				"jid": "966500000001@s.whatsapp.net", "created_at": "2026-12-11T00:00:00Z"},
-		})
+		}))
 	})
 	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
 		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})

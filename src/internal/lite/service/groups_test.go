@@ -829,10 +829,10 @@ func TestGroupListUnifiedDedupeAcrossDevices(t *testing.T) {
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
 			writeGowaEnvelope(w, map[string]any{"data": []map[string]any{{
 				"jid": groupAlphaJID, "name": "Alpha Group",
@@ -881,10 +881,10 @@ func stubRemoteAlphaGroup(t *testing.T, st *store.Store, tenantA *store.Tenant, 
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
 			// v10 summary shape: no topic on list endpoints.
 			_ = topic
@@ -976,10 +976,10 @@ func TestGroupListUnifiedRemoteFailureIsDeviceError(t *testing.T) {
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "BOOM", "message": "upstream down"})
@@ -1051,10 +1051,10 @@ func TestGroupRemoteList(t *testing.T) {
 
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/devices" {
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/user/my/groups" {

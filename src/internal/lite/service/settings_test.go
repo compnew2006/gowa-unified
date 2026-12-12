@@ -170,7 +170,7 @@ func TestSettingsGowaTestReusesSavedCredentialsOnSameOrigin(t *testing.T) {
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/devices":
-			_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":[]}`))
+			_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":{"data":[],"pagination":{"limit":0,"offset":0,"total":0}}}`))
 		case "/app/info":
 			_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":{}}`))
 		default:
@@ -182,7 +182,7 @@ func TestSettingsGowaTestReusesSavedCredentialsOnSameOrigin(t *testing.T) {
 		mu.Lock()
 		seen["other"] = r.Header.Get("Authorization")
 		mu.Unlock()
-		_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":[]}`))
+		_, _ = w.Write([]byte(`{"code":"SUCCESS","message":"ok","results":{"data":[],"pagination":{"limit":0,"offset":0,"total":0}}}`))
 	}))
 	defer other.Close()
 

@@ -129,7 +129,15 @@ where noted:
   `http(s)` URLs, its credentials are write-only, and `PATCH` preserves
   omitted fields. `WHATSAPP_WEBHOOK_INCLUDE_OUTGOING=true` also sends
   API-sent messages as `message` events with `source: "api"` (default
-  off).
+  off; leave it off on any gateway connected to Lite — Lite already
+  records its own sends, so the echo would double-report them).
+- `WHATSAPP_CHAT_STORAGE` is removed: chat storage is always on. The
+  variable is no longer read; delete it from existing `.env` files.
+- A remote gateway connected to Lite should run v10: group operations
+  require it, and a v9 remote gateway's groups are unsupported.
+  Devices, chats, and webhooks still decode both the v9 and v10
+  shapes, so a v9 gateway connects and chats normally — only its
+  groups do not work.
 - MCP OAuth tokens carry explicit permissions (`whatsapp:read`,
   `whatsapp:send`, `whatsapp:manage`, `whatsapp:delete`,
   `whatsapp:session`) and an optional device allow-list, chosen on a
@@ -242,12 +250,15 @@ Notes:
   `--host`/`--port`). A non-loopback bind requires `APP_BASIC_AUTH`
   (`user:pass`, comma-separated) or `APP_ALLOW_UNAUTHENTICATED=true` behind an
   authenticating reverse proxy.
-- Behind a reverse proxy, leave `APP_TRUSTED_PROXIES` empty unless the
-  proxy must pass the public host: then set only the proxy's own range
-  (e.g. `172.16.0.0/12`) and make the proxy overwrite any client-supplied
-  `X-Forwarded-Host` — that header becomes the request host the CSRF
-  origin guards check. Never `0.0.0.0/0` or `::/0` unless the proxy
-  strips the client header.
+- Behind a reverse proxy, leave `APP_TRUSTED_PROXIES` empty (the safe
+  default: no forwarded header is trusted) unless the proxy must pass
+  the public host and client IP: then set only the proxy's own range
+  (e.g. `172.16.0.0/12`). From a trusted range, `X-Forwarded-For`
+  becomes the client IP (the login/setup identity) and
+  `X-Forwarded-Host` becomes the request host the CSRF origin guards
+  check, so the proxy MUST overwrite any client-supplied copies of
+  both headers. Never `0.0.0.0/0` or `::/0` unless the proxy strips
+  the client headers.
 - Set `ADMIN_PASSCODE` to gate the first-run bootstrap with a passcode; the
   setup screen shows the «رمز الإعداد» field when a passcode is required.
 - `./whatsapp --help` lists all flags.
