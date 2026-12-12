@@ -910,3 +910,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **OWNER DECISION snippet privacy (2026-12-12 19:14 EET): «اخفي المقتطف عن غير المسندة ليه» — strictest option**
 - In GET /api/unified/chats, redact last_message_text whenever messages endpoint would redact for that caller: only supervisor/view-all or open+assigned-to-caller sees snippet; unassigned, assigned-to-other, closed → empty/redacted preview. Name/JID/time/type/unread unchanged unless code shows content leak. Queue: after L-17, before PR27. Instinct test on merge via loop.
+
+**L-17 DONE (PR #54, 2026-12-12 ~19:25 EET; CI green)**
+- stopLite once-only on signal/listen-error/normal exits; order rating→ingest→BH→dedup→quota→backup→hub→store last; backup/quota Stop waits; rating double-stop fixed. Reviewer GO. Residuals: BH in-flight timer, GOWA scheduleStop on listen-error (exception territory).
+- Next: snippet privacy redaction (owner decision 19:14), then L-18, L-25, L-27.
