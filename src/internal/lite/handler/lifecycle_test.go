@@ -287,3 +287,138 @@ func TestLifecycleHTTPBulk(t *testing.T) {
 	require.Len(t, failed, 1)
 	require.Equal(t, "UNSUPPORTED_CHAT_TYPE", failed[0].(map[string]any)["code"])
 }
+
+// L-02: bulk-lifecycle is gated by action with the single routes'
+// permissions (close/reopen chats:close, assign/release
+// chats:assign). A chats:read-only role gets 403 FORBIDDEN for every
+// action with no state change; holding one of the two permissions
+// allows only its actions; the super-admin is denied at the gate
+// (R20); an unknown action is 403 without either permission and the
+// service's 400 VALIDATION_ERROR with one; a cross-tenant item
+// stays a per-item NOT_FOUND with no state change.
+func TestLifecycleHTTPBulkPermissionGate(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	fake := newHandlerFakeDevices()
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
+
+	app := testLifecycleApp(t, st, fake, &handlerFakeChatUsecase{})
+	tokenA := mustTenantAdmin(t, app, st, 0, "life-bulk-gate-a")
+	tokenB := mustTenantAdmin(t, app, st, 0, "life-bulk-gate-b")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
+
+	readToken := mustLimitedToken(t, app, st, tokenA, "Bulk Read Only", "bulk-read", []string{"chats:read"})
+	closeToken := mustLimitedToken(t, app, st, tokenA, "Bulk Closer", "bulk-close", []string{"chats:read", "chats:close"})
+	assignToken := mustLimitedToken(t, app, st, tokenA, "Bulk Assigner", "bulk-assign", []string{"chats:read", "chats:assign"})
+	assignSU, err := st.GetSessionUser(ctx, assignToken)
+	require.NoError(t, err)
+
+	bulk := func(token, action string, assignedUserID *int64) (int, map[string]any) {
+		t.Helper()
+		body := map[string]any{
+			"action": action,
+			"items":  []map[string]any{{"device_id": hLifeDevA, "chat_jid": hLifeChatA1}},
+		}
+		if assignedUserID != nil {
+			body["assigned_user_id"] = *assignedUserID
+		}
+		status, resp, _ := doReq(t, app, "POST", "/api/unified/chats/bulk-lifecycle", body, token)
+		return status, resp
+	}
+	assignment := func() map[string]any {
+		t.Helper()
+		status, body, _ := doReq(t, app, "GET",
+			"/api/unified/chats/"+hLifeDevA+"/"+hLifeChatA1+"/lifecycle", nil, tokenA)
+		require.Equal(t, http.StatusOK, status, "body: %v", body)
+		results, _ := body["results"].(map[string]any)
+		got, _ := results["assignment"].(map[string]any)
+		return got
+	}
+	requirePending := func() {
+		t.Helper()
+		got := assignment()
+		require.Equal(t, "pending", got["status"])
+		require.Nil(t, got["assigned_user_id"])
+	}
+	requireBulkOK := func(token, action string, assignedUserID *int64) {
+		t.Helper()
+		status, body := bulk(token, action, assignedUserID)
+		require.Equal(t, http.StatusOK, status, "action %s body: %v", action, body)
+		results, _ := body["results"].(map[string]any)
+		succeeded, _ := results["succeeded"].([]any)
+		failed, _ := results["failed"].([]any)
+		require.Len(t, succeeded, 1, "action %s body: %v", action, body)
+		require.Empty(t, failed, "action %s body: %v", action, body)
+	}
+	requireBulkForbidden := func(token, action string, assignedUserID *int64) {
+		t.Helper()
+		status, body := bulk(token, action, assignedUserID)
+		require.Equal(t, http.StatusForbidden, status, "action %s body: %v", action, body)
+		require.Equal(t, "FORBIDDEN", body["code"], "action %s", action)
+	}
+
+	// No session → 401, even with a well-formed body.
+	status, _ := bulk("", "close", nil)
+	require.Equal(t, http.StatusUnauthorized, status)
+
+	// chats:read only → 403 for every action, no state change.
+	for _, action := range []string{"close", "reopen", "assign", "release"} {
+		requireBulkForbidden(readToken, action, &assignSU.User.ID)
+	}
+	_, body := bulk(readToken, "close", nil)
+	require.Equal(t, "you do not have permission to perform this action", body["message"])
+	requirePending()
+
+	// Each single permission allows only its own actions. A padded
+	// action is trimmed before gating, so it cannot bypass.
+	requireBulkForbidden(closeToken, "assign", &assignSU.User.ID)
+	requireBulkForbidden(closeToken, "release", nil)
+	requireBulkForbidden(assignToken, "close", nil)
+	requireBulkForbidden(assignToken, "reopen", nil)
+	requireBulkForbidden(assignToken, " close ", nil)
+	requirePending()
+
+	// Authorized actions succeed and move the state.
+	requireBulkOK(closeToken, "close", nil)
+	require.Equal(t, "closed", assignment()["status"])
+	requireBulkOK(closeToken, "reopen", nil)
+	requirePending()
+	requireBulkOK(assignToken, "assign", &assignSU.User.ID)
+	got := assignment()
+	require.Equal(t, "open", got["status"])
+	require.Equal(t, float64(assignSU.User.ID), got["assigned_user_id"])
+	requireBulkOK(assignToken, "release", nil)
+	requirePending()
+
+	// R20: the super-admin holds every key but is denied at the gate.
+	superToken := setupSuperAdmin(t, app, "bulk-gate-super-passcode")
+	for _, action := range []string{"close", "reopen", "assign", "release"} {
+		requireBulkForbidden(superToken, action, &assignSU.User.ID)
+	}
+	requirePending()
+
+	// Unknown action: 403 without either bulk permission (uniform
+	// with the valid actions above), 400 validation with one.
+	requireBulkForbidden(readToken, "explode", nil)
+	requireBulkForbidden(superToken, "explode", nil)
+	status, body = bulk(closeToken, "explode", nil)
+	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+	require.Equal(t, "VALIDATION_ERROR", body["code"])
+	requirePending()
+
+	// Cross-tenant: tenant B's admin passes the gate but the item is
+	// a per-item NOT_FOUND — no success, no state change, no detail
+	// beyond the generic code.
+	status, body = bulk(tokenB, "close", nil)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	succeeded, _ := results["succeeded"].([]any)
+	failed, _ := results["failed"].([]any)
+	require.Empty(t, succeeded)
+	require.Len(t, failed, 1)
+	require.Equal(t, "NOT_FOUND", failed[0].(map[string]any)["code"])
+	requirePending()
+}

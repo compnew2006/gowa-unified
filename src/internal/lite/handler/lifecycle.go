@@ -6,8 +6,10 @@
 // the session, and cross-tenant reads are 404, never 403.
 // Permission gates apply per the inventory (Lite routes):
 // assignable-agents / assign / claim / release chats:assign;
-// close / reopen chats:close; lifecycle GET chats:read; bulk no
-// route gate (the service checks per item); notes read notes:read,
+// close / reopen chats:close; lifecycle GET chats:read; bulk gated
+// by action like the single routes (close/reopen chats:close,
+// assign/release chats:assign — L-02; Lite had no bulk gate);
+// notes read notes:read,
 // write notes:write, delete any notes:write|notes:delete;
 // archive / pin / block chats:write; clear / delete chats:revoke;
 // /me/ratings session only; users ratings users:read.
@@ -34,6 +36,18 @@ type lifecycleActionBody struct {
 	AssignToSelf   bool   `json:"assign_to_self"`
 }
 
+// bulkLifecycleBody is the bulk-lifecycle request body, decoded by
+// the gate handler and handed to the action handler via Locals.
+type bulkLifecycleBody struct {
+	Items          []service.BulkLifecycleItem `json:"items"`
+	Action         string                      `json:"action"`
+	AssignedUserID *int64                      `json:"assigned_user_id"`
+	Note           string                      `json:"note"`
+	Reason         string                      `json:"reason"`
+}
+
+const bulkLifecycleBodyKey = "liteBulkLifecycleBody"
+
 // RegisterLifecycleRoutes mounts the 21 PR12 routes.
 func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 	// GET /api/unified/assignable-agents?deviceId=…&connection_id=…
@@ -54,19 +68,36 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 	})
 
 	// POST /api/unified/chats/bulk-lifecycle (Lite
-	// chat-lifecycle.ts:93 — no route gate; the service checks each
-	// item and reports per-item failures).
+	// chat-lifecycle.ts:93 had no route gate — L-02 gates it by
+	// action with the single routes' permissions: close/reopen
+	// chats:close, assign/release chats:assign, via the same
+	// RequirePermission middleware, so 401/403 shape and the R20
+	// super-admin denial match. The action lives in the body, so
+	// the first handler decodes it, stashes the body, and dispatches
+	// to the gate; the gate's Next() runs the second handler. An
+	// unknown action maps to no permission: it still requires
+	// either bulk permission (403 otherwise, like any bulk action
+	// the caller may not perform) before the service's 400
+	// validation, so unauthorized callers get a uniform 403 and no
+	// state changes either way. The action is trimmed exactly as
+	// the service trims it, so " close " cannot slip past the
+	// chats:close gate into the service.)
 	r.Post("/unified/chats/bulk-lifecycle", func(c fiber.Ctx) error {
-		var body struct {
-			Items          []service.BulkLifecycleItem `json:"items"`
-			Action         string                      `json:"action"`
-			AssignedUserID *int64                      `json:"assigned_user_id"`
-			Note           string                      `json:"note"`
-			Reason         string                      `json:"reason"`
-		}
+		var body bulkLifecycleBody
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
+		c.Locals(bulkLifecycleBodyKey, &body)
+		switch strings.TrimSpace(body.Action) {
+		case "close", "reopen":
+			return service.RequirePermission("chats", "close")(c)
+		case "assign", "release":
+			return service.RequirePermission("chats", "assign")(c)
+		default:
+			return service.RequireAnyPermission("chats:close", "chats:assign")(c)
+		}
+	}, func(c fiber.Ctx) error {
+		body := c.Locals(bulkLifecycleBodyKey).(*bulkLifecycleBody)
 		res, err := svc.BulkLifecycle(c.Context(), service.SessionUserFromLocals(c),
 			body.Items, body.Action, body.AssignedUserID, body.Note, body.Reason)
 		if err != nil {
