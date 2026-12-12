@@ -900,3 +900,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-11 DONE (PR #51, 2026-12-12 ~18:55 EET; CI green after cmd test signature fix b4323bf)**
 - WS SessionCheck revalidation every 30s; logout/deactivate/password/role/device/tenant-expiry close socket (~30s nominal). Reviewer GO. Residual: role permission-set edit/delete doesn't revoke (pre-existing, broadcast tenant-only).
 - Next: L-12 admin order AST test, L-13, L-17, L-18, L-25, L-27.
+
+**L-12 DONE (PR #52, 2026-12-12 ~19:00 EET; CI green)**
+- TestAdminRoutesRegisteredLast AST pin: admin strictly after all 16 Register*Routes, mutation-verified. Next: L-13 Logout error, L-17, L-18, L-25, L-27.
