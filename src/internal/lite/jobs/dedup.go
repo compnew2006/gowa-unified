@@ -515,16 +515,39 @@ func hashFile(filePath string) (string, error) {
 // — an atomic same-directory replace. The duplicate path therefore
 // exists at every instant and always holds either its original bytes
 // or the verified canonical bytes; a crash before the rename leaves
-// the duplicate untouched plus a harmless extra link name (never a
+// the duplicate untouched plus harmless extra link names (never a
 // missing path with the bytes orphaned under a backup name, as the
 // old rename-away-then-link order did). Every failure before the
 // rename — link EXDEV across filesystems, canonical deleted
 // concurrently, hash mismatch — leaves the duplicate untouched; the
-// temp link is removed. It never deletes the last copy of any
+// temp links are removed. It never deletes the last copy of any
 // content: the duplicate's inode is unlinked only by the rename-over,
 // after a verified hardlink to the canonical inode already exists,
 // and that temp link keeps the canonical bytes alive even if the
 // canonical path is deleted concurrently.
+//
+// Concurrent-write guard (L-09 item 2): identity (SameFile) alone
+// does not prove the duplicate still holds the verified bytes — a
+// writer mutating it in place keeps the inode, and a deleted file's
+// inode number can be reused by a new file at the same path. So a
+// preserve hardlink first pins the verified duplicate inode under a
+// temp name (its number cannot be reused while pinned, and its
+// bytes survive the rename-over), and the duplicate is re-verified
+// — inode + size + mtime (nanosecond precision) + SHA-256, stat
+// before and after the hash — immediately before the rename. Any
+// change aborts with the new content intact. After the rename the
+// preserved inode is re-verified the same way: an in-place mutation
+// that landed between the final check and the rename is detected
+// there and the mutated file is renamed back to its path instead of
+// being lost. Residual race, unavoidable with pathname operations
+// (POSIX has no compare-and-swap rename): a writer that replaces
+// the path (unlink+create) or opens it for writing after the final
+// pre-rename check — i.e. writes the canonical inode once the link
+// is installed — or writes through a pre-opened fd after the
+// post-rename check, can still lose or corrupt bytes. That window
+// is the final stat→rename gap for replacement; the sweep's
+// 60-second recent-file skip keeps actively-written media out of
+// dedup in practice.
 func linkDuplicateToCanonical(duplicatePath, canonicalPath string) (linked bool, reason string) {
 	canonicalStat, err := os.Stat(canonicalPath)
 	if err != nil {
@@ -553,40 +576,109 @@ func linkDuplicateToCanonical(duplicatePath, canonicalPath string) (linked bool,
 	if canonicalHash != expectedHash {
 		return false, "hash mismatch"
 	}
-	// Re-verify the duplicate's hash immediately before unlinking.
-	if hash, err := hashFile(duplicatePath); err != nil {
-		return false, fmt.Sprintf("cannot re-hash duplicate: %v", err)
-	} else if hash != expectedHash {
-		return false, "duplicate hash changed before unlink"
+	// Pin the verified duplicate inode under a preserve name before
+	// anything can replace it (see the guard note above).
+	preservePath := filepath.Join(filepath.Dir(duplicatePath),
+		fmt.Sprintf(".dedup-preserve-%d-%s", os.Getpid(), randomHex(dedupTempRandomBytes)))
+	if err := dedupLink(duplicatePath, preservePath); err != nil {
+		return false, fmt.Sprintf("preserve link failed: %v", err)
 	}
 	tempPath := filepath.Join(filepath.Dir(duplicatePath),
 		fmt.Sprintf(".dedup-link-%d-%s", os.Getpid(), randomHex(dedupTempRandomBytes)))
 	if err := dedupLink(canonicalPath, tempPath); err != nil {
+		_ = os.Remove(preservePath)
 		return false, fmt.Sprintf("link failed: %v", err)
+	}
+	cleanupTemps := func() {
+		_ = os.Remove(tempPath)
+		_ = os.Remove(preservePath)
 	}
 	// Verify the linked bytes before they replace the duplicate.
 	// Never copy bytes over the link: the temp path IS the canonical
 	// inode, so writing through it would corrupt the canonical.
 	if linkedHash, err := hashFile(tempPath); err != nil {
-		_ = os.Remove(tempPath)
+		cleanupTemps()
 		return false, fmt.Sprintf("cannot re-hash linked file: %v", err)
 	} else if linkedHash != expectedHash {
-		_ = os.Remove(tempPath)
+		cleanupTemps()
 		log.Printf("[media-dedup] post-link hash mismatch for %s -> %s: removed the bad temp link; duplicate and canonical untouched.",
 			duplicatePath, canonicalPath)
 		return false, "hash mismatch after link"
 	}
-	// The duplicate must still be the file we verified; if a writer
-	// replaced it meanwhile, leave the new file alone.
-	if stat, err := os.Stat(duplicatePath); err != nil || !os.SameFile(stat, duplicateStat) {
-		_ = os.Remove(tempPath)
+	// Final guard, immediately before the rename: the canonical
+	// inode must not have been mutated since verification (the temp
+	// link is that inode, so its size/mtime show it), and the
+	// duplicate must still be exactly the verified file — same
+	// inode, size, mtime and bytes. A writer that replaced or
+	// mutated it meanwhile keeps its new content; dedup retries
+	// next sweep.
+	if stat, err := os.Stat(tempPath); err != nil ||
+		stat.Size() != canonicalStat.Size() ||
+		!stat.ModTime().Equal(canonicalStat.ModTime()) {
+		cleanupTemps()
+		return false, "canonical changed before replace"
+	}
+	if !duplicateUnchanged(duplicatePath, duplicateStat, expectedHash) {
+		cleanupTemps()
 		return false, "duplicate changed before replace"
 	}
 	if err := dedupRename(tempPath, duplicatePath); err != nil {
-		_ = os.Remove(tempPath)
+		cleanupTemps()
 		return false, fmt.Sprintf("cannot replace duplicate: %v", err)
 	}
-	return true, ""
+	// The rename-over is done; the preserved inode is the only name
+	// left for the duplicate's original bytes. If it changed under
+	// us (in-place mutation between the final check and the
+	// rename), those new bytes must go back to the duplicate path —
+	// never be dropped with the preserve link.
+	if duplicateUnchanged(preservePath, duplicateStat, expectedHash) {
+		if err := os.Remove(preservePath); err != nil {
+			log.Printf("[media-dedup] linked %s -> %s but could not remove preserve link %s: %v",
+				duplicatePath, canonicalPath, preservePath, err)
+		}
+		return true, ""
+	}
+	// Restore only over our own installed link: if a third party
+	// already replaced the duplicate path, overwriting it would
+	// lose their file instead. The mutated bytes stay preserved
+	// under preservePath for manual recovery either way.
+	if stat, err := os.Stat(duplicatePath); err == nil && os.SameFile(stat, canonicalStat) {
+		if err := dedupRename(preservePath, duplicatePath); err != nil {
+			log.Printf("[media-dedup] duplicate %s changed during dedup and restore failed: %v; new content preserved at %s",
+				duplicatePath, err, preservePath)
+			return false, "duplicate changed during replace; restore failed, content preserved at " + preservePath
+		}
+		return false, "duplicate changed during replace; new content restored"
+	}
+	log.Printf("[media-dedup] duplicate %s changed during dedup and its path was replaced meanwhile; new content preserved at %s",
+		duplicatePath, preservePath)
+	return false, "duplicate changed during replace; content preserved at " + preservePath
+}
+
+// duplicateUnchanged reports whether the file at path is still
+// exactly the verified duplicate: same inode as baseline, same
+// size, same mtime, and bytes still hashing to expectedHash. The
+// stat brackets the hash so a mutation during hashing is caught by
+// the second stat even if the torn read happened to match. The
+// hash is the decisive check — it catches same-size in-place
+// mutation even when mtime was restored or the filesystem's
+// timestamp granularity hides the write.
+func duplicateUnchanged(path string, baseline os.FileInfo, expectedHash string) bool {
+	matches := func() bool {
+		stat, err := os.Stat(path)
+		return err == nil &&
+			os.SameFile(stat, baseline) &&
+			stat.Size() == baseline.Size() &&
+			stat.ModTime().Equal(baseline.ModTime())
+	}
+	if !matches() {
+		return false
+	}
+	hash, err := hashFile(path)
+	if err != nil || hash != expectedHash {
+		return false
+	}
+	return matches()
 }
 
 // dedupTestHook, when set by tests, runs at named points inside
