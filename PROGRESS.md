@@ -794,3 +794,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **D26 REPAIR LANDED VIA OWNER PIN (2026-12-12 ~10:25 EET) — branch closed unmerged**
 - Reviewer GO-WITH-MINORS code, NO-GO merge bec2657: owner logout merge 9817d84 pinned Lite 2be6627, direct child of D26 Lite 25f5a5a; main dist already contains team-user-card + logout. Merging branch would downgrade pin/erase logout. Coordinator verified pin/dist on main. D26 repair in main, Instinct retest owed. Next licence docs.
+
+**LICENCE/L-14 DONE (PR #33, merge e745f93, CI Go 2m49s Frontend 14s)**
+- Carve-out line, pins 2be6627 unified + drift CI, LICENSE archive both. Next D27 repair.
