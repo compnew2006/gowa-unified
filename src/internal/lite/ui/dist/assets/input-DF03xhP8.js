@@ -1,0 +1,5 @@
+<<<<<<<< HEAD:src/internal/lite/ui/dist/assets/input-KzhvMeJ6.js
+import{L as e}from"./index-ngWqnTzL.js";import{p as t}from"./query-vendor-n2TPFM8g.js";var n=t();function r({className:t,...r}){return(0,n.jsx)(`input`,{className:e(`flex h-10 w-full rounded-lg border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50`,t),...r})}export{r as t};
+========
+import{L as e}from"./index-BlzMcsiq.js";import{p as t}from"./query-vendor-n2TPFM8g.js";var n=t();function r({className:t,...r}){return(0,n.jsx)(`input`,{className:e(`flex h-10 w-full rounded-lg border border-input bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground transition-colors focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50`,t),...r})}export{r as t};
+>>>>>>>> origin/main:src/internal/lite/ui/dist/assets/input-DF03xhP8.js

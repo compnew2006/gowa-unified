@@ -19,6 +19,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
 	"github.com/stretchr/testify/require"
 )
@@ -168,6 +169,11 @@ func (e *inboxEnv) fakeMedia(deviceID, chatJID, messageID string) (string, strin
 }
 
 func (e *inboxEnv) fakeAvatar(deviceID, jid string) (string, []byte, error) {
+	if jid == "1999999999@s.whatsapp.net" {
+		// The real embedded fetcher reaches GOWA's MustLogin, which
+		// panics ErrNotConnected for a disconnected device (PR26).
+		panic(pkgError.ErrNotConnected)
+	}
 	if jid == "status@broadcast" {
 		return "", nil, fmt.Errorf("no avatar for status")
 	}
@@ -410,9 +416,12 @@ func TestInboxAvatar(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 
-	// Cross-tenant avatar → 404.
-	_, _, _, err = env.svc.Avatar(env.ctxA, inboxDevB, inboxChatB1, "", false)
-	require.ErrorIs(t, err, store.ErrNotFound)
+	// Cross-tenant avatar → no avatar (PR26: never an error to the
+	// caller — a 401/404 here must not read as session expiry; the
+	// 204 leaks nothing about the other tenant's device).
+	_, _, found, err = env.svc.Avatar(env.ctxA, inboxDevB, inboxChatB1, "", false)
+	require.NoError(t, err)
+	require.False(t, found)
 }
 
 // --- R8 gate: CONNECTION_HAS_DEVICES on gateway-connection delete ---
@@ -625,4 +634,55 @@ func TestInboxRemoteChats(t *testing.T) {
 	for _, c := range res.Data {
 		require.NotEqual(t, "7777777777@s.whatsapp.net", c.JID)
 	}
+}
+
+// PR26 (D27): the Lite inbox derives its empty states and the
+// multi-number account name from accounts[] + device_display_name /
+// device_state on each chat (Lite UnifiedChatsResponse contract).
+// The Go response must carry them — also when a search matches
+// nothing, so "no results" never reads as "no linked account".
+func TestInboxListChatsAccountsAndDeviceName(t *testing.T) {
+	env := newInboxEnv(t)
+
+	res, err := env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, res.Accounts, 1, "only tenant A's account")
+	require.Equal(t, inboxDevA, res.Accounts[0].ID)
+	require.Equal(t, "Line A", res.Accounts[0].DisplayName)
+	require.Equal(t, "logged_in", res.Accounts[0].State)
+	require.NotNil(t, res.Accounts[0].PhoneNumber)
+	require.False(t, res.NoEnabledConnections)
+	require.Equal(t, 2, res.Pagination.Total)
+	for _, c := range res.Data {
+		require.Equal(t, "Line A", c.DeviceDisplayName)
+		require.Equal(t, "logged_in", c.DeviceState)
+	}
+
+	// Search with no match: data empty, accounts still present.
+	res, err = env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100, Search: "zzz-no-match"})
+	require.NoError(t, err)
+	require.Empty(t, res.Data)
+	require.Len(t, res.Accounts, 1)
+	require.Equal(t, "Line A", res.Accounts[0].DisplayName)
+}
+
+// PR26 (D27, proven live): a disconnected/unresolvable device made
+// GET /api/unified/avatar answer 401 AUTHENTICATION_ERROR, and the
+// Lite http interceptor treated it as session expiry — opening the
+// inbox logged the operator out. A missing avatar is never an error
+// to the caller: resolve/fetch failures answer "no avatar" (204).
+func TestInboxAvatarUnresolvableDeviceIsNoAvatar(t *testing.T) {
+	env := newInboxEnv(t)
+	_, _, found, err := env.svc.Avatar(env.ctxA, "no-such-device", inboxChatA1, "", false)
+	require.NoError(t, err)
+	require.False(t, found)
+}
+
+// PR26 (D27): the MustLogin panic must surface as "no avatar", not a
+// 401 that logs the operator out.
+func TestInboxAvatarDisconnectedPanicIsNoAvatar(t *testing.T) {
+	env := newInboxEnv(t)
+	_, _, found, err := env.svc.Avatar(env.ctxA, inboxDevA, "1999999999@s.whatsapp.net", "", false)
+	require.NoError(t, err)
+	require.False(t, found)
 }
