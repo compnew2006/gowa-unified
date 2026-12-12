@@ -186,6 +186,7 @@ type scheduleTestEnv struct {
 	tenant  *store.Tenant
 	admin   *store.User
 	devices *service.DeviceService
+	fake    *fakeDeviceUsecase
 	backend *fakeScheduleBackend
 	hub     *fakeScheduleHub
 	svc     *service.ScheduleService
@@ -212,7 +213,29 @@ func newScheduleTestEnv(t *testing.T, tag string) *scheduleTestEnv {
 	svc := service.NewScheduleService(st, devices, backend, hub)
 	tctx := service.WithTenant(ctx, tenant.ID, false)
 	return &scheduleTestEnv{st: st, ctx: tctx, tenant: tenant, admin: admin,
-		devices: devices, backend: backend, hub: hub, svc: svc}
+		devices: devices, fake: fake, backend: backend, hub: hub, svc: svc}
+}
+
+// addTenant seeds a SECOND tenant in the SAME store, sharing the
+// device service, schedule backend and hub (L-25: cross-tenant tests
+// must prove tenant scoping within one DB — two envs from
+// newScheduleTestEnv are two separate DBs, where isolation holds
+// trivially and proves nothing). Mirrors TestCannedCrossTenantIsolation:
+// one openTestStore, two tenants, one service.
+func (e *scheduleTestEnv) addTenant(t *testing.T, tag string) *scheduleTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	tenants := service.NewTenantService(e.st)
+	plan := mustPlan(t, e.st, 0, 0, 0)
+	tenant, admin, err := tenants.CreateTenantWithAdmin(
+		ctx, "Sched "+tag, plan.ID, nil, "sched-admin-"+tag, "pw123456", "Sched Admin")
+	require.NoError(t, err)
+	_, err = e.fake.AddDevice(ctx, "dev-"+tag, nil)
+	require.NoError(t, err)
+	require.NoError(t, e.st.MapDevice(ctx, "dev-"+tag, tenant.ID, ""))
+	return &scheduleTestEnv{st: e.st, ctx: service.WithTenant(ctx, tenant.ID, false),
+		tenant: tenant, admin: admin, devices: e.devices, fake: e.fake,
+		backend: e.backend, hub: e.hub, svc: e.svc}
 }
 
 func (e *scheduleTestEnv) adminUser() *store.SessionUser {
@@ -336,22 +359,70 @@ func TestScheduleListAnnotatesCanManage(t *testing.T) {
 	require.True(t, byID[own.ScheduleID].CanManage)
 }
 
+// TestScheduleCrossTenantIs404 (L-25): both tenants live in ONE DB
+// behind ONE schedule service/backend — the previous version built
+// two newScheduleTestEnv envs, i.e. two separate DBs, where isolation
+// holds trivially. Tenant B must not read, update (reschedule) or
+// delete (cancel) tenant A's real schedule, whether B names A's
+// device or guesses A's schedule id on B's own device (spec R-T4:
+// 404/ErrNotFound, never 403, never a leak).
 func TestScheduleCrossTenantIs404(t *testing.T) {
 	envA := newScheduleTestEnv(t, "d1")
-	envB := newScheduleTestEnv(t, "d2")
+	envB := envA.addTenant(t, "d2")
+	require.Same(t, envA.st, envB.st, "one DB for both tenants (L-25)")
+	require.Same(t, envA.backend, envB.backend, "one schedule backend for both tenants (L-25)")
+	require.NotEqual(t, envA.tenant.ID, envB.tenant.ID)
 
-	// Tenant B's device is invisible to tenant A (spec R-T4).
-	_, err := envA.svc.ListDeviceSchedules(envA.ctx, envA.adminUser(), "dev-d2", "", domainSend.ScheduleFilter{Limit: 25})
-	require.ErrorIs(t, err, store.ErrNotFound)
-
-	_, err = envA.svc.CreateDeviceSchedule(envA.ctx, envA.adminUser(), "dev-d2", "", futureInput("62812", "hi"), nil)
-	require.ErrorIs(t, err, store.ErrNotFound)
-
-	// Tenant A cannot act on tenant B's schedule even by id: the
-	// device check 404s first (devices are tenant-mapped 1:1).
-	_, err = envB.svc.CreateDeviceSchedule(envB.ctx, envB.adminUser(), "dev-d2", "", futureInput("62812", "hi"), nil)
+	// A real schedule owned by A, and one owned by B.
+	respA, err := envA.svc.CreateDeviceSchedule(envA.ctx, envA.adminUser(), "dev-d1", "", futureInput("628123456789", "tenant A secret"), nil)
 	require.NoError(t, err)
-	_ = envB
+	require.NotEmpty(t, respA.ScheduleID)
+	respB, err := envB.svc.CreateDeviceSchedule(envB.ctx, envB.adminUser(), "dev-d2", "", futureInput("628999999999", "tenant B own"), nil)
+	require.NoError(t, err)
+	require.NotEqual(t, respA.ScheduleID, respB.ScheduleID)
+
+	// List isolation: each tenant sees only its own schedule.
+	listB, err := envB.svc.ListDeviceSchedules(envB.ctx, envB.adminUser(), "dev-d2", "", domainSend.ScheduleFilter{Limit: 25})
+	require.NoError(t, err)
+	require.Len(t, listB.Data, 1)
+	require.Equal(t, respB.ScheduleID, listB.Data[0].ID)
+
+	// B naming A's device: list, create, reschedule and every action
+	// 404 — including with A's real schedule id.
+	_, err = envB.svc.ListDeviceSchedules(envB.ctx, envB.adminUser(), "dev-d1", "", domainSend.ScheduleFilter{Limit: 25})
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = envB.svc.CreateDeviceSchedule(envB.ctx, envB.adminUser(), "dev-d1", "", futureInput("62812", "hi"), nil)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	newAt := time.Now().UTC().Add(5 * time.Hour).Format(time.RFC3339)
+	_, err = envB.svc.RescheduleDeviceSchedule(envB.ctx, envB.adminUser(), "dev-d1", "", respA.ScheduleID, newAt, "hijack")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	for _, action := range []string{"pause", "resume", "cancel"} {
+		err = envB.svc.ScheduleAction(envB.ctx, envB.adminUser(), "dev-d1", "", respA.ScheduleID, action)
+		require.ErrorIs(t, err, store.ErrNotFound, "action %s on A's device", action)
+	}
+
+	// B guessing A's schedule id on B's OWN device: still 404.
+	_, err = envB.svc.RescheduleDeviceSchedule(envB.ctx, envB.adminUser(), "dev-d2", "", respA.ScheduleID, newAt, "hijack")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	for _, action := range []string{"pause", "cancel"} {
+		err = envB.svc.ScheduleAction(envB.ctx, envB.adminUser(), "dev-d2", "", respA.ScheduleID, action)
+		require.ErrorIs(t, err, store.ErrNotFound, "action %s with A's id on B's device", action)
+	}
+
+	// The ownership row is tenant-scoped in the shared DB too.
+	_, err = envB.st.GetScheduleOwnership(context.Background(), envB.tenant.ID, "", respA.ScheduleID, "dev-d1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// A's schedule is untouched and A still sees it.
+	listA, err := envA.svc.ListDeviceSchedules(envA.ctx, envA.adminUser(), "dev-d1", "", domainSend.ScheduleFilter{Limit: 25})
+	require.NoError(t, err)
+	require.Len(t, listA.Data, 1)
+	require.Equal(t, respA.ScheduleID, listA.Data[0].ID)
+	require.Equal(t, "active", listA.Data[0].Status)
+	require.Equal(t, "tenant A secret", listA.Data[0].Summary)
+	owner, err := envA.st.GetScheduleOwnership(context.Background(), envA.tenant.ID, "", respA.ScheduleID, "dev-d1")
+	require.NoError(t, err)
+	require.Equal(t, envA.admin.ID, owner.CreatedByUserID)
 }
 
 func TestScheduleActionManageRule(t *testing.T) {
