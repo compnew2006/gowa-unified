@@ -415,6 +415,10 @@ var liteCloseRatingStop func()
 //	registered AFTER it on the same parent (same reason the
 //	device-scoped group must stay last in restServer). Any route
 //	mounted after the admin group would silently require super-admin.
+//	The same leak applies to the shared authed group (L-28): the
+//	public HMAC webhook routes register on api BEFORE authed exists,
+//	or RequireAuth runs ahead of the signature check.
+//	TestWebhookRoutesRegisteredBeforeAuthedGroup pins both orders.
 func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// PR15: every migration run is preceded by a pre-migration
 	// backup (Lite makeBackup in migrate-multi-gateway.ts) — the
@@ -458,20 +462,17 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	}
 	api := apiGroup.Group("/api")
 	litehandler.RegisterAuthRoutes(api, auth)
-	// One shared authed group for the tenant-scoped routes; the admin
-	// group is mounted LAST (see the comment above — its middleware
-	// would otherwise leak onto routes registered after it).
-	authed := api.Group("", auth.RequireAuth)
-	litehandler.RegisterTenancyRoutes(authed, tenants)
-	litehandler.RegisterDeviceRoutes(authed, devices)
-	litehandler.RegisterGatewayRoutes(authed, gateways)
-	// Inbox (PR5): unified inbox (read) on the shared authed group,
-	// BEFORE the admin group (which stays last).
+	// Inbox (PR5) + send + webhooks + live WS (PR6): the services are
+	// built before the shared authed group exists because the public
+	// webhook routes must register on the parent BEFORE that group
+	// (L-28) — Fiber group middleware at the /api prefix runs for
+	// parent routes registered after it, so creating authed first
+	// leaked RequireAuth onto the HMAC-only webhook and a valid
+	// delivery without a Lite session got 401 before the signature
+	// check. Only construction moved up; the tenant routes still
+	// register on authed below, and the admin group stays last.
 	inbox := liteservice.NewInboxService(st, tenants, devices, gateways, chatStorageRepo,
 		liteEmbeddedMediaFetcher, liteEmbeddedAvatarFetcher)
-	litehandler.RegisterInboxRoutes(authed, inbox)
-
-	// Send + webhooks + live WS (PR6).
 	hub := litews.NewHub(auth.ConsumeWsTicket, liteWsUserResolver(st), liteBridgeStatusProvider(devices))
 	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
 	// device + chat); a hub without a checker denies everything.
@@ -483,8 +484,17 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	liteEventIngest = ingest
 	sendSvc := liteservice.NewSendService(st, tenants, devices, gateways, inbox,
 		sendUsecase, messageUsecase, chatUsecase, hub, liteEmbeddedDeviceContext)
-	litehandler.RegisterSendRoutes(authed, sendSvc)
 	litehandler.RegisterWebhookRoutes(api, ingest, gateways)
+
+	// One shared authed group for the tenant-scoped routes; the admin
+	// group is mounted LAST (see the comment above — its middleware
+	// would otherwise leak onto routes registered after it).
+	authed := api.Group("", auth.RequireAuth)
+	litehandler.RegisterTenancyRoutes(authed, tenants)
+	litehandler.RegisterDeviceRoutes(authed, devices)
+	litehandler.RegisterGatewayRoutes(authed, gateways)
+	litehandler.RegisterInboxRoutes(authed, inbox)
+	litehandler.RegisterSendRoutes(authed, sendSvc)
 
 	// Business hours (PR13): settings CRUD + the delayed away reply.
 	// The hook is the enforcement point (Lite upstream-relay.ts:591):

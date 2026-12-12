@@ -94,3 +94,62 @@ func callName(call *ast.CallExpr) string {
 	}
 	return "call"
 }
+
+// TestWebhookRoutesRegisteredBeforeAuthedGroup pins the L-28 ordering
+// invariant in registerLiteAPI, for the same reason as
+// TestDeviceGroupIsRegisteredLast: Fiber group middleware at the /api
+// prefix runs for parent routes registered after the group is
+// created, so the public HMAC webhook routes must register before
+// the shared authed group exists (or RequireAuth 401s a valid
+// delivery before the signature check), and the admin group must
+// stay after both. registerLiteAPI opens the live Lite store, so
+// there is no runtime seam here; the handler package covers the
+// runtime behavior in the same mount order
+// (TestWebhookProductionMountOrder).
+func TestWebhookRoutesRegisteredBeforeAuthedGroup(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "rest.go", nil, 0)
+	require.NoError(t, err)
+
+	var body *ast.BlockStmt
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "registerLiteAPI" {
+			body = fn.Body
+			break
+		}
+	}
+	require.NotNil(t, body, "registerLiteAPI not found in rest.go")
+
+	var webhookPos, authedPos, adminPos token.Pos
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			// authed := api.Group("", auth.RequireAuth)
+			if len(node.Lhs) == 1 {
+				if id, ok := node.Lhs[0].(*ast.Ident); ok && id.Name == "authed" {
+					authedPos = node.Pos()
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
+				case "RegisterWebhookRoutes":
+					webhookPos = node.Pos()
+				case "RegisterAdminRoutes":
+					adminPos = node.Pos()
+				}
+			}
+		}
+		return true
+	})
+
+	require.NotZero(t, webhookPos, "RegisterWebhookRoutes call not found in registerLiteAPI")
+	require.NotZero(t, authedPos, "authed group assignment not found in registerLiteAPI")
+	require.NotZero(t, adminPos, "RegisterAdminRoutes call not found in registerLiteAPI")
+	require.Less(t, int(webhookPos), int(authedPos),
+		"RegisterWebhookRoutes at %s is after the authed group at %s — RequireAuth will leak onto the public webhook (L-28)",
+		fset.Position(webhookPos), fset.Position(authedPos))
+	require.Less(t, int(authedPos), int(adminPos),
+		"RegisterAdminRoutes at %s is before the authed group at %s — the admin group must stay last",
+		fset.Position(adminPos), fset.Position(authedPos))
+}

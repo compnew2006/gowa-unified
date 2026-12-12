@@ -56,7 +56,20 @@ func webhookApp(t *testing.T, st *store.Store) (*fiber.App, *service.GatewayServ
 	app := fiber.New()
 	api := app.Group("/api")
 	handler.RegisterAuthRoutes(api, auth)
+	// Production mount order (registerLiteAPI in src/cmd/rest.go,
+	// L-28): the public webhook routes register on the parent BEFORE
+	// the shared authed group exists — Fiber group middleware at the
+	// /api prefix runs for parent routes registered after it, so
+	// creating authed first leaked RequireAuth onto the HMAC-only
+	// webhook (valid delivery, no Lite session → 401 before the
+	// signature check). Admin group last, as in production. Keep
+	// this helper in production order so the leak class cannot
+	// regress unnoticed.
 	handler.RegisterWebhookRoutes(api, ingest, gateways)
+	authed := api.Group("", auth.RequireAuth)
+	handler.RegisterTenancyRoutes(authed, tenants)
+	handler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin),
+		tenants, service.NewPlanService(st))
 	// One tenant owning the embedded device, so ingested events land.
 	token := mustTenantAdmin(t, app, st, 0, "hook")
 	tenantID := tenantIDForToken(t, app, token)
@@ -66,6 +79,12 @@ func webhookApp(t *testing.T, st *store.Store) (*fiber.App, *service.GatewayServ
 
 func postWebhook(t *testing.T, app *fiber.App, path string, body []byte, sig string) int {
 	t.Helper()
+	status, _ := postWebhookCode(t, app, path, body, sig)
+	return status
+}
+
+func postWebhookCode(t *testing.T, app *fiber.App, path string, body []byte, sig string) (int, string) {
+	t.Helper()
 	req := httptest.NewRequest("POST", path, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if sig != "" {
@@ -74,7 +93,10 @@ func postWebhook(t *testing.T, app *fiber.App, path string, body []byte, sig str
 	resp, err := app.Test(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	return resp.StatusCode
+	var decoded map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&decoded)
+	code, _ := decoded["code"].(string)
+	return resp.StatusCode, code
 }
 
 func webhookPayload(t *testing.T, event string) []byte {
@@ -258,4 +280,40 @@ func TestWebhookMalformedPayloadIs400(t *testing.T) {
 	require.NoError(t, err)
 	status = postWebhook(t, app, path, body2, signWebhook(t, "hook-secret", body2))
 	require.Equal(t, http.StatusBadRequest, status)
+}
+
+// TestWebhookProductionMountOrder is the L-28 regression test, run
+// against the production mount order webhookApp mirrors (auth →
+// public webhook → shared authed group → admin last): a valid-HMAC
+// delivery with NO Lite session is accepted and cached, an invalid
+// signature is rejected by the HMAC check itself (not by leaked
+// session middleware), and tenant/admin routes still require a
+// session.
+func TestWebhookProductionMountOrder(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+	path := "/api/webhooks/gowa/" + connID
+	body := webhookPayload(t, "message")
+
+	// Valid HMAC, no session → 200 and cached.
+	status, code := postWebhookCode(t, app, path, body, signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "SUCCESS", code)
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+
+	// Invalid HMAC, no session → 401 from the signature check.
+	status, code = postWebhookCode(t, app, path, body, signWebhook(t, "wrong-secret", body))
+	require.Equal(t, http.StatusUnauthorized, status)
+	require.Equal(t, "INVALID_SIGNATURE", code)
+
+	// Authed tenant route and admin route still 401 without a
+	// session — the reorder weakened nothing.
+	status, _, _ = doReq(t, app, "GET", "/api/tenancy", nil, "")
+	require.Equal(t, http.StatusUnauthorized, status)
+	status, _, _ = doReq(t, app, "GET", "/api/admin/plans", nil, "")
+	require.Equal(t, http.StatusUnauthorized, status)
 }
