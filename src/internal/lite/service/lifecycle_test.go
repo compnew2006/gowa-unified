@@ -1,7 +1,9 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"testing"
 	"time"
 
@@ -524,6 +526,45 @@ func TestBulkLifecycle(t *testing.T) {
 	_, err = svc.BulkLifecycle(env.ctxA, env.adminA, []service.BulkLifecycleItem{{DeviceID: lifeDevA, ChatJID: lifeChat1}}, "explode", nil, "", "")
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
+}
+
+// L-07 review blocker: a bulk item failing with a raw internal error
+// (INTERNAL_ERROR) must report the generic message, with the detail
+// logged server-side — the per-item Message used to be err.Error()
+// verbatim. Mapped failures keep their intentional message.
+func TestBulkLifecycleInternalFailureIsGenericAndLogged(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+
+	var logBuf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prev)
+
+	// Mapped failure: code + message unchanged, nothing logged.
+	res, err := svc.BulkLifecycle(env.ctxA, env.adminA, []service.BulkLifecycleItem{
+		{DeviceID: lifeDevA, ChatJID: "120363000000000000@g.us"},
+	}, "close", nil, "", "")
+	require.NoError(t, err)
+	require.Len(t, res.Failed, 1)
+	require.Equal(t, "UNSUPPORTED_CHAT_TYPE", res.Failed[0].Code)
+	require.Equal(t, service.ErrUnsupportedChatType.Error(), res.Failed[0].Message)
+	require.Empty(t, logBuf.String())
+
+	// Raw internal failure: closing the store makes the per-item
+	// device resolution fail with a raw driver error.
+	require.NoError(t, env.st.Close())
+	res, err = svc.BulkLifecycle(env.ctxA, env.adminA, []service.BulkLifecycleItem{
+		{DeviceID: lifeDevA, ChatJID: lifeChat1},
+	}, "close", nil, "", "")
+	require.NoError(t, err)
+	require.Len(t, res.Failed, 1)
+	require.Equal(t, "INTERNAL_ERROR", res.Failed[0].Code)
+	require.Equal(t, "حدث خطأ داخلي في الخادم", res.Failed[0].Message)
+	require.NotContains(t, res.Failed[0].Message, "database is closed")
+
+	// The raw detail is preserved in the server log.
+	require.Contains(t, logBuf.String(), "database is closed")
 }
 
 func TestAssignableAgents(t *testing.T) {

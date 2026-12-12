@@ -7,7 +7,8 @@
 // *service.ValidationError → 400 VALIDATION_ERROR;
 // service.ErrForbidden → 403 FORBIDDEN (schedule ownership rule, PR7);
 // *service.GatewayError → its status + code (gateway registry / remote
-// calls); anything else → 500.
+// calls); anything else → 500 INTERNAL_ERROR with a generic message
+// (L-07: the raw error is logged server-side, never rendered).
 // PR9 adds: *service.InvalidPermissionError → 400 INVALID_PERMISSION;
 // service.ErrRoleNameTaken → 409 ROLE_NAME_TAKEN; service.ErrRoleInUse →
 // 409 ROLE_IN_USE; store.ErrUsernameTaken → 409 USERNAME_TAKEN;
@@ -23,6 +24,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/url"
 	"time"
 
@@ -32,6 +34,14 @@ import (
 )
 
 // writeError renders a service/store error as a stable JSON error body.
+//
+// L-07: errors.Is sentinel branches render the sentinel's own fixed
+// message, never err.Error() — a sentinel joined/wrapped with a raw
+// internal error (e.g. DeleteUser joining ErrCannotDeleteSelf with a
+// guardLastAdmin DB error) would otherwise leak the raw half.
+// Byte-identical for the usual bare-sentinel returns. The two send
+// idempotency branches are the deliberate exception: their wrap
+// carries only the caller's own idempotency key.
 func writeError(c fiber.Ctx, err error) error {
 	var qErr *service.QuotaError
 	var expErr *service.TenantExpiredError
@@ -85,7 +95,7 @@ func writeError(c fiber.Ctx, err error) error {
 		})
 	case errors.Is(err, service.ErrNoPlan):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
-			"code": "NO_PLAN", "message": err.Error(),
+			"code": "NO_PLAN", "message": service.ErrNoPlan.Error(),
 		})
 	case errors.As(err, &valErr):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -97,15 +107,15 @@ func writeError(c fiber.Ctx, err error) error {
 		})
 	case errors.Is(err, service.ErrRoleNameTaken):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
-			"code": "ROLE_NAME_TAKEN", "message": err.Error(),
+			"code": "ROLE_NAME_TAKEN", "message": service.ErrRoleNameTaken.Error(),
 		})
 	case errors.Is(err, service.ErrRoleInUse):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
-			"code": "ROLE_IN_USE", "message": err.Error(),
+			"code": "ROLE_IN_USE", "message": service.ErrRoleInUse.Error(),
 		})
 	case errors.Is(err, store.ErrUsernameTaken):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
-			"code": "USERNAME_TAKEN", "message": err.Error(),
+			"code": "USERNAME_TAKEN", "message": store.ErrUsernameTaken.Error(),
 		})
 	case errors.Is(err, store.ErrDeviceIDTaken):
 		// Fixed generic message: identical same- and cross-tenant, no
@@ -115,30 +125,30 @@ func writeError(c fiber.Ctx, err error) error {
 		})
 	case errors.Is(err, service.ErrSystemRoleProtected):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"code": "SYSTEM_ROLE_PROTECTED", "message": err.Error(),
+			"code": "SYSTEM_ROLE_PROTECTED", "message": service.ErrSystemRoleProtected.Error(),
 		})
 	case errors.Is(err, service.ErrPrivilegeEscalation):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"code": "PRIVILEGE_ESCALATION_FORBIDDEN", "message": err.Error(),
+			"code": "PRIVILEGE_ESCALATION_FORBIDDEN", "message": service.ErrPrivilegeEscalation.Error(),
 		})
 	case errors.Is(err, service.ErrInvalidRole):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"code": "INVALID_ROLE", "message": err.Error(),
+			"code": "INVALID_ROLE", "message": service.ErrInvalidRole.Error(),
 		})
 	// CANNOT_DELETE_SELF is checked before LAST_ADMIN_PROTECTED:
 	// deleting yourself as the sole admin returns an error wrapping
 	// both, and the self-delete code is the more specific one.
 	case errors.Is(err, service.ErrCannotDeleteSelf):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"code": "CANNOT_DELETE_SELF", "message": err.Error(),
+			"code": "CANNOT_DELETE_SELF", "message": service.ErrCannotDeleteSelf.Error(),
 		})
 	case errors.Is(err, service.ErrLastAdminProtected):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"code": "LAST_ADMIN_PROTECTED", "message": err.Error(),
+			"code": "LAST_ADMIN_PROTECTED", "message": service.ErrLastAdminProtected.Error(),
 		})
 	case errors.Is(err, store.ErrLastActiveSuperAdmin):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"code": "LAST_SUPER_ADMIN_PROTECTED", "message": err.Error(),
+			"code": "LAST_SUPER_ADMIN_PROTECTED", "message": store.ErrLastActiveSuperAdmin.Error(),
 		})
 	case errors.As(err, &polErr):
 		// PR15 inbox-policy refusal (Lite chat-lifecycle-policy.ts
@@ -163,8 +173,16 @@ func writeError(c fiber.Ctx, err error) error {
 			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),
 		})
 	default:
+		// L-07: never render the raw internal error (SQL text,
+		// filesystem paths, driver/secret-adjacent detail) — this
+		// branch is reachable from every handler, including the
+		// public webhook secret lookup. Log the detail server-side
+		// (method + path only: no query string, headers, or body,
+		// which may carry tokens) and answer Lite's generic 500
+		// (server/middleware/auth.ts handleRouteError).
+		log.Printf("lite handler: internal error on %s %s: %v", c.Method(), c.Path(), err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"code": "INTERNAL_ERROR", "message": err.Error(),
+			"code": "INTERNAL_ERROR", "message": "حدث خطأ داخلي في الخادم",
 		})
 	}
 }
