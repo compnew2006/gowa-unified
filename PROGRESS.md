@@ -768,3 +768,9 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 **PR26 DONE (PR #32, merge b6d26cd, 2026-12-12 ~09:45 EET; CI green Go 2m49s, Frontend 14s)**
 - D27 inbox empty states/mobile, Lite a6eb0b1, Go inbox contract+avatar gaps fixed. Reviewer GO-WITH-MINORS.
 - Next: D26 repair, licence docs (+L-14 pins/LICENSE archive), Phase 0 audit.
+
+**AUDITOR FIX PLAN ADOPTED (owner-relayed 2026-12-12 09:39 EET) — supersedes L-01 path-move**
+- Phase 0 order L-01 first, L-04 2a before 2b, restore drill before any release (release waits Final).
+- L-01 fall-through hub.go Lite-owned, no UI rebuild/D30: no ticket -> c.Next() GOWA /ws; invalid ticket -> 401 no fall-through; valid serve. Update hub comment. Acceptance 426 no-ticket, garbage 401 guard not invoked, valid upgrade Lite, upgrade no-ticket GOWA, byte-identical GOWA behavior, ws/cmd tests. Named tests incl router-level TestHostWsReachableBehindLiteHub + AST order guard.
+- L-04 2a never overwrite existing key; missing+enc rows loud error no generate; env rotation loud. 2b per-backup same-stamp key copy 0600 atomic, extend backupFileRe prune pairing. 2c restore docs. L-26 same step DB/wal/shm 0600 dir/backups 0700 tighten boot. Acceptance 8 items incl restore drill decrypt + restore without key loud boot. Named tests, prune pairing most important.
+- AppBasePath empty, L-21 owner decision. No prod deployment/no .key/no enc rows to break.
