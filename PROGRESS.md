@@ -868,3 +868,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-09 DONE (PR #45, 2026-12-12 ~17:00 EET; CI green) — Phase 1 complete (L-03, L-05, L-16, L-09; L-28/L-29 closed by Instinct)**
 - Dedup link order crash-safe (temp hardlink + atomic rename-over, path never missing, never-delete-last-copy); Stop() waits for running tick (WaitGroup, ingest/rating pattern). Reviewer GO. Non-blocking: crash-leftover .dedup-link-* never cleaned (harmless hardlink); backup/disk-quota jobs share old Stop shape — fold into Phase 2 L-17 area if verified.
 - Next: Phase 2 — L-06 login rate limit + dummy bcrypt, L-07, L-10, L-11, L-12, L-13, L-17, L-18, L-25, L-27 (L-08 defer).
+
+**L-06 DONE (PR #46, 2026-12-12 ~17:20 EET; CI green) — Phase 2 started**
+- Dummy bcrypt on unknown/inactive (exactly one compare per failure path, no timing oracle); in-memory limiter: login per-username 10/15m, per-IP 30 failed/15m (success refunds), setup passcode 5/15m global+per-IP constant-time; 429 RATE_LIMITED + Retry-After; atomic reservation, success clears counter. Reviewer GO. Minors recorded: prune O(n) under mutex ≥4096 keys (throttle later), lockout-DoS comment overclaims under sustained attack, handler rate-limit test slow under -race.
+- Next: L-07 writeError generic 500.
