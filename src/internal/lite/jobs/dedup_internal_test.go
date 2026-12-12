@@ -9,10 +9,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,4 +277,129 @@ func TestLinkDuplicateReplacedDuringLinkAborts(t *testing.T) {
 	require.Equal(t, content, mustRead(t, canonical), "canonical untouched")
 	require.ElementsMatch(t, []string{"canonical.bin", "duplicate.bin"}, dirNames(t, dir),
 		"temp links must be cleaned up on abort")
+}
+
+// L-09b blocker 1: the canonical side of the final guard must be as
+// strong as the duplicate side. A writer mutating the CANONICAL in
+// place after the temp link exists (the window where the old code
+// had already done its post-link hash and only stat-checked size +
+// mtime) must abort: the unverified bytes must not be installed on
+// the duplicate, and the duplicate stays byte- and inode-identical.
+// Same-size mutation with mtime restored is the hard case — only
+// the bracketed re-hash of the temp link catches it.
+func TestLinkDuplicateCanonicalMutationDuringWindowAborts(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mutated     []byte
+		restoreTime bool
+	}{
+		{"same size, mtime restored", []byte("CHANGED bytes!!"), true},
+		{"different size", []byte("changed bytes, longer than before"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, canonical, duplicate, content := writeDupPair(t)
+			cBefore, err := os.Stat(canonical)
+			require.NoError(t, err)
+			dBefore, err := os.Stat(duplicate)
+			require.NoError(t, err)
+			mutated := false
+			dedupTestHook = func(stage string) {
+				if stage != "link-before-final-guard" || mutated {
+					return
+				}
+				mutated = true
+				// In-place write: keeps the canonical inode, so the
+				// temp link now holds the unverified bytes too.
+				require.NoError(t, os.WriteFile(canonical, tc.mutated, 0o644))
+				if tc.restoreTime {
+					require.NoError(t, os.Chtimes(canonical, cBefore.ModTime(), cBefore.ModTime()))
+				}
+				after, err := os.Stat(canonical)
+				require.NoError(t, err)
+				require.True(t, os.SameFile(cBefore, after),
+					"test premise: mutation must keep the canonical inode")
+			}
+			t.Cleanup(func() { dedupTestHook = nil })
+
+			linked, reason := linkDuplicateToCanonical(duplicate, canonical)
+			require.True(t, mutated, "test premise: mutation must land in the window")
+			require.False(t, linked, "canonically mutated bytes must not be installed: %s", reason)
+			require.Equal(t, content, mustRead(t, duplicate),
+				"duplicate must keep its verified bytes, not the mutated canonical bytes")
+			dAfter, err := os.Stat(duplicate)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(dBefore, dAfter), "duplicate inode must be untouched on abort")
+			require.Equal(t, tc.mutated, mustRead(t, canonical),
+				"the writer's new canonical content stays on the canonical path")
+			require.ElementsMatch(t, []string{"canonical.bin", "duplicate.bin"}, dirNames(t, dir),
+				"temp links must be cleaned up on abort")
+		})
+	}
+}
+
+// L-09b blocker 2, end to end: the duplicate mutates in place at
+// the rename AND a third party replaces the duplicate path before
+// the restore check, so the mutated bytes stay retained under the
+// .dedup-preserve-* name. The next sweep must not index that
+// retained file (or link/dedup its bytes away) — it is kept for
+// manual recovery only.
+func TestLinkDuplicateThirdPartyReplacedRestoreKeepsPreserveUnindexed(t *testing.T) {
+	dir, canonical, duplicate, content := writeDupPair(t)
+	mutated := []byte("CHANGED bytes!!")
+	require.Len(t, mutated, len(content), "test premise: same size")
+	thirdParty := []byte("third party file")
+	orig := dedupRename
+	replaced := false
+	dedupRename = func(oldname, newname string) error {
+		if newname != duplicate || replaced {
+			return orig(oldname, newname)
+		}
+		replaced = true
+		// In-place mutation of the duplicate, then our rename-over
+		// installs the canonical link, then a third party replaces
+		// the path before the post-rename restore check.
+		require.NoError(t, os.WriteFile(duplicate, mutated, 0o644))
+		if err := orig(oldname, newname); err != nil {
+			return err
+		}
+		require.NoError(t, os.Remove(duplicate))
+		return os.WriteFile(duplicate, thirdParty, 0o644)
+	}
+	t.Cleanup(func() { dedupRename = orig })
+
+	linked, reason := linkDuplicateToCanonical(duplicate, canonical)
+	require.False(t, linked, "mutation during replace must abort: %s", reason)
+	require.Equal(t, thirdParty, mustRead(t, duplicate), "third-party file must not be overwritten")
+	require.Equal(t, content, mustRead(t, canonical), "canonical untouched")
+
+	var preserve string
+	for _, name := range dirNames(t, dir) {
+		if strings.HasPrefix(name, ".dedup-preserve-") {
+			require.Empty(t, preserve, "exactly one retained preserve file expected")
+			preserve = filepath.Join(dir, name)
+		}
+	}
+	require.NotEmpty(t, preserve, "mutated bytes must be retained under a preserve name: %s", reason)
+	require.Equal(t, mutated, mustRead(t, preserve), "retained preserve holds the mutated bytes")
+
+	// Next sweep: backdate everything past the recent-file window
+	// so only the temp-name exclusion can keep preserve unindexed.
+	old := time.Now().Add(-2 * time.Minute)
+	for _, path := range []string{canonical, duplicate, preserve} {
+		require.NoError(t, os.Chtimes(path, old, old))
+	}
+	st, tenantID := openRaceStore(t)
+	job := NewDedupJob(st, tenantID, dir)
+	result := job.Sweep(context.Background())
+	require.Equal(t, 2, result.Hashed, "only canonical + third-party file are hashed, not the preserve")
+	require.Equal(t, 0, result.Linked)
+	_, err := st.FindDedupFileByPath(context.Background(), tenantID, preserve)
+	require.True(t, errors.Is(err, store.ErrNotFound),
+		"retained preserve must not enter the sweep index, got err=%v", err)
+	require.Equal(t, mutated, mustRead(t, preserve), "preserve bytes survive the sweep untouched")
+	pStat, err := os.Stat(preserve)
+	require.NoError(t, err)
+	cStat, err := os.Stat(canonical)
+	require.NoError(t, err)
+	require.False(t, os.SameFile(pStat, cStat), "preserve must not be linked to the canonical")
 }
