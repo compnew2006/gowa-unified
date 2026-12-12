@@ -253,9 +253,12 @@ func clampChatLimit(limit int) int {
 //
 // The assigned_to filter intersects the tab: <user id> and me match
 // open chats assigned to that user, unassigned matches the pending
-// set, all/"" is no filter. tab_counts apply the same predicates to
-// the whole fetched universe (search/has_media applied, tab/assigned/
-// list not), with all = the true total across devices. Filtering and
+// set, all/"" is no filter. A non-supervisor may only name themself
+// by id — assigned_to=<other id> matches nothing, so the filter
+// cannot bypass the open tab's own-only rule (S1 review). tab_counts
+// apply the same predicates to the whole fetched universe
+// (search/has_media applied, tab/assigned/list not), with all = the
+// true total across devices. Filtering and
 // counts are bounded by the per-device fetch cap below (1000, the
 // chat-storage repo max): beyond it a tab list/count covers the
 // newest 1000 chats per device, while all/total stay exact.
@@ -440,6 +443,14 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		case "", "all":
 			return true
 		default: // <user id>
+			// S1 review: a non-supervisor naming another user must
+			// not enumerate that user's open chats (tab=all/""
+			// would otherwise bypass open's own-only rule).
+			// Empty result, not an error — and tab_counts, computed
+			// over the whole universe, are unchanged.
+			if !supervisor && assignedID != userID {
+				return false
+			}
 			return isOpenAssignedTo(a, assignedID)
 		}
 	}

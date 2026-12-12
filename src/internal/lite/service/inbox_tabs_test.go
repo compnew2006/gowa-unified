@@ -230,6 +230,33 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	require.Empty(t, res.Data, "tab and assigned_to intersect")
 	require.Equal(t, 0, res.Total)
 
+	// --- S1 review blocker: a non-supervisor naming another user in
+	// assigned_to must not enumerate that user's open chats — with
+	// tab=all/"" it bypassed the open tab's own-only rule. Empty
+	// result (total 0), tab_counts still the caller's universe. ---
+	for _, tab := range []string{"", "all", "open", "me"} {
+		res = list(agent1Sess, service.ChatListQuery{Tab: tab, AssignedTo: fmt.Sprint(agent2.ID)})
+		require.Empty(t, res.Data, "agent1 tab=%q assigned_to=<agent2> must be empty", tab)
+		require.Equal(t, 0, res.Total, "agent1 tab=%q assigned_to=<agent2> total", tab)
+		require.Equal(t, map[string]int{"all": 10, "pending": 5, "me": 2, "open": 2, "closed": 1},
+			res.TabCounts, "counts unchanged by the blocked filter, tab=%q", tab)
+	}
+	res = list(agent2Sess, service.ChatListQuery{AssignedTo: fmt.Sprint(agent1.ID)})
+	require.Empty(t, res.Data, "agent2 assigned_to=<agent1> must be empty")
+	require.Equal(t, 0, res.Total)
+	// Supervisor (view_all, not just admin) + another user's id works.
+	res = list(viewerSess, service.ChatListQuery{AssignedTo: fmt.Sprint(agent1.ID)})
+	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "supervisor assigned_to=<agent1>")
+	res = list(viewerSess, service.ChatListQuery{Tab: "open", AssignedTo: fmt.Sprint(agent2.ID)})
+	require.Equal(t, []string{inboxChatA2}, jids(res), "supervisor tab=open assigned_to=<agent2>")
+	// Agent naming themself — by "me" and by own numeric id — works.
+	res = list(agent1Sess, service.ChatListQuery{AssignedTo: "me"})
+	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "agent assigned_to=me")
+	res = list(agent1Sess, service.ChatListQuery{AssignedTo: fmt.Sprint(agent1.ID)})
+	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "agent assigned_to=<own id>")
+	res = list(agent1Sess, service.ChatListQuery{Tab: "open", AssignedTo: fmt.Sprint(agent1.ID)})
+	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "agent tab=open assigned_to=<own id>")
+
 	// --- Pagination inside a tab: total is the tab's, not the page's. ---
 	res = list(agent1Sess, service.ChatListQuery{Tab: "pending", Limit: 2, Offset: 4})
 	require.Len(t, res.Data, 1)
