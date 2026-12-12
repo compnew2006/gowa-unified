@@ -194,7 +194,8 @@ func TestAttemptLimiterConcurrentBurst(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results <- limiter.reserve([]limitKey{{key: "k", limit: cap}})
+			_, err := limiter.reserve([]limitKey{{key: "k", limit: cap}})
+			results <- err
 		}()
 	}
 	wg.Wait()
@@ -218,11 +219,131 @@ func TestAttemptLimiterPrunesExpired(t *testing.T) {
 	now := time.Now()
 	limiter.now = func() time.Time { return now }
 	for i := range 5000 {
-		require.NoError(t, limiter.reserve([]limitKey{
+		_, err := limiter.reserve([]limitKey{
 			{key: fmt.Sprintf("spray-%d", i), limit: 1},
-		}))
+		})
+		require.NoError(t, err)
 	}
 	now = now.Add(2 * time.Minute)
-	require.NoError(t, limiter.reserve([]limitKey{{key: "fresh", limit: 1}}))
+	_, err := limiter.reserve([]limitKey{{key: "fresh", limit: 1}})
+	require.NoError(t, err)
+	require.Less(t, len(limiter.entries), 100)
+}
+
+// Settlement is scoped to the reservation's window (L-06 review): if
+// the window rolls while the credential check runs, clearing or
+// refunding must not wipe the new window's failures or grant extra
+// attempts there. Same-window settlement still clears/refunds.
+func TestAttemptLimiterSettlementScopedToWindow(t *testing.T) {
+	newLimiter := func() (*attemptLimiter, *time.Time) {
+		limiter := newAttemptLimiter(time.Minute)
+		now := time.Now()
+		limiter.now = func() time.Time { return now }
+		return limiter, &now
+	}
+	reserve := func(t *testing.T, l *attemptLimiter, keys ...limitKey) attemptReservation {
+		t.Helper()
+		res, err := l.reserve(keys)
+		require.NoError(t, err)
+		return res
+	}
+	// fillToCap asserts exactly want more attempts fit before the cap.
+	fillToCap := func(t *testing.T, l *attemptLimiter, want int, keys ...limitKey) {
+		t.Helper()
+		for range want {
+			reserve(t, l, keys...)
+		}
+		_, err := l.reserve(keys)
+		requireRateLimited(t, err)
+	}
+
+	t.Run("username reset after rollover leaves new window", func(t *testing.T) {
+		limiter, now := newLimiter()
+		user := []limitKey{{key: loginUserKey("limit-user"), limit: 3}}
+		stale := reserve(t, limiter, user...) // window A, check in flight
+		*now = now.Add(2 * time.Minute)       // window rolls mid-check
+		reserve(t, limiter, user...)          // window B failures
+		reserve(t, limiter, user...)
+		limiter.reset(stale, user[0].key) // success settles A only
+		fillToCap(t, limiter, 1, user...)
+	})
+
+	t.Run("IP refund after rollover leaves new window", func(t *testing.T) {
+		limiter, now := newLimiter()
+		ip := []limitKey{{key: loginIPKey("192.0.2.7"), limit: 3}}
+		stale := reserve(t, limiter, ip...)
+		*now = now.Add(2 * time.Minute)
+		reserve(t, limiter, ip...)
+		reserve(t, limiter, ip...)
+		limiter.refund(stale, ip[0].key)
+		fillToCap(t, limiter, 1, ip...)
+	})
+
+	t.Run("setup refund after rollover leaves new window", func(t *testing.T) {
+		limiter, now := newLimiter()
+		keys := []limitKey{
+			{key: setupGlobalKey, limit: 3},
+			{key: setupIPKey("192.0.2.8"), limit: 3},
+		}
+		stale := reserve(t, limiter, keys...)
+		*now = now.Add(2 * time.Minute)
+		reserve(t, limiter, keys...)
+		reserve(t, limiter, keys...)
+		for _, k := range keys {
+			limiter.refund(stale, k.key)
+		}
+		fillToCap(t, limiter, 1, keys...)
+	})
+
+	t.Run("same-window settlement still clears and refunds", func(t *testing.T) {
+		limiter, _ := newLimiter()
+		user := limitKey{key: loginUserKey("limit-user"), limit: 3}
+		ip := limitKey{key: loginIPKey("192.0.2.9"), limit: 3}
+		reserve(t, limiter, user, ip) // two failures
+		reserve(t, limiter, user, ip)
+		res := reserve(t, limiter, user, ip) // the successful attempt
+		limiter.reset(res, user.key)
+		limiter.refund(res, ip.key)
+		fillToCap(t, limiter, 3, user) // username counter cleared
+		fillToCap(t, limiter, 1, ip)   // IP kept its 2 failures
+	})
+
+	// A concurrent success resets the key and a failure recreates it
+	// at the same clock instant; the first attempt's late settlement
+	// must not wipe that failure (window identity is an epoch, not
+	// the start timestamp).
+	t.Run("stale reset after same-instant recreate", func(t *testing.T) {
+		limiter, _ := newLimiter()
+		user := []limitKey{{key: loginUserKey("limit-user"), limit: 3}}
+		stale := reserve(t, limiter, user...)
+		other := reserve(t, limiter, user...)
+		limiter.reset(other, user[0].key)
+		reserve(t, limiter, user...) // failure in the recreated entry
+		limiter.reset(stale, user[0].key)
+		fillToCap(t, limiter, 2, user...)
+	})
+}
+
+// The O(n) prune scan under the mutex runs at most once a minute,
+// even when the map stays large with expired entries.
+func TestAttemptLimiterPruneThrottled(t *testing.T) {
+	limiter := newAttemptLimiter(10 * time.Second)
+	now := time.Now()
+	limiter.now = func() time.Time { return now }
+	for i := range 5000 {
+		_, err := limiter.reserve([]limitKey{
+			{key: fmt.Sprintf("spray-%d", i), limit: 1},
+		})
+		require.NoError(t, err)
+	}
+	// All spray entries expired, but the last prune was <1m ago.
+	now = now.Add(11 * time.Second)
+	_, err := limiter.reserve([]limitKey{{key: "fresh", limit: 1}})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(limiter.entries), 4096)
+	// A minute after the last prune, the scan runs again.
+	now = now.Add(time.Minute)
+	_, err = limiter.reserve([]limitKey{{key: "fresh-2", limit: 1}})
+	require.NoError(t, err)
 	require.Less(t, len(limiter.entries), 100)
 }

@@ -100,16 +100,17 @@ func (a *AuthService) Login(ctx context.Context, username, password, clientIP st
 	if clientIP != "" {
 		keys = append(keys, limitKey{key: loginIPKey(clientIP), limit: a.loginIPLimit})
 	}
-	if err := a.limiter.reserve(keys); err != nil {
+	res, err := a.limiter.reserve(keys)
+	if err != nil {
 		return "", nil, err
 	}
 	user, err := a.store.AuthenticateUser(ctx, username, password)
 	if err != nil {
 		return "", nil, err
 	}
-	a.limiter.reset(userKey)
+	a.limiter.reset(res, userKey)
 	if clientIP != "" {
-		a.limiter.refund(loginIPKey(clientIP))
+		a.limiter.refund(res, loginIPKey(clientIP))
 	}
 	if err := a.tenants.ValidateUserSession(ctx, user.ID); err != nil {
 		return "", nil, err
@@ -227,14 +228,15 @@ func (a *AuthService) Setup(ctx context.Context, passcode, username, password, d
 		if clientIP != "" {
 			keys = append(keys, limitKey{key: setupIPKey(clientIP), limit: a.setupLimit})
 		}
-		if err := a.limiter.reserve(keys); err != nil {
+		res, err := a.limiter.reserve(keys)
+		if err != nil {
 			return "", nil, err
 		}
 		if subtle.ConstantTimeCompare([]byte(passcode), []byte(envPasscode)) != 1 {
 			return "", nil, ErrInvalidPasscode
 		}
 		for _, k := range keys {
-			a.limiter.refund(k.key)
+			a.limiter.refund(res, k.key)
 		}
 	} else {
 		if n, err := a.store.CountUsers(ctx); err != nil {
