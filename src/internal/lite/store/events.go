@@ -584,6 +584,14 @@ ORDER BY timestamp_ms DESC, seq DESC LIMIT 1`,
 // chat read up to its seq, in one transaction (Lite's send route does
 // upsertCachedMessages + markChatReadForUser in a single transaction).
 // Returns the sent message's seq.
+//
+// userID 0 is a system send (business-hours away reply, close-rating
+// prompt with no surviving rated/closed-by user): there is no user to
+// mark read for, so the read-state write is skipped and only the
+// message row is saved. Writing it anyway inserts
+// user_chat_read_states.user_id = 0, whose FK to users(id) fails and
+// rolls the whole transaction back — losing the cached message while
+// the send itself already succeeded (S4 cache blocker).
 func (s *Store) RecordSentMessage(ctx context.Context, tenantID string, userID int64, msg CachedMessage) (int64, error) {
 	var seq int64
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
@@ -592,6 +600,9 @@ func (s *Store) RecordSentMessage(ctx context.Context, tenantID string, userID i
 			return err
 		}
 		seq = row.Seq
+		if userID <= 0 {
+			return nil // system send: no user-linked read state
+		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO user_chat_read_states (connection_id, user_id, device_id, chat_jid, last_read_seq, last_read_at, manual_unread, updated_at, tenant_id)
 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
