@@ -20,19 +20,21 @@ the original GOWA dashboard at `/gowa`.
 
 ## Project status
 
-As of 2026-12-12 (main @ `2854839`), the project is under active construction, one
+As of 2026-12-12 (main @ `a4f5ab7`), the project is under active construction, one
 feature per PR. The live ledger is [HANDOFF.md](./HANDOFF.md) (Arabic) and the full
 history is [PROGRESS.md](./PROGRESS.md).
 
-**Merged (PR0-PR19):** repository layout + CI gates, embedded Lite UI at `/`,
+**Merged (PR0-PR20):** repository layout + CI gates, embedded Lite UI at `/`,
 tenant/plan model + super-admin, authentication and sessions, devices and gateway
 connections, unified inbox (read), send/receive + webhooks + live WebSocket,
 message scheduling, canned responses, RBAC, analytics, groups, notes/ratings/chat
 lifecycle, business hours, media dedup job, backups + settings, embedded-account
 onboarding from the UI, AuthStatus setup gating, the Groups unread-badge prune
-for removed devices, and the Setup passcode field when `ADMIN_PASSCODE` is set.
+for removed devices, the Setup passcode field when `ADMIN_PASSCODE` is set,
+and the v0.0.1 release prep (release v0.0.1 published on GitHub).
 
-**Next:** PR20 v0.0.1 release prep (spec D35).
+**Next:** two docs/config fixes (NOTICE pin, `.env.example` Lite variables),
+then PR21.
 
 **Queued:** PR21-PR27 (statuses/channels
 availability notice, English-only device names, real per-tenant disk quota,
@@ -120,8 +122,8 @@ already covered.
   built from the Gowa-Lite commit pinned in `scripts/rebuild-lite-ui.sh`
   (currently `b79c7ee`). Edit the Gowa-Lite source and re-vendor with the script;
   never patch the built assets.
-- `AppVersion` is `v9.12.0`, tracking upstream. gowa-unified has no version of
-  its own yet; v0.0.1 release prep is PR20.
+- `AppVersion` is `v0.0.1` (PR20). Release v0.0.1 is published on GitHub
+  with binaries for macOS, Windows, and Linux.
 
 ## Requirements
 

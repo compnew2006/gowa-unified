@@ -63,7 +63,7 @@ serves the Lite UI + GOWA API with no extra setup.
 | 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | DONE 2026-12-12 (PR #18, merge 1cf16dc; CI green — Go 2m6s, Frontend 19s) |
 | 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | DONE 2026-12-12 (PR #19, merge 8fcd94b; CI green — Go 2m22s, Frontend 14s) |
 | 22 | PR19 Setup passcode field (D34 fix) | DONE 2026-12-12 (PR #20, merge 2854839; CI green — Go 1m59s, Frontend 11s) |
-| 23 | PR20 GitHub release v0.0.1 prep (D35) | TODO (after the README docs PR — owner decision 2026-12-12 02:15 EET; spec D35) |
+| 23 | PR20 GitHub release v0.0.1 prep (D35) | DONE 2026-12-12 (PR #22, merge a4f5ab7; CI green — Go 2m4s, Frontend 21s; tag v0.0.1 pushed, release published with 8 artifacts + 2 checksums) |
 | 24 | PR21 Misc Statuses & Channels unavailable state (D33 fix) | TODO (after PR20 — Instinct local test 2026-12-12 00:55 EET; spec D33) |
 | 25 | PR22 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
 | 26 | PR23 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
@@ -678,3 +678,9 @@ serves the Lite UI + GOWA API with no extra setup.
 - Gates: implementer (only `readme.md` in the diff, 248+/877−; all relative links resolve; present/absent greps clean; tables well-formed) + reviewer GO (draft-vs-final diff = exactly 5 hunks, each mapped to C1–C7; hard rules verified; no original-GOWA description, no download links) + coordinator (worktree clean, one file, absent-text clean) + CI green (Lite CI run watched to completion — no false green).
 - Reviewer-noted correction to the review record: the coordinator review file wrote the pairing-code REST path as `/app/login-code`; the actual path is `/app/login-with-code` (`src/ui/rest/app.go:128`). The README never named the path, so it is unaffected; the review file is corrected in this ledger commit.
 - Next: PR20 (D35 release prep), then the NOTICE pin fix, then the `.env.example` fix.
+
+**PR20 DONE + RELEASE v0.0.1 PUBLISHED (PR #22, merge a4f5ab7, 2026-12-12 ~03:54 EET; CI green Go 2m4s, Frontend 21s)**
+- D35: both GoReleaser configs in `.github/workflows/release.yml` now publish to `compnew2006/gowa-unified` (zero `aldinokemal` refs left in the file); `release-sdks` disabled via `if: false` (job text kept for upstream merges; needs absent `SDK_RELEASE_APP_PRIVATE_KEY`); `AppVersion` `v9.12.0` -> `v0.0.1` (`src/config/settings.go:10`; no test asserted the old literal). Diff: 2 files, 6+/6-. D30 exception scope respected (release config only, no runtime change beyond version string). Reviewer GO (0 critical, 0 important, 1 minor: stale readme AppVersion line — fixed in this ledger commit).
+- Tag `v0.0.1` (annotated) pushed on merge `a4f5ab7`. Release workflow run 48915768004 SUCCESS (build-linux-windows 5m43s, build-macos 2m32s, release-sdks skipped). Release verified via `gh release view v0.0.1`: https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.1 — not draft/prerelease, published 2026-12-12T01:56:18Z, 8 artifacts (`whatsapp_0.0.1_{darwin_amd64,darwin_arm64,linux_386,linux_amd64,linux_arm64,linux_armv7,windows_386,windows_amd64}.zip`) + `checksums.txt` + `checksums-macos.txt`.
+- Note: the tag push also triggered upstream's Build Docker Image workflow, which FAILED in 15s (separate from Release; registry/1Password access). Not part of D35 acceptance; recorded, not chased.
+- Next: NOTICE pin fix PR, then `.env.example` Lite vars PR, then PR21 (D33).
