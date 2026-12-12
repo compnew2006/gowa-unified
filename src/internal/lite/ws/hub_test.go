@@ -144,10 +144,13 @@ func TestWsTicketAuth(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
 
-	// Missing ticket: 401.
+	// Missing ticket: not a Lite client — falls through (L-01); this
+	// isolated app has no host handler behind it, so 404. The
+	// fall-through itself is pinned by
+	// TestHubHandlerFallsThroughWithoutTicket.
 	resp, err = app.Test(newRequest(t, "GET", "/ws"))
 	require.NoError(t, err)
-	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, fiber.StatusNotFound, resp.StatusCode)
 
 	// Valid ticket but no WS upgrade: 426 Upgrade Required.
 	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket=good-a"))
@@ -330,4 +333,73 @@ func TestWsReactionBypassesBatchQueue(t *testing.T) {
 	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_REACTION", Result: map[string]any{"emoji": "❤️"}})
 	frame := readFrame(t, conn)
 	require.Equal(t, "MESSAGE_REACTION", frame.Code)
+}
+
+// L-01: /ws is shared with the host (GOWA) hub, registered after the
+// Lite hub. A request with NO ticket is not a Lite client — it must
+// fall through (c.Next) to the host handler instead of being answered
+// 401 by Lite, which shadowed the host hub entirely.
+func TestHubHandlerFallsThroughWithoutTicket(t *testing.T) {
+	hub, _, _ := testHub(t)
+	app := fiber.New()
+	app.Get("/ws", hub.Handler())
+	hostHits := 0
+	app.Get("/ws", func(c fiber.Ctx) error {
+		hostHits++
+		return c.SendStatus(fiber.StatusUpgradeRequired)
+	})
+
+	// No ticket, no upgrade: host handler answers (its 426 guard).
+	resp, err := app.Test(newRequest(t, "GET", "/ws"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
+	require.Equal(t, 1, hostHits)
+
+	// Empty ticket value is still "no ticket".
+	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket="))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
+	require.Equal(t, 2, hostHits)
+
+	// No ticket WITH an upgrade request: also the host's, not Lite's.
+	req := newRequest(t, "GET", "/ws")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	resp, err = app.Test(req)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
+	require.Equal(t, 3, hostHits)
+	require.Equal(t, 0, hub.ClientCount())
+}
+
+// L-01 guard rail: a PRESENT but invalid ticket is a Lite client with
+// a bad ticket — 401 from Lite, never fall-through to the host hub
+// (falling through would let a garbage ticket reach the host socket).
+func TestHubHandlerStillRejectsInvalidTicket(t *testing.T) {
+	hub, _, _ := testHub(t)
+	app := fiber.New()
+	app.Get("/ws", hub.Handler())
+	hostHits := 0
+	app.Get("/ws", func(c fiber.Ctx) error {
+		hostHits++
+		return c.SendStatus(fiber.StatusUpgradeRequired)
+	})
+
+	resp, err := app.Test(newRequest(t, "GET", "/ws?ticket=garbage"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, 0, hostHits, "invalid ticket must not fall through to the host handler")
+
+	// Same with an upgrade request: still Lite's 401, host untouched.
+	req := newRequest(t, "GET", "/ws?ticket=garbage")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	resp, err = app.Test(req)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, 0, hostHits)
 }
