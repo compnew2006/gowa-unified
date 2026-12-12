@@ -1,7 +1,7 @@
 # Lite endpoint inventory (contract oracle for PR2–PR14)
 
-Source: Gowa-Lite @ `0814ff8` (`0814ff83fec6672d53534e3bdee403d53b60cfa3`),
-read-only checkout `~/workspace/Gowa-Lite`. Generated 2026-12-11 by
+Vendored UI source: Gowa-Lite @ `9fea930` (`9fea930408da4d2d5e91543094952f39c5269a79`),
+read-only checkout `~/workspace/Gowa-Lite`. Endpoint scan generated 2026-12-11 by
 scanning `server/routes/*.ts` (Express `router.<method>('<path>', …)`
 registrations + `app.get` health routes) and `src/api/requests/*.ts`
 (`http.<method>('<path>')`, baseURL `/api` per `src/lib/http.ts:30`).
@@ -121,7 +121,7 @@ affected PR must re-check parity.
 | GET | `/api/unified/chats/:deviceId/:jid/lifecycle` | auth: session; permission chats:read; device-param access |
 | POST | `/api/unified/chats/:deviceId/:jid/release` | auth: session; permission chats:assign; device-param access |
 | POST | `/api/unified/chats/:deviceId/:jid/reopen` | auth: session; permission chats:close; device-param access |
-| POST | `/api/unified/chats/bulk-lifecycle` | auth: session |
+| POST | `/api/unified/chats/bulk-lifecycle` | auth: session; permission chats:close (close/reopen) \| chats:assign (assign/release) — L-02 gate by action (Lite: no gate) |
 
 ### `devices.ts` (12)
 

@@ -4,6 +4,11 @@
 // (WsClient) + src/lib/events.ts (batch frames):
 //   - upgrade at /ws with a single-use ?ticket= (consumed by the auth
 //     service's ConsumeWsTicket); a bad ticket is a 401 before upgrade.
+//     /ws is shared with the host (GOWA) hub, registered after this
+//     one: a request with NO ticket param at all is not a Lite client
+//     and falls through (c.Next) to the host handler (L-01). A
+//     present-but-empty ticket (?ticket=) is a bad Lite ticket: 401,
+//     never fall-through.
 //   - on connect the server sends a BRIDGE_STATUS frame immediately.
 //   - events are batched: a flush holding exactly one event sends it
 //     unwrapped; several events go out as one WS_BATCH frame.
@@ -177,12 +182,24 @@ func (h *Hub) tenantOf(user *WsUser) string {
 	return *user.TenantID
 }
 
-// Handler is the Fiber handler for GET /ws: ticket auth first (401 on
-// a bad or missing ticket), then the upgrade check (426 when the
-// request is not a WS upgrade), then the serve loop.
+// Handler is the Fiber handler for GET /ws, shared with the host
+// (GOWA) hub registered after it (L-01): only a request with the
+// ticket param completely absent falls through (c.Next) to the host
+// handler — answering it here shadowed the host hub entirely. A
+// present ticket is Lite's, even an empty one (?ticket= / ?ticket):
+// 401 on a bad one (never fall-through, so a garbage or empty ticket
+// cannot reach the host socket), then the upgrade check (426 when
+// the request is not a WS upgrade), then the serve loop.
 func (h *Hub) Handler() fiber.Handler {
 	return func(c fiber.Ctx) error {
-		userID, ok := h.consume(c.Query("ticket"))
+		// Presence, not value: c.Query cannot tell ?ticket= from no
+		// param (both ""), the Queries map can. Value still comes
+		// from c.Query so duplicate-param handling is unchanged.
+		if _, present := c.Queries()["ticket"]; !present {
+			return c.Next()
+		}
+		ticket := c.Query("ticket")
+		userID, ok := h.consume(ticket)
 		if !ok {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 				"code": "UNAUTHORIZED", "message": "invalid or expired ticket",

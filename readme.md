@@ -119,7 +119,7 @@ already covered.
   `/api/admin`; tenant routes reject it by design (R20).
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with `go:embed`,
   built from the Gowa-Lite commit pinned in `scripts/rebuild-lite-ui.sh`
-  (currently `9366c12`). Edit the Gowa-Lite source and re-vendor with the script;
+  (currently `9fea930`). Edit the Gowa-Lite source and re-vendor with the script;
   never patch the built assets.
 - `AppVersion` is `v0.0.1` (PR20). Release v0.0.1 is published on GitHub
   with binaries for macOS, Windows, and Linux.
@@ -199,7 +199,7 @@ container environment, e.g. Docker `env_file`):
 | `LITE_DEDUP_DIR` | media storage dir | Directory the media dedup job scans. |
 | `LITE_DEDUP_DRY_RUN` | `false` | `true` makes the dedup job report instead of change. |
 | `GOWA_URL` / `GOWA_USERNAME` / `GOWA_PASSWORD` | (empty) | Default external GOWA gateway connection (the embedded connection needs none). |
-| `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting the stored gateway password. |
+| `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting stored gateway credentials. When set it is never copied into backups — restoring encrypted credentials needs the same secret. Changing it does not re-encrypt stored credentials: Lite still starts, but decrypting credentials stored under the old secret fails with an explicit error until the original secret is restored. |
 | `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network gateway URLs (loopback excepted); set `false` to allow. |
 | `GOWA_URL_ALLOWLIST` | (empty) | Comma-separated literal IPs to admit as gateway URLs. |
 
@@ -219,7 +219,35 @@ control the dashboard at `/gowa`). The full documented list is in the
 - The Lite backup job (PR15) writes integrity-checked backups to
   `<db dir>/backups/` at boot, then every 6 hours, and before migrations, and
   prunes old files. SQLite runs in WAL mode; use the backup files, not a raw
-  copy of a live database.
+  copy of a live database. The DB directory and `backups/` are mode 0700 and
+  the DB, its `-wal`/`-shm` sidecars and backup files are 0600. The
+  tightening applies to whatever directory holds the DB — by default the
+  shared `storages/` (which also holds GOWA's `whatsapp.db`) — so do not
+  point `LITE_DB_PATH` into a directory other users or services need to
+  traverse (the home directory, filesystem root and shared temp dir are
+  never tightened). On Windows these modes are not enforced (Go's chmod
+  does not set ACLs); restrict the directory with NTFS ACLs instead.
+- Stored gateway credentials are encrypted with `<db path>.key` (when
+  `GOWA_SETTINGS_SECRET` is unset) or with `GOWA_SETTINGS_SECRET`. In
+  key-file mode a backup carries a copy of the key beside it as
+  `<backup>.bak.db.key` (pruned together with its database) when a key
+  already existed or the snapshot holds encrypted credentials; a
+  secret-free snapshot with no pre-existing key has no `.key` sibling.
+  Backups taken with `GOWA_SETTINGS_SECRET` set carry no key — restoring
+  encrypted credentials from one needs the same secret. To restore: stop
+  the server, replace `gowa-lite.db` with the `.bak.db` file (delete any
+  stale `-wal`/`-shm`), restore the sibling `.bak.db.key` as
+  `gowa-lite.db.key` (0600) if one is present — or, for a backup holding
+  encrypted credentials, set the original `GOWA_SETTINGS_SECRET` — then
+  start.
+  A missing key while encrypted credentials exist (or a corrupt key
+  file) fails Lite initialization rather than generating a replacement
+  key that would orphan the stored credentials: the host GOWA server
+  stays up and logs `Lite API disabled: failed to initialize Lite
+  store: ...`, but the Lite `/api` group is not mounted until the
+  original key is restored and the server restarted. A wrong but
+  well-formed key (or a changed `GOWA_SETTINGS_SECRET`) lets Lite
+  start; decrypting the stored credentials then fails explicitly.
 
 ## Development and CI
 
@@ -293,6 +321,8 @@ This repository has **two licenses**. See [NOTICE.md](./NOTICE.md):
 The combined binary contains both parts. Do not distribute the binary, or the
 vendored UI, without that commercial license. GitHub's "MIT" label comes from
 the GOWA license file alone and does not cover the UI.
+
+Downloading and running the official GitHub release binaries is permitted for evaluation; production, commercial, or hosted use, redistribution, and sublicensing require a written commercial license from Noiemany Mostafa Mohamed.
 
 This project is unofficial and not affiliated with WhatsApp. Use the official
 WhatsApp Business Platform when you need a supported, production-grade

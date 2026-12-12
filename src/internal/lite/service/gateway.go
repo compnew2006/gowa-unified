@@ -219,7 +219,17 @@ func ValidateGowaURL(raw string) (string, error) {
 
 const settingsEncPrefix = "enc:v1:"
 
-func settingsEncryptionKey(keyPath string) ([]byte, error) {
+// settingsEncryptionKey resolves the AES key for stored secrets
+// (L-04): GOWA_SETTINGS_SECRET when set, else the <dbPath>.key file.
+// An existing key file is read-only — a corrupt one is a loud error
+// naming the path, never overwritten. A missing key file is generated
+// (0600) only when secretsExist reports no enc:v1: rows; generating
+// one over existing encrypted secrets would orphan them forever, so
+// that case errors instead and writes nothing. Generation publishes
+// atomically (temp file + hard link, no overwrite) so a concurrent
+// reader never sees a partial key, and a dangling symlink at the key
+// path is an explicit error, never a retry loop.
+func settingsEncryptionKey(keyPath string, secretsExist func() (bool, error)) ([]byte, error) {
 	if envSecret := strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")); envSecret != "" {
 		sum := sha256.Sum256([]byte(envSecret))
 		return sum[:], nil
@@ -232,32 +242,120 @@ func settingsEncryptionKey(keyPath string) ([]byte, error) {
 		}
 		return key, nil
 	}
-	if raw, err := os.ReadFile(keyPath); err == nil {
-		if buf, err := hex.DecodeString(strings.TrimSpace(string(raw))); err == nil && len(buf) == 32 {
-			return buf, nil
+	key, found, err := readSettingsKeyFile(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return key, nil
+	}
+	if secretsExist != nil {
+		exist, err := secretsExist()
+		if err != nil {
+			return nil, err
+		}
+		if exist {
+			return nil, fmt.Errorf("lite service: settings key file %s is missing but the database holds "+
+				"encrypted gateway secrets (enc:v1:); restore the .key file that belongs to this "+
+				"database (backups carry it as <backup>.bak.db.key) or set GOWA_SETTINGS_SECRET to "+
+				"the original secret — refusing to generate a new key that could not decrypt them", keyPath)
 		}
 	}
 	generated := make([]byte, 32)
 	if _, err := rand.Read(generated); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+	dir := filepath.Dir(keyPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(keyPath, []byte(hex.EncodeToString(generated)), 0o600); err != nil {
-		return nil, err
+	// Publish atomically: write+sync a 0600 temp file in the same
+	// directory, then hard-link it onto the key path. Link never
+	// overwrites, so a key that appeared concurrently wins whole —
+	// no reader can observe a partially written key file.
+	tmp, err := os.CreateTemp(dir, ".key-tmp-*")
+	if err != nil {
+		return nil, fmt.Errorf("lite service: create settings key file %s: %w", keyPath, err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
+	}
+	if _, err := tmp.WriteString(hex.EncodeToString(generated)); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("lite service: write settings key file %s: %w", keyPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("lite service: write settings key file %s: %w", keyPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("lite service: write settings key file %s: %w", keyPath, err)
+	}
+	if err := os.Link(tmpPath, keyPath); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("lite service: create settings key file %s: %w", keyPath, err)
+		}
+		// Lost the race: re-read the winner's key exactly once
+		// (bounded — no recursion). A re-read ENOENT means the path
+		// is a dangling symlink, which readSettingsKeyFile reports
+		// as an explicit error naming the path.
+		key, found, err := readSettingsKeyFile(keyPath)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("lite service: settings key file %s vanished while it was being "+
+				"created; refusing to guess — check the path and retry", keyPath)
+		}
+		return key, nil
 	}
 	return generated, nil
 }
 
-func encryptSecret(plain, keyPath string) (string, error) {
+// readSettingsKeyFile reads and validates an existing key file.
+// found=false means the path genuinely does not exist. A dangling
+// symlink (Lstat sees it, ReadFile gets ENOENT) and a corrupt file
+// are explicit errors naming the path. The file is tightened to
+// 0600 only when it is a regular file — a symlink's target is never
+// chmodded through the link.
+func readSettingsKeyFile(keyPath string) (key []byte, found bool, err error) {
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("lite service: read settings key file %s: %w", keyPath, err)
+		}
+		if _, lerr := os.Lstat(keyPath); lerr == nil {
+			return nil, false, fmt.Errorf("lite service: settings key file %s is a dangling symlink "+
+				"(its target does not exist); restore the original key file from backup or remove "+
+				"the symlink — stored gateway secrets cannot be decrypted without the original key", keyPath)
+		}
+		return nil, false, nil
+	}
+	buf, derr := hex.DecodeString(strings.TrimSpace(string(raw)))
+	if derr != nil || len(buf) != 32 {
+		return nil, false, fmt.Errorf("lite service: settings key file %s is corrupt (want 64 hex chars); "+
+			"restore the original key file from backup — it will not be overwritten, "+
+			"and stored gateway secrets cannot be decrypted without it", keyPath)
+	}
+	if info, lerr := os.Lstat(keyPath); lerr == nil && info.Mode().IsRegular() {
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			return nil, false, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
+		}
+	}
+	return buf, true, nil
+}
+
+func encryptSecret(plain, keyPath string, secretsExist func() (bool, error)) (string, error) {
 	if plain == "" {
 		return "", nil
 	}
 	if strings.HasPrefix(plain, settingsEncPrefix) {
 		return plain, nil
 	}
-	key, err := settingsEncryptionKey(keyPath)
+	key, err := settingsEncryptionKey(keyPath, secretsExist)
 	if err != nil {
 		return "", err
 	}
@@ -291,21 +389,23 @@ func decryptSecret(stored, keyPath string) (string, error) {
 	}
 	parts := strings.SplitN(strings.TrimPrefix(stored, settingsEncPrefix), ":", 3)
 	if len(parts) != 3 {
-		return "", errors.New("lite service: malformed encrypted secret")
+		return "", errors.New("lite service: malformed encrypted secret (enc:v1: value is not iv:tag:ciphertext)")
 	}
 	iv, err := base64.StdEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("lite service: malformed encrypted secret: %w", err)
 	}
 	tag, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("lite service: malformed encrypted secret: %w", err)
 	}
 	ciphertext, err := base64.StdEncoding.DecodeString(parts[2])
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("lite service: malformed encrypted secret: %w", err)
 	}
-	key, err := settingsEncryptionKey(keyPath)
+	// The stored enc:v1: value itself proves encrypted secrets exist:
+	// a missing key file must error, never regenerate (L-04).
+	key, err := settingsEncryptionKey(keyPath, func() (bool, error) { return true, nil })
 	if err != nil {
 		return "", err
 	}
@@ -320,7 +420,17 @@ func decryptSecret(stored, keyPath string) (string, error) {
 	sealed := append(append([]byte{}, ciphertext...), tag...)
 	plain, err := gcm.Open(nil, iv, sealed, nil)
 	if err != nil {
-		return "", err
+		// Loud and explicit (L-04): a rotated GOWA_SETTINGS_SECRET or a
+		// wrong key file must never surface as an empty/wrong password.
+		if strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")) != "" {
+			return "", fmt.Errorf("lite service: cannot decrypt stored gateway secret: "+
+				"GOWA_SETTINGS_SECRET does not match the secret the stored enc:v1: values were "+
+				"encrypted with — restore the original GOWA_SETTINGS_SECRET (changing it does "+
+				"not re-encrypt stored secrets): %w", err)
+		}
+		return "", fmt.Errorf("lite service: cannot decrypt stored gateway secret: "+
+			"settings key file %s does not match the key the stored enc:v1: values were "+
+			"encrypted with — restore the .key file that belongs to this database: %w", keyPath, err)
 	}
 	return string(plain), nil
 }
@@ -910,6 +1020,13 @@ func NewGatewayService(st *store.Store) *GatewayService {
 	return &GatewayService{store: st, keyPath: st.Path() + ".key"}
 }
 
+// secretsExist adapts the store's enc:v1: check for
+// settingsEncryptionKey: a missing key file may only be generated
+// when no encrypted secrets exist yet (L-04).
+func (s *GatewayService) secretsExist(ctx context.Context) func() (bool, error) {
+	return func() (bool, error) { return s.store.HasEncryptedSecrets(ctx) }
+}
+
 // tenantForWrite resolves the caller's tenant for a mutation: the
 // super-admin has no tenant to own a connection (tenant_id NOT NULL,
 // spec D15), so it cannot create/update/delete one.
@@ -1006,11 +1123,11 @@ func (s *GatewayService) CreateConnection(ctx context.Context, in GatewayConnect
 			return nil, gatewayError(400, "CONNECTION_PROBE_FAILED", firstNonEmpty(probe.Error, "could not reach the gowa server"))
 		}
 	}
-	passwordEnc, err := encryptSecret(in.Password, s.keyPath)
+	passwordEnc, err := encryptSecret(in.Password, s.keyPath, s.secretsExist(ctx))
 	if err != nil {
 		return nil, err
 	}
-	webhookEnc, err := encryptSecret(in.WebhookSecret, s.keyPath)
+	webhookEnc, err := encryptSecret(in.WebhookSecret, s.keyPath, s.secretsExist(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -1098,14 +1215,14 @@ func (s *GatewayService) UpdateConnection(ctx context.Context, id string, patch 
 		row.Username = effectiveUser
 	}
 	if patch.Password != nil {
-		enc, err := encryptSecret(effectivePass, s.keyPath)
+		enc, err := encryptSecret(effectivePass, s.keyPath, s.secretsExist(ctx))
 		if err != nil {
 			return nil, err
 		}
 		row.PasswordEnc = enc
 	}
 	if patch.WebhookSecret != nil {
-		enc, err := encryptSecret(*patch.WebhookSecret, s.keyPath)
+		enc, err := encryptSecret(*patch.WebhookSecret, s.keyPath, s.secretsExist(ctx))
 		if err != nil {
 			return nil, err
 		}

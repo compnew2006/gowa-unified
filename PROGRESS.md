@@ -788,13 +788,50 @@ Verify each in code, label PR26 regression vs pre-existing:
 Decision item: agent last-message snippet permission/privacy verify/report owner, do not change permissions.
 Queue rationale coordinator: D26 repair already running + licence docs small; D27 repair immediately after licence, before Phase 0 (regression #3 explicit acceptance), split PRs if backend/UI separate. Screenshots UI fixes.
 
-**LOGOUT BUTTON ON /admin + LITE PIN BUMP ON MAIN (2026-12-12 ~10:12 EET; gowa-unified main 9817d84, Lite main 2be6627)**
-- Platform super-admin had no labelled way to end the session from /admin — only an unlabelled icon in the app shell. Added a visible «تسجيل الخروج» button in the page header: logoutUser() -> wsClient.stop() -> clearSession(false) -> navigate('/login', {replace:true}).
-- Lite source only (src/pages/platform-admin.tsx, +37/-8), C8/C11 clean: no hand-edit of the vendored dist/, no GOWA-owned file touched, no D30 exception required.
-- Pin bumped to 2be6627 in scripts/rebuild-lite-ui.sh AND .github/workflows/lite-ci.yml; dist/ re-vendored from that build; scripts/rebuild-lite-ui.sh --check OK (dist + LICENSE).
-- Both remotes pushed straight to main, no PR: Lite 25f5a5a..2be6627, gowa-unified a629976..9817d84. Local main was ahead 2 / behind 10; origin/main merged first, the only conflicts were inside hashed dist/ assets and were resolved by regenerating dist from the pinned build.
-- Verification: full admin+user workflow simulation 28/28 on an isolated instance (quota 409 QUOTA_EXCEEDED, tenant isolation 403 super-admin only, logout -> 401 SESSION_EXPIRED); go build + go vet green; every package ok except 2 pre-existing usecase failures that are environmental on this machine (local ffmpeg 9.1 has no libwebp encoder) — identical before the change.
-- Open: D29 screenshot matrix still incomplete (390px / RTL-LTR / dark-light not produced).
+**OWNER PARALLEL WORKFLOW (2026-12-12 10:13 EET)**
+- Owner also raises PRs/fixes parallel. Fetch before branch/PR/merge/ledger; rebase/merge main if landed. Unknown branch/PR/commit = owner's; never force/rebase/close/rewrite his. Spot owner PR: review+CI, merge if green/non-conflicting record owner-authored; conflict/red record+flag untouched. Overlap in-flight: owner wins adapt ours.
+- Owner fix landed: 8bf8dc4 labelled logout platform admin, merge 9817d84 feat/lite-admin-logout (+96885a6 handoff, d6597bf merge). No open PRs at check.
 
-**HANDOFF L-21 DEDUPE (2026-12-12 ~10:15 EET)**
-- After merging both doc commits HANDOFF carried the L-21 AppBasePath constraint twice: the section 1 (D30) entry and two trailing paragraphs from 7a3e328. Kept the section-1 entry (superset text) and removed the trailing duplicate; pointer line added in its place. No decision or wording of the constraint itself changed; the pending D30 exception for src/cmd/rest.go:242 stays recorded in the same entry.
+**D26 REPAIR LANDED VIA OWNER PIN (2026-12-12 ~10:25 EET) — branch closed unmerged**
+- Reviewer GO-WITH-MINORS code, NO-GO merge bec2657: owner logout merge 9817d84 pinned Lite 2be6627, direct child of D26 Lite 25f5a5a; main dist already contains team-user-card + logout. Merging branch would downgrade pin/erase logout. Coordinator verified pin/dist on main. D26 repair in main, Instinct retest owed. Next licence docs.
+
+**LICENCE/L-14 DONE (PR #33, merge e745f93, CI Go 2m49s Frontend 14s)**
+- Carve-out line, pins 2be6627 unified + drift CI, LICENSE archive both. Next D27 repair.
+
+**INSTINCT D26 RETEST PASSED 4/4 (2026-12-12 10:45 EET, main a193207) — D26 CLOSED**
+- Minor docs queued after D27 repair: LICENSE-GOWA-LITE evaluation clause source-inspection only vs NOTICE/readme official-binary exception. Unify exact scope source+vendored, --check.
+
+**D27 REPAIR DONE (PR #34, 2026-12-12 ~11:35 EET, CI Go 2m54s Frontend 15s)**
+- 5 failures fixed, pin 3380c82 all spots. Snippet privacy owner decision pending. Next LICENSE text unify, then Phase 0 L-01.
+
+**LICENSE TEXT UNIFY DONE (PR #35, CI Go 2m55s Frontend 20s)**
+- Pin 9fea930. Next Phase 0 L-01 fall-through.
+
+**L-01 DONE (PR #36, CI Go 2m56s Frontend 13s)** fall-through. Next L-04 2a/2b/2c+L-26.
+
+**L-01 EMPTY-TICKET FIX DONE (PR #37, merge b69d43e, CI Go 2m9s Frontend 18s)**
+- Instinct evaluation 4/5: present-but-empty `?ticket=` fell through to host. Adjudicated confirmed in code; acceptance explicit. Hub now discriminates query-param presence: absent only falls through; `?ticket=`/bare `?ticket`/garbage -> Lite 401, host not invoked. Reviewer GO. Next L-04/L-26 re-review, then L-02.
+
+**L-04/L-26 DONE (PR #38, merge 0961b33, CI Go 2m42s Frontend 14s)**
+- 2a fail-loudly + atomic key publish; 2b snapshot-validated per-backup key copy/prune pairing; 2c restore docs; L-26 DB/backups perms 0700/0600. Review NEEDS FIXES -> fix round -> re-review GO. Restore drill + wrong/missing-key loud failure covered; Final drill should include wrong-key restore. Next L-02 bulk-lifecycle permission gate.
+
+**L-02 DONE (PR #39, merge 12b6442, CI Go 2m27s Frontend 13s) — Phase 0 complete**
+- Bulk lifecycle gated by action (close/reopen chats:close; assign/release chats:assign), R20 preserved, uniform invalid-action 403. Review oracle fix -> re-review GO. Next Phase 1 L-03 claim+persist transaction + purge wiring.
+
+**L-03 DONE (PR #40, merge 16c19ad, CI Go 2m26s Frontend 24s on rerun)**
+- Gateway claim + tombstone check + cached-message persist are now one transaction; persist failure rolls back the claim so redelivery succeeds exactly once. Duplicate/tombstone semantics preserved; broadcast/hooks only after committed persist. Expired gateway fingerprints + idempotency keys purge on ingest Start and hourly. Reviewer GO. First CI run failed unrelated `TestScheduleInboxRoutes` (drawer list empty); standalone `-count=20` passed and CI rerun was green — recorded as flake, not hidden. Next L-04 restore-docs correction, then L-05.
+
+**L-04 RESTORE-DOCS CORRECTION DONE (PR #41, merge 26acb95, CI Go 2m32s Frontend 15s)**
+- Instinct PR #38 evaluation 5/6: L-26 closed on Linux, L-04 operational pass, restore-docs partial. Docs now match actual behavior: missing/wrong key leaves GOWA host up, Lite init fails and Lite /api is not mounted until original key/secret is restored + restart; backup-key/env-secret wording qualified for key-file mode, pre-existing keys, encrypted credentials, and secret-free snapshots. Reviewer GO. Next Phase 1 L-05.
+
+**SNIPPET PRIVACY VERIFIED [مؤكد] — OWNER DECISION PENDING, NO BEHAVIOR CHANGE**
+- Any tenant user with `chats:read` (default agent role included) and access to a device receives, in `GET /api/unified/chats`, the full server-side `last_message_text` of the latest non-revoked cached text/media message for chats on that device, plus chat name/JID, last-message time/type, and unread count. `ListChats` does not apply lifecycle content-access redaction to previews, so pending/unassigned, assigned-to-other, and closed chats all expose that snippet. By contrast, the messages endpoint redacts content unless supervisor/view-all or the chat is open and assigned to the caller. Device scope and tenant scope still limit exposure. Coordinator changed nothing; owner must decide whether list previews should be redacted/truncated for non-content-access chats.
+
+**LOGOUT FIX VERIFICATION ADDENDUM (2026-12-12 ~14:05 EET — evidence for the 10:13/10:25 entries: Lite 8bf8dc4 → 2be6627, gowa-unified merge 9817d84)**
+- Full admin+user workflow simulation on an isolated instance, 28/28 checks: super-admin denied tenant screens (403) and allowed /api/admin/plans (200); plan+tenant+tenant admin created; all 8 read screens 200; device quota 409 QUOTA_EXCEEDED past the plan limit; tenant isolation 403 "super-admin only"; no session 401; logout 200 then 401 SESSION_EXPIRED.
+- go build + go vet green on that merge; every package ok except 2 `usecase` failures that are environmental on the build machine (ffmpeg 9.1 has no libwebp encoder) — identical before the change, so not caused by it.
+- Change stayed inside the Lite source (src/pages/platform-admin.tsx, +37/-8): no hand-edit of the vendored dist/, no GOWA-owned file touched, no D30 exception needed. Pin 2be6627 has since moved on (3380c82, then 9fea930).
+- Open: D29 screenshot matrix still incomplete — verified only at the live panel width; 390px / RTL-LTR / dark-light not produced.
+
+**HANDOFF L-21 DEDUPE (2026-12-12 ~14:05 EET)**
+- HANDOFF carried the L-21 AppBasePath constraint twice: the section 1 (D30) entry and two trailing paragraphs from 7a3e328. Kept the section-1 entry (superset text) and removed the trailing duplicate, with a pointer line in its place. The constraint wording and the pending D30 exception for `src/cmd/rest.go:242` are unchanged; no decision altered.

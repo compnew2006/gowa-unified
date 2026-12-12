@@ -90,6 +90,7 @@ type ChatListQuery struct {
 	Tab        string // all | pending | me | open | closed
 	AssignedTo string // unassigned | <user id>
 	ListID     int64
+	HasMedia   bool // has_media=true: only chats containing media
 }
 
 // UnifiedChat is one chat in the unified list.
@@ -225,6 +226,21 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 		return nil, err
 	}
 	limit := clampChatLimit(q.Limit)
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	// D27 repair: fetch enough rows to serve the requested page
+	// across devices (limit alone made offset pages empty and total
+	// just the page size). In-memory filters (tab/assignee/list)
+	// need the full set to count honestly, capped at the repo max.
+	tab := strings.ToLower(strings.TrimSpace(q.Tab))
+	inMemoryFilter := (tab != "" && tab != "all" && tab != "pending") ||
+		(q.AssignedTo != "" && q.AssignedTo != "unassigned") || q.ListID != 0
+	fetchLimit := limit + offset
+	if inMemoryFilter {
+		fetchLimit = 1000
+	}
 	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
 	if err != nil {
 		return nil, err
@@ -261,11 +277,12 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 	}
 
 	var chats []UnifiedChat
+	remoteTotal := 0
 	for _, dev := range scoped {
 		e := enrichFor(dev)
 		if dev.Embedded {
 			rows, err := s.chatRepo.GetChats(&domainChatStorage.ChatFilter{
-				DeviceID: dev.StorageID, Limit: limit, SearchName: q.Search,
+				DeviceID: dev.StorageID, Limit: fetchLimit, SearchName: q.Search, HasMedia: q.HasMedia,
 			})
 			if err != nil {
 				return nil, err
@@ -279,14 +296,22 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 		if dev.Client == nil {
 			continue
 		}
-		query := map[string]string{"limit": fmt.Sprint(limit), "offset": "0"}
+		query := map[string]string{"limit": fmt.Sprint(fetchLimit), "offset": "0"}
 		if strings.TrimSpace(q.Search) != "" {
 			query["search"] = strings.TrimSpace(q.Search)
+		}
+		if q.HasMedia {
+			query["has_media"] = "true"
 		}
 		var resp domainChat.ListChatsResponse
 		if err := dev.Client.FetchForDevice(ctx, http.MethodGet, "/chats", query, nil, &resp, dev.GatewayID); err != nil {
 			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
 			continue
+		}
+		if resp.Pagination.Total > 0 {
+			remoteTotal += resp.Pagination.Total
+		} else {
+			remoteTotal += len(resp.Data)
 		}
 		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(resp.Data))
 		for _, info := range resp.Data {
@@ -328,13 +353,31 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 		}
 		filtered = append(filtered, c)
 	}
-	total := len(filtered)
 	n := len(filtered)
-	if q.Offset > 0 {
-		if q.Offset >= n {
+	total := n
+	if !inMemoryFilter {
+		// True total across devices: filtered count per embedded
+		// device + each gateway's reported total. (The fetched set
+		// is only limit+offset deep, so len(filtered) undercounts.)
+		total = remoteTotal
+		for _, dev := range scoped {
+			if !dev.Embedded {
+				continue
+			}
+			count, err := s.chatRepo.GetFilteredChatCount(&domainChatStorage.ChatFilter{
+				DeviceID: dev.StorageID, SearchName: q.Search, HasMedia: q.HasMedia,
+			})
+			if err != nil {
+				return nil, err
+			}
+			total += int(count)
+		}
+	}
+	if offset > 0 {
+		if offset >= n {
 			filtered = nil
 		} else {
-			filtered = filtered[q.Offset:]
+			filtered = filtered[offset:]
 		}
 	}
 	if len(filtered) > limit {
@@ -372,10 +415,10 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 		Data:  filtered,
 		Total: total,
 		Pagination: ChatsPagination{
-			Limit: limit, Offset: q.Offset, Total: total,
-			HasMore: q.Offset+len(filtered) < total, NextOffset: q.Offset + limit,
+			Limit: limit, Offset: offset, Total: total,
+			HasMore: offset+len(filtered) < total, NextOffset: offset + limit,
 		},
-		TabCounts:        map[string]int{"all": n, "pending": n, "me": 0, "open": 0, "closed": 0},
+		TabCounts:        map[string]int{"all": total, "pending": total, "me": 0, "open": 0, "closed": 0},
 		MutedKeys:        mutedKeys,
 		Accounts:         accounts,
 		DeviceErrors:     []ConnectionError{},
