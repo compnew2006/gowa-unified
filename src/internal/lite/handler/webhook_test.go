@@ -317,3 +317,98 @@ func TestWebhookProductionMountOrder(t *testing.T) {
 	status, _, _ = doReq(t, app, "GET", "/api/admin/plans", nil, "")
 	require.Equal(t, http.StatusUnauthorized, status)
 }
+
+// TestWebhookPersistFailureIsRetried is the L-29 regression test: a
+// transient persist failure must NOT be acknowledged — the sender
+// retries only non-2xx, so answering 200 would lose the event. The
+// fault is an aborting trigger on cached_messages; once it clears,
+// redelivery of the same signed body succeeds exactly once (L-03
+// claim rollback + fingerprint dedup make the retry safe).
+func TestWebhookPersistFailureIsRetried(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+	path := "/api/webhooks/gowa/" + connID
+	body := webhookPayload(t, "message")
+	sig := signWebhook(t, "hook-secret", body)
+
+	_, err := st.ExecForTest(ctx, `CREATE TRIGGER lite_test_persist_fault
+		BEFORE INSERT ON cached_messages
+		BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END`)
+	require.NoError(t, err)
+
+	status, code := postWebhookCode(t, app, path, body, sig)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.Equal(t, "INGEST_UNAVAILABLE", code)
+	_, err = st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Fault clears: the sender's redelivery lands exactly once.
+	_, err = st.ExecForTest(ctx, "DROP TRIGGER lite_test_persist_fault")
+	require.NoError(t, err)
+	status, _ = postWebhookCode(t, app, path, body, sig)
+	require.Equal(t, http.StatusOK, status)
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+
+	// A further redelivery is a duplicate: 200, no second persist
+	// (same seq), no error.
+	status, _ = postWebhookCode(t, app, path, body, sig)
+	require.Equal(t, http.StatusOK, status)
+	again, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh1")
+	require.NoError(t, err)
+	require.Equal(t, got.Seq, again.Seq)
+}
+
+// TestWebhookUnknownDeviceIsDropped covers the permanent side of
+// L-29: a well-formed, validly signed delivery naming a device no
+// tenant owns is acknowledged 200 (never retry it forever) and
+// ingests nothing. Cross-tenant is covered by
+// TestWebhookCrossTenantIsDropped.
+func TestWebhookUnknownDeviceIsDropped(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+
+	raw, err := json.Marshal(map[string]any{
+		"event": "message", "device_id": "0000000000@s.whatsapp.net",
+		"payload": map[string]any{
+			"id": "wh-unknown", "chat_id": hInboxChatA1, "from": "999@s.whatsapp.net",
+			"body": "nobody owns this device", "is_from_me": false,
+			"timestamp": "2026-12-11T10:00:00Z",
+		},
+	})
+	require.NoError(t, err)
+	status := postWebhook(t, app, "/api/webhooks/gowa/"+connID, raw, signWebhook(t, "hook-secret", raw))
+	require.Equal(t, http.StatusOK, status)
+	_, err = st.GetCachedMessage(ctx, tenantID, connID, "0000000000@s.whatsapp.net", hInboxChatA1, "wh-unknown")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestWebhookMessageWithoutIDIs400 covers the malformed side of
+// L-29: a message envelope whose payload carries no message id is a
+// permanent client error (400), not a retryable failure and not a
+// silent 200.
+func TestWebhookMessageWithoutIDIs400(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID := webhookApp(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+
+	raw, err := json.Marshal(map[string]any{
+		"event": "message", "device_id": hInboxDevA,
+		"payload": map[string]any{
+			"chat_id": hInboxChatA1, "from": "999@s.whatsapp.net",
+			"body": "no id", "is_from_me": false,
+			"timestamp": "2026-12-11T10:00:00Z",
+		},
+	})
+	require.NoError(t, err)
+	status, code := postWebhookCode(t, app, "/api/webhooks/gowa/"+connID, raw,
+		signWebhook(t, "hook-secret", raw))
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Equal(t, "INVALID_WEBHOOK_PAYLOAD", code)
+}

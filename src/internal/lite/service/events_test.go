@@ -771,3 +771,61 @@ func TestEventIngestStopReturnsUnderContinuousProducer(t *testing.T) {
 	require.Equal(t, accepted.Load(), int64(len(env.framesFor(env.tenantA.ID))),
 		"accepted events must all be ingested before Stop returns")
 }
+
+// TestIngestWebhookErrorClassification pins the L-29 classification
+// at the service seam: permanent drops return nil (route answers
+// 200/204), malformed envelopes wrap ErrWebhookMalformed (400), and
+// transient store failures propagate as plain errors (503, sender
+// redelivers) instead of being masked as unknown-device drops.
+func TestIngestWebhookErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	msgEnv := func(deviceID string) service.GowaWebhookEnvelope {
+		return service.GowaWebhookEnvelope{
+			Event: "message", DeviceID: deviceID,
+			Payload: map[string]any{
+				"id": "wh-cls", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+				"timestamp":  time.Now().UTC().Format(time.RFC3339),
+				"is_from_me": false, "body": "classified",
+			},
+		}
+	}
+
+	// Permanent: unknown device, no connection scope → nil drop.
+	env := newIngestEnv(t)
+	require.NoError(t, env.ingest.IngestWebhook(ctx, "", msgEnv("0000000000@s.whatsapp.net")))
+	require.Empty(t, env.framesFor(env.tenantA.ID))
+
+	// Malformed: message payload without an id, and envelope
+	// without a device id → ErrWebhookMalformed.
+	noID := msgEnv(inboxDevA)
+	delete(noID.Payload, "id")
+	err := env.ingest.IngestWebhook(ctx, "", noID)
+	require.ErrorIs(t, err, service.ErrWebhookMalformed)
+	err = env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{Event: "message"})
+	require.ErrorIs(t, err, service.ErrWebhookMalformed)
+
+	// Transient: device-tenant lookup failure inside Ingest must
+	// propagate, not drop as "unknown device". Dropping the table
+	// makes the lookup fail with a store error, not ErrNotFound.
+	envLookup := newIngestEnv(t)
+	_, err = envLookup.st.ExecForTest(ctx, "DROP TABLE tenant_devices")
+	require.NoError(t, err)
+	err = envLookup.ingest.IngestWebhook(ctx, "", msgEnv(inboxDevA))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrWebhookMalformed)
+
+	// Transient: connection-tenant lookup failure in the
+	// cross-tenant guard must propagate, not drop as cross-tenant.
+	envConn := newIngestEnv(t)
+	gateways := service.NewGatewayService(envConn.st)
+	connA, err := gateways.CreateConnection(envConn.ctxA, service.GatewayConnectionInput{
+		Name: "Acme Remote", URL: "http://127.0.0.1:9/", WebhookSecret: "acme-secret", Enabled: false,
+	})
+	require.NoError(t, err)
+	_, err = envConn.st.ExecForTest(ctx, "DROP TABLE gowa_connections")
+	require.NoError(t, err)
+	err = envConn.ingest.IngestWebhook(ctx, connA.ID, msgEnv(inboxDevA))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrWebhookMalformed)
+	require.Empty(t, envConn.framesFor(envConn.tenantA.ID))
+}

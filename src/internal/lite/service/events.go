@@ -567,9 +567,16 @@ func ingestEventChatJID(evt IngestEvent) string {
 // only after that commit.
 func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 	tenantID, err := e.st.GetDeviceTenant(ctx, evt.DeviceID)
-	if err != nil {
-		log.Printf("lite events: dropping %s for unknown device %s: %v", evt.Code, evt.DeviceID, err)
+	if errors.Is(err, store.ErrNotFound) {
+		// Permanent: no tenant owns this device, drop silently.
+		log.Printf("lite events: dropping %s for unknown device %s", evt.Code, evt.DeviceID)
 		return nil
+	}
+	if err != nil {
+		// Transient lookup failure (L-29): do not mask it as an
+		// unknown-device drop — the webhook route answers 503 so
+		// the sender redelivers; the queue worker logs it.
+		return fmt.Errorf("lite events: resolve device tenant: %w", err)
 	}
 	switch evt.Code {
 	case "MESSAGE_RECEIVED", "MESSAGE_EDITED":
@@ -662,8 +669,13 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			} else if dropped {
 				return nil
 			}
-			_, _ = e.st.MarkCachedMessageRevoked(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
-				evt.Revoke.ChatJID, evt.Revoke.MessageID, evt.Revoke.RevokedBy, evt.Revoke.RevokedAt)
+			if _, err := e.st.MarkCachedMessageRevoked(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
+				evt.Revoke.ChatJID, evt.Revoke.MessageID, evt.Revoke.RevokedBy, evt.Revoke.RevokedAt); err != nil {
+				// Transient persist failure (L-29): propagate so
+				// the webhook sender redelivers; the mark is
+				// idempotent (is_revoked = 0 guard).
+				return err
+			}
 			e.broadcast(tenantID, evt, map[string]any{
 				"chat_jid":   evt.Revoke.ChatJID,
 				"message_id": evt.Revoke.MessageID,
@@ -781,18 +793,22 @@ func messageResult(m store.CachedMessage) map[string]any {
 // (Lite storeMessageReaction + mergeMessageReactions).
 func (e *EventIngest) recordReaction(ctx context.Context, tenantID string, evt IngestEvent) error {
 	r := evt.Reaction
-	changed, err := e.st.RecordReactionChange(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
+	_, err := e.st.RecordReactionChange(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
 		r.ChatJID, r.MessageID, reactionActor(r.ActorJID, r.IsFromMe), r.Emoji, r.ActorJID,
 		r.SenderDisplayName, r.IsFromMe, r.Timestamp.UnixMilli())
 	if err != nil {
 		return err
 	}
-	if !changed {
-		return nil
-	}
+	// No "unchanged → done" shortcut (L-29): if a first delivery
+	// persisted the change row but failed the cached merge below,
+	// the redelivery sees the change as unchanged and must still
+	// complete the merge. The merge is idempotent per actor.
 	cached, err := e.st.GetCachedMessage(ctx, tenantID, evt.ConnectionID, evt.DeviceID, r.ChatJID, r.MessageID)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return nil // the message was never cached: the change row is enough
+	}
+	if err != nil {
+		return err
 	}
 	merged, err := mergeReactions(cached.ReactionsJSON, *r)
 	if err != nil {
@@ -1017,6 +1033,15 @@ func (e *EventIngest) normalizeWhatsmeowMessage(deviceID string, evt *events.Mes
 
 // --- Webhook ingestion ---
 
+// ErrWebhookMalformed marks a permanently malformed webhook envelope
+// (no device id, or a message payload with no message id): the route
+// answers 400 and the sender must not retry. Every other error out
+// of IngestWebhook is a transient store failure — the route answers
+// 503 so the sender redelivers (L-29). Permanent drops (unknown or
+// cross-tenant device, duplicate, tombstone, unknown event) return
+// nil and are acknowledged 200/204.
+var ErrWebhookMalformed = errors.New("lite events: malformed webhook envelope")
+
 // IngestWebhook maps one GOWA webhook envelope (docs/webhook-payload.md)
 // onto the normalized path. Unknown event codes are a no-op (the
 // route answers 204).
@@ -1026,16 +1051,25 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 		deviceID = strings.TrimSpace(env.SessionID)
 	}
 	if deviceID == "" {
-		return fmt.Errorf("lite events: webhook envelope has no device_id or session_id")
+		return fmt.Errorf("%w: webhook envelope has no device_id or session_id", ErrWebhookMalformed)
 	}
 	// I2: the connection whose secret verified this delivery must own
 	// the device it names — a secret from tenant B never ingests into
 	// tenant A's inbox. Drop + log on mismatch (the route still
 	// answers 200: the delivery was well-formed, never retry it).
-	if strings.TrimSpace(connectionID) != "" && !e.webhookConnectionOwnsDevice(ctx, connectionID, deviceID) {
-		log.Printf("lite events: dropping webhook %s for device %s: connection %s belongs to another tenant",
-			env.Event, deviceID, connectionID)
-		return nil
+	if strings.TrimSpace(connectionID) != "" {
+		owns, err := e.webhookConnectionOwnsDevice(ctx, connectionID, deviceID)
+		if err != nil {
+			// Transient lookup failure (L-29): propagate so the
+			// route answers 503 and the sender redelivers, instead
+			// of masking it as a cross-tenant drop.
+			return err
+		}
+		if !owns {
+			log.Printf("lite events: dropping webhook %s for device %s: connection %s belongs to another tenant",
+				env.Event, deviceID, connectionID)
+			return nil
+		}
 	}
 	payload := env.Payload
 	if payload == nil {
@@ -1046,7 +1080,7 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 	case "message":
 		msg := webhookCachedMessage(deviceID, chatJID, payload)
 		if msg == nil {
-			return fmt.Errorf("lite events: message webhook without an id")
+			return fmt.Errorf("%w: message webhook without an id", ErrWebhookMalformed)
 		}
 		return e.Ingest(ctx, IngestEvent{
 			ConnectionID: connectionID, DeviceID: deviceID,
@@ -1055,7 +1089,7 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 	case "message.edited":
 		msg := webhookCachedMessage(deviceID, chatJID, payload)
 		if msg == nil {
-			return fmt.Errorf("lite events: edited webhook without an id")
+			return fmt.Errorf("%w: edited webhook without an id", ErrWebhookMalformed)
 		}
 		return e.Ingest(ctx, IngestEvent{
 			ConnectionID: connectionID, DeviceID: deviceID,
@@ -1100,18 +1134,25 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 // webhookConnectionOwnsDevice verifies the connection that verified
 // a webhook signature belongs to the same tenant as the device named
 // in the envelope (fix round 1, I2). Both live in the Lite DB — no
-// live fetch. Unknown connection or device → false (Ingest drops
-// unknown devices anyway).
-func (e *EventIngest) webhookConnectionOwnsDevice(ctx context.Context, connectionID, deviceID string) bool {
+// live fetch. Unknown connection or device → (false, nil): a
+// permanent drop. A store failure → (false, err) so the caller can
+// ask the sender to redeliver instead of dropping (L-29).
+func (e *EventIngest) webhookConnectionOwnsDevice(ctx context.Context, connectionID, deviceID string) (bool, error) {
 	connTenant, err := e.st.GetConnectionTenant(ctx, connectionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, fmt.Errorf("lite events: resolve connection tenant: %w", err)
 	}
 	deviceTenant, err := e.st.GetDeviceTenant(ctx, deviceID)
-	if err != nil {
-		return false
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
 	}
-	return connTenant == deviceTenant
+	if err != nil {
+		return false, fmt.Errorf("lite events: resolve device tenant: %w", err)
+	}
+	return connTenant == deviceTenant, nil
 }
 
 // webhookCachedMessage maps a webhook message payload onto a cached

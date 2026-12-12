@@ -93,9 +93,21 @@ func handleGowaWebhook(c fiber.Ctx, ingest *service.EventIngest, gateways *servi
 		return c.SendStatus(fiber.StatusNoContent)
 	}
 	if err := ingest.IngestWebhook(c.Context(), connectionID, env); err != nil {
-		// Unmapped device etc.: log and still answer 200 — the
-		// gateway must not retry a well-formed delivery forever.
+		if errors.Is(err, service.ErrWebhookMalformed) {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code": "INVALID_WEBHOOK_PAYLOAD", "message": "invalid webhook payload",
+			})
+		}
+		// Transient persist/store failure (L-29): answer 503 so the
+		// gateway redelivers — it retries only non-2xx, so a 200
+		// here would lose the event. Permanent drops (unknown or
+		// cross-tenant device, duplicate, tombstone) return nil
+		// from IngestWebhook and are acknowledged below; redelivery
+		// is safe via the L-03 claim rollback + fingerprint dedup.
 		log.Printf("lite webhook: ingest failed for event %s: %v", env.Event, err)
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"code": "INGEST_UNAVAILABLE", "message": "ingest temporarily unavailable, retry delivery",
+		})
 	}
 	return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok"})
 }
