@@ -849,3 +849,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Ingest queue-full refusal now appends a durable drop record (migration 015 `ingest_dropped_events`, tenant-scoped reads, NULL-tenant rows invisible) under the same critical section as the refusal; single recorder goroutine persists async (no DB I/O on whatsmeow dispatch path; crash window documented in code). Stop drains queued events; enqueue-after-stop refused-and-recorded; snapshot flush cannot hang under continuous producer; overflow backlog capped and counted unrecorded.
 - Independent re-review GO (race tests pass). Non-blocking follow-ups: drop-table retention/purge (fold into L-03 purge loop later), no admin/health consumer for drop reads yet, overflow/DB-failure paths untested.
 - Next: L-28/L-29 webhook fixes (one PR if reviewable), then Phase 1 remainder L-16/L-09.
+
+**INSTINCT L-05 EVALUATION PASSED 6/6 (2026-12-12 16:02 EET, PR #42 @ 47b2b93) — L-05 CLOSED, no blockers**
+- Phase 1: L-03 + L-05 closed. Remaining Phase 1: L-16, L-09 (after L-28/L-29 webhook PR).
