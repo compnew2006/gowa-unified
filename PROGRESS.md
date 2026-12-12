@@ -712,3 +712,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **PR22 DONE (PR #27, merge 317f6cc, 2026-12-12 ~05:35 EET; CI green Go 2m12s, Frontend 15s)**
 - D21: English-only names on creation (`^[A-Za-z][A-Za-z0-9 _-]*$`, both name fields, 400 naming rule, rename inherits, grandfathered reads). 3 files +124/-0 lite-only, reviewer GO. Blank/blank + rename-to-empty 400 accepted per R-N1/R-N2.
 - Next: PR23 (D22 real per-tenant disk quota, migration 014, granted D30 download-guard hook + mandatory e2e regression test).
+
+**PR23 DONE (PR #28, merge 075e8f6, 2026-12-12 ~06:00 EET; CI green Go 2m58s, Frontend 11s)**
+- D22: disk_quota_bytes + inventory + computed usage + reconciliation + granted hook (ExtractMedia + reupload), mandatory e2e tripwire genuine. Reviewer GO-WITH-MINORS (5 deferred: dedup hardlink overcount, Chatwoot policy, check-record race, relative paths, plan update full-replace resets disk quota if omitted — PR24 UI note).
+- Next: PR24 (D23 super-admin landing, R20 unchanged).
