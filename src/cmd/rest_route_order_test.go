@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -152,4 +153,75 @@ func TestWebhookRoutesRegisteredBeforeAuthedGroup(t *testing.T) {
 	require.Less(t, int(authedPos), int(adminPos),
 		"RegisterAdminRoutes at %s is before the authed group at %s — the admin group must stay last",
 		fset.Position(adminPos), fset.Position(authedPos))
+}
+
+// TestAdminRoutesRegisteredLast pins the L-12 ordering invariant in
+// registerLiteAPI: RegisterAdminRoutes must be the last Register*Routes
+// call, after every tenant/public registration, not merely after the
+// authed group is created.
+//
+// The admin routes mount on api.Group("", RequireAuth,
+// RequireSuperAdmin) at the /api prefix. Fiber group middleware at a
+// prefix does not scope to the returned group: it registers as a
+// "use" route walked in registration order, so any route registered
+// after that group silently inherits RequireSuperAdmin and tenant
+// requests 403. A future Register*Routes call added below the admin
+// line would break that way with no compile or mount error, so the
+// ordering is pinned against the source (registerLiteAPI opens the
+// live Lite store; there is no runtime seam to assert this on).
+func TestAdminRoutesRegisteredLast(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "rest.go", nil, 0)
+	require.NoError(t, err)
+
+	var body *ast.BlockStmt
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "registerLiteAPI" {
+			body = fn.Body
+			break
+		}
+	}
+	require.NotNil(t, body, "registerLiteAPI not found in rest.go")
+
+	type registration struct {
+		name string
+		pos  token.Pos
+	}
+	var registrations []registration
+	var adminPos token.Pos
+	adminCount := 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		name := sel.Sel.Name
+		if !strings.HasPrefix(name, "Register") || !strings.HasSuffix(name, "Routes") {
+			return true
+		}
+		registrations = append(registrations, registration{name, call.Pos()})
+		if name == "RegisterAdminRoutes" {
+			adminPos = call.Pos()
+			adminCount++
+		}
+		return true
+	})
+
+	require.NotEmpty(t, registrations, "no Register*Routes calls found in registerLiteAPI — test is not checking anything")
+	require.Equal(t, 1, adminCount, "expected exactly one RegisterAdminRoutes call in registerLiteAPI, found %d", adminCount)
+	require.Greater(t, len(registrations), 1, "only RegisterAdminRoutes found in registerLiteAPI — test is not checking anything")
+
+	for _, reg := range registrations {
+		if reg.name == "RegisterAdminRoutes" {
+			continue
+		}
+		require.Less(t, int(reg.pos), int(adminPos),
+			"%s at %s is registered after RegisterAdminRoutes at %s — it will inherit RequireSuperAdmin from the admin group and tenant requests will 403 (L-12). "+
+				"Move it above the RegisterAdminRoutes call.",
+			reg.name, fset.Position(reg.pos), fset.Position(adminPos))
+	}
 }
