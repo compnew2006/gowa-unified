@@ -303,6 +303,51 @@ func TestAuthLogoutAndPreferencesAndTicket(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, status)
 }
 
+// L-13: a store failure while revoking the session must surface as a
+// generic 500, never SUCCESS — the session row survives, so telling
+// the client "logged out" (and clearing its cookie) would leave a
+// still-valid token behind a false sense of logout. The cookie is
+// NOT cleared on failure: the session is still live server-side, so
+// the client keeps its credential and can retry. Double logout is
+// pinned too: the second call never reaches the handler —
+// RequireAuth 401s the already-revoked token (SESSION_EXPIRED) —
+// while the store delete itself is idempotent for unknown tokens.
+func TestAuthLogoutStoreFailure(t *testing.T) {
+	st := openTestStore(t)
+	app := testAuthApp(st)
+	mustTenantAdminHTTP(t, st, "Logout Fail Co", "logout-fail-admin", nil)
+	token := loginAs(t, app, "logout-fail-admin", "password123")
+
+	// Fault injection (webhook_test.go pattern): reads still pass
+	// RequireAuth, the session DELETE aborts.
+	_, err := st.ExecForTest(context.Background(), `CREATE TRIGGER lite_test_logout_fault
+		BEFORE DELETE ON sessions
+		BEGIN SELECT RAISE(ABORT, 'injected logout failure'); END`)
+	require.NoError(t, err)
+
+	status, body, headers := doReq(t, app, "POST", "/api/auth/logout", nil, token)
+	require.Equal(t, http.StatusInternalServerError, status, "body: %v", body)
+	require.Equal(t, "INTERNAL_ERROR", body["code"])
+	require.NotContains(t, headers.Get("Set-Cookie"), "gowa_session=",
+		"cookie must not be cleared when the session was not revoked")
+	// The session really is still live — the 500 was truthful.
+	status, _, _ = doReq(t, app, "GET", "/api/auth/me", nil, token)
+	require.Equal(t, http.StatusOK, status)
+
+	// Fault clears: logout succeeds and clears the cookie.
+	_, err = st.ExecForTest(context.Background(), "DROP TRIGGER lite_test_logout_fault")
+	require.NoError(t, err)
+	status, body, headers = doReq(t, app, "POST", "/api/auth/logout", nil, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.Equal(t, "SUCCESS", body["code"])
+	require.Contains(t, headers.Get("Set-Cookie"), "gowa_session=;")
+
+	// Double logout: already-revoked token 401s at RequireAuth.
+	status, body, _ = doReq(t, app, "POST", "/api/auth/logout", nil, token)
+	require.Equal(t, http.StatusUnauthorized, status, "body: %v", body)
+	require.Equal(t, "SESSION_EXPIRED", body["code"])
+}
+
 func TestAuthStatus(t *testing.T) {
 	st := openTestStore(t)
 	app := testAuthApp(st)

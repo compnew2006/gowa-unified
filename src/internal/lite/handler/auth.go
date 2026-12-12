@@ -134,7 +134,18 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 	})
 
 	auth.Post("/logout", svc.RequireAuth, func(c fiber.Ctx) error {
-		_ = svc.Logout(c.Context(), service.RawTokenFromLocals(c))
+		// L-13: a failed revocation is a failed logout — surface it
+		// (generic 500 via writeError, like logout-everywhere below)
+		// instead of claiming SUCCESS while the session row survives.
+		// The cookie is deliberately NOT cleared on failure: the
+		// session is still live server-side, so clearing it would
+		// hide the failure and strand the client without a
+		// credential to retry with. Unknown/expired tokens never
+		// reach here (RequireAuth 401s) and DeleteSession is
+		// idempotent for them anyway, so double logout is safe.
+		if err := svc.Logout(c.Context(), service.RawTokenFromLocals(c)); err != nil {
+			return writeError(c, err)
+		}
 		// Expire the session cookie (Lite clearSessionCookie).
 		c.Cookie(&fiber.Cookie{
 			Name: service.SessionCookieName, Value: "", Path: "/",
