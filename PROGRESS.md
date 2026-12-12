@@ -63,14 +63,15 @@ serves the Lite UI + GOWA API with no extra setup.
 | 20 | PR17 AuthStatus: admin-exists vs passcode-setup (D2) | DONE 2026-12-12 (PR #18, merge 1cf16dc; CI green — Go 2m6s, Frontend 19s) |
 | 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | DONE 2026-12-12 (PR #19, merge 8fcd94b; CI green — Go 2m22s, Frontend 14s) |
 | 22 | PR19 Setup passcode field (D34 fix) | IN PROGRESS (first fix after PR18 — Instinct PR17 evaluation 2026-12-12 01:08 EET; spec D34) |
-| 23 | PR20 Misc Statuses & Channels unavailable state (D33 fix) | TODO (after PR19 — Instinct local test 2026-12-12 00:55 EET; spec D33) |
-| 24 | PR21 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
-| 25 | PR22 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
-| 26 | PR23 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
-| 27 | PR24 navigation labels + settings by task (UI item 4, P1) | TODO (queued after PR23, before Final — owner UI file 2026-12-11 ~22:55 EET) |
-| 28 | PR25 inbox empty states + mobile two screens (UI item 5, P1) | TODO (after PR24 — owner UI file 2026-12-11 ~22:55 EET) |
-| 29 | PR26 users table + roles screen (UI item 6, P2) | TODO (after PR25 — owner UI file 2026-12-11 ~22:55 EET) |
-| 30 | Final verify + converge + archive | TODO |
+| 23 | PR20 GitHub release v0.0.1 prep (D35) | TODO (after PR19 merges — owner decision 2026-12-12 02:15 EET; spec D35) |
+| 24 | PR21 Misc Statuses & Channels unavailable state (D33 fix) | TODO (after PR20 — Instinct local test 2026-12-12 00:55 EET; spec D33) |
+| 25 | PR22 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
+| 26 | PR23 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
+| 27 | PR24 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
+| 28 | PR25 navigation labels + settings by task (UI item 4, P1) | TODO (queued after PR24, before Final — owner UI file 2026-12-11 ~22:55 EET) |
+| 29 | PR26 inbox empty states + mobile two screens (UI item 5, P1) | TODO (after PR25 — owner UI file 2026-12-11 ~22:55 EET) |
+| 30 | PR27 users table + roles screen (UI item 6, P2) | TODO (after PR26 — owner UI file 2026-12-11 ~22:55 EET) |
+| 31 | Final verify + converge + archive | TODO |
 
 **Decisions log**
 - 2026-12-11: repo name `gowa-unified`, public (GOWA MIT; Gowa-Lite Proprietary — see NOTICE.md; corrected 2026-12-11, was wrongly "both parents public/MIT"). Fresh repo
@@ -631,3 +632,11 @@ serves the Lite UI + GOWA API with no extra setup.
 - Provenance [مؤكد from the record]: the "1" was seen in the owner's local test of main @915de0f (screenshots, D1 report 2026-12-11 ~22:48 EET) and Instinct's local tests — a local test environment with test data, NOT live production. That DB lives on the owner's / Instinct's own machine, unreachable from this VM.
 - NOT executed, per the parent's instruction for exactly this outcome: no DB was backed up (nothing to back up), no rows deleted, no store method run. The live Gowa-Lite production DB (`/opt/gowa-lite/gowa-lite.db`) was NOT touched at all — not read, not written (out of scope for this decision, as ordered).
 - Alternatives (as the parent ordered them stated): (a) Instinct executes the one-off prune on his own machine using PR18's `Store.PruneCachedMessagesForRemovedDevices` (backup first); (b) the badge cleans itself on the first device removal in that tenant (PR18 hook, already merged). A periodic sweep still needs a D30 exception in a follow-up PR.
+
+**D35 QUEUED AS PR20 — GitHub release v0.0.1 prep (owner decision 2026-12-12 02:15 EET: release DEFERRED until PR18 + PR19 merge)**
+- Verified in code [مؤكد] before the decision — do NOT tag now: `.github/workflows/release.yml` builds all 8 required targets (darwin amd64+arm64, windows amd64+386, linux amd64/arm64/armv7/386) BUT both GoReleaser configs publish to `release.github.owner: "aldinokemal"`, `name: "go-whatsapp-web-multidevice"` (lines 146, 220) — the upstream repo, not `compnew2006/gowa-unified` — so tagging now would build and then fail at publish. `AppVersion` is still upstream's `v9.12.0` (`src/config/settings.go:10`). No tags and no releases exist on origin (`git ls-remote --tags` empty, `gh release list` empty). The `release-sdks` job calls upstream's `.github/workflows/release-sdks.yml` with secret `SDK_RELEASE_APP_PRIVATE_KEY`, which we do NOT have (`gh secret list` is empty).
+- Prep PR (small, one PR, after PR19 merges): (a) fix the publish target in `release.yml` in BOTH configs → owner `compnew2006`, name `gowa-unified`; (b) `AppVersion` → `v0.0.1`; (c) disable/skip `release-sdks` (upstream-only; do NOT invent a replacement SDK flow). Then (coordinator step, after merge): tag `v0.0.1`, push, verify the GitHub release has all 8 artifacts. If publish fails, fix forward on main — do NOT re-tag the same version.
+- D30 EXCEPTION — flagged in D35 (R-R2), authorized by the owner's 02:15 EET release decision: the prep PR touches TWO upstream-owned files (`.github/workflows/release.yml` + `src/config/settings.go`) — repo-level release config for OUR repo, no runtime behavior change. Any OTHER GOWA-owned touch still needs its own flagged exception + owner decision.
+- Spec first: new decision D35 (R-R1–R-R5) + spec §2 criterion 13 + §5 checklist row; plan Task 20 (`feat/lite-pr20-release-prep`).
+- Queue: PR20 runs after PR19 merges (one PR at a time). Renumbering: PR20–PR26 → PR21–PR27, Final Task 27 → Task 28 (spec §2 criteria 13–19 → 14–20, §5 rows, plan Tasks 20–26 → 21–27 + branch names + mapping line, ledger table, HANDOFF.md §4/§10/§11). Decision IDs D21/D22/D23/D26/D27/D28/D29/D32/D33/D34 are STABLE content labels — NOT renumbered; only their PR refs changed (D21→PR22, D22→PR23, D23→PR24, D26→PR25, D27→PR26, D28→PR27, D33→PR21). Historical ledger entries are NOT rewritten — they record the numbering as it was at the time.
+- No live deploy (release artifacts are binaries, not a deployment). PR19 (D34) continues unaffected (Task 19, implementer in flight).

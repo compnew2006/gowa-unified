@@ -1253,3 +1253,22 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   runs the one-off prune on his machine (PR18 store method, backup
   first), or the badge self-cleans on the tenant's next device
   removal.
+
+- D35 QUEUED AS PR20 — GitHub release v0.0.1 prep (owner decision
+  2026-12-12 02:15 EET: release DEFERRED until PR18 + PR19 merge).
+  Verified in code [مؤكد]: release.yml builds all 8 targets BUT
+  publishes to aldinokemal/go-whatsapp-web-multidevice (both
+  GoReleaser configs, lines 146/220); AppVersion still upstream's
+  v9.12.0; no tags/releases on origin; release-sdks needs a secret
+  we don't have (gh secret list empty). Do NOT tag now. Prep PR
+  after PR19 merges: fix publish target x2 → compnew2006/
+  gowa-unified, AppVersion → v0.0.1, disable/skip release-sdks;
+  then tag v0.0.1 + verify 8 artifacts. D30 EXCEPTION flagged in
+  D35 (R-R2), authorized by the owner decision — touches
+  release.yml + settings.go (release config, no runtime change).
+  Spec D35 (R-R1–R-R5) + §2.13; plan Task 20
+  (`feat/lite-pr20-release-prep`). RENUMBER: PR20–PR26 → PR21–PR27,
+  Final Task 27 → Task 28; decision IDs
+  D21/D22/D23/D26/D27/D28/D29/D32/D33/D34 STABLE (only PR refs
+  changed: D21→PR22, D22→PR23, D23→PR24, D26→PR25, D27→PR26,
+  D28→PR27, D33→PR21). Historical entries NOT rewritten.
