@@ -107,6 +107,9 @@ func testSendApp(t *testing.T, st *store.Store, fake *handlerFakeDevices, repo d
 	sendSvc := service.NewSendService(st, tenants, devices, gateways, inbox,
 		sender, handlerFakeMessenger{}, handlerFakeChatter{}, &handlerFakeHub{},
 		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+	// User sends fail closed without a policy enforcer (S2);
+	// handler tests use a permissive one.
+	sendSvc.SetPolicyEnforcer(func(context.Context, int64, string, string, string) error { return nil })
 	auth := service.NewAuthService(st, tenants)
 	app := fiber.New()
 	api := app.Group("/api")

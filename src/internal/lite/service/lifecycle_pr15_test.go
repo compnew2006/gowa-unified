@@ -234,7 +234,10 @@ func TestSendPolicyEnforcerBlocksClosedChat(t *testing.T) {
 	text, _, _ := env.sender.calls()
 	require.Equal(t, 0, text, "the gateway must never be called for a policy-blocked send")
 
-	env.svc.SetPolicyEnforcer(nil)
+	// A permissive enforcer lets the send through; a nil one fails
+	// closed instead of skipping the policy (S2, pinned in
+	// send_policy_test.go).
+	env.svc.SetPolicyEnforcer(func(context.Context, int64, string, string, string) error { return nil })
 	_, err = env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "hi", "", "key-pol-2")
 	require.NoError(t, err)
 	text, _, _ = env.sender.calls()
