@@ -852,3 +852,8 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **INSTINCT L-05 EVALUATION PASSED 6/6 (2026-12-12 16:02 EET, PR #42 @ 47b2b93) — L-05 CLOSED, no blockers**
 - Phase 1: L-03 + L-05 closed. Remaining Phase 1: L-16, L-09 (after L-28/L-29 webhook PR).
+
+**L-28/L-29 DONE (PR #43, merge 4e0b8bb, 2026-12-12 ~16:25 EET; CI green Go + Frontend)**
+- L-28: webhook routes register on parent api before authed group exists (grandfathered registerLiteAPI reorder in rest.go, AST order pin added); valid HMAC without Lite session → 200 cached, invalid → 401 INVALID_SIGNATURE, tenant/admin still 401 without session, admin last. No auth weakening; host Basic Auth untouched.
+- L-29: transient persist/store/lookup failure → 503 INGEST_UNAVAILABLE (gateway redelivers; L-03 rollback + fingerprint dedup = exactly-once); unknown/cross-tenant/duplicate/tombstone → 200, unknown event 204, malformed 400. Transient lookup failures no longer masked as unknown-device drops. Review NO-GO B1 (stale reaction redelivery regressed newer emoji) fixed 9552da8: merge persisted reaction state, single-tx reactions_json merge, send.go same helpers; re-review GO. Residual pre-existing same-actor race noted, not introduced.
+- Instinct retest owed. Next: Phase 1 remainder L-16 (verify), L-09 (verify).
