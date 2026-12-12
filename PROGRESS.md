@@ -803,3 +803,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **D27 REPAIR DONE (PR #34, 2026-12-12 ~11:35 EET, CI Go 2m54s Frontend 15s)**
 - 5 failures fixed, pin 3380c82 all spots. Snippet privacy owner decision pending. Next LICENSE text unify, then Phase 0 L-01.
+
+**LICENSE TEXT UNIFY DONE (PR #35, CI Go 2m55s Frontend 20s)**
+- Pin 9fea930. Next Phase 0 L-01 fall-through.
