@@ -734,3 +734,10 @@ serves the Lite UI + GOWA API with no extra setup.
 **PR25 DONE (PR #31, merge 486ee4b, 2026-12-12 ~07:50 EET; CI green Go 2m9s, Frontend 20s)**
 - D26 nav labels + settings by task, Lite b6c2f1a, reviewer GO-WITH-MINORS (deferred list in review).
 - Next: PR26 (D27 inbox empty states + mobile two screens; mobile = proposed improvement, not confirmed bug).
+
+**INSTINCT PR25 EVALUATION PARTIAL 4/6 (2026-12-12 ~08:16 EET) — D26 OPEN, repair queued after PR26**
+- Passed: expandable labelled sidebar, Back/Reload retention, touch/keyboard visible focus, settings no 403 + role limits.
+- Repair PR (Lite source only D30, Ponytail, D29 screenshots, after PR26, outside numbering):
+  1. Team table horizontal scroll at 390px (356px container vs 718px AR / 777px EN) — no horizontal page scrolling.
+  2. No visible text add-account button once an account exists (only "+" tooltip 390/1280) — clear labelled button.
+- Owner 09:00 flags (no action): licence tension + post-14-Dec Instinct channel.
