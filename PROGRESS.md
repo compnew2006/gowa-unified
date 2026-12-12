@@ -986,3 +986,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **INSTINCT 01:15 EET** — S2 CLOSED. S4 BLOCKER: away reply sent but cache row lost (user 0 read-state FK rollback, logs success). Fix next PR: save system message without user read-state, test asserts saved row. S1 observations: tab=all agent divergence (deliberate, recorded), Me card label «قيد الانتظار» check.
 
 **S3 DONE (PR #67, 2026-12-13 ~01:30 EET; CI green)** — decode + membership + mark-read. Next S4 cache-row fix.
+
+**S4 CACHE DONE (PR #68, 2026-12-13 ~01:40 EET; CI green)** — system cache row saved. Me-card label = lifecycle payload/current-user logic, UI pin PR later. Next S5 payload drops + S6 bare grant.
