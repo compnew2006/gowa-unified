@@ -722,3 +722,7 @@ serves the Lite UI + GOWA API with no extra setup.
   1. Cross-tenant device_id collision returns 500 INTERNAL_ERROR (pre-existing, no data leak) — make it 409 or 404 (implementer picks by existing error conventions, records choice), with cross-tenant test: tenant B cannot see/affect tenant A's device.
   2. Error prefix "lite service:" cosmetic — fold in ONLY if trivial shared-code change, else leave.
 - Licence-distribution tension still pending owner decision 09:00; no licence text changes.
+
+**PR24 DONE (PR #29, merge 9f2b2c8, 2026-12-12 ~06:50 EET; CI green Go 2m47s, Frontend 16s)**
+- D23: super-admin lands /admin tenants/plans CRUD, role routing/nav gating, R20 untouched, R-L6 covered, Lite 157d44e. Reviewer GO-WITH-MINORS (4 deferred: zero-plans form hint, expiry truncation, DOM test bypasses shell, raw-bytes inputs).
+- Next: device_id collision fix (Instinct PR22 side note), then PR25 (D26 nav/settings).
