@@ -350,7 +350,10 @@ func (s *RoleService) CreateRole(ctx context.Context, caller *store.SessionUser,
 
 // UpdateRole applies a partial update to a role visible to the
 // caller's tenant. System roles are protected; a new permission list
-// must be a subset of the caller's own permissions.
+// must be a subset of the caller's own permissions. A permission-set
+// change revokes the holders' sessions (audit L-33, in the store
+// transaction) so open WS sockets cannot keep a stale connect-time
+// permission view; name-only edits revoke nothing.
 func (s *RoleService) UpdateRole(ctx context.Context, caller *store.SessionUser, id int64, patch RolePatch) (*store.RoleRecord, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {

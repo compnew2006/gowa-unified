@@ -532,3 +532,111 @@ func TestRoleServicePrivilegeEscalation(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+// TestRolePermissionEditRevokesHolderSessions (audit L-33): removing
+// chats:view_all from a custom role took effect on HTTP at once, but
+// an open WS socket kept its connect-time SupervisorView and received
+// full content until disconnect — the role edit never deleted the
+// holders' sessions, so the hub's L-11 session revalidation stayed
+// green. A permission-set change must revoke every holder session in
+// the role's tenant (mirroring UpdateUser); name-only and same-set
+// edits must not (revoking all holders for a rename is disruptive);
+// other roles and other tenants are untouched. WS tickets need no
+// separate revocation: ConsumeWsTicket re-checks HasActiveSession,
+// exactly as on the UpdateUser path.
+func TestRolePermissionEditRevokesHolderSessions(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenantA, adminA := mustTenantAdmin(t, st, "L33 A Co", "l33-a-admin", nil)
+	tenantB, adminB := mustTenantAdmin(t, st, "L33 B Co", "l33-b-admin", nil)
+	roles := service.NewRoleService(st)
+	ctxA := service.WithTenant(ctx, tenantA.ID, false)
+	ctxB := service.WithTenant(ctx, tenantB.ID, false)
+	adminASU := mustSessionUser(t, st, adminA)
+
+	supervisor, err := roles.CreateRole(ctxA, adminASU, service.RoleInput{
+		Name: "L33 Supervisor", Permissions: []string{"chats:read", "chats:view_all"},
+	})
+	require.NoError(t, err)
+	otherRole, err := roles.CreateRole(ctxA, adminASU, service.RoleInput{
+		Name: "L33 Other", Permissions: []string{"chats:read"},
+	})
+	require.NoError(t, err)
+	roleB, err := roles.CreateRole(ctxB, mustSessionUser(t, st, adminB), service.RoleInput{
+		Name: "L33 Supervisor", Permissions: []string{"chats:read", "chats:view_all"},
+	})
+	require.NoError(t, err)
+
+	holder := mustUserWithRole(t, st, tenantA.ID, "l33-holder", supervisor.ID)
+	otherHolder := mustUserWithRole(t, st, tenantA.ID, "l33-other-holder", otherRole.ID)
+	holderB := mustUserWithRole(t, st, tenantB.ID, "l33-b-holder", roleB.ID)
+
+	mustSession := func(userID int64) string {
+		t.Helper()
+		token, err := st.CreateSession(ctx, userID)
+		require.NoError(t, err)
+		return token
+	}
+	active := func(token string, userID int64) bool {
+		return st.HasActiveSession(ctx, store.HashSessionToken(token), userID)
+	}
+
+	holderToken := mustSession(holder.ID)
+	holderToken2 := mustSession(holder.ID)
+	otherToken := mustSession(otherHolder.ID)
+	holderBToken := mustSession(holderB.ID)
+	adminToken := mustSession(adminA.ID)
+
+	// Name-only edit: holders keep their sessions.
+	_, err = roles.UpdateRole(ctxA, adminASU, supervisor.ID, service.RolePatch{
+		Name: strPtr("L33 Supervisor Renamed"),
+	})
+	require.NoError(t, err)
+	require.True(t, active(holderToken, holder.ID), "name-only edit must not revoke holder sessions")
+
+	// Same permission set (reordered): still no revocation.
+	_, err = roles.UpdateRole(ctxA, adminASU, supervisor.ID, service.RolePatch{
+		Permissions: &[]string{"chats:view_all", "chats:read"},
+	})
+	require.NoError(t, err)
+	require.True(t, active(holderToken, holder.ID), "same-set permission edit must not revoke holder sessions")
+
+	// Removing chats:view_all revokes ALL of the holder's sessions —
+	// the HTTP token dies (401 via GetSessionUser ErrNotFound) and
+	// the WS revalidation check (HasActiveSession) goes false.
+	_, err = roles.UpdateRole(ctxA, adminASU, supervisor.ID, service.RolePatch{
+		Permissions: &[]string{"chats:read"},
+	})
+	require.NoError(t, err)
+	require.False(t, active(holderToken, holder.ID), "permission removal must revoke holder sessions")
+	require.False(t, active(holderToken2, holder.ID), "every holder session is revoked, not just one")
+	_, err = st.GetSessionUser(ctx, holderToken)
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Other role holders, the caller, and the other tenant's holder
+	// of an identically-named role are unaffected.
+	require.True(t, active(otherToken, otherHolder.ID), "other role's holder unaffected")
+	require.True(t, active(adminToken, adminA.ID), "caller's own session unaffected")
+	require.True(t, active(holderBToken, holderB.ID), "cross-tenant holder unaffected")
+
+	// A cross-tenant edit attempt is refused and revokes nothing.
+	holderToken3 := mustSession(holder.ID)
+	_, err = roles.UpdateRole(ctxB, mustSessionUser(t, st, adminB), supervisor.ID, service.RolePatch{
+		Permissions: &[]string{"chats:read", "chats:write"},
+	})
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.True(t, active(holderToken3, holder.ID), "refused cross-tenant edit must not revoke")
+
+	// Adding a permission is also a set change: holders re-login so
+	// no socket keeps a stale permission view in either direction.
+	_, err = roles.UpdateRole(ctxA, adminASU, supervisor.ID, service.RolePatch{
+		Permissions: &[]string{"chats:read", "chats:write"},
+	})
+	require.NoError(t, err)
+	require.False(t, active(holderToken3, holder.ID), "permission addition must revoke holder sessions")
+
+	// Deleting an in-use role is refused (ErrRoleInUse) and the
+	// refusal must not revoke the holders' sessions.
+	require.ErrorIs(t, roles.DeleteRole(ctxA, adminASU, otherRole.ID), service.ErrRoleInUse)
+	require.True(t, active(otherToken, otherHolder.ID), "refused role deletion must not revoke")
+}
