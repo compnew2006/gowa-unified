@@ -946,3 +946,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-18 CAVEATS FIXED (PR #60, 2026-12-12 ~21:45 EET; CI green) — Instinct retest owed**
 - Per-SHA main concurrency, coverage artifact upload, non-failing summary.
 - Next: L-33 role-edit session revocation, PR27, Final verify.
+
+**L-33 DONE (PR #61, 2026-12-12 ~21:55 EET; CI green) — Instinct test owed**
+- Role permission-set change revokes holder sessions in same tx; reviewer GO.
+- Next: PR27 D28 users table + roles screen, then Final verify.
