@@ -716,3 +716,9 @@ serves the Lite UI + GOWA API with no extra setup.
 **PR23 DONE (PR #28, merge 075e8f6, 2026-12-12 ~06:00 EET; CI green Go 2m58s, Frontend 11s)**
 - D22: disk_quota_bytes + inventory + computed usage + reconciliation + granted hook (ExtractMedia + reupload), mandatory e2e tripwire genuine. Reviewer GO-WITH-MINORS (5 deferred: dedup hardlink overcount, Chatwoot policy, check-record race, relative paths, plan update full-replace resets disk quota if omitted — PR24 UI note).
 - Next: PR24 (D23 super-admin landing, R20 unchanged).
+
+**INSTINCT PR22 EVALUATION PASSED (2026-12-12 ~06:01 EET) — D21 CLOSED; side fix queued**
+- All 6 checks passed. Side notes (STATE.md open item 15) queued as ONE small fix PR after PR24 (current item; outside feature numbering, Ponytail-full):
+  1. Cross-tenant device_id collision returns 500 INTERNAL_ERROR (pre-existing, no data leak) — make it 409 or 404 (implementer picks by existing error conventions, records choice), with cross-tenant test: tenant B cannot see/affect tenant A's device.
+  2. Error prefix "lite service:" cosmetic — fold in ONLY if trivial shared-code change, else leave.
+- Licence-distribution tension still pending owner decision 09:00; no licence text changes.
