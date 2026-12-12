@@ -176,6 +176,18 @@ func writeError(c fiber.Ctx, err error) error {
 // otherwise normalize into a phantom JID
 // ("3333333333%40s.whatsapp.net" → "333333333340@s.whatsapp.net" —
 // caught by the PR12 smoke boot). An undecodable param is a 400.
+// decodedParam is decodeRouteParam for call sites that treat an
+// undecodable param as simply not found downstream (D27 repair:
+// inbox/send routes read :deviceId/:jid raw, so %40 JIDs 404ed
+// while literal @ worked).
+func decodedParam(c fiber.Ctx, name string) string {
+	decoded, err := decodeRouteParam(c, name)
+	if err != nil {
+		return c.Params(name)
+	}
+	return decoded
+}
+
 func decodeRouteParam(c fiber.Ctx, name string) (string, error) {
 	decoded, err := url.PathUnescape(c.Params(name))
 	if err != nil {

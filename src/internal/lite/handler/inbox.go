@@ -29,6 +29,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			Tab:        strings.TrimSpace(c.Query("tab")),
 			AssignedTo: strings.TrimSpace(c.Query("assigned_to")),
 			ListID:     int64(queryInt(c, "list_id", 0)),
+			HasMedia:   c.Query("has_media") == "true" || c.Query("has_media") == "1",
 		}
 		res, err := svc.ListChats(c.Context(), userID, q)
 		if err != nil {
@@ -42,7 +43,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		// a caller without chat-content access gets an empty page
 		// with content_redacted, never the messages.
 		res, err := svc.ListMessagesForUser(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
 			queryInt(c, "limit", 50), queryInt(c, "offset", 0),
 			strings.TrimSpace(c.Query("search")),
 			c.Query("media_only") == "true" || c.Query("media_only") == "1")
@@ -55,7 +56,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	r.Post("/unified/chats/:deviceId/:jid/read", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		seq, err := svc.MarkChatRead(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c))
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -71,7 +72,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		deviceID, jid, connID := c.Params("deviceId"), c.Params("jid"), requestConnectionID(c)
+		deviceID, jid, connID := decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c)
 		if body.Unread != nil && !*body.Unread {
 			seq, err := svc.MarkChatRead(c.Context(), userID, deviceID, jid, connID)
 			if err != nil {
@@ -99,7 +100,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			fav = *body.Favourite
 		}
 		if err := svc.SetChatFavourite(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), fav); err != nil {
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), fav); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
@@ -115,7 +116,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			return err
 		}
 		mutedUntilMs, err := svc.SetChatMute(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), body.Duration)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.Duration)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -132,7 +133,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			return err
 		}
 		saved, err := svc.SetChatListMembership(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), body.ListIDs)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.ListIDs)
 		if err != nil {
 			return writeError(c, err)
 		}
