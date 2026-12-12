@@ -746,3 +746,12 @@ serves the Lite UI + GOWA API with no extra setup.
 - Approved: ONE line in NOTICE.md + readme Licensing: downloading/running official GitHub release binaries (e.g. v0.0.1) permitted for evaluation; production/commercial/hosted/redistribution/sublicensing still require Noiemany separate written commercial licence. Proprietary otherwise unchanged, GOWA MIT unchanged, no re-licensing.
 - Queue: small docs PR after PR26 + D26 repair (FIFO), review + CI green + merge.
 - Instinct post-14-Dec channel NOT decided; parent reminds before 14 Dec.
+
+**EXTERNAL AUDIT ROUTED (owner 2026-12-12 09:33 EET, reviewed main 8555be5; parent code-verified blockers)**
+Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Final. One PR/fix, Ponytail, D30, Instinct retest/merge. Verify remaining in code before fixing.
+- Phase 0: L-01 P0 Lite /ws shadows GOWA WS hub (rest.go:242 vs :258, hub 401 no Next; v0.0.1 shipped) move Lite hub distinct path + UI pin/re-vendor, acceptance GOWA 426/101 + Lite live + route regression test. L-04 P1 settings key silently regenerated, backup DB-only no .key; copy key + fail loudly, restore decrypt test. L-02 P1 bulk-lifecycle no permission gate; gate by action, 403 negative test. L-14 pins disagree NOTICE b79c7ee vs built b6c2f1a vs embed/inventory 0814ff8; unify + CI drift check (early with licence PR). LICENSE-GOWA-LITE missing release archive both configs; add (licence PR/Phase0).
+- Phase 1: L-03 claim+persist transaction + wire purges (zero callers), redelivery acceptance. L-05 ingest drop counter+durable+drain stop. L-16 close-rating stuck sending [verify]. L-09 dedup rename/link + Stop wait [verify].
+- Phase 2: L-06 login rate limit + dummy bcrypt timing. L-07 writeError generic 500 + log. L-10 backup perms [verify]. L-11 hub session once [verify]. L-12 admin order AST test [verify]. L-13 Logout error ignored. L-17 liteStore never closed [verify]. L-18 CI PR-only no -race [verify]. L-25 cross-tenant schedule test two DBs [verify].
+- Record only: L-08 SetMaxOpenConns(1) defer split. Verify+queue later: L-15 audit log, L-19 UI served API failed, L-22 disk declared-size fail-open, L-23 webhook replay, L-24 PKs tenant_id.
+- Pending owner product decisions, do NOT implement: L-20 LITE_ENABLED, L-21 base-path, Q3 NOTICE cover Go backend semantics.
+- Final verify add: schedule send-dedup guarantee unverified; audit acceptance + backup-restore + real-send policy.
