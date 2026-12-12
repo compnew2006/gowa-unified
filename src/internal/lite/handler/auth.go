@@ -150,7 +150,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 
 	auth.Get("/status", func(c fiber.Ctx) error {
 		token, _ := extractToken(c)
-		initialized, setupAvailable, su, err := svc.AuthStatus(c.Context(), token)
+		initialized, setupAvailable, passcodeRequired, su, err := svc.AuthStatus(c.Context(), token)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -161,10 +161,11 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "ok",
 			"results": fiber.Map{
-				"initialized":     initialized,
-				"setup_available": setupAvailable,
-				"authenticated":   su != nil,
-				"user":            user,
+				"initialized":      initialized,
+				"setup_available":  setupAvailable,
+				"passcode_required": passcodeRequired,
+				"authenticated":    su != nil,
+				"user":             user,
 				// The embedded GOWA device manager is the default
 				// connection, so GOWA is always configured here.
 				"gowaConfigured": true,
