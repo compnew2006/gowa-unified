@@ -887,3 +887,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-09 ITEM 2 FIX DONE (PR #48, 2026-12-12 ~18:05 EET; CI green) — Instinct retest owed**
 - Preserve-hardlink pin + final bracketed hash re-verify (duplicate + canonical) + post-rename restore; sweep skips/prunes .dedup-* temps. Review NO-GO blockers (canonical stat-only guard, temp index pollution) fixed. Residual pathname races documented.
 - Next: L-06 window-settlement fix, then Phase 2 remainder L-10 onward.
+
+**L-06 SETTLEMENT FIX DONE (PR #49, 2026-12-12 ~18:15 EET; CI green) — Instinct retest owed**
+- Reservation carries window epoch; refund/reset no-op across rollover/recreate. Prune throttled. Reviewer GO.
+- Next: Phase 2 remainder L-10, L-11, L-12, L-13, L-17, L-18, L-25, L-27.
