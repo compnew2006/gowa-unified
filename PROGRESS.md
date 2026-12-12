@@ -808,3 +808,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Pin 9fea930. Next Phase 0 L-01 fall-through.
 
 **L-01 DONE (PR #36, CI Go 2m56s Frontend 13s)** fall-through. Next L-04 2a/2b/2c+L-26.
+
+**L-01 EMPTY-TICKET FIX DONE (PR #37, merge b69d43e, CI Go 2m9s Frontend 18s)**
+- Instinct evaluation 4/5: present-but-empty `?ticket=` fell through to host. Adjudicated confirmed in code; acceptance explicit. Hub now discriminates query-param presence: absent only falls through; `?ticket=`/bare `?ticket`/garbage -> Lite 401, host not invoked. Reviewer GO. Next L-04/L-26 re-review, then L-02.
