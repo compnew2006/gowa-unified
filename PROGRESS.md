@@ -891,3 +891,8 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-06 SETTLEMENT FIX DONE (PR #49, 2026-12-12 ~18:15 EET; CI green) — Instinct retest owed**
 - Reservation carries window epoch; refund/reset no-op across rollover/recreate. Prune throttled. Reviewer GO.
 - Next: Phase 2 remainder L-10, L-11, L-12, L-13, L-17, L-18, L-25, L-27.
+
+**L-10 DONE (PR #50, 2026-12-12 ~18:30 EET; CI green) + INSTINCT L-06 CLOSED**
+- Backup DB pre-created O_EXCL 0600 before VACUUM INTO (no world-readable window, planted symlink refused); dir/key/temp verified already safe (L-26). Reviewer GO.
+- Instinct PR #49 settlement evaluation PASSED on 880fdb4 — L-06 CLOSED in tested scope.
+- Next: L-11 hub session revocation, then L-12, L-13, L-17, L-18, L-25, L-27.
