@@ -36,6 +36,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # L-14: every spot stating the built Lite pin must agree with
+      # PINNED_COMMIT in scripts/rebuild-lite-ui.sh.
+      - name: Check built Lite pin spots agree (no drift)
+        run: scripts/check-lite-pin.sh
+
       # Pinned Lite commit (spec D5) — must match PINNED_COMMIT in
       # scripts/rebuild-lite-ui.sh and the vendored dist/.
       - name: Check out Gowa-Lite at the pinned commit
