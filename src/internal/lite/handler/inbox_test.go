@@ -430,3 +430,109 @@ func TestInboxD27MediaPaginationEncodedJID(t *testing.T) {
 	}
 	require.True(t, found)
 }
+
+// S1 (scenario round 1): lifecycle tabs/filters over HTTP. The Lite UI
+// sends tab + assignedTo (camelCase); the scenario harness sends
+// assigned_to. Both spellings must filter, tab_counts must carry the
+// UI shape {all, me, open, pending, closed}, and unknown values 400.
+func TestInboxChatsTabsHTTP(t *testing.T) {
+	st := openTestStore(t)
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := chatstorage.NewStorageRepository(db)
+	require.NoError(t, repo.InitializeSchema())
+
+	fake := newHandlerFakeDevices()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const (
+		chatPending = "3333333331@s.whatsapp.net"
+		chatOpen    = "3333333332@s.whatsapp.net"
+		chatClosed  = "3333333333@s.whatsapp.net"
+	)
+	for _, jid := range []string{chatPending, chatOpen, chatClosed} {
+		require.NoError(t, repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: hInboxDevA, JID: jid, Name: jid,
+			LastMessageTime: now, CreatedAt: now, UpdatedAt: now,
+		}))
+	}
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
+
+	app := testInboxApp(t, st, fake, repo)
+	tokenA := mustTenantAdmin(t, app, st, 0, "inbox-tabs-a")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantA, "Line A"))
+
+	agent, err := st.CreateUser(ctx, &store.User{
+		TenantID: &tenantA, Username: "tabs-agent", DisplayName: "Tabs Agent",
+		Role: "agent", PasswordHash: "x", IsActive: true,
+	})
+	require.NoError(t, err)
+	agentID := agent.ID
+	_, _, err = st.SaveAssignmentEvent(ctx, tenantA,
+		&store.ChatAssignment{DeviceID: hInboxDevA, ChatJID: chatOpen,
+			Status: "open", AssignedUserID: &agentID},
+		&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
+	require.NoError(t, err)
+	_, _, err = st.SaveAssignmentEvent(ctx, tenantA,
+		&store.ChatAssignment{DeviceID: hInboxDevA, ChatJID: chatClosed,
+			Status: "closed", ClosedByID: &agentID},
+		&store.LifecycleEvent{EventType: "closed", ActorName: "test"})
+	require.NoError(t, err)
+	// chatPending: no assignment row.
+
+	jidsOf := func(path string) ([]string, map[string]any) {
+		status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
+		require.Equal(t, http.StatusOK, status, "%s body: %v", path, body)
+		results, _ := body["results"].(map[string]any)
+		data, _ := results["data"].([]any)
+		out := make([]string, 0, len(data))
+		for _, r := range data {
+			row, _ := r.(map[string]any)
+			jid, _ := row["jid"].(string)
+			out = append(out, jid)
+		}
+		return out, results
+	}
+
+	// Supervisor (tenant admin): each tab holds exactly its chat.
+	got, results := jidsOf("/api/unified/chats?limit=100&tab=all")
+	require.Len(t, got, 3)
+	counts, _ := results["tab_counts"].(map[string]any)
+	require.Equal(t, map[string]any{
+		"all": float64(3), "pending": float64(1), "me": float64(0),
+		"open": float64(1), "closed": float64(1),
+	}, counts)
+	got, _ = jidsOf("/api/unified/chats?limit=100&tab=pending")
+	require.Equal(t, []string{chatPending}, got)
+	got, _ = jidsOf("/api/unified/chats?limit=100&tab=open")
+	require.Equal(t, []string{chatOpen}, got)
+	got, _ = jidsOf("/api/unified/chats?limit=100&tab=closed")
+	require.Equal(t, []string{chatClosed}, got)
+	got, _ = jidsOf("/api/unified/chats?limit=100&tab=me")
+	require.Empty(t, got, "admin claimed nothing")
+
+	// Both assigned spellings filter; unassigned = pending set.
+	got, _ = jidsOf("/api/unified/chats?limit=100&assignedTo=" + fmt.Sprint(agentID))
+	require.Equal(t, []string{chatOpen}, got, "UI camelCase assignedTo")
+	got, _ = jidsOf("/api/unified/chats?limit=100&assigned_to=" + fmt.Sprint(agentID))
+	require.Equal(t, []string{chatOpen}, got, "snake_case assigned_to")
+	got, _ = jidsOf("/api/unified/chats?limit=100&assigned_to=unassigned")
+	require.Equal(t, []string{chatPending}, got)
+	got, _ = jidsOf("/api/unified/chats?limit=100&tab=open&assignedTo=all")
+	require.Equal(t, []string{chatOpen}, got, "UI supervisor open tab shape")
+
+	// Unknown tab / assigned values are 400, not an empty list.
+	for _, path := range []string{
+		"/api/unified/chats?tab=bogus",
+		"/api/unified/chats?assignedTo=bogus",
+		"/api/unified/chats?assigned_to=-1",
+	} {
+		status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
+		require.Equal(t, http.StatusBadRequest, status, "%s body: %v", path, body)
+	}
+}

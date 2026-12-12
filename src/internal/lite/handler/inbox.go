@@ -21,12 +21,19 @@ import (
 // RegisterInboxRoutes mounts the 14 unified-inbox routes.
 func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	r.Get("/unified/chats", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
+		// The Lite UI sends assignedTo (camelCase, api/requests/
+		// chats.ts); assigned_to is the snake_case alias the scenario
+		// harness uses. Accept both, UI spelling first (S1).
+		assignedTo := strings.TrimSpace(c.Query("assignedTo"))
+		if assignedTo == "" {
+			assignedTo = strings.TrimSpace(c.Query("assigned_to"))
+		}
 		q := service.ChatListQuery{
 			Limit:      queryInt(c, "limit", 100),
 			Offset:     queryInt(c, "offset", 0),
 			Search:     strings.TrimSpace(c.Query("search")),
 			Tab:        strings.TrimSpace(c.Query("tab")),
-			AssignedTo: strings.TrimSpace(c.Query("assigned_to")),
+			AssignedTo: assignedTo,
 			ListID:     int64(queryInt(c, "list_id", 0)),
 			HasMedia:   c.Query("has_media") == "true" || c.Query("has_media") == "1",
 		}

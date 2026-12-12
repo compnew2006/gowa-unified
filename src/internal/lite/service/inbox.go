@@ -11,11 +11,12 @@
 //
 // Per-user rows (read states, preferences, chat lists) live in the
 // Lite DB (migration 004). Lifecycle assignments are read here for
-// exactly one thing — snippet redaction (owner decision 2026-12-12:
-// «اخفي المقتطف عن غير المسندة ليه»): last_message_text is served
-// only when the messages endpoint would serve content to the caller
-// (contentAccessDecision). Tab filtering is still PR5 behavior (no
-// lifecycle tabs: tab=pending shows all chats, me/open/closed empty).
+// two things: snippet redaction (owner decision 2026-12-12:
+// «اخفي المقتطف عن غير المسندة ليه» — last_message_text is served
+// only when the messages endpoint would serve content to the caller,
+// contentAccessDecision) and the lifecycle tabs/filters + tab_counts
+// (S1: pending/me/open/closed and the assigned_to filter over the
+// merged embedded+remote list, Lite unified-chats-tabs semantics).
 package service
 
 import (
@@ -34,6 +35,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -89,8 +91,8 @@ type ChatListQuery struct {
 	Limit      int
 	Offset     int
 	Search     string
-	Tab        string // all | pending | me | open | closed
-	AssignedTo string // unassigned | <user id>
+	Tab        string // all | pending | me | open | closed ("" = all)
+	AssignedTo string // all | me | unassigned | <user id> ("" = all)
 	ListID     int64
 	HasMedia   bool // has_media=true: only chats containing media
 }
@@ -209,6 +211,14 @@ type chatEnrichment struct {
 	assignments map[string]*store.ChatAssignment
 }
 
+// listedChat is one merged-list chat with its lifecycle assignment
+// (nil = no row = pending), carried through sorting/filtering so tab
+// predicates and tab_counts read the same rows snippet redaction did.
+type listedChat struct {
+	chat       UnifiedChat
+	assignment *store.ChatAssignment
+}
+
 func clampChatLimit(limit int) int {
 	if limit <= 0 {
 		return 100
@@ -223,10 +233,35 @@ func clampChatLimit(limit int) int {
 // embedded chats from the chat-storage repo, remote chats from each
 // enabled gateway (device-scoped by header). A down gateway
 // contributes a connection error, never its chats. The caller is the
-// full session user (not just an id) because snippet redaction needs
-// the supervisor/view-all half of contentAccessDecision — the same
-// predicate the messages endpoint applies, so the list never shows
-// text the conversation view would redact.
+// full session user (not just an id) because snippet redaction and
+// the lifecycle tabs need the supervisor/view-all half of
+// contentAccessDecision — the same predicate the messages endpoint
+// applies, so the list never shows text the conversation view would
+// redact.
+//
+// Lifecycle tabs (S1, Lite unified-chats-tabs.ts semantics over the
+// merged list; a chat with no assignment row is pending):
+//
+//	pending  no row, status pending, or open-but-unassigned
+//	me       open + assigned to the caller
+//	open     open + assigned (supervisor: anyone; agent: own only)
+//	closed   closed (supervisor: anyone; agent: closed_by = caller)
+//	all / "" every chat on the scoped devices, agents included
+//	         (this product's divergence from Lite, which 403s tab=all
+//	         for non-supervisors — snippet redaction is what protects
+//	         content here, and the scenario harness pins it)
+//
+// The assigned_to filter intersects the tab: <user id> and me match
+// open chats assigned to that user, unassigned matches the pending
+// set, all/"" is no filter. A non-supervisor may only name themself
+// by id — assigned_to=<other id> matches nothing, so the filter
+// cannot bypass the open tab's own-only rule (S1 review). tab_counts
+// apply the same predicates to the whole fetched universe
+// (search/has_media applied, tab/assigned/list not), with all = the
+// true total across devices. Filtering and
+// counts are bounded by the per-device fetch cap below (1000, the
+// chat-storage repo max): beyond it a tab list/count covers the
+// newest 1000 chats per device, while all/total stay exact.
 func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q ChatListQuery) (*UnifiedChatsResult, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {
@@ -241,17 +276,33 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	if offset < 0 {
 		offset = 0
 	}
-	// D27 repair: fetch enough rows to serve the requested page
-	// across devices (limit alone made offset pages empty and total
-	// just the page size). In-memory filters (tab/assignee/list)
-	// need the full set to count honestly, capped at the repo max.
+	// Validate tab/assigned_to up front (Lite parseUnifiedChatsQuery
+	// 400s on unknown values; silently emptying the list hid S1).
 	tab := strings.ToLower(strings.TrimSpace(q.Tab))
-	inMemoryFilter := (tab != "" && tab != "all" && tab != "pending") ||
-		(q.AssignedTo != "" && q.AssignedTo != "unassigned") || q.ListID != 0
-	fetchLimit := limit + offset
-	if inMemoryFilter {
-		fetchLimit = 1000
+	switch tab {
+	case "", "all", "pending", "me", "open", "closed":
+	default:
+		return nil, &ValidationError{Msg: "invalid tab: " + q.Tab + " (allowed: all, me, open, pending, closed)"}
 	}
+	assigned := strings.ToLower(strings.TrimSpace(q.AssignedTo))
+	var assignedID int64
+	switch assigned {
+	case "", "all", "me", "unassigned":
+	default:
+		id, err := strconv.ParseInt(assigned, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, &ValidationError{Msg: "invalid assigned_to: " + q.AssignedTo}
+		}
+		assignedID = id
+	}
+	supervisor := isSuper || hasSupervisorView(user)
+
+	// D27 repair + S1: tab/assignee/list filtering and tab_counts are
+	// in-memory over the merged set, so fetch the full set (capped at
+	// the repo max, 1000/device) on every list call — counts must be
+	// honest on the default all/pending tabs too, not just filtered
+	// ones. limit+offset still wins when paging deeper than the cap.
+	fetchLimit := max(1000, limit+offset)
 	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
 	if err != nil {
 		return nil, err
@@ -271,10 +322,11 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 			lists:       map[string][]int64{},
 			assignments: map[string]*store.ChatAssignment{},
 		}
-		// Assignments drive snippet redaction. A load error degrades
-		// to the empty map — every chat reads as pending, so agent
-		// snippets redact (fail closed) while supervisors, who need
-		// no assignment row, still see theirs.
+		// Assignments drive snippet redaction and the lifecycle
+		// tabs/counts. A load error degrades to the empty map —
+		// every chat reads as pending, so agent snippets redact
+		// (fail closed) while supervisors, who need no assignment
+		// row, still see theirs.
 		if rows, err := s.st.ListChatAssignments(ctx, tenantID, dev.ConnectionID, dev.StorageID); err == nil {
 			e.assignments = rows
 		}
@@ -295,7 +347,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		return e
 	}
 
-	var chats []UnifiedChat
+	var chats []listedChat
 	remoteTotal := 0
 	for _, dev := range scoped {
 		e := enrichFor(dev)
@@ -315,7 +367,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 			}
 			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
 			for _, row := range rows {
-				chats = append(chats, s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible))
+				chats = append(chats, listedChat{
+					chat:       s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible),
+					assignment: e.assignments[row.JID],
+				})
 			}
 			continue
 		}
@@ -330,33 +385,102 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		remoteTotal += total
 		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(infos))
 		for _, info := range infos {
-			chats = append(chats, s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible))
+			chats = append(chats, listedChat{
+				chat:       s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible),
+				assignment: e.assignments[info.JID],
+			})
 		}
 	}
 
 	// Newest first across devices.
 	sort.SliceStable(chats, func(i, j int) bool {
-		return chats[i].LastMessageTime > chats[j].LastMessageTime
+		return chats[i].chat.LastMessageTime > chats[j].chat.LastMessageTime
 	})
 
-	// Tabs: still PR5 behavior (assignments are read only for
-	// snippet redaction, not tab filtering): all/pending show
-	// everything, me/open/closed are empty.
-	filtered := chats[:0]
-	for _, c := range chats {
-		switch strings.ToLower(strings.TrimSpace(q.Tab)) {
-		case "", "all", "pending":
-		case "me", "open", "closed":
-			continue
-		default:
-			continue
+	// Lifecycle predicates over one chat's assignment row (nil =
+	// pending). Shared by the tab filter, the assigned_to filter and
+	// tab_counts so the three can never disagree.
+	isPending := func(a *store.ChatAssignment) bool {
+		return a == nil || a.Status == "pending" ||
+			(a.Status == "open" && a.AssignedUserID == nil)
+	}
+	isOpenAssignedTo := func(a *store.ChatAssignment, id int64) bool {
+		return a != nil && a.Status == "open" && a.AssignedUserID != nil &&
+			*a.AssignedUserID == id
+	}
+	isOpen := func(a *store.ChatAssignment) bool {
+		if a == nil || a.Status != "open" || a.AssignedUserID == nil {
+			return false
 		}
-		if q.AssignedTo != "" && q.AssignedTo != "unassigned" {
+		return supervisor || *a.AssignedUserID == userID
+	}
+	isClosed := func(a *store.ChatAssignment) bool {
+		if a == nil || a.Status != "closed" {
+			return false
+		}
+		return supervisor || (a.ClosedByID != nil && *a.ClosedByID == userID)
+	}
+	inTab := func(a *store.ChatAssignment) bool {
+		switch tab {
+		case "pending":
+			return isPending(a)
+		case "me":
+			return isOpenAssignedTo(a, userID)
+		case "open":
+			return isOpen(a)
+		case "closed":
+			return isClosed(a)
+		default: // "", "all"
+			return true
+		}
+	}
+	matchesAssigned := func(a *store.ChatAssignment) bool {
+		switch assigned {
+		case "me":
+			return isOpenAssignedTo(a, userID)
+		case "unassigned":
+			return isPending(a)
+		case "", "all":
+			return true
+		default: // <user id>
+			// S1 review: a non-supervisor naming another user must
+			// not enumerate that user's open chats (tab=all/""
+			// would otherwise bypass open's own-only rule).
+			// Empty result, not an error — and tab_counts, computed
+			// over the whole universe, are unchanged.
+			if !supervisor && assignedID != userID {
+				return false
+			}
+			return isOpenAssignedTo(a, assignedID)
+		}
+	}
+
+	// tab_counts over the fetched universe (before tab/assigned/list
+	// filtering); all is replaced with the true total below.
+	tabCounts := map[string]int{"all": 0, "pending": 0, "me": 0, "open": 0, "closed": 0}
+	for _, lc := range chats {
+		if isPending(lc.assignment) {
+			tabCounts["pending"]++
+		}
+		if isOpenAssignedTo(lc.assignment, userID) {
+			tabCounts["me"]++
+		}
+		if isOpen(lc.assignment) {
+			tabCounts["open"]++
+		}
+		if isClosed(lc.assignment) {
+			tabCounts["closed"]++
+		}
+	}
+
+	var filtered []UnifiedChat
+	for _, lc := range chats {
+		if !inTab(lc.assignment) || !matchesAssigned(lc.assignment) {
 			continue
 		}
 		if q.ListID != 0 {
 			found := false
-			for _, id := range c.ListIDs {
+			for _, id := range lc.chat.ListIDs {
 				if id == q.ListID {
 					found = true
 					break
@@ -366,27 +490,31 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 				continue
 			}
 		}
-		filtered = append(filtered, c)
+		filtered = append(filtered, lc.chat)
 	}
 	n := len(filtered)
-	total := n
-	if !inMemoryFilter {
-		// True total across devices: filtered count per embedded
-		// device + each gateway's reported total. (The fetched set
-		// is only limit+offset deep, so len(filtered) undercounts.)
-		total = remoteTotal
-		for _, dev := range scoped {
-			if !dev.Embedded {
-				continue
-			}
-			count, err := s.chatRepo.GetFilteredChatCount(&domainChatStorage.ChatFilter{
-				DeviceID: dev.StorageID, SearchName: q.Search, HasMedia: q.HasMedia,
-			})
-			if err != nil {
-				return nil, err
-			}
-			total += int(count)
+
+	// True total across devices: filtered count per embedded device
+	// + each gateway's reported total. It backs tab_counts.all and
+	// the unfiltered list's total (the fetched set is capped at
+	// 1000/device, so len(chats) undercounts beyond that).
+	trueTotal := remoteTotal
+	for _, dev := range scoped {
+		if !dev.Embedded {
+			continue
 		}
+		count, err := s.chatRepo.GetFilteredChatCount(&domainChatStorage.ChatFilter{
+			DeviceID: dev.StorageID, SearchName: q.Search, HasMedia: q.HasMedia,
+		})
+		if err != nil {
+			return nil, err
+		}
+		trueTotal += int(count)
+	}
+	tabCounts["all"] = trueTotal
+	total := n
+	if (tab == "" || tab == "all") && (assigned == "" || assigned == "all") && q.ListID == 0 {
+		total = trueTotal
 	}
 	if offset > 0 {
 		if offset >= n {
@@ -433,7 +561,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 			Limit: limit, Offset: offset, Total: total,
 			HasMore: offset+len(filtered) < total, NextOffset: offset + limit,
 		},
-		TabCounts:        map[string]int{"all": total, "pending": total, "me": 0, "open": 0, "closed": 0},
+		TabCounts:        tabCounts,
 		MutedKeys:        mutedKeys,
 		Accounts:         accounts,
 		DeviceErrors:     []ConnectionError{},
