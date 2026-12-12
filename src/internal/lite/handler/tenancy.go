@@ -7,7 +7,8 @@
 // *service.ValidationError → 400 VALIDATION_ERROR;
 // service.ErrForbidden → 403 FORBIDDEN (schedule ownership rule, PR7);
 // *service.GatewayError → its status + code (gateway registry / remote
-// calls); anything else → 500.
+// calls); anything else → 500 INTERNAL_ERROR with a generic message
+// (L-07: the raw error is logged server-side, never rendered).
 // PR9 adds: *service.InvalidPermissionError → 400 INVALID_PERMISSION;
 // service.ErrRoleNameTaken → 409 ROLE_NAME_TAKEN; service.ErrRoleInUse →
 // 409 ROLE_IN_USE; store.ErrUsernameTaken → 409 USERNAME_TAKEN;
@@ -23,6 +24,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/url"
 	"time"
 
@@ -163,8 +165,16 @@ func writeError(c fiber.Ctx, err error) error {
 			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),
 		})
 	default:
+		// L-07: never render the raw internal error (SQL text,
+		// filesystem paths, driver/secret-adjacent detail) — this
+		// branch is reachable from every handler, including the
+		// public webhook secret lookup. Log the detail server-side
+		// (method + path only: no query string, headers, or body,
+		// which may carry tokens) and answer Lite's generic 500
+		// (server/middleware/auth.ts handleRouteError).
+		log.Printf("lite handler: internal error on %s %s: %v", c.Method(), c.Path(), err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"code": "INTERNAL_ERROR", "message": err.Error(),
+			"code": "INTERNAL_ERROR", "message": "حدث خطأ داخلي في الخادم",
 		})
 	}
 }
