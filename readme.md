@@ -20,28 +20,38 @@ the original GOWA dashboard at `/gowa`.
 
 ## Project status
 
-As of 2026-12-12 (main @ `42a6e49`), the project is under active construction, one
-feature per PR. The live ledger is [HANDOFF.md](./HANDOFF.md) (Arabic) and the full
-history is [PROGRESS.md](./PROGRESS.md).
+As of 2026-12-12 (main @ `cee6f90`, Lite UI pin `b20154e`), the core queue
+PR0-PR27 is complete and merged. The live ledger is [HANDOFF.md](./HANDOFF.md)
+(Arabic) and the full history is [PROGRESS.md](./PROGRESS.md).
 
-**Merged (PR0-PR21):** repository layout + CI gates, embedded Lite UI at `/`,
+**Merged (PR0-PR27):** repository layout + CI gates, embedded Lite UI at `/`,
 tenant/plan model + super-admin, authentication and sessions, devices and gateway
 connections, unified inbox (read), send/receive + webhooks + live WebSocket,
 message scheduling, canned responses, RBAC, analytics, groups, notes/ratings/chat
 lifecycle, business hours, media dedup job, backups + settings, embedded-account
 onboarding from the UI, AuthStatus setup gating, the Groups unread-badge prune
 for removed devices, the Setup passcode field when `ADMIN_PASSCODE` is set,
-the v0.0.1 release prep, and the Statuses/Channels "not available in this
-version" notice.
+the v0.0.1 release prep, the Statuses/Channels "not available in this
+version" notice, English-only device/account names, the real per-tenant disk
+quota for inbound media, the super-admin landing page, navigation labels and
+settings by task, inbox empty states with mobile two-screen layout, and the
+users table + roles screen. The external-audit fixes through L-33 (including
+CI hardening, per-recipient WebSocket content filtering, and role-edit session
+revocation) are merged on top.
 
-**Next:** PR22 (English-only device names).
+**Final verification (2026-12-12):** code PASS (build/vet/test, smoke,
+backup-restore drill, audit acceptance); documentation and the upstream merge
+were FAIL — this documentation converge addresses the former.
 
-**Queued:** PR22-PR27 (English-only device names, real per-tenant disk quota,
-super-admin landing page, UI navigation and inbox-empty states, users table and
-roles screen), then final verification.
+**Next:** the upstream merge (D31; upstream is 5 commits ahead with a breaking
+v10 change), Instinct retests of the latest fixes (PR27/L-31/L-33/L-18 caveats/
+snippet redaction), then the release gate below.
 
 **Release:** [v0.0.1](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.1)
-is published on GitHub (8 platform artifacts plus checksum files). The unified
+is published on GitHub (8 platform artifacts plus checksum files). The next
+release is gated: no new tag until final verification is fully closed
+(including the upstream merge), the latest Instinct evaluation has no open
+blockers, and the owner confirms production readiness. The unified
 binary has not been deployed live (project rule: no live deploy without a
 separate explicit owner decision). Verification so far is GitHub CI plus local QA with synthetic data.
 Real WhatsApp protocol behavior (pairing, sync, send/receive) runs on the upstream
@@ -63,8 +73,11 @@ already covered.
 - Groups management with a per-group unread badge.
 - Analytics dashboard.
 - Multi-tenant plans: `max_devices`, `max_users` (the tenant admin counts),
-  `storage_quota_bytes`; `0` means unlimited; overflow is rejected with
-  `409 QUOTA_EXCEEDED`. Expired tenants are locked out with `TENANT_EXPIRED`
+  `storage_quota_bytes` (media sent from Lite) and `disk_quota_bytes`
+  (inbound downloaded media, enforced at download time); `0` means unlimited;
+  device/user overflow is rejected with `409 QUOTA_EXCEEDED`, and an
+  over-quota inbound download is skipped while the message itself is still
+  delivered. Expired tenants are locked out with `TENANT_EXPIRED`
   and their data is kept. There is no billing: the super-admin assigns plans
   and expiry manually.
 - Backups (automatic, see below) and settings.
@@ -86,24 +99,25 @@ already covered.
 
 ### Known limitations at this revision
 
-- The super-admin lands on a tenant dashboard it cannot read (403) instead of a
-  platform page; tenant and plan management works through `/api/admin` (PR24
-  queued).
 - The Statuses and Channels tabs are not implemented in the Go backend; since
   PR21 they show a clear "not available in this version" notice.
-- `storage_quota_bytes` currently counts only media successfully sent from Lite
-  and never decrements; real per-tenant disk-quota enforcement is PR23 (design
-  R-S1-R-S5, hook approved).
-- Incoming media is not quota-counted; a separate 20 MiB per-file cap applies to
-  media sent from Lite (`MaxMediaUploadBytes`).
+- `APP_BASE_PATH` must stay empty in any deployment that includes the Lite UI
+  (see Configuration below; L-21). This is a Lite-layer defect, not a design
+  choice: the embedded UI is built for the absolute root, so any non-empty
+  base path breaks Lite completely. The constraint lifts once the UI becomes
+  base-path aware.
+- `storage_quota_bytes` counts only media successfully sent from Lite and
+  never decrements; inbound media is capped separately by
+  `disk_quota_bytes` (PR23). A separate 20 MiB per-file cap applies to media
+  sent from Lite (`MaxMediaUploadBytes`).
 
 ## Architecture
 
 - One Go module (upstream module path
   `github.com/aldinokemal/go-whatsapp-web-multidevice`). All new code lives under
   `src/internal/lite/{store,service,handler,ws,jobs,ui}`. Upstream GOWA files are
-  not modified (rule D30; the one approved exception, a small media-download
-  quota hook, is still pending implementation in PR23).
+  not modified (rule D30; the one approved exception is the small
+  media-download quota hook implemented in PR23 for `disk_quota_bytes`).
 - Routing: Gowa-Lite UI at `/`, original GOWA dashboard at `/gowa`, Lite API
   under `/api` (super-admin routes under `/api/admin`), Lite WebSocket at `/ws`,
   public health check at `/health`, GOWA REST API and `/mcp` unchanged.
@@ -209,9 +223,16 @@ container environment, e.g. Docker `env_file`):
 | `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network gateway URLs (loopback excepted); set `false` to allow. |
 | `GOWA_URL_ALLOWLIST` | (empty) | Comma-separated literal IPs to admit as gateway URLs. |
 
+**`APP_BASE_PATH` must stay empty** in any deployment that includes the Lite
+UI (L-21): the embedded Lite UI is built for the absolute root (`/assets/*`,
+`/api`, `/ws`), so a non-empty base path breaks Lite completely (every API
+call 404s). This is a defect in the Lite layer, not a permanent design
+decision; the constraint lifts once the UI becomes base-path aware.
+
 Everything else uses the upstream GOWA variables in
 [src/.env.example](./src/.env.example): `APP_PORT`, `APP_HOST`, `APP_DEBUG`,
-`APP_BASIC_AUTH`, `APP_BASE_PATH`, `APP_TRUSTED_ORIGINS`,
+`APP_BASIC_AUTH`, `APP_BASE_PATH` (must stay empty, see above),
+`APP_TRUSTED_ORIGINS`,
 `APP_TRUSTED_PROXIES`, `DB_URI`,
 `WHATSAPP_WEBHOOK`, `WHATSAPP_WEBHOOK_SECRET`, `WHATSAPP_AUTO_DOWNLOAD_MEDIA`,
 `MCP_ENABLED`, `CHATWOOT_*`, and the `APP_UI_*` dashboard settings (these now
