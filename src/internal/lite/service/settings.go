@@ -21,7 +21,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/url"
 	"os"
 	"strings"
@@ -175,8 +174,10 @@ func (s *SettingsService) gowaConfig(ctx context.Context, tenantID string) (url,
 		username = strings.TrimSpace(username)
 		password = os.Getenv("GOWA_PASSWORD")
 		if hasPasswordKey && storedPassword != "" {
+			// Loud, never an empty password (L-04): a missing/rotated
+			// key must surface, not silently drop the credential.
 			if plain, decErr := decryptSecret(storedPassword, s.gateways.keyPath); decErr != nil {
-				log.Printf("[lite-settings] failed to decrypt gowa_password setting: %v", decErr)
+				return "", "", "", false, decErr
 			} else {
 				password = plain
 			}
@@ -258,7 +259,7 @@ func (s *SettingsService) UpdateGowaSettings(ctx context.Context, in GowaSetting
 		if in.ClearPassword {
 			row.PasswordEnc = ""
 		} else if in.Password != nil {
-			enc, err := encryptSecret(*in.Password, s.gateways.keyPath)
+			enc, err := encryptSecret(*in.Password, s.gateways.keyPath, s.gateways.secretsExist(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -280,7 +281,7 @@ func (s *SettingsService) UpdateGowaSettings(ctx context.Context, in GowaSetting
 			return nil, err
 		}
 	} else if in.Password != nil {
-		enc, err := encryptSecret(*in.Password, s.gateways.keyPath)
+		enc, err := encryptSecret(*in.Password, s.gateways.keyPath, s.gateways.secretsExist(ctx))
 		if err != nil {
 			return nil, err
 		}

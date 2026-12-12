@@ -9,6 +9,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -57,13 +58,24 @@ func (s *Store) Close() error {
 // (PRAGMA integrity_check must return "ok"), then applies any pending
 // append-only migrations. An empty path falls back to DefaultLiteDBPath().
 // A corrupt or unreadable database is a boot failure, not a warning.
+//
+// Permissions (L-26): the DB holds bcrypt/session hashes and encrypted
+// secrets, so its directory is 0700 and the DB/-wal/-shm files are
+// 0600 — created that way and tightened on every open, so an upgrade
+// from a world-readable install is fixed at boot.
+//
+// Settings key (L-04): when GOWA_SETTINGS_SECRET is unset, stored
+// enc:v1: secrets are encrypted with <path>.key. A missing or corrupt
+// key file while encrypted rows exist is a boot failure naming the key
+// path — the key is never silently regenerated (that would orphan
+// every stored secret) and an existing key file is never overwritten.
 func OpenLiteDB(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultLiteDBPath()
 	}
-	if dir := filepath.Dir(path); dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("lite store: create db directory %s: %w", dir, err)
+	if path != ":memory:" {
+		if err := prepareDBFile(path); err != nil {
+			return nil, err
 		}
 	}
 
@@ -84,11 +96,163 @@ func OpenLiteDB(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Fail loudly before any migration/backup touches the DB when the
+	// settings key cannot decrypt what is already stored (L-04).
+	if path != ":memory:" {
+		if err := validateSettingsKey(db, path); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	if err := applyMigrations(db, path); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	if path != ":memory:" {
+		if err := tightenDBFiles(path); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	return &Store{db: db, path: path}, nil
+}
+
+// prepareDBFile creates the DB parent directory (0700, tightened when
+// it already exists) and pre-creates the DB file 0600 so SQLite never
+// creates it world-readable; an existing DB file is tightened to 0600.
+// The directory is left alone when it is the working directory, the
+// filesystem root, or the shared temp dir — tightening those would
+// break unrelated processes; the DB file itself is always 0600.
+func prepareDBFile(path string) error {
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("lite store: create db directory %s: %w", dir, err)
+		}
+		if abs, err := filepath.Abs(dir); err == nil &&
+			abs != string(filepath.Separator) && abs != filepath.Clean(os.TempDir()) {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return fmt.Errorf("lite store: chmod db directory %s: %w", dir, err)
+			}
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		return f.Close()
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("lite store: create db file %s: %w", path, err)
+	}
+	if info, err := os.Stat(path); err != nil {
+		return fmt.Errorf("lite store: stat db file %s: %w", path, err)
+	} else if info.IsDir() {
+		return fmt.Errorf("lite store: db path %s is a directory", path)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("lite store: chmod db file %s: %w", path, err)
+	}
+	return nil
+}
+
+// tightenDBFiles chmods the DB and its WAL sidecars to 0600 when they
+// exist (L-26). SQLite copies the DB file's permissions onto -wal/-shm
+// it creates later; this fixes sidecars left by older installs.
+func tightenDBFiles(path string) error {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lite store: chmod %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// validateSettingsKey is the boot half of L-04: with no
+// GOWA_SETTINGS_SECRET, a corrupt <path>.key, or a missing one while
+// enc:v1: rows exist, fails the open naming the key path. The key file
+// is only ever read (and tightened to 0600) here, never written. With
+// the env secret set the key file is irrelevant; a rotated env secret
+// fails loudly at decrypt time in the service layer instead.
+func validateSettingsKey(db *sql.DB, path string) error {
+	if strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")) != "" {
+		return nil
+	}
+	keyPath := path + ".key"
+	raw, err := os.ReadFile(keyPath)
+	if err == nil {
+		if buf, derr := hex.DecodeString(strings.TrimSpace(string(raw))); derr != nil || len(buf) != 32 {
+			return fmt.Errorf("lite store: settings key file %s is corrupt (want 64 hex chars); "+
+				"restore the original key file from backup — it will not be overwritten, "+
+				"and stored gateway secrets cannot be decrypted without it", keyPath)
+		}
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			return fmt.Errorf("lite store: chmod settings key file %s: %w", keyPath, err)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lite store: read settings key file %s: %w", keyPath, err)
+	}
+	exist, err := hasEncryptedSecrets(context.Background(), db)
+	if err != nil {
+		return err
+	}
+	if exist {
+		return fmt.Errorf("lite store: settings key file %s is missing but the database holds "+
+			"encrypted gateway secrets (enc:v1:); restore the .key file that belongs to this "+
+			"database (backups carry it as <backup>.bak.db.key) or set GOWA_SETTINGS_SECRET to "+
+			"the original secret — refusing to generate a new key that could not decrypt them", keyPath)
+	}
+	return nil
+}
+
+// HasEncryptedSecrets reports whether any stored secret uses the
+// enc:v1: format. The encrypted locations are
+// gowa_connections.password_enc, gowa_connections.webhook_secret_enc
+// and settings.value for key 'gowa_password' — keep in sync with
+// service/gateway.go (encryptSecret) and jobs/backup.go.
+func (s *Store) HasEncryptedSecrets(ctx context.Context) (bool, error) {
+	return hasEncryptedSecrets(ctx, s.db)
+}
+
+func hasEncryptedSecrets(ctx context.Context, db *sql.DB) (bool, error) {
+	// Tables may not exist yet on a pre-migration database.
+	rows, err := db.QueryContext(ctx,
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gowa_connections', 'settings')")
+	if err != nil {
+		return false, fmt.Errorf("lite store: check encrypted secrets: %w", err)
+	}
+	tables := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("lite store: check encrypted secrets: %w", err)
+		}
+		tables[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, fmt.Errorf("lite store: check encrypted secrets: %w", err)
+	}
+	_ = rows.Close()
+	queries := []string{}
+	if tables["gowa_connections"] {
+		queries = append(queries,
+			"SELECT EXISTS(SELECT 1 FROM gowa_connections WHERE substr(password_enc, 1, 7) = 'enc:v1:' OR substr(webhook_secret_enc, 1, 7) = 'enc:v1:')")
+	}
+	if tables["settings"] {
+		queries = append(queries,
+			"SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'gowa_password' AND substr(value, 1, 7) = 'enc:v1:')")
+	}
+	for _, q := range queries {
+		var found bool
+		if err := db.QueryRowContext(ctx, q).Scan(&found); err != nil {
+			return false, fmt.Errorf("lite store: check encrypted secrets: %w", err)
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // checkIntegrity runs PRAGMA integrity_check and requires the single
