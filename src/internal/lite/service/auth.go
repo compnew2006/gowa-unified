@@ -129,7 +129,7 @@ func (a *AuthService) Me(ctx context.Context, rawToken string) (*store.SessionUs
 	return a.ValidateSession(ctx, rawToken)
 }
 
-// AuthStatus reports two signals (spec D25, PR17) and, when a valid
+// AuthStatus reports three signals (spec D25, PR17; D34, PR19) and, when a valid
 // session token is supplied, the authenticated user. An invalid token
 // is not an error here: it just means "not authenticated".
 //   - initialized: an ACTIVE super-admin exists (the platform has
@@ -139,27 +139,32 @@ func (a *AuthService) Me(ctx context.Context, rawToken string) (*store.SessionUs
 //   - setup_available: Setup would accept a bootstrap attempt — no
 //     active super-admin exists AND (ADMIN_PASSCODE is set OR zero
 //     users exist). This mirrors Setup's own gates exactly.
-func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable bool, user *store.SessionUser, err error) {
+//   - passcode_required: Setup would DEMAND the bootstrap passcode —
+//     no active super-admin exists AND ADMIN_PASSCODE is set. This
+//     mirrors Setup's own gate exactly (D34): the Setup page shows
+//     the «رمز الإعداد» field iff this is true.
+func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable, passcodeRequired bool, user *store.SessionUser, err error) {
 	nSuper, err := a.store.CountSuperAdmins(ctx)
 	if err != nil {
-		return false, false, nil, err
+		return false, false, false, nil, err
 	}
 	initialized = nSuper > 0
 	if !initialized {
 		nUsers, err := a.store.CountUsers(ctx)
 		if err != nil {
-			return false, false, nil, err
+			return false, false, false, nil, err
 		}
 		setupAvailable = os.Getenv("ADMIN_PASSCODE") != "" || nUsers == 0
+		passcodeRequired = os.Getenv("ADMIN_PASSCODE") != ""
 	}
 	if rawToken == "" {
-		return initialized, setupAvailable, nil, nil
+		return initialized, setupAvailable, passcodeRequired, nil, nil
 	}
 	su, err := a.ValidateSession(ctx, rawToken)
 	if err != nil {
-		return initialized, setupAvailable, nil, nil
+		return initialized, setupAvailable, passcodeRequired, nil, nil
 	}
-	return initialized, setupAvailable, su, nil
+	return initialized, setupAvailable, passcodeRequired, su, nil
 }
 
 // Setup creates the PLATFORM super-admin (tenant_id NULL, spec D13)

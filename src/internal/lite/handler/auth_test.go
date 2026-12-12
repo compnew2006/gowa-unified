@@ -203,6 +203,9 @@ func TestAuthStatusEndpoint(t *testing.T) {
 	require.Equal(t, false, results["initialized"])
 	require.Equal(t, true, results["setup_available"])
 	require.Equal(t, false, results["authenticated"])
+	// D34: virgin DB + passcode set → the Setup page must show the
+	// «رمز الإعداد» field.
+	require.Equal(t, true, results["passcode_required"])
 
 	// Once the super-admin exists, the status flips to login.
 	setupSuperAdmin(t, app, "bootstrap-passcode")
@@ -210,6 +213,7 @@ func TestAuthStatusEndpoint(t *testing.T) {
 	require.Equal(t, true, results["initialized"])
 	require.Equal(t, false, results["setup_available"])
 	require.Equal(t, false, results["authenticated"])
+	require.Equal(t, false, results["passcode_required"])
 }
 
 func TestAuthExpiredTenantLogin(t *testing.T) {
@@ -311,6 +315,8 @@ func TestAuthStatus(t *testing.T) {
 	require.Equal(t, false, results["initialized"])
 	require.Equal(t, true, results["setup_available"])
 	require.Equal(t, false, results["authenticated"])
+	// D34: no passcode configured → no field on the Setup page.
+	require.Equal(t, false, results["passcode_required"])
 
 	mustTenantAdminHTTP(t, st, "Status Co", "status-admin", nil)
 	_, body, _ = doReq(t, app, "GET", "/api/auth/status", nil, "")
@@ -319,6 +325,7 @@ func TestAuthStatus(t *testing.T) {
 	// and setup is refused while users exist and no passcode is set.
 	require.Equal(t, false, results["initialized"])
 	require.Equal(t, false, results["setup_available"])
+	require.Equal(t, false, results["passcode_required"])
 
 	token := loginAs(t, app, "status-admin", "password123")
 	_, body, _ = doReq(t, app, "GET", "/api/auth/status", nil, token)
