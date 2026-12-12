@@ -253,21 +253,86 @@ func TestSchedulePageRoutes(t *testing.T) {
 	require.NotEqual(t, oldID, newID)
 }
 
+// TestScheduleCrossTenantIs404 (L-25): both tenants share ONE store,
+// app and schedule backend (this test already did — but it never
+// created a real schedule, so it only proved an unknown device 404s).
+// Tenant B must not read, update (PATCH) or delete (cancel) tenant A's
+// real schedule, whether B names A's device or guesses A's schedule
+// id on B's own device (spec R-T4: 404, never 403, never a leak).
 func TestScheduleCrossTenantIs404(t *testing.T) {
 	st := openTestStore(t)
 	fake := newHandlerFakeDevices()
 	backend := newHandlerFakeScheduleBackend()
 	app := testSchedulesApp(st, fake, backend)
-	tokenA, _ := mustScheduleTenant(t, app, st, fake, "xa", "dev-xa")
-	_, _ = mustScheduleTenant(t, app, st, fake, "xb", "dev-xb")
+	tokenA, tenantA := mustScheduleTenant(t, app, st, fake, "xa", "dev-xa")
+	tokenB, tenantB := mustScheduleTenant(t, app, st, fake, "xb", "dev-xb")
+	require.NotEqual(t, tenantA, tenantB)
 
-	// Tenant A reads tenant B's device → 404 (never 403, spec R-T4).
-	status, _, _ := doReq(t, app, "GET", "/api/devices/dev-xb/schedules", nil, tokenA)
+	// A real schedule owned by A, and one owned by B.
+	status, body, _ := doReq(t, app, "POST", "/api/devices/dev-xa/schedules", scheduleReqBody(2, "628123456789", "tenant A secret"), tokenA)
+	require.Equal(t, http.StatusCreated, status, "create A body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	scheduleA, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, scheduleA)
+	status, body, _ = doReq(t, app, "POST", "/api/devices/dev-xb/schedules", scheduleReqBody(2, "628999999999", "tenant B own"), tokenB)
+	require.Equal(t, http.StatusCreated, status, "create B body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	scheduleB, _ := results["schedule_id"].(string)
+	require.NotEmpty(t, scheduleB)
+	require.NotEqual(t, scheduleA, scheduleB)
+
+	listIDs := func(token, device string) []string {
+		t.Helper()
+		status, body, _ := doReq(t, app, "GET", "/api/devices/"+device+"/schedules", nil, token)
+		require.Equal(t, http.StatusOK, status, "list %s body: %v", device, body)
+		results, _ := body["results"].(map[string]any)
+		data, _ := results["data"].([]any)
+		ids := make([]string, 0, len(data))
+		for _, row := range data {
+			m, _ := row.(map[string]any)
+			id, _ := m["id"].(string)
+			ids = append(ids, id)
+		}
+		return ids
+	}
+
+	// List isolation: B sees only its own schedule, never A's.
+	require.Equal(t, []string{scheduleB}, listIDs(tokenB, "dev-xb"))
+
+	// B naming A's device: list, create, PATCH and every action 404 —
+	// including with A's real schedule id.
+	status, _, _ = doReq(t, app, "GET", "/api/devices/dev-xa/schedules", nil, tokenB)
 	require.Equal(t, http.StatusNotFound, status)
-	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xb/schedules", scheduleReqBody(2, "62812", "hi"), tokenA)
+	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xa/schedules", scheduleReqBody(2, "62812", "hi"), tokenB)
 	require.Equal(t, http.StatusNotFound, status)
-	status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xb/schedules/sch-1/pause", nil, tokenA)
+	newAt := time.Now().UTC().Add(5 * time.Hour).Format(time.RFC3339)
+	status, _, _ = doReq(t, app, "PATCH", "/api/devices/dev-xa/schedules/"+scheduleA,
+		map[string]any{"scheduled_at": newAt, "message": "hijack"}, tokenB)
 	require.Equal(t, http.StatusNotFound, status)
+	for _, action := range []string{"pause", "resume", "cancel"} {
+		status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xa/schedules/"+scheduleA+"/"+action, nil, tokenB)
+		require.Equal(t, http.StatusNotFound, status, "action %s on A's device", action)
+	}
+
+	// B guessing A's schedule id on B's OWN device: still 404.
+	status, _, _ = doReq(t, app, "PATCH", "/api/devices/dev-xb/schedules/"+scheduleA,
+		map[string]any{"scheduled_at": newAt, "message": "hijack"}, tokenB)
+	require.Equal(t, http.StatusNotFound, status)
+	for _, action := range []string{"pause", "cancel"} {
+		status, _, _ = doReq(t, app, "POST", "/api/devices/dev-xb/schedules/"+scheduleA+"/"+action, nil, tokenB)
+		require.Equal(t, http.StatusNotFound, status, "action %s with A's id on B's device", action)
+	}
+
+	// A's schedule is untouched and A still sees it, still active.
+	require.Equal(t, []string{scheduleA}, listIDs(tokenA, "dev-xa"))
+	status, body, _ = doReq(t, app, "GET", "/api/devices/dev-xa/schedules", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "list A body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	data, _ := results["data"].([]any)
+	require.Len(t, data, 1)
+	row, _ := data[0].(map[string]any)
+	require.Equal(t, "active", row["status"])
+	require.Equal(t, "tenant A secret", row["summary"])
 }
 
 func TestScheduleNonOwnerActionIs403(t *testing.T) {
