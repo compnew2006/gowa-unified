@@ -984,3 +984,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **S2+S4 DONE (PR #66, 2026-12-13 ~01:00 EET; CI green after flake rerun)** — policy reaction/forward/revoke, away system send, nil enforcer fail-closed. Next S3 encoded deviceId + connection misroute.
 
 **INSTINCT 01:15 EET** — S2 CLOSED. S4 BLOCKER: away reply sent but cache row lost (user 0 read-state FK rollback, logs success). Fix next PR: save system message without user read-state, test asserts saved row. S1 observations: tab=all agent divergence (deliberate, recorded), Me card label «قيد الانتظار» check.
+
+**S3 DONE (PR #67, 2026-12-13 ~01:30 EET; CI green)** — decode + membership + mark-read. Next S4 cache-row fix.
