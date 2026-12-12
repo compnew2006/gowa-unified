@@ -1085,7 +1085,17 @@ func mediaStorageName(displayName, extension string) string {
 }
 
 // ExtractMedia is a helper function to extract media from whatsapp
-func ExtractMedia(ctx context.Context, client *whatsmeow.Client, storageLocation string, mediaFile whatsmeow.DownloadableMessage) (extractedMedia ExtractedMedia, err error) {
+func ExtractMedia(ctx context.Context, client *whatsmeow.Client, storageLocation string, mediaFile whatsmeow.DownloadableMessage) (ExtractedMedia, error) {
+	return extractMedia(ctx, clientDeviceJID(client), storageLocation, mediaFile,
+		func(ctx context.Context, w whatsmeow.File) error {
+			return client.DownloadToFile(ctx, mediaFile, w)
+		})
+}
+
+// extractMedia is ExtractMedia with the download step as a seam (the
+// media_reupload.go downloader precedent), so tests can drive the real
+// guard/record hook surface without a WhatsApp connection.
+func extractMedia(ctx context.Context, deviceJID *types.JID, storageLocation string, mediaFile whatsmeow.DownloadableMessage, download func(ctx context.Context, w whatsmeow.File) error) (extractedMedia ExtractedMedia, err error) {
 	if mediaFile == nil {
 		logrus.Info("Skip download because data is nil")
 		return extractedMedia, nil
@@ -1096,6 +1106,17 @@ func ExtractMedia(ctx context.Context, client *whatsmeow.Client, storageLocation
 	maxFileSize := config.WhatsappSettingMaxDownloadSize
 	if sized, ok := mediaFile.(interface{ GetFileLength() uint64 }); ok && sized.GetFileLength() > uint64(maxFileSize) {
 		return extractedMedia, fmt.Errorf("file size exceeds the maximum limit of %d bytes", maxFileSize)
+	}
+
+	// Per-tenant disk quota (PR23, spec D22/R-S3): the Lite-registered
+	// guard decides before any bytes are written. A refusal skips the
+	// download; callers keep the message and mark the media unavailable.
+	deviceID := ""
+	if deviceJID != nil {
+		deviceID = deviceJID.ToNonAD().String()
+	}
+	if err := consultMediaGuard(ctx, deviceID, storageLocation, announcedMediaSize(mediaFile)); err != nil {
+		return extractedMedia, err
 	}
 
 	// Decrypt straight to disk: Download holds the whole file in memory.
@@ -1119,7 +1140,7 @@ func ExtractMedia(ctx context.Context, client *whatsmeow.Client, storageLocation
 			writer.maxWireBytes += aesBlockSize + mediaHMACLength
 		}
 	}
-	err = client.DownloadToFile(ctx, mediaFile, writer)
+	err = download(ctx, writer)
 	if errors.Is(err, errFileTooLarge) && inlineType != "" {
 		err = InlineMediaSizeError(inlineType, InlineMediaMaxBytes+1, true)
 	}
@@ -1152,6 +1173,11 @@ func ExtractMedia(ctx context.Context, client *whatsmeow.Client, storageLocation
 
 	extractedMedia = describeExtractedMedia(storageLocation, mediaFile, head[:n])
 	err = os.Rename(file.Name(), extractedMedia.MediaPath)
+	if err == nil {
+		// Record the stored file in the tenant's media inventory with
+		// its actual size (PR23, spec D22/R-S2).
+		recordMediaDownload(ctx, deviceID, storageLocation, extractedMedia.MediaPath, info.Size())
+	}
 	return extractedMedia, err
 }
 

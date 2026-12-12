@@ -27,6 +27,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			MaxDevices        int    `json:"max_devices"`
 			MaxUsers          int    `json:"max_users"`
 			StorageQuotaBytes int64  `json:"storage_quota_bytes"`
+			DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
 			DurationDays      int    `json:"duration_days"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
@@ -34,7 +35,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		}
 		created, err := plans.CreatePlan(c.Context(), &store.Plan{
 			Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
-			StorageQuotaBytes: req.StorageQuotaBytes, DurationDays: req.DurationDays,
+			StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes, DurationDays: req.DurationDays,
 		})
 		if err != nil {
 			return writeError(c, err)
@@ -65,6 +66,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			MaxDevices        int    `json:"max_devices"`
 			MaxUsers          int    `json:"max_users"`
 			StorageQuotaBytes int64  `json:"storage_quota_bytes"`
+			DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
 			DurationDays      int    `json:"duration_days"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
@@ -72,7 +74,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		}
 		updated, err := plans.UpdatePlan(c.Context(), c.Params("id"), &store.Plan{
 			Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
-			StorageQuotaBytes: req.StorageQuotaBytes, DurationDays: req.DurationDays,
+			StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes, DurationDays: req.DurationDays,
 		})
 		if err != nil {
 			return writeError(c, err)

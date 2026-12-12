@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -47,7 +48,7 @@ func (e *ValidationError) Error() string { return "lite service: " + e.Msg }
 // QuotaError names the resource and the limit that was hit (spec D17/R-T5:
 // the error must name the limit so the caller can act on it).
 type QuotaError struct {
-	Resource string // "devices" | "users" | "storage"
+	Resource string // "devices" | "users" | "storage" | "disk"
 	Limit    int64
 	Current  int64
 }
@@ -274,6 +275,89 @@ func (s *TenantService) CheckStorageQuota(ctx context.Context, tenantID string, 
 	return nil
 }
 
+// CheckDiskQuota refuses an inbound media download of bytes when the
+// tenant's computed disk usage (SUM over tenant_media_inventory, spec
+// D22/R-S2) plus bytes would exceed its plan's disk_quota_bytes — a
+// separate field from storage_quota_bytes, which keeps counting
+// outbound sent media only (R-S1). A 0 limit means UNLIMITED (R-S4).
+// bytes is the size the message announces; 0 means unknown, in which
+// case only an already-over-quota tenant is refused and the recorded
+// actual size governs the next download.
+func (s *TenantService) CheckDiskQuota(ctx context.Context, tenantID string, bytes int64) error {
+	plan, err := s.planForQuota(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if plan.DiskQuotaBytes == 0 {
+		return nil
+	}
+	used, err := s.store.TenantDiskUsage(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if used+bytes > plan.DiskQuotaBytes {
+		return &QuotaError{Resource: "disk", Limit: plan.DiskQuotaBytes, Current: used + bytes}
+	}
+	return nil
+}
+
+// GuardMediaDownload is the Lite decision behind GOWA's media-download
+// guard hook (spec D22/R-S3, D30 exception): cmd/rest.go registers it
+// with pkg/utils, which consults it before any download bytes are
+// written. The tenant is resolved from the receiving device and only
+// that tenant's usage/quota is checked, so one tenant's overage never
+// blocks another. A non-nil return skips the download; the message
+// itself is still stored/delivered by the caller.
+//
+// Fail-open cases, logged: a device with no tenant mapping (standalone
+// GOWA use — nothing to attribute, tenant_id is NOT NULL), a tenant
+// with no plan (no quota configured, R-S5), and unexpected store
+// errors. Only an authoritative over-quota decision refuses.
+func (s *TenantService) GuardMediaDownload(ctx context.Context, deviceID string, sizeBytes int64) error {
+	if deviceID == "" {
+		return nil
+	}
+	tenantID, err := s.store.GetDeviceTenant(ctx, deviceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		log.Printf("lite disk quota: device %s tenant lookup failed, allowing download: %v", deviceID, err)
+		return nil
+	}
+	err = s.CheckDiskQuota(ctx, tenantID, sizeBytes)
+	if err == nil || errors.Is(err, ErrNoPlan) {
+		return nil
+	}
+	var qErr *QuotaError
+	if errors.As(err, &qErr) {
+		log.Printf("lite disk quota: skipping %d-byte download for tenant %s (device %s): %v",
+			sizeBytes, tenantID, deviceID, qErr)
+		return qErr
+	}
+	log.Printf("lite disk quota: check for tenant %s failed, allowing download: %v", tenantID, err)
+	return nil
+}
+
+// RecordMediaDownload records one successfully downloaded media file in
+// the receiving device's tenant inventory (spec D22/R-S2). Registered
+// with pkg/utils beside GuardMediaDownload. Unknown devices record
+// nothing. A record failure is returned for the caller to log; it never
+// undoes the download.
+func (s *TenantService) RecordMediaDownload(ctx context.Context, deviceID, path string, sizeBytes int64) error {
+	if deviceID == "" {
+		return nil
+	}
+	tenantID, err := s.store.GetDeviceTenant(ctx, deviceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.store.RecordTenantMedia(ctx, tenantID, path, sizeBytes)
+}
+
 // ValidateTenantSession validates a tenant for session use: the tenant
 // must exist and must not be expired (spec D18/R-T6). It never deletes
 // anything — an expired tenant's data stays until renewed.
@@ -358,7 +442,7 @@ func (s *PlanService) CreatePlan(ctx context.Context, p *store.Plan) (*store.Pla
 	if strings.TrimSpace(p.Name) == "" {
 		return nil, &ValidationError{Msg: "plan name is required"}
 	}
-	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DurationDays < 0 {
+	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DiskQuotaBytes < 0 || p.DurationDays < 0 {
 		return nil, &ValidationError{Msg: "plan limits must not be negative"}
 	}
 	return s.store.CreatePlan(ctx, p)
@@ -379,7 +463,7 @@ func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) 
 	if strings.TrimSpace(p.Name) == "" {
 		return nil, &ValidationError{Msg: "plan name is required"}
 	}
-	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DurationDays < 0 {
+	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DiskQuotaBytes < 0 || p.DurationDays < 0 {
 		return nil, &ValidationError{Msg: "plan limits must not be negative"}
 	}
 	existing, err := s.store.GetPlan(ctx, id)
@@ -390,6 +474,7 @@ func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) 
 	existing.MaxDevices = p.MaxDevices
 	existing.MaxUsers = p.MaxUsers
 	existing.StorageQuotaBytes = p.StorageQuotaBytes
+	existing.DiskQuotaBytes = p.DiskQuotaBytes
 	existing.DurationDays = p.DurationDays
 	if err := s.store.UpdatePlan(ctx, existing); err != nil {
 		return nil, err

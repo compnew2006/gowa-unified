@@ -53,6 +53,11 @@ import (
 //     (tenant_id, key)). Created by migration 013; no later PR
 //     re-creates it. user_preferences is NOT re-created here — PR3
 //     created it in migration 002 (PR3 R2).
+//   - PR23 (disk quota, spec D22): plans.disk_quota_bytes (separate
+//     from storage_quota_bytes, which keeps its outbound meaning) +
+//     tenant_media_inventory. Created by migration 014; no later PR
+//     re-creates them. The inventory starts empty: pre-existing media
+//     files are grandfathered/uncounted (R-S5).
 //
 // Auth inventory (PR3, Step 1).
 //
@@ -1076,6 +1081,36 @@ CREATE TABLE IF NOT EXISTS settings (
   PRIMARY KEY (tenant_id, key)
 );
 CREATE INDEX IF NOT EXISTS idx_settings_tenant_id ON settings(tenant_id);
+`,
+	},
+	{
+		version: 14,
+		name:    "014_disk_quota",
+		sql: `
+-- PR23 real per-tenant disk quota (spec D22/R-S1-R-S5).
+-- plans.disk_quota_bytes is a SEPARATE field: storage_quota_bytes keeps
+-- its existing outbound-sent-media meaning and is not redefined.
+-- Default 0 = unlimited (R-S4), so no existing tenant is affected until
+-- the super-admin sets a quota (R-S5).
+ALTER TABLE plans ADD COLUMN disk_quota_bytes INTEGER NOT NULL DEFAULT 0
+  CHECK(disk_quota_bytes >= 0);
+
+-- Per-tenant inventory of inbound media downloaded for the tenant's
+-- devices, recorded at download time. Usage is computed as
+-- SUM(size_bytes) (R-S2), never a manual counter; the reconciliation
+-- job prunes rows whose file is gone, so every delete path lowers
+-- usage automatically. tenant_id NOT NULL (R-T3); the PRIMARY KEY is
+-- (tenant_id, path) like media_dedup, so tenants' rows never collide.
+-- Starts empty: pre-existing files are grandfathered/uncounted (R-S5).
+CREATE TABLE IF NOT EXISTS tenant_media_inventory (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_media_inventory_tenant_id
+  ON tenant_media_inventory(tenant_id);
 `,
 	},
 }

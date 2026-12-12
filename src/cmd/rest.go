@@ -311,6 +311,9 @@ func restServer(_ *cobra.Command, _ []string) {
 		if liteDedupStop != nil {
 			liteDedupStop()
 		}
+		if liteDiskQuotaStop != nil {
+			liteDiskQuotaStop()
+		}
 		if liteBackupStop != nil {
 			liteBackupStop()
 		}
@@ -346,6 +349,10 @@ var liteBusinessHoursStop func()
 // registerLiteAPI, called on shutdown before the ingest pipeline
 // stops.
 var liteDedupStop func()
+
+// liteDiskQuotaStop disarms the disk-quota reconciliation timer
+// (PR23). Set by registerLiteAPI, called on shutdown.
+var liteDiskQuotaStop func()
 
 // liteBackupStop disarms the Lite DB backup timer (PR15: 6h
 // periodic backup + prune). Set by registerLiteAPI, called on
@@ -429,6 +436,12 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	liteBackupStop = startLiteBackupJob()
 	tenants := liteservice.NewTenantService(st)
 	plans := liteservice.NewPlanService(st)
+	// Per-tenant disk quota (PR23, spec D22/R-S3; D30 exception): the
+	// Lite guard/recorder pair consulted by GOWA's media-download path
+	// (pkg/utils ExtractMedia + DownloadReuploadedMedia) before bytes
+	// are written and after a file is stored. The decision and the
+	// inventory live in Lite; GOWA only calls the hooks.
+	utils.RegisterMediaDownloadHooks(tenants.GuardMediaDownload, tenants.RecordMediaDownload)
 	auth := liteservice.NewAuthService(st, tenants)
 	gateways := liteservice.NewGatewayService(st)
 	devices := liteservice.NewDeviceService(st, tenants, deviceUsecase, gateways)
@@ -493,6 +506,11 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// block startup, and the job itself never throws (a failed sweep
 	// logs and retries next round).
 	liteDedupStop = startLiteDedupJob(st)
+
+	// Disk-quota reconciliation (PR23, spec D22/R-S2): prunes media
+	// inventory rows for files no longer on disk and logs over-quota
+	// tenants; never deletes media. Non-fatal like dedup.
+	liteDiskQuotaStop = litejobs.NewDiskQuotaJob(st).Start(context.Background())
 
 	// Schedules (PR7): the durable worker is GOWA's ScheduleService,
 	// started by cmd/root.go at boot; the lite adapter only maps Lite
