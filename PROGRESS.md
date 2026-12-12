@@ -880,3 +880,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-07 DONE (PR #47, 2026-12-12 ~17:40 EET; CI green)**
 - writeError default 500 generic Arabic + server log (method/path/err, no query); mapped byte-identical; bulk INTERNAL_ERROR genericized; sentinel branches render sentinel.Error() (errors.Join leak closed; idempotency-key echo kept). Review NO-GO fold-ins fixed, re-confirmed.
 - Next: L-09 item 2 concurrent-write guard (reopened by Instinct), then Phase 2 remainder.
+
+**INSTINCT L-06 EVALUATION (2026-12-12 17:38 EET): normal paths pass, L-06 OPEN — window-settlement finding**
+- Code-review finding (not execution failure): success settlement (username clear / IP refund) keyed only by key, not original reservation/window; window roll mid-attempt (bcrypt straddling rollover) lets settlement clear/refund the NEW window's counter. Requirement: settlement applies only to the original reservation/window. Matches reviewer minor #2. Fix as own PR after L-09 item2, before Phase 2 remainder (L-10 onward). Retest on merge via loop.
