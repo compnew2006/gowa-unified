@@ -787,3 +787,14 @@ Verify each in code, label PR26 regression vs pre-existing:
 1 Favourites second panel stays «اختر محادثة». 2 media-only backend not filtering (35 text). 3 mobile 390 scroll lost back (explicit D27 acceptance). 4 pagination limit/total/offset broken. 5 history 404 %40 vs literal @ 200.
 Decision item: agent last-message snippet permission/privacy verify/report owner, do not change permissions.
 Queue rationale coordinator: D26 repair already running + licence docs small; D27 repair immediately after licence, before Phase 0 (regression #3 explicit acceptance), split PRs if backend/UI separate. Screenshots UI fixes.
+
+**LOGOUT BUTTON ON /admin + LITE PIN BUMP ON MAIN (2026-12-12 ~10:12 EET; gowa-unified main 9817d84, Lite main 2be6627)**
+- Platform super-admin had no labelled way to end the session from /admin — only an unlabelled icon in the app shell. Added a visible «تسجيل الخروج» button in the page header: logoutUser() -> wsClient.stop() -> clearSession(false) -> navigate('/login', {replace:true}).
+- Lite source only (src/pages/platform-admin.tsx, +37/-8), C8/C11 clean: no hand-edit of the vendored dist/, no GOWA-owned file touched, no D30 exception required.
+- Pin bumped to 2be6627 in scripts/rebuild-lite-ui.sh AND .github/workflows/lite-ci.yml; dist/ re-vendored from that build; scripts/rebuild-lite-ui.sh --check OK (dist + LICENSE).
+- Both remotes pushed straight to main, no PR: Lite 25f5a5a..2be6627, gowa-unified a629976..9817d84. Local main was ahead 2 / behind 10; origin/main merged first, the only conflicts were inside hashed dist/ assets and were resolved by regenerating dist from the pinned build.
+- Verification: full admin+user workflow simulation 28/28 on an isolated instance (quota 409 QUOTA_EXCEEDED, tenant isolation 403 super-admin only, logout -> 401 SESSION_EXPIRED); go build + go vet green; every package ok except 2 pre-existing usecase failures that are environmental on this machine (local ffmpeg 9.1 has no libwebp encoder) — identical before the change.
+- Open: D29 screenshot matrix still incomplete (390px / RTL-LTR / dark-light not produced).
+
+**HANDOFF L-21 DEDUPE (2026-12-12 ~10:15 EET)**
+- After merging both doc commits HANDOFF carried the L-21 AppBasePath constraint twice: the section 1 (D30) entry and two trailing paragraphs from 7a3e328. Kept the section-1 entry (superset text) and removed the trailing duplicate; pointer line added in its place. No decision or wording of the constraint itself changed; the pending D30 exception for src/cmd/rest.go:242 stays recorded in the same entry.
