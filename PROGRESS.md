@@ -903,3 +903,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **L-12 DONE (PR #52, 2026-12-12 ~19:00 EET; CI green)**
 - TestAdminRoutesRegisteredLast AST pin: admin strictly after all 16 Register*Routes, mutation-verified. Next: L-13 Logout error, L-17, L-18, L-25, L-27.
+
+**L-13 DONE (PR #53, 2026-12-12 ~19:10 EET; CI green)**
+- Logout failure → generic 500, cookie kept for retry; idempotent delete/double-logout pinned. Flagged not fixed: devices.go UnmapDevice/DeleteConnectionDevice swallowed after remote delete (stale tenant→device mapping residue) — partial-success semantics, queue as L-30 candidate verify later.
+- Next: L-17 liteStore close/jobs stop, L-18, L-25, L-27.
