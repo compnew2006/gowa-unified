@@ -332,7 +332,15 @@ VALUES (?, ?, ?, 0, ?, ?, ?, ?)`,
 // System roles are protected (ErrSystemRoleProtected); a rename to an
 // in-use name fails with ErrRoleNameTaken; is_default handling mirrors
 // Lite updateRole (setting a new default clears the others; unsetting
-// the default falls back to the agent role).
+// the default falls back to the agent role). A permission-set change
+// revokes every holder's sessions in the same transaction (audit
+// L-33): HTTP resolves permissions per request, but an open WS socket
+// keeps its connect-time view (e.g. SupervisorView from
+// chats:view_all) until the hub's session revalidation fails, so
+// leaving the sessions alive would keep serving full content to a
+// demoted holder until disconnect. Name/description/is_default edits
+// and same-set permission rewrites revoke nothing — forcing every
+// holder to re-login for a rename would be pure disruption.
 func (s *Store) UpdateRole(ctx context.Context, tenantID string, id int64, patch RoleUpdate) (*RoleRecord, error) {
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		existing, err := s.getRoleInTx(ctx, tx, tenantID, id)
@@ -378,6 +386,10 @@ UPDATE roles SET name = ?, description = ?, is_default = ?, updated_at = ? WHERE
 			return fmt.Errorf("lite store: update role: %w", err)
 		}
 		if patch.Permissions != nil {
+			current, err := rolePermissionKeysTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, "DELETE FROM role_permissions WHERE role_id = ?", id); err != nil {
 				return err
 			}
@@ -385,6 +397,11 @@ UPDATE roles SET name = ?, description = ?, is_default = ?, updated_at = ? WHERE
 				if _, err := tx.ExecContext(ctx,
 					"INSERT INTO role_permissions (role_id, permission_key) VALUES (?, ?)", id, key); err != nil {
 					return fmt.Errorf("lite store: update role permission: %w", err)
+				}
+			}
+			if !samePermissionSet(current, *patch.Permissions) {
+				if err := revokeRoleHolderSessionsTx(ctx, tx, tenantID, id); err != nil {
+					return err
 				}
 			}
 		}
@@ -400,6 +417,12 @@ UPDATE roles SET name = ?, description = ?, is_default = ?, updated_at = ? WHERE
 // are protected; a role assigned to users fails with ErrRoleInUse; a
 // missing (or foreign) role reports false, nil — the service maps it
 // to ErrNotFound. Unsetting the default falls back to the agent role.
+// Holders' sessions are revoked in the same transaction (audit L-33);
+// the in-use guard normally makes that a no-op (zero holders), but it
+// keeps the invariant if the guard is ever relaxed — users.role_id
+// would SET NULL and open WS sockets would keep the deleted role's
+// connect-time view. The revoke runs only after the in-use check, so
+// a refused deletion revokes nothing.
 func (s *Store) DeleteRole(ctx context.Context, tenantID string, id int64) (bool, error) {
 	var deleted bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
@@ -427,6 +450,9 @@ func (s *Store) DeleteRole(ctx context.Context, tenantID string, id int64) (bool
 				return err
 			}
 		}
+		if err := revokeRoleHolderSessionsTx(ctx, tx, tenantID, id); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, "DELETE FROM roles WHERE id = ?", id)
 		if err != nil {
 			return fmt.Errorf("lite store: delete role: %w", err)
@@ -442,6 +468,62 @@ func (s *Store) DeleteRole(ctx context.Context, tenantID string, id int64) (bool
 		return false, err
 	}
 	return deleted, nil
+}
+
+// revokeRoleHolderSessionsTx deletes every session of the role's
+// holders in the caller's tenant (audit L-33, mirroring UpdateUser's
+// DeleteAllSessionsForUser wipe). Tenant-scoped through the users
+// row, so another tenant's sessions are never touched even if a
+// foreign user somehow pointed at this role id. WS tickets need no
+// separate revocation: ConsumeWsTicket and the hub's revalidation
+// re-check HasActiveSession, so a deleted session kills both the
+// ticket and the open socket — the same mechanism UpdateUser relies
+// on (only Logout drops tickets explicitly, by session hash).
+func revokeRoleHolderSessionsTx(ctx context.Context, tx *sql.Tx, tenantID string, roleID int64) error {
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM sessions
+WHERE user_id IN (SELECT id FROM users WHERE role_id = ? AND tenant_id = ?)`,
+		roleID, tenantID); err != nil {
+		return fmt.Errorf("lite store: revoke role holder sessions: %w", err)
+	}
+	return nil
+}
+
+// rolePermissionKeysTx returns a role's current permission keys
+// inside a transaction.
+func rolePermissionKeysTx(ctx context.Context, tx *sql.Tx, roleID int64) ([]string, error) {
+	rows, err := tx.QueryContext(ctx,
+		"SELECT permission_key FROM role_permissions WHERE role_id = ?", roleID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+// samePermissionSet reports whether two permission lists hold the
+// same keys, ignoring order and duplicates.
+func samePermissionSet(a, b []string) bool {
+	set := make(map[string]bool, len(a))
+	for _, key := range a {
+		set[key] = true
+	}
+	seen := make(map[string]bool, len(b))
+	for _, key := range b {
+		if !set[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	return len(seen) == len(set)
 }
 
 // getRoleInTx loads a tenant-visible role inside a transaction.
