@@ -180,6 +180,12 @@ Notes:
   `--host`/`--port`). A non-loopback bind requires `APP_BASIC_AUTH`
   (`user:pass`, comma-separated) or `APP_ALLOW_UNAUTHENTICATED=true` behind an
   authenticating reverse proxy.
+- Behind a reverse proxy, leave `APP_TRUSTED_PROXIES` empty unless the
+  proxy must pass the public host: then set only the proxy's own range
+  (e.g. `172.16.0.0/12`) and make the proxy overwrite any client-supplied
+  `X-Forwarded-Host` — that header becomes the request host the CSRF
+  origin guards check. Never `0.0.0.0/0` or `::/0` unless the proxy
+  strips the client header.
 - Set `ADMIN_PASSCODE` to gate the first-run bootstrap with a passcode; the
   setup screen shows the «رمز الإعداد» field when a passcode is required.
 - `./whatsapp --help` lists all flags.
@@ -205,7 +211,8 @@ container environment, e.g. Docker `env_file`):
 
 Everything else uses the upstream GOWA variables in
 [src/.env.example](./src/.env.example): `APP_PORT`, `APP_HOST`, `APP_DEBUG`,
-`APP_BASIC_AUTH`, `APP_BASE_PATH`, `APP_TRUSTED_ORIGINS`, `DB_URI`,
+`APP_BASIC_AUTH`, `APP_BASE_PATH`, `APP_TRUSTED_ORIGINS`,
+`APP_TRUSTED_PROXIES`, `DB_URI`,
 `WHATSAPP_WEBHOOK`, `WHATSAPP_WEBHOOK_SECRET`, `WHATSAPP_AUTO_DOWNLOAD_MEDIA`,
 `MCP_ENABLED`, `CHATWOOT_*`, and the `APP_UI_*` dashboard settings (these now
 control the dashboard at `/gowa`). The full documented list is in the
