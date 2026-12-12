@@ -730,3 +730,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **DEVICE_ID COLLISION FIX DONE (PR #30, merge af44770, 2026-12-12 ~07:00 EET; CI green Go 2m53s, Frontend 21s)**
 - 409 DEVICE_ID_TAKEN byte-identical same/cross-tenant, no leak/orphan, isolation test. Reviewer GO-WITH-MINORS. Global lite service: prefix deferred.
 - Next: PR25 (D26 navigation + settings by task).
+
+**PR25 DONE (PR #31, merge 486ee4b, 2026-12-12 ~07:50 EET; CI green Go 2m9s, Frontend 20s)**
+- D26 nav labels + settings by task, Lite b6c2f1a, reviewer GO-WITH-MINORS (deferred list in review).
+- Next: PR26 (D27 inbox empty states + mobile two screens; mobile = proposed improvement, not confirmed bug).
