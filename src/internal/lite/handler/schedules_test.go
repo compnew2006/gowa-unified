@@ -430,3 +430,31 @@ func TestScheduleGatesLimitedRole(t *testing.T) {
 	status, _, _ = doReq(t, app, "GET", list, nil, noneToken)
 	require.Equal(t, http.StatusForbidden, status)
 }
+
+// S3: percent-encoded :deviceId/:jid (%40) must resolve on the
+// schedule routes like literal-@ paths (the handler read them raw).
+func TestScheduleEncodedDeviceAndChatHTTP(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	deviceID := "628123456789@s.whatsapp.net"
+	token, _ := mustScheduleTenant(t, app, st, fake, "enc", deviceID)
+	encDevice := "628123456789%40s.whatsapp.net"
+	encChat := "628999999999%40s.whatsapp.net"
+
+	status, body, _ := doReq(t, app, "POST",
+		"/api/unified/chats/"+encDevice+"/"+encChat+"/schedules",
+		scheduleReqBody(2, "", "encoded drawer msg"), token)
+	require.Equal(t, http.StatusCreated, status, "encoded create body: %v", body)
+
+	status, body, _ = doReq(t, app, "GET",
+		"/api/unified/chats/"+encDevice+"/"+encChat+"/schedules", nil, token)
+	require.Equal(t, http.StatusOK, status, "encoded list body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	data, _ := results["data"].([]any)
+	require.Len(t, data, 1)
+
+	status, body, _ = doReq(t, app, "GET", "/api/devices/"+encDevice+"/schedules", nil, token)
+	require.Equal(t, http.StatusOK, status, "encoded device list body: %v", body)
+}
