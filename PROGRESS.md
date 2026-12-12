@@ -741,3 +741,8 @@ serves the Lite UI + GOWA API with no extra setup.
   1. Team table horizontal scroll at 390px (356px container vs 718px AR / 777px EN) — no horizontal page scrolling.
   2. No visible text add-account button once an account exists (only "+" tooltip 390/1280) — clear labelled button.
 - Owner 09:00 flags (no action): licence tension + post-14-Dec Instinct channel.
+
+**OWNER LICENCE DECISION (2026-12-12 09:23 EET, tapped «سطر الترخيص بس دلوقتي») — tension CLOSED by carve-out line**
+- Approved: ONE line in NOTICE.md + readme Licensing: downloading/running official GitHub release binaries (e.g. v0.0.1) permitted for evaluation; production/commercial/hosted/redistribution/sublicensing still require Noiemany separate written commercial licence. Proprietary otherwise unchanged, GOWA MIT unchanged, no re-licensing.
+- Queue: small docs PR after PR26 + D26 repair (FIFO), review + CI green + merge.
+- Instinct post-14-Dec channel NOT decided; parent reminds before 14 Dec.
