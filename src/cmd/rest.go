@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -235,11 +236,20 @@ func restServer(_ *cobra.Command, _ []string) {
 	liteHub, err := registerLiteAPI(apiGroup)
 	if err != nil {
 		logrus.Warnf("Lite API disabled: failed to initialize Lite store: %v", err)
-	} else if liteHub != nil {
-		// Live Lite WS at /ws (PR6): ticket auth, tenant-scoped
-		// subscriptions. Mounted here — before the device-scoped
-		// group — so DeviceMiddleware never intercepts the handshake.
-		app.Get("/ws", liteHub.Handler())
+	} else {
+		// L-17: one Lite cleanup for every restServer exit — this
+		// defer covers the normal return; the signal branch calls
+		// stopLite explicitly after the HTTP drain (before the
+		// chat-storage close), and the listen-error branch calls it
+		// before Fatalln (os.Exit skips defers). stopLite is
+		// once-only, so the defer is then a no-op.
+		defer stopLite()
+		if liteHub != nil {
+			// Live Lite WS at /ws (PR6): ticket auth, tenant-scoped
+			// subscriptions. Mounted here — before the device-scoped
+			// group — so DeviceMiddleware never intercepts the handshake.
+			app.Get("/ws", liteHub.Handler())
+		}
 	}
 
 	// Dashboards: the vendored Lite UI is served at "/" (spec D1/D5) and
@@ -283,6 +293,9 @@ func restServer(_ *cobra.Command, _ []string) {
 	select {
 	case err := <-listenErr:
 		if err != nil {
+			// Lite jobs/ingest started before Listen; Fatalln's
+			// os.Exit would skip the deferred stopLite (L-17).
+			stopLite()
 			logrus.Fatalln("Failed to start: ", err.Error())
 		}
 	case sig := <-sigCh:
@@ -295,6 +308,10 @@ func restServer(_ *cobra.Command, _ []string) {
 		if err := app.ShutdownWithContext(shutdownCtx); err != nil {
 			logrus.Warnf("HTTP server shutdown: %v", err)
 		}
+		// Lite stops after the HTTP drain (no in-flight handler
+		// touches the store after close) and before the chat
+		// storage close (Lite sends read it via the inbox).
+		stopLite()
 		// Release any Chatwoot direct-Postgres importer pools opened by per-device
 		// sync services. Safe when Chatwoot is disabled or none were initialized.
 		if err := chatwoot.CloseAllSyncServices(); err != nil {
@@ -304,6 +321,33 @@ func restServer(_ *cobra.Command, _ []string) {
 			if err := chatStorageDB.Close(); err != nil {
 				logrus.Warnf("Chat storage close: %v", err)
 			}
+		}
+	}
+}
+
+// liteShutdownOnce makes stopLite run at most once per process: it
+// is deferred at registration and also called explicitly on the
+// signal and listen-error exits (L-17).
+var liteShutdownOnce sync.Once
+
+// stopLite is the single Lite shutdown path (L-17). Order: stop the
+// producers first — rating ticker, then ingest (drains accepted
+// events; its hooks may arm business-hours timers, so those disarm
+// next), then the timer jobs (each Stop waits for a running tick) —
+// then the WS hub (the producers above broadcast through it while
+// draining), and the store LAST, so its close checkpoints the WAL
+// with nothing left writing. Nil-safe: a failed registerLiteAPI
+// leaves every global nil. In-flight HTTP handlers are the caller's
+// concern (the signal branch drains HTTP first); a handler or media
+// download still running past that only gets sql.ErrConnDone-style
+// errors from the closed store, never a panic.
+func stopLite() {
+	liteShutdownOnce.Do(func() {
+		if liteCloseRatingStop != nil {
+			liteCloseRatingStop()
+		}
+		if liteEventIngest != nil {
+			liteEventIngest.Stop()
 		}
 		if liteBusinessHoursStop != nil {
 			liteBusinessHoursStop()
@@ -317,16 +361,15 @@ func restServer(_ *cobra.Command, _ []string) {
 		if liteBackupStop != nil {
 			liteBackupStop()
 		}
-		if liteCloseRatingStop != nil {
-			liteCloseRatingStop()
-		}
-		if liteEventIngest != nil {
-			liteEventIngest.Stop()
-		}
 		if liteWSHub != nil {
 			liteWSHub.Stop()
 		}
-	}
+		if liteStore != nil {
+			if err := liteStore.Close(); err != nil {
+				logrus.Warnf("Lite store close: %v", err)
+			}
+		}
+	})
 }
 
 // liteStore is the single Gowa-Lite SQLite store (gowa-lite.db), opened

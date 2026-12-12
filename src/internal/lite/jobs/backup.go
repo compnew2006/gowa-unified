@@ -750,6 +750,10 @@ type BackupJob struct {
 	running    bool // overlap guard: a concurrent backup is a no-op
 	timer      *time.Timer
 	generation uint64 // invalidates a previous Start's reschedule chain
+	// wg counts armed timer firings (dedup L-09 pattern): Stop waits
+	// on it so shutdown never returns while a backup/prune tick is
+	// still writing files.
+	wg sync.WaitGroup
 }
 
 // BackupJobOption tunes a BackupJob (functional options on the
@@ -790,6 +794,7 @@ func (j *BackupJob) Start(ctx context.Context) func() {
 	j.stopLocked()
 	j.generation++
 	gen := j.generation
+	j.wg.Add(1)
 	j.timer = time.AfterFunc(j.startupDelay, func() { j.tickLoop(ctx, gen) })
 	return j.Stop
 }
@@ -797,25 +802,34 @@ func (j *BackupJob) Start(ctx context.Context) func() {
 // tickLoop runs one tick, then re-arms itself for the next interval
 // — unless Stop (or a re-Start) invalidated this chain.
 func (j *BackupJob) tickLoop(ctx context.Context, gen uint64) {
+	defer j.wg.Done()
 	j.tick(ctx)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {
+		j.wg.Add(1)
 		j.timer = time.AfterFunc(j.interval, func() { j.tickLoop(ctx, gen) })
 	}
 }
 
-// Stop disarms the timers. Safe to call repeatedly and before Start.
+// Stop disarms the timers and waits for a tick already running to
+// finish, so shutdown never exits mid-backup/prune (L-17 — same
+// drain contract as DedupJob.Stop). Safe to call repeatedly and
+// before Start. Not safe from inside a tick or concurrently with
+// Start. A direct BackupNow call is not waited on.
 func (j *BackupJob) Stop() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.stopLocked()
+	j.mu.Unlock() // tick/BackupNow need mu; never wait holding it
+	j.wg.Wait()
 }
 
 func (j *BackupJob) stopLocked() {
 	j.generation++
 	if j.timer != nil {
-		j.timer.Stop()
+		if j.timer.Stop() {
+			j.wg.Done() // disarmed before firing: balance its Add
+		}
 		j.timer = nil
 	}
 }

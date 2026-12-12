@@ -36,16 +36,41 @@ type DiskQuotaJob struct {
 	running    bool
 	timer      *time.Timer
 	generation uint64
+	// wg counts armed timer firings (dedup L-09 pattern): Stop waits
+	// on it so shutdown never closes the store while a reconcile
+	// tick is still pruning inventory rows.
+	wg sync.WaitGroup
+}
+
+// DiskQuotaOption tunes a DiskQuotaJob (timer knobs for tests).
+type DiskQuotaOption func(*DiskQuotaJob)
+
+// WithDiskQuotaInterval overrides the 15-minute cadence.
+func WithDiskQuotaInterval(d time.Duration) DiskQuotaOption {
+	return func(j *DiskQuotaJob) { j.interval = d }
+}
+
+// WithDiskQuotaStartupDelay overrides the 5-minute first-run delay.
+func WithDiskQuotaStartupDelay(d time.Duration) DiskQuotaOption {
+	return func(j *DiskQuotaJob) { j.startupDelay = d }
 }
 
 // NewDiskQuotaJob builds the reconciliation job over the Lite store.
-func NewDiskQuotaJob(st *store.Store) *DiskQuotaJob {
-	return &DiskQuotaJob{
+func NewDiskQuotaJob(st *store.Store, opts ...DiskQuotaOption) *DiskQuotaJob {
+	j := &DiskQuotaJob{
 		st:           st,
 		interval:     DefaultDiskQuotaInterval,
 		startupDelay: DefaultDiskQuotaStartupDelay,
 	}
+	for _, opt := range opts {
+		opt(j)
+	}
+	return j
 }
+
+// diskQuotaTestHook, when set by tests, runs at the start of each
+// timer tick (dedupTestHook precedent).
+var diskQuotaTestHook func()
 
 // Start arms the first pass after the startup delay and then every
 // interval. It returns a stop function; Stop does the same.
@@ -55,30 +80,43 @@ func (j *DiskQuotaJob) Start(ctx context.Context) func() {
 	j.stopLocked()
 	j.generation++
 	gen := j.generation
+	j.wg.Add(1)
 	j.timer = time.AfterFunc(j.startupDelay, func() { j.tickLoop(ctx, gen) })
 	return j.Stop
 }
 
 func (j *DiskQuotaJob) tickLoop(ctx context.Context, gen uint64) {
+	defer j.wg.Done()
+	if diskQuotaTestHook != nil {
+		diskQuotaTestHook()
+	}
 	j.Reconcile(ctx)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {
+		j.wg.Add(1)
 		j.timer = time.AfterFunc(j.interval, func() { j.tickLoop(ctx, gen) })
 	}
 }
 
-// Stop disarms the timers. Safe to call repeatedly and before Start.
+// Stop disarms the timers and waits for a tick already running to
+// finish, so shutdown never closes the store mid-reconcile (L-17 —
+// same drain contract as DedupJob.Stop). Safe to call repeatedly
+// and before Start. Not safe from inside a tick or concurrently
+// with Start. A direct Reconcile call is not waited on.
 func (j *DiskQuotaJob) Stop() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.stopLocked()
+	j.mu.Unlock() // Reconcile needs mu; never wait holding it
+	j.wg.Wait()
 }
 
 func (j *DiskQuotaJob) stopLocked() {
 	j.generation++
 	if j.timer != nil {
-		j.timer.Stop()
+		if j.timer.Stop() {
+			j.wg.Done() // disarmed before firing: balance its Add
+		}
 		j.timer = nil
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"log"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -184,8 +185,11 @@ func (s *LifecycleService) StartRatingRetry(ctx context.Context) func() {
 			}
 		}
 	}()
+	// Once: a second stop call must not panic on close(stop) (L-17
+	// shutdown runs one cleanup path, but the stop stays safe alone).
+	var once sync.Once
 	return func() {
-		close(stop)
+		once.Do(func() { close(stop) })
 		<-done
 	}
 }
