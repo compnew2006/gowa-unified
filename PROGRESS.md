@@ -876,3 +876,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **INSTINCT EVALUATIONS (2026-12-12 17:15 EET): L-16 CLOSED; L-09 REOPENED item 2**
 - L-16 (PR #44) PASSED, no blocker — CLOSED. Full-suite red only known TestScheduleInboxRoutes flake.
 - L-09 (PR #45) 3/4: item 2 FAILED — inode-reuse concurrent-write case: dedup overwrote new content with old bytes 5/5 on synthetic files. No production data-loss evidence, but L-09 OPEN, Phase 1 verification incomplete until dedup guarantees never to replace concurrently-changed content with stale bytes. (Reviewer had noted in-place mutation TOCTOU as non-blocking; Instinct proved it.) Fix as own PR next (after in-flight L-07, before rest of Phase 2): verify in code, guard re-stat/hash or link-then-verify so concurrently-changed file is never replaced. Retest to Instinct on merge via loop.
+
+**L-07 DONE (PR #47, 2026-12-12 ~17:40 EET; CI green)**
+- writeError default 500 generic Arabic + server log (method/path/err, no query); mapped byte-identical; bulk INTERNAL_ERROR genericized; sentinel branches render sentinel.Error() (errors.Join leak closed; idempotency-key echo kept). Review NO-GO fold-ins fixed, re-confirmed.
+- Next: L-09 item 2 concurrent-write guard (reopened by Instinct), then Phase 2 remainder.
