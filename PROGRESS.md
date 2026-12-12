@@ -758,3 +758,9 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 
 **OWNER RELEASE DECISION (2026-12-12 09:35 EET, «استنى للفحص النهائي»)**
 - NO v0.0.2 hotfix. Audit fixes merge to main Phase0→1→2. Next release only after Final verify complete + Instinct latest evaluation no open blockers + owner confirms production-ready. Do not tag/publish before that.
+
+**AUDIT FOLLOW-UP (2026-12-12 09:35 EET)**
+- L-01 RUNTIME-PROVEN: GET /ws returns Lite UNAUTHORIZED invalid/expired ticket (hub.go:188), GOWA would 426; no clean config (empty base GOWA WS dead, set base Lite broken). Acceptance must include runtime /ws check.
+- L-26 NEW Phase 0: gowa-lite.db 0644 world-readable (bcrypt/session hashes/encrypted secrets), OpenLiteDB MkdirAll 0755 no chmod. Fix dir 0700 DB+wal/shm 0600, tighten existing on boot; stat acceptance fresh+upgrade.
+- L-04 corroborated: .key lazy/absent, backups only .bak.db.
+- Housekeeping checked coordinator: 127.0.0.1:3000 = PID 2391 ./whatsapp rest cwd ~/workspace/go-whatsapp-web-multidevice/src since 05:56 EET = Instinct loop GOWA gateway, NOT stray unified, left running. No listener on 3001 now; auditor PID 55364 gone.
