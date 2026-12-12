@@ -88,6 +88,20 @@ func WithQueueSize(n int) EventIngestOption {
 	}
 }
 
+// DefaultDedupPurgeInterval is the dedup-state purge cadence (L-03):
+// hourly against 24h retentions, first run at Start so a backlog from
+// downtime clears at boot instead of up to an hour later.
+const DefaultDedupPurgeInterval = time.Hour
+
+// WithDedupPurgeInterval overrides the purge cadence (tests).
+func WithDedupPurgeInterval(d time.Duration) EventIngestOption {
+	return func(e *EventIngest) {
+		if d > 0 {
+			e.purgeInterval = d
+		}
+	}
+}
+
 // EventIngest is the bounded-async inbound event pipeline.
 type EventIngest struct {
 	st      *store.Store
@@ -111,16 +125,17 @@ type EventIngest struct {
 	// LifecycleService.HandleCloseRatingIngest).
 	CloseRatingHook func(ctx context.Context, tenantID string, evt IngestEvent)
 
-	queueSize int
-	queue     chan IngestEvent
-	done      chan struct{}
-	wg        sync.WaitGroup
-	stopOnce  sync.Once
+	queueSize     int
+	purgeInterval time.Duration
+	queue         chan IngestEvent
+	done          chan struct{}
+	wg            sync.WaitGroup
+	stopOnce      sync.Once
 }
 
 // NewEventIngest builds the ingest pipeline (not started: call Start).
 func NewEventIngest(st *store.Store, tenants *TenantService, hub ws.Broadcaster, opts ...EventIngestOption) *EventIngest {
-	e := &EventIngest{st: st, tenants: tenants, hub: hub, queueSize: 256}
+	e := &EventIngest{st: st, tenants: tenants, hub: hub, queueSize: 256, purgeInterval: DefaultDedupPurgeInterval}
 	for _, opt := range opts {
 		opt(e)
 	}
@@ -129,17 +144,57 @@ func NewEventIngest(st *store.Store, tenants *TenantService, hub ws.Broadcaster,
 	return e
 }
 
-// Start launches the worker goroutine.
+// Start launches the worker goroutine and the dedup-state purge
+// goroutine (L-03). Production wiring already calls Start/Stop from
+// cmd/rest.go, so the purge needs no GOWA-owned wiring change (D30).
 func (e *EventIngest) Start() {
-	e.wg.Add(1)
+	e.wg.Add(2)
 	go e.run()
+	go e.purgeLoop()
 }
 
 // Stop drains nothing (queued events are dropped) and waits for the
-// worker to exit.
+// worker and the purge goroutine to exit.
 func (e *EventIngest) Stop() {
 	e.stopOnce.Do(func() { close(e.done) })
 	e.wg.Wait()
+}
+
+// purgeLoop purges expired gateway-event fingerprints and idempotency
+// keys across all tenants (store.PurgeExpiredDedupState): once at
+// Start, then every purgeInterval. One goroutine, so purges never
+// overlap; Stop closes done and waits for it, so none leaks. A failed
+// purge logs and retries next tick.
+func (e *EventIngest) purgeLoop() {
+	defer e.wg.Done()
+	select {
+	case <-e.done: // Stop beat Start: purge nothing
+		return
+	default:
+	}
+	e.purgeDedupState()
+	ticker := time.NewTicker(e.purgeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			e.purgeDedupState()
+		case <-e.done:
+			return
+		}
+	}
+}
+
+func (e *EventIngest) purgeDedupState() {
+	gatewayEvents, idempotencyKeys, err := e.st.PurgeExpiredDedupState(context.Background(), time.Now().UTC())
+	if err != nil {
+		log.Printf("lite events: dedup purge failed: %v", err)
+		return
+	}
+	if gatewayEvents > 0 || idempotencyKeys > 0 {
+		log.Printf("lite events: dedup purge removed %d gateway events, %d idempotency keys",
+			gatewayEvents, idempotencyKeys)
+	}
 }
 
 func (e *EventIngest) run() {
@@ -171,40 +226,20 @@ func (e *EventIngest) Enqueue(evt IngestEvent) bool {
 
 // Ingest persists one normalized event and broadcasts it to the owning
 // tenant. Unknown devices are dropped silently (no tenant owns them).
-// MESSAGE_RECEIVED claims its gateway fingerprint first (Lite D14);
-// a redelivery is dropped before any side effect.
+// MESSAGE_RECEIVED with a message ID claims its gateway fingerprint
+// and persists in one transaction (Lite D14 + L-03); a redelivery is
+// dropped before any side effect, and a persist failure rolls the
+// claim back so the redelivery can succeed. Broadcast and hooks run
+// only after that commit.
 func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 	tenantID, err := e.st.GetDeviceTenant(ctx, evt.DeviceID)
 	if err != nil {
 		log.Printf("lite events: dropping %s for unknown device %s: %v", evt.Code, evt.DeviceID, err)
 		return nil
 	}
-	if evt.Code == "MESSAGE_RECEIVED" && evt.Message != nil && evt.Message.ID != "" {
-		fingerprint := evt.ConnectionID + "::" + evt.DeviceID + "::" + evt.ChatJID + "::" + evt.Message.ID
-		claimed, err := e.st.ClaimGatewayEvent(ctx, tenantID, fingerprint)
-		if err != nil {
-			return err
-		}
-		if !claimed {
-			return nil
-		}
-	}
 	switch evt.Code {
 	case "MESSAGE_RECEIVED", "MESSAGE_EDITED":
 		if evt.Message == nil {
-			return nil
-		}
-		// PR12: a late event for a deleted chat is dropped before it
-		// can cache, rate, watermark or resurrect anything (Lite
-		// chat-sync.ts:423,508, decision D6). Late means its
-		// timestamp is at or before deleted_at_ms; an event with no
-		// usable timestamp cannot prove it is newer than the
-		// deletion, so it is dropped too. A genuinely new message
-		// (after the deletion) passes through and brings the chat
-		// back as an empty shell.
-		if dropped, err := e.droppedByTombstone(ctx, tenantID, evt, evt.ChatJID, messageTimestampMs(evt.Message)); err != nil {
-			return err
-		} else if dropped {
 			return nil
 		}
 		msg := *evt.Message
@@ -214,18 +249,58 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		// scoped device (connection, device, chat) find it. The live
 		// sink carries "" (the embedded connection) either way.
 		msg.ConnectionID = evt.ConnectionID
+		if msg.DeviceID == "" {
+			msg.DeviceID = evt.DeviceID
+		}
+		if msg.ChatJID == "" {
+			msg.ChatJID = evt.ChatJID
+		}
 		if evt.Code == "MESSAGE_EDITED" {
 			msg.IsEdited = true
 			if msg.EditedAt == "" {
 				msg.EditedAt = time.Now().UTC().Format(time.RFC3339)
 			}
 		}
-		stored, err := e.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{msg},
-			store.UpsertCachedOptions{MarkUnreadCandidate: true})
-		if err != nil {
-			return err
+		var stored store.CachedMessage
+		if evt.Code == "MESSAGE_RECEIVED" && msg.ID != "" {
+			// L-03: claim + tombstone guard + upsert in one
+			// transaction. PR12 tombstone semantics are preserved
+			// inside it: a late event for a deleted chat (timestamp
+			// at or before deleted_at_ms, or no usable timestamp)
+			// is dropped before it can cache, rate, watermark or
+			// resurrect anything (Lite chat-sync.ts:423,508,
+			// decision D6), with the claim committed so redelivery
+			// stays dropped; a genuinely new message passes and
+			// brings the chat back as an empty shell. A duplicate
+			// fingerprint likewise writes nothing.
+			fingerprint := evt.ConnectionID + "::" + evt.DeviceID + "::" + evt.ChatJID + "::" + msg.ID
+			outcome, row, err := e.st.ClaimAndPersistGatewayMessage(ctx, tenantID, fingerprint, msg,
+				store.UpsertCachedOptions{MarkUnreadCandidate: true}, messageTimestampMs(evt.Message))
+			if err != nil {
+				return err
+			}
+			if outcome != store.GatewayMessagePersisted {
+				return nil
+			}
+			stored = *row
+		} else {
+			// MESSAGE_EDITED (never fingerprint-claimed: an edit of an
+			// already-claimed message must still apply) and id-less
+			// MESSAGE_RECEIVED keep the standalone tombstone guard +
+			// upsert.
+			if dropped, err := e.droppedByTombstone(ctx, tenantID, evt, evt.ChatJID, messageTimestampMs(evt.Message)); err != nil {
+				return err
+			} else if dropped {
+				return nil
+			}
+			rows, err := e.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{msg},
+				store.UpsertCachedOptions{MarkUnreadCandidate: true})
+			if err != nil {
+				return err
+			}
+			stored = rows[0]
 		}
-		e.broadcast(tenantID, evt, messageResult(stored[0]))
+		e.broadcast(tenantID, evt, messageResult(stored))
 		// PR13: the business-hours away-reply hook runs after the
 		// message was persisted (Lite upstream-relay.ts:591 — WS and
 		// webhook alike flow through Ingest). The hook itself only

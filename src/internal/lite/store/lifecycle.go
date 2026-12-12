@@ -768,10 +768,21 @@ type DeletedChat struct {
 // GetDeletedChat returns the tombstone for a chat, or ErrNotFound
 // when the chat was never deleted (or belongs to another tenant).
 func (s *Store) GetDeletedChat(ctx context.Context, tenantID, connectionID, deviceID, chatJID string) (*DeletedChat, error) {
+	return getDeletedChat(ctx, s.db, tenantID, connectionID, deviceID, chatJID)
+}
+
+// rowQuerier is the *sql.DB / *sql.Tx surface getDeletedChat needs
+// (both satisfy it), so the tombstone check can run inside the
+// claim+persist transaction (L-03) or standalone.
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func getDeletedChat(ctx context.Context, q rowQuerier, tenantID, connectionID, deviceID, chatJID string) (*DeletedChat, error) {
 	var d DeletedChat
 	var byID sql.NullInt64
 	var createdAt int64
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT connection_id, device_id, chat_jid, deleted_at_ms, deleted_by_user_id, deleted_by_name, created_at
 FROM deleted_chats
 WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,

@@ -193,8 +193,15 @@ WHERE tenant_id = ? AND idempotency_key = ? AND status = 'pending'`,
 	return err
 }
 
-// DeleteExpiredIdempotencyKeys purges completed rows past their TTL.
-// Returns the number of rows removed.
+// DeleteExpiredIdempotencyKeys purges rows past their TTL (expires_at
+// <= now), whatever their status. A 'pending' row carries the same
+// 24h expires_at as a completed one, and deleting it then cannot
+// break an in-flight send: pending protection already lapses after
+// IdempotencyPendingStaleAfter (5m), when ClaimIdempotencyKey lets a
+// retry reclaim the key — a send still running 24h later lost its
+// claim long before the purge. Keeping expired pending rows instead
+// would leak one row per crashed send forever. Returns the number of
+// rows removed.
 func (s *Store) DeleteExpiredIdempotencyKeys(ctx context.Context, tenantID string, now time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 DELETE FROM sent_message_idempotency WHERE tenant_id = ? AND expires_at <= ?`,
@@ -207,9 +214,15 @@ DELETE FROM sent_message_idempotency WHERE tenant_id = ? AND expires_at <= ?`,
 
 // ClaimGatewayEvent claims a gateway-event fingerprint (at-most-once
 // ingestion, Lite gateway-events-repo.ts). Returns true on first sight,
-// false on a redelivery.
+// false on a redelivery. Standalone claim only — production
+// MESSAGE_RECEIVED ingestion uses ClaimAndPersistGatewayMessage so the
+// claim and the message persist atomically (L-03).
 func (s *Store) ClaimGatewayEvent(ctx context.Context, tenantID, fingerprint string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+	return claimGatewayEvent(ctx, s.db, tenantID, fingerprint)
+}
+
+func claimGatewayEvent(ctx context.Context, ex execer, tenantID, fingerprint string) (bool, error) {
+	res, err := ex.ExecContext(ctx, `
 INSERT INTO processed_gateway_events (tenant_id, fingerprint, received_at)
 VALUES (?, ?, ?)
 ON CONFLICT(tenant_id, fingerprint) DO NOTHING`,
@@ -224,6 +237,65 @@ ON CONFLICT(tenant_id, fingerprint) DO NOTHING`,
 	return n == 1, nil
 }
 
+// GatewayMessageOutcome is what ClaimAndPersistGatewayMessage did.
+type GatewayMessageOutcome int
+
+const (
+	// GatewayMessagePersisted: first sight; the claim and the cached
+	// message committed together. Broadcast/hooks may run now.
+	GatewayMessagePersisted GatewayMessageOutcome = iota
+	// GatewayMessageDuplicate: the fingerprint was already claimed;
+	// nothing was written. No broadcast, no hooks.
+	GatewayMessageDuplicate
+	// GatewayMessageTombstoneDropped: a late event for a deleted chat
+	// (eventMs at or before the tombstone). The claim IS committed —
+	// the event was definitively processed (dropped by policy, not
+	// failed), so a redelivery stays dropped even if the tombstone is
+	// later cleared, and nothing resurrects. No broadcast, no hooks.
+	GatewayMessageTombstoneDropped
+)
+
+// ClaimAndPersistGatewayMessage claims fingerprint and persists msg in
+// ONE transaction (L-03): if the tombstone check or the upsert fails,
+// the claim rolls back with it, so a redelivery can succeed instead of
+// being dropped as a duplicate of a message that was never stored.
+// The tombstone guard runs inside the same transaction, keyed by the
+// message's (connection, device, chat); eventMs is the message's event
+// time (0/unparseable counts as late, Lite semantics). Returns the
+// stored row only on GatewayMessagePersisted.
+func (s *Store) ClaimAndPersistGatewayMessage(ctx context.Context, tenantID, fingerprint string, msg CachedMessage, opts UpsertCachedOptions, eventMs int64) (GatewayMessageOutcome, *CachedMessage, error) {
+	outcome := GatewayMessageDuplicate
+	var stored *CachedMessage
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		claimed, err := claimGatewayEvent(ctx, tx, tenantID, fingerprint)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return nil // duplicate: commit the no-op
+		}
+		deleted, err := getDeletedChat(ctx, tx, tenantID, msg.ConnectionID, msg.DeviceID, msg.ChatJID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if deleted != nil && eventMs <= deleted.DeletedAtMs {
+			outcome = GatewayMessageTombstoneDropped
+			return nil // commit the claim, persist nothing
+		}
+		row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, opts, time.Now().UTC())
+		if err != nil {
+			return err // rolls the claim back too
+		}
+		outcome = GatewayMessagePersisted
+		stored = &row
+		return nil
+	})
+	if err != nil {
+		return GatewayMessageDuplicate, nil, err
+	}
+	return outcome, stored, nil
+}
+
 // PurgeExpiredGatewayEvents deletes fingerprints older than the
 // retention window (received_at strictly before the cutoff). Returns
 // the number of rows removed.
@@ -235,4 +307,33 @@ DELETE FROM processed_gateway_events WHERE tenant_id = ? AND received_at < ?`,
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// PurgeExpiredDedupState purges, for every tenant, gateway-event
+// fingerprints older than GatewayEventRetention and idempotency keys
+// past their TTL, as of now (L-03: the periodic production caller is
+// the EventIngest lifecycle ticker). Each delete stays tenant-scoped;
+// a tenant deleted since the last purge takes its rows with it via ON
+// DELETE CASCADE, so iterating live tenants misses nothing. One
+// tenant's failure does not skip the rest; failures are joined.
+// Returns the rows removed from each table.
+func (s *Store) PurgeExpiredDedupState(ctx context.Context, now time.Time) (gatewayEvents, idempotencyKeys int64, err error) {
+	tenants, err := s.ListTenants(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var errs []error
+	for _, tenant := range tenants {
+		n, err := s.PurgeExpiredGatewayEvents(ctx, tenant.ID, now.Add(-GatewayEventRetention))
+		gatewayEvents += n
+		if err != nil {
+			errs = append(errs, err)
+		}
+		n, err = s.DeleteExpiredIdempotencyKeys(ctx, tenant.ID, now)
+		idempotencyKeys += n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return gatewayEvents, idempotencyKeys, errors.Join(errs...)
 }

@@ -189,3 +189,184 @@ func TestIdempotencyExpiredResultReclaimed(t *testing.T) {
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, n, int64(0))
 }
+
+// L-03: claim+persist is one transaction. A persist failure rolls the
+// claim back, so the redelivery succeeds instead of being dropped as
+// a duplicate of a message that was never stored.
+func TestClaimAndPersistGatewayMessageAtomicRollback(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	msg := evMsg("l03-1", evChat1, "hello", false, now)
+
+	// Deterministic persist failure: a trigger aborting the insert.
+	_, err := st.ExecForTest(ctx, `
+CREATE TRIGGER l03_fail_insert BEFORE INSERT ON cached_messages
+WHEN NEW.id = 'l03-1'
+BEGIN SELECT RAISE(ABORT, 'l03 injected persist failure'); END`)
+	require.NoError(t, err)
+
+	_, _, err = st.ClaimAndPersistGatewayMessage(ctx, evTenantA, "fp-l03", msg,
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, now.UnixMilli())
+	require.Error(t, err)
+	// Neither the message nor the claim survived the rollback.
+	_, err = st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "l03-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	_, err = st.ExecForTest(ctx, `DROP TRIGGER l03_fail_insert`)
+	require.NoError(t, err)
+
+	// Redelivery now persists (the claim was not left behind).
+	outcome, stored, err := st.ClaimAndPersistGatewayMessage(ctx, evTenantA, "fp-l03", msg,
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, now.UnixMilli())
+	require.NoError(t, err)
+	require.Equal(t, store.GatewayMessagePersisted, outcome)
+	require.NotNil(t, stored)
+	require.Equal(t, "hello", stored.Content)
+	require.Greater(t, stored.Seq, int64(0))
+
+	// A further redelivery is a duplicate: no write, no stored row.
+	msg.Content = "changed"
+	outcome, stored, err = st.ClaimAndPersistGatewayMessage(ctx, evTenantA, "fp-l03", msg,
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, now.UnixMilli())
+	require.NoError(t, err)
+	require.Equal(t, store.GatewayMessageDuplicate, outcome)
+	require.Nil(t, stored)
+	got, err := st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "l03-1")
+	require.NoError(t, err)
+	require.Equal(t, "hello", got.Content)
+
+	// The same fingerprint under another tenant is independent, and
+	// tenant B cannot see tenant A's row. (B's copy uses another chat:
+	// cached_messages is keyed by (connection, device, chat, id) with
+	// no tenant_id, and a device maps to exactly one tenant, so the
+	// same device+chat+id under two tenants cannot occur in prod.)
+	outcome, _, err = st.ClaimAndPersistGatewayMessage(ctx, evTenantB, "fp-l03",
+		evMsg("l03-1", evChat2, "b copy", false, now),
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, now.UnixMilli())
+	require.NoError(t, err)
+	require.Equal(t, store.GatewayMessagePersisted, outcome)
+	gotB, err := st.GetCachedMessage(ctx, evTenantB, "", evDevice, evChat2, "l03-1")
+	require.NoError(t, err)
+	require.Equal(t, "b copy", gotB.Content)
+	got, err = st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "l03-1")
+	require.NoError(t, err)
+	require.Equal(t, "hello", got.Content)
+}
+
+// L-03 tombstone interaction: a late message for a deleted chat is
+// dropped with its claim committed (redelivery stays dropped, nothing
+// resurrects); a message newer than the deletion persists.
+func TestClaimAndPersistGatewayMessageTombstone(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	deletedAt := time.Now().Add(-time.Hour)
+	_, err := st.ExecForTest(ctx, `
+INSERT INTO deleted_chats (tenant_id, connection_id, device_id, chat_jid, deleted_at_ms, deleted_by_name, created_at)
+VALUES (?, '', ?, ?, ?, 'test', ?)`,
+		evTenantA, evDevice, evChat1, deletedAt.UnixMilli(), deletedAt.Unix())
+	require.NoError(t, err)
+
+	late := evMsg("l03-late", evChat1, "late", false, deletedAt.Add(-time.Minute))
+	outcome, stored, err := st.ClaimAndPersistGatewayMessage(ctx, evTenantA, "fp-late", late,
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, late.TimestampMs)
+	require.NoError(t, err)
+	require.Equal(t, store.GatewayMessageTombstoneDropped, outcome)
+	require.Nil(t, stored)
+	_, err = st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "l03-late")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Redelivery of the dropped event is a duplicate (claim committed),
+	// still no row.
+	outcome, _, err = st.ClaimAndPersistGatewayMessage(ctx, evTenantA, "fp-late", late,
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, late.TimestampMs)
+	require.NoError(t, err)
+	require.Equal(t, store.GatewayMessageDuplicate, outcome)
+	_, err = st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "l03-late")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// A genuinely new message (after the deletion) persists.
+	fresh := evMsg("l03-fresh", evChat1, "back", false, deletedAt.Add(time.Minute))
+	outcome, stored, err = st.ClaimAndPersistGatewayMessage(ctx, evTenantA, "fp-fresh", fresh,
+		store.UpsertCachedOptions{MarkUnreadCandidate: true}, fresh.TimestampMs)
+	require.NoError(t, err)
+	require.Equal(t, store.GatewayMessagePersisted, outcome)
+	require.NotNil(t, stored)
+}
+
+// L-03 purge: expired gateway fingerprints and idempotency keys are
+// removed across all tenants; unexpired rows survive. An expired
+// 'pending' idempotency row is removed too (its in-flight protection
+// lapsed after the 5m stale window, long before the 24h TTL).
+func TestPurgeExpiredDedupStateAllTenants(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	seedGateway := func(tenantID, fingerprint string, receivedAt time.Time) {
+		t.Helper()
+		claimed, err := st.ClaimGatewayEvent(ctx, tenantID, fingerprint)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		_, err = st.ExecForTest(ctx,
+			`UPDATE processed_gateway_events SET received_at = ? WHERE tenant_id = ? AND fingerprint = ?`,
+			receivedAt.UnixMilli(), tenantID, fingerprint)
+		require.NoError(t, err)
+	}
+	seedIdempotency := func(tenantID, key, status string, expiresAt time.Time) {
+		t.Helper()
+		outcome, _, err := st.ClaimIdempotencyKey(ctx, tenantID, key, idemMeta())
+		require.NoError(t, err)
+		require.Equal(t, store.ClaimClaimed, outcome)
+		if status != "pending" {
+			require.NoError(t, st.CompleteIdempotencyKey(ctx, tenantID, key, status,
+				&store.IdempotencyResult{MessageID: "m-" + key, Status: status}))
+		}
+		_, err = st.ExecForTest(ctx,
+			`UPDATE sent_message_idempotency SET expires_at = ? WHERE tenant_id = ? AND idempotency_key = ?`,
+			expiresAt.UnixMilli(), tenantID, key)
+		require.NoError(t, err)
+	}
+
+	// Tenant A: expired + fresh of each kind. Tenant B: expired of each.
+	seedGateway("tnt_a", "fp-old-a", now.Add(-25*time.Hour))
+	seedGateway("tnt_a", "fp-new-a", now.Add(-time.Hour))
+	seedGateway("tnt_b", "fp-old-b", now.Add(-48*time.Hour))
+	seedIdempotency("tnt_a", "k-old-sent", "sent", now.Add(-time.Hour))
+	seedIdempotency("tnt_a", "k-old-pending", "pending", now.Add(-time.Hour))
+	seedIdempotency("tnt_a", "k-new-sent", "sent", now.Add(time.Hour))
+	seedIdempotency("tnt_b", "k-old-b", "sent", now.Add(-time.Hour))
+
+	gatewayEvents, idempotencyKeys, err := st.PurgeExpiredDedupState(ctx, now)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), gatewayEvents)
+	require.Equal(t, int64(3), idempotencyKeys)
+
+	// Expired fingerprints can be claimed again; the fresh one cannot.
+	for _, tc := range []struct {
+		tenantID, fingerprint string
+		claimed               bool
+	}{
+		{"tnt_a", "fp-old-a", true},
+		{"tnt_b", "fp-old-b", true},
+		{"tnt_a", "fp-new-a", false},
+	} {
+		claimed, err := st.ClaimGatewayEvent(ctx, tc.tenantID, tc.fingerprint)
+		require.NoError(t, err)
+		require.Equal(t, tc.claimed, claimed, "%s/%s", tc.tenantID, tc.fingerprint)
+	}
+	// The unexpired completed key still replays; purged keys claim fresh.
+	outcome, result, err := st.ClaimIdempotencyKey(ctx, "tnt_a", "k-new-sent", idemMeta())
+	require.NoError(t, err)
+	require.Equal(t, store.ClaimReplay, outcome)
+	require.Equal(t, "m-k-new-sent", result.MessageID)
+	for _, tc := range []struct{ tenantID, key string }{
+		{"tnt_a", "k-old-sent"},
+		{"tnt_a", "k-old-pending"},
+		{"tnt_b", "k-old-b"},
+	} {
+		outcome, _, err := st.ClaimIdempotencyKey(ctx, tc.tenantID, tc.key, idemMeta())
+		require.NoError(t, err)
+		require.Equal(t, store.ClaimClaimed, outcome, "%s/%s", tc.tenantID, tc.key)
+	}
+}
