@@ -933,3 +933,8 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-27 DONE (PR #58, 2026-12-12 ~21:05 EET; CI green on rerun — first run flake TestSettingsEncryptionKeyConcurrentGeneration) — Phase 2 audit items complete**
 - Template trusts none + warning, readme note, template test. Flagged GOWA-owned: root.go flag help/settings comment wildcard example + startup warn-log (owner exception decision).
 - Next: L-31 WS per-recipient filtering, then PR27, Final verify. Open owner decisions: L-20, L-21, backend licence scope, release.yml Go bump, root.go wildcard docs, snippet WS scope (L-31 covers).
+
+**INSTINCT L-18 EVALUATION CAVEATS (2026-12-12 20:52 EET) — disposition: FIX both, small PR after L-31**
+- (1) Pending main CI run can be replaced/cancelled by newer push (concurrency group per ref, GitHub keeps one pending). Fix: concurrency group per-SHA for main (PRs per-ref + cancel), so every main commit keeps its run. Wording in workflow comment corrected to match.
+- (2) Coverage profile not saved as artifact. Fix: upload-artifact step for coverage.out (retention short).
+- L-18 not clean 5/5 until this lands + Instinct retest.
