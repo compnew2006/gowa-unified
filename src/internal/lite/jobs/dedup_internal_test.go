@@ -5,10 +5,13 @@
 package jobs
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -114,4 +117,49 @@ func mustRead(t *testing.T, path string) []byte {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	return data
+}
+
+// Stop must wait for a running tick: shutdown must not return (and
+// close the store / exit) while a sweep is still mutating files.
+// Deterministic: the tick blocks on a channel via dedupTestHook, so
+// a correct Stop cannot return until the test releases it. Also
+// pins Stop-before-Start and double-Stop not deadlocking.
+func TestDedupStopWaitsForRunningTick(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	dedupTestHook = func(stage string) {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	t.Cleanup(func() { dedupTestHook = nil })
+
+	// Missing dir: after the hook releases, the tick returns without
+	// needing a store.
+	job := NewDedupJob(nil, "tenant", filepath.Join(t.TempDir(), "missing"),
+		WithDedupStartupDelay(time.Millisecond), WithDedupInterval(time.Hour))
+
+	job.Stop() // before Start: must not deadlock
+
+	job.Start(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick never started")
+	}
+
+	stopped := make(chan struct{})
+	go func() { job.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a tick was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return after the tick finished")
+	}
+	job.Stop() // double Stop: must not deadlock
 }

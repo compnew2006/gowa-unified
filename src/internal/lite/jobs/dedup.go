@@ -86,6 +86,11 @@ type DedupJob struct {
 	running    bool // overlap guard: a concurrent sweep is a no-op
 	timer      *time.Timer
 	generation uint64 // invalidates a previous Start's reschedule chain
+	// wg counts armed timer firings: Add(1) when a firing is armed,
+	// Done when it finishes or when stopLocked disarms it before it
+	// fires. Stop waits on it so shutdown never returns while a
+	// tick is still mutating files (L-09; ingest/rating pattern).
+	wg sync.WaitGroup
 }
 
 // DedupOption tunes a DedupJob. Only DryRun is normally set by
@@ -139,6 +144,7 @@ func (j *DedupJob) Start(ctx context.Context) func() {
 	j.stopLocked()
 	j.generation++
 	gen := j.generation
+	j.wg.Add(1)
 	j.timer = time.AfterFunc(j.startupDelay, func() { j.tickLoop(ctx, gen) })
 	return j.Stop
 }
@@ -147,25 +153,36 @@ func (j *DedupJob) Start(ctx context.Context) func() {
 // — unless Stop (or a re-Start) invalidated this chain in the
 // meantime. One self-rescheduling timer, no goroutine to leak.
 func (j *DedupJob) tickLoop(ctx context.Context, gen uint64) {
+	defer j.wg.Done()
 	j.tick(ctx)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {
+		j.wg.Add(1)
 		j.timer = time.AfterFunc(j.interval, func() { j.tickLoop(ctx, gen) })
 	}
 }
 
-// Stop disarms the timers. Safe to call repeatedly and before Start.
+// Stop disarms the timers and waits for a tick already running to
+// finish, so shutdown never returns while a sweep is still
+// mutating files (L-09 — same drain contract as EventIngest.Stop
+// and the rating ticker's stop). Safe to call repeatedly and
+// before Start. Not safe to call from inside a tick (it would wait
+// for itself) or concurrently with Start. A direct Sweep call is
+// the caller's own goroutine and is not waited on.
 func (j *DedupJob) Stop() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.stopLocked()
+	j.mu.Unlock() // tickLoop/Sweep need mu; never wait holding it
+	j.wg.Wait()
 }
 
 func (j *DedupJob) stopLocked() {
 	j.generation++
 	if j.timer != nil {
-		j.timer.Stop()
+		if j.timer.Stop() {
+			j.wg.Done() // disarmed before firing: balance its Add
+		}
 		j.timer = nil
 	}
 }
@@ -173,6 +190,9 @@ func (j *DedupJob) stopLocked() {
 // tick is one timer firing: dir check, sole-tenant check, sweep.
 // It never throws — a failure is logged and the next tick retries.
 func (j *DedupJob) tick(ctx context.Context) {
+	if dedupTestHook != nil {
+		dedupTestHook("tick")
+	}
 	if _, err := os.Stat(j.dir); err != nil {
 		log.Printf("[media-dedup] dir missing, skipping")
 		return
@@ -568,6 +588,10 @@ func linkDuplicateToCanonical(duplicatePath, canonicalPath string) (linked bool,
 	}
 	return true, ""
 }
+
+// dedupTestHook, when set by tests, runs at named points inside
+// the job (backupTestHook precedent). Nil in production.
+var dedupTestHook func(stage string)
 
 // dedupLink and dedupRename are seams for fault-injection tests
 // (L-09): tests replace them to fail a step of
