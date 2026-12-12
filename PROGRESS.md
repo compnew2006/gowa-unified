@@ -965,3 +965,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **DOCS CONVERGE DONE (PR #63, 2026-12-12 ~22:45 EET; CI green after flake rerun)**
 - HANDOFF/readme current, AppBasePath warning, spec converge note. Final docs FAIL closed.
 - Remaining Final item: upstream v10 merge (D31). Then Instinct retests + owner confirmation gate release.
+
+**OWNER OVERNIGHT ORDER (2026-12-12 23:08 EET)** — «كمل انت بناء ومراجعة واختبارات حقيقية لحد ما اصحي اختبر كل السيناريوهات اللي ممكن يستخدمها المستخدم». No questions; synthetic data only; no live deploy/release. Queue: upstream v10 merge → full user-journey scenario testing (setup, super-admin, tenant admin, agent inbox, schedules, canned, business hours, analytics, groups, backups, quotas/expiry, privacy, cross-tenant) → defect PRs → morning summary ~09:00 EET.
