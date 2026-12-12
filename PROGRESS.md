@@ -907,3 +907,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-13 DONE (PR #53, 2026-12-12 ~19:10 EET; CI green)**
 - Logout failure → generic 500, cookie kept for retry; idempotent delete/double-logout pinned. Flagged not fixed: devices.go UnmapDevice/DeleteConnectionDevice swallowed after remote delete (stale tenant→device mapping residue) — partial-success semantics, queue as L-30 candidate verify later.
 - Next: L-17 liteStore close/jobs stop, L-18, L-25, L-27.
+
+**OWNER DECISION snippet privacy (2026-12-12 19:14 EET): «اخفي المقتطف عن غير المسندة ليه» — strictest option**
+- In GET /api/unified/chats, redact last_message_text whenever messages endpoint would redact for that caller: only supervisor/view-all or open+assigned-to-caller sees snippet; unassigned, assigned-to-other, closed → empty/redacted preview. Name/JID/time/type/unread unchanged unless code shows content leak. Queue: after L-17, before PR27. Instinct test on merge via loop.
