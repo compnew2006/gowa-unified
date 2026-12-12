@@ -322,25 +322,14 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		if dev.Client == nil {
 			continue
 		}
-		query := map[string]string{"limit": fmt.Sprint(fetchLimit), "offset": "0"}
-		if strings.TrimSpace(q.Search) != "" {
-			query["search"] = strings.TrimSpace(q.Search)
-		}
-		if q.HasMedia {
-			query["has_media"] = "true"
-		}
-		var resp domainChat.ListChatsResponse
-		if err := dev.Client.FetchForDevice(ctx, http.MethodGet, "/chats", query, nil, &resp, dev.GatewayID); err != nil {
+		infos, total, err := fetchRemoteChats(ctx, dev, fetchLimit, q)
+		if err != nil {
 			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
 			continue
 		}
-		if resp.Pagination.Total > 0 {
-			remoteTotal += resp.Pagination.Total
-		} else {
-			remoteTotal += len(resp.Data)
-		}
-		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(resp.Data))
-		for _, info := range resp.Data {
+		remoteTotal += total
+		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(infos))
+		for _, info := range infos {
 			chats = append(chats, s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible))
 		}
 	}
@@ -653,26 +642,69 @@ func (s *InboxService) requireEmbeddedChat(ctx context.Context, storageID, chatJ
 	return nil
 }
 
+// fetchRemoteChats pages a remote gateway's /chats list up to
+// fetchLimit rows. GOWA v10 caps limit at 100 (fetchLimit reaches
+// 1000 for in-memory filters), so one request per 100 rows; a short
+// page or reaching the reported total ends the walk. Works against
+// v9 gateways too, which accept the same limit/offset pair.
+func fetchRemoteChats(ctx context.Context, dev ScopedDevice, fetchLimit int, q ChatListQuery) ([]domainChat.ChatInfo, int, error) {
+	var infos []domainChat.ChatInfo
+	total := 0
+	for len(infos) < fetchLimit {
+		pageSize := min(100, fetchLimit-len(infos))
+		query := map[string]string{
+			"limit":  fmt.Sprint(pageSize),
+			"offset": fmt.Sprint(len(infos)),
+		}
+		if strings.TrimSpace(q.Search) != "" {
+			query["search"] = strings.TrimSpace(q.Search)
+		}
+		if q.HasMedia {
+			query["has_media"] = "true"
+		}
+		var resp domainChat.ListChatsResponse
+		if err := dev.Client.FetchForDevice(ctx, http.MethodGet, "/chats", query, nil, &resp, dev.GatewayID); err != nil {
+			return nil, 0, err
+		}
+		if resp.Pagination.Total > 0 {
+			total = resp.Pagination.Total
+		}
+		infos = append(infos, resp.Data...)
+		if len(resp.Data) < pageSize || (total > 0 && len(infos) >= total) {
+			break
+		}
+	}
+	if total == 0 {
+		total = len(infos)
+	}
+	return infos, total, nil
+}
+
 func (s *InboxService) listEmbeddedMessages(ctx context.Context, storageID, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
 	if err := s.requireEmbeddedChat(ctx, storageID, chatJID); err != nil {
 		return nil, err
 	}
 	if search != "" {
-		// SearchMessages has no offset; fetch limit+offset rows and
-		// slice the page out.
-		rows, err := s.chatRepo.SearchMessages(storageID, chatJID, search, limit+offset)
+		// v10 folded message search into GetMessages' filter; the
+		// count query gives the real total (the old SearchMessages
+		// path reported only the fetched window).
+		filter := &domainChatStorage.MessageFilter{
+			DeviceID: storageID, ChatJID: chatJID, Search: search,
+			Limit: limit, Offset: offset,
+		}
+		rows, err := s.chatRepo.GetMessages(filter)
 		if err != nil {
 			return nil, err
 		}
-		total := len(rows)
-		if offset >= total {
-			rows = nil
-		} else {
-			rows = rows[offset:]
+		total, err := s.chatRepo.GetFilteredMessageCount(filter)
+		if err != nil {
+			return nil, err
 		}
-		return &ChatMessagesResult{Data: mapMessages(storageID, rows), Pagination: Pagination{Limit: limit, Offset: offset, Total: total}}, nil
+		return &ChatMessagesResult{Data: mapMessages(storageID, rows), Pagination: Pagination{Limit: limit, Offset: offset, Total: int(total)}}, nil
 	}
-	total, err := s.chatRepo.GetChatMessageCountByDevice(storageID, chatJID)
+	total, err := s.chatRepo.GetFilteredMessageCount(&domainChatStorage.MessageFilter{
+		DeviceID: storageID, ChatJID: chatJID,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1249,13 +1281,13 @@ const (
 func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID string, force bool) (ct string, data []byte, found bool, err error) {
 	// PR26 (D27, proven live): the embedded avatar fetch reaches
 	// GOWA's MustLogin, which PANICS ErrNotConnected for a
-	// disconnected device; Fiber's recover turned it into a 401
-	// AUTHENTICATION_ERROR and the Lite http interceptor logged the
+	// disconnected device; Fiber's recover turned it into an auth
+	// error and the Lite http interceptor logged the
 	// operator out of the inbox. A missing avatar is never an error
 	// (or a panic) to the caller.
 	defer func() {
 		if r := recover(); r != nil {
-			if authErr, ok := r.(pkgError.AuthError); ok &&
+			if authErr, ok := r.(pkgError.DeviceStateError); ok &&
 				(authErr == pkgError.ErrNotConnected || authErr == pkgError.ErrNotLoggedIn) {
 				ct, data, found, err = "", nil, false, nil
 				return

@@ -17,7 +17,7 @@ func TestGatewayHTTPFlow(t *testing.T) {
 		case "/devices":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": "SUCCESS", "message": "ok",
-				"results": []map[string]any{{"id": "remote-1", "state": "logged_in"}},
+				"results": map[string]any{"data": []map[string]any{{"id": "remote-1", "state": "logged_in"}}, "pagination": map[string]any{"limit": 0, "offset": 0, "total": 1}},
 			})
 		case "/app/info":
 			_ = json.NewEncoder(w).Encode(map[string]any{

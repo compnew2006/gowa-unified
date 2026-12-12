@@ -12,6 +12,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	domainGroup "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/group"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -53,14 +54,14 @@ func newFakeGroupDeviceUsecase() *fakeGroupDeviceUsecase {
 	}}
 }
 
-func (f *fakeGroupDeviceUsecase) ListDevices(_ context.Context) ([]domainDevice.Device, error) {
+func (f *fakeGroupDeviceUsecase) ListDevices(_ context.Context, _ pagination.Request) (pagination.Page[domainDevice.Device], error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]domainDevice.Device, 0, len(f.devices))
 	for _, d := range f.devices {
 		out = append(out, *d)
 	}
-	return out, nil
+	return pagination.Page[domainDevice.Device]{Data: out, Pagination: pagination.Metadata{Total: len(out)}}, nil
 }
 
 func (f *fakeGroupDeviceUsecase) GetDevice(_ context.Context, deviceID string) (*domainDevice.Device, error) {
@@ -79,7 +80,33 @@ type errFakeGroup string
 
 func (e errFakeGroup) Error() string { return string(e) }
 
-func (f *fakeGroupDeviceUsecase) AddDevice(_ context.Context, deviceID string, _ *chatstorage.DeviceWebhookConfig) (*domainDevice.Device, error) {
+// v10 per-device proxy surface; Lite does not call it yet.
+func (f *fakeGroupDeviceUsecase) SetDeviceProxy(_ context.Context, _, _ string) (domainDevice.ProxySettings, error) {
+	return domainDevice.ProxySettings{}, nil
+}
+
+func (f *fakeGroupDeviceUsecase) GetDeviceProxy(_ context.Context, _ string) (domainDevice.ProxySettings, error) {
+	return domainDevice.ProxySettings{}, nil
+}
+
+func (f *fakeGroupDeviceUsecase) CheckDeviceProxy(_ context.Context, _, _ string) (domainDevice.ProxyCheck, error) {
+	return domainDevice.ProxyCheck{}, nil
+}
+
+// v10 passkey pairing surface; Lite does not call it yet.
+func (f *fakeGroupDeviceUsecase) PasskeyChallenge(_ context.Context, _ string) (domainApp.PasskeyChallengeResponse, error) {
+	return domainApp.PasskeyChallengeResponse{}, nil
+}
+
+func (f *fakeGroupDeviceUsecase) PasskeyResponse(_ context.Context, _ string, _ *types.WebAuthnResponse) error {
+	return nil
+}
+
+func (f *fakeGroupDeviceUsecase) PasskeyConfirm(_ context.Context, _ string) error {
+	return nil
+}
+
+func (f *fakeGroupDeviceUsecase) AddDevice(_ context.Context, _ domainDevice.AddRequest) (*domainDevice.Device, error) {
 	return nil, errFakeGroup("not implemented in tests")
 }
 
@@ -113,8 +140,8 @@ func (f *fakeGroupDeviceUsecase) GetDeviceWebhook(_ context.Context, _ string) (
 	return "", nil
 }
 
-func (f *fakeGroupDeviceUsecase) SetDeviceWebhookConfig(_ context.Context, _ string, _ *chatstorage.DeviceWebhookConfig) error {
-	return nil
+func (f *fakeGroupDeviceUsecase) PatchDeviceWebhookConfig(_ context.Context, _ string, _ chatstorage.DeviceWebhookPatch) (*chatstorage.DeviceWebhookConfig, error) {
+	return &chatstorage.DeviceWebhookConfig{}, nil
 }
 
 func (f *fakeGroupDeviceUsecase) GetDeviceWebhookConfig(_ context.Context, _ string) (*chatstorage.DeviceWebhookConfig, error) {
@@ -158,20 +185,16 @@ func (f *fakeGroupHandlerUsecase) state(ctx context.Context, jid string) (*fakeG
 	return nil, errFakeGroup("group not found")
 }
 
-func (f *fakeGroupHandlerUsecase) MyListGroups(ctx context.Context) (domainUser.MyListGroupsResponse, error) {
+func (f *fakeGroupHandlerUsecase) MyListGroups(ctx context.Context, _ domainUser.MyListGroupsRequest) (domainUser.MyListGroupsResponse, error) {
 	dev := testGroupDeviceFromCtx(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []types.GroupInfo
+	out := []domainUser.GroupSummary{}
 	for _, g := range f.groups[dev] {
-		jid, _ := types.ParseJID(g.jid)
-		out = append(out, types.GroupInfo{
-			JID: jid, GroupName: types.GroupName{Name: g.name},
+		out = append(out, domainUser.GroupSummary{
+			JID: g.jid, Name: g.name,
 			ParticipantCount: len(g.participants),
 		})
-	}
-	if out == nil {
-		out = []types.GroupInfo{}
 	}
 	return domainUser.MyListGroupsResponse{Data: out}, nil
 }
@@ -226,11 +249,10 @@ func (f *fakeGroupHandlerUsecase) GroupInfo(ctx context.Context, req domainGroup
 	if err != nil {
 		return domainGroup.GroupInfoResponse{}, err
 	}
-	jid, _ := types.ParseJID(g.jid)
-	return domainGroup.GroupInfoResponse{Data: types.GroupInfo{
-		JID: jid, GroupName: types.GroupName{Name: g.name},
+	return domainGroup.GroupInfoResponse{
+		JID: g.jid, Name: g.name,
 		ParticipantCount: len(g.participants),
-	}}, nil
+	}, nil
 }
 
 func (f *fakeGroupHandlerUsecase) ManageParticipant(ctx context.Context, req domainGroup.ParticipantRequest) ([]domainGroup.ParticipantStatus, error) {
@@ -266,17 +288,17 @@ func (f *fakeGroupHandlerUsecase) GetGroupParticipants(ctx context.Context, req 
 	}
 	resp := domainGroup.GetGroupParticipantsResponse{GroupID: g.jid, Name: g.name}
 	for _, p := range g.participants {
-		resp.Participants = append(resp.Participants, domainGroup.GroupParticipant{
+		resp.Data = append(resp.Data, domainGroup.GroupParticipant{
 			JID: p, PhoneNumber: strings.TrimSuffix(p, "@s.whatsapp.net"),
 		})
 	}
 	return resp, nil
 }
 
-func (f *fakeGroupHandlerUsecase) GetGroupRequestParticipants(ctx context.Context, req domainGroup.GetGroupRequestParticipantsRequest) ([]domainGroup.GetGroupRequestParticipantsResponse, error) {
+func (f *fakeGroupHandlerUsecase) GetGroupRequestParticipants(ctx context.Context, req domainGroup.GetGroupRequestParticipantsRequest) (domainGroup.GroupJoinRequestsResponse, error) {
 	g, err := f.state(ctx, req.GroupID)
 	if err != nil {
-		return nil, err
+		return domainGroup.GroupJoinRequestsResponse{}, err
 	}
 	out := []domainGroup.GetGroupRequestParticipantsResponse{}
 	for _, p := range g.requests {
@@ -284,7 +306,7 @@ func (f *fakeGroupHandlerUsecase) GetGroupRequestParticipants(ctx context.Contex
 			JID: p, PhoneNumber: strings.TrimSuffix(p, "@s.whatsapp.net"),
 		})
 	}
-	return out, nil
+	return domainGroup.GroupJoinRequestsResponse{Data: out}, nil
 }
 
 func (f *fakeGroupHandlerUsecase) ManageGroupRequestParticipants(ctx context.Context, req domainGroup.GroupRequestParticipantsRequest) ([]domainGroup.ParticipantStatus, error) {

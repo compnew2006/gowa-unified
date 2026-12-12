@@ -13,10 +13,12 @@ import (
 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/require"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // fakeDeviceUsecase is an in-memory domainDevice.IDeviceUsecase for the
@@ -37,7 +39,7 @@ func newFakeDeviceUsecase() *fakeDeviceUsecase {
 	return &fakeDeviceUsecase{devices: map[string]*domainDevice.Device{}, loginCode: "1234-5678"}
 }
 
-func (f *fakeDeviceUsecase) ListDevices(_ context.Context) ([]domainDevice.Device, error) {
+func (f *fakeDeviceUsecase) ListDevices(_ context.Context, _ pagination.Request) (pagination.Page[domainDevice.Device], error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]domainDevice.Device, 0, len(f.devices))
@@ -45,7 +47,7 @@ func (f *fakeDeviceUsecase) ListDevices(_ context.Context) ([]domainDevice.Devic
 		out = append(out, *d)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return pagination.Page[domainDevice.Device]{Data: out, Pagination: pagination.Metadata{Total: len(out)}}, nil
 }
 
 func (f *fakeDeviceUsecase) GetDevice(_ context.Context, deviceID string) (*domainDevice.Device, error) {
@@ -58,7 +60,34 @@ func (f *fakeDeviceUsecase) GetDevice(_ context.Context, deviceID string) (*doma
 	return nil, fmt.Errorf("device %s not found", deviceID)
 }
 
-func (f *fakeDeviceUsecase) AddDevice(_ context.Context, deviceID string, _ *chatstorage.DeviceWebhookConfig) (*domainDevice.Device, error) {
+// v10 per-device proxy surface; Lite does not call it yet.
+func (f *fakeDeviceUsecase) SetDeviceProxy(_ context.Context, _, _ string) (domainDevice.ProxySettings, error) {
+	return domainDevice.ProxySettings{}, nil
+}
+
+func (f *fakeDeviceUsecase) GetDeviceProxy(_ context.Context, _ string) (domainDevice.ProxySettings, error) {
+	return domainDevice.ProxySettings{}, nil
+}
+
+func (f *fakeDeviceUsecase) CheckDeviceProxy(_ context.Context, _, _ string) (domainDevice.ProxyCheck, error) {
+	return domainDevice.ProxyCheck{}, nil
+}
+
+// v10 passkey pairing surface; Lite does not call it yet.
+func (f *fakeDeviceUsecase) PasskeyChallenge(_ context.Context, _ string) (domainApp.PasskeyChallengeResponse, error) {
+	return domainApp.PasskeyChallengeResponse{}, nil
+}
+
+func (f *fakeDeviceUsecase) PasskeyResponse(_ context.Context, _ string, _ *types.WebAuthnResponse) error {
+	return nil
+}
+
+func (f *fakeDeviceUsecase) PasskeyConfirm(_ context.Context, _ string) error {
+	return nil
+}
+
+func (f *fakeDeviceUsecase) AddDevice(_ context.Context, req domainDevice.AddRequest) (*domainDevice.Device, error) {
+	deviceID := req.DeviceID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if deviceID == "" {
@@ -144,8 +173,8 @@ func (f *fakeDeviceUsecase) GetDeviceWebhook(_ context.Context, _ string) (strin
 	return "", nil
 }
 
-func (f *fakeDeviceUsecase) SetDeviceWebhookConfig(_ context.Context, _ string, _ *chatstorage.DeviceWebhookConfig) error {
-	return nil
+func (f *fakeDeviceUsecase) PatchDeviceWebhookConfig(_ context.Context, _ string, _ chatstorage.DeviceWebhookPatch) (*chatstorage.DeviceWebhookConfig, error) {
+	return &chatstorage.DeviceWebhookConfig{}, nil
 }
 
 func (f *fakeDeviceUsecase) GetDeviceWebhookConfig(_ context.Context, _ string) (*chatstorage.DeviceWebhookConfig, error) {
@@ -191,12 +220,12 @@ func TestDeviceListReturnsStorageIDs(t *testing.T) {
 	// Slot alias "main", logged in as 9665... — the list must key the
 	// device by its storage identity (Store.ID.ToNonAD().String()),
 	// never by the alias.
-	dev, err := fake.AddDevice(context.Background(), "main", nil)
+	dev, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, "966561853319@s.whatsapp.net", "966561853319")
 	// A second, never-logged-in slot has no storage identity yet: its
 	// slot alias is the only handle.
-	_, err = fake.AddDevice(context.Background(), "spare", nil)
+	_, err = fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "spare"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(ctx, "966561853319@s.whatsapp.net", tenant.ID, "Main line"))
 	require.NoError(t, st.MapDevice(ctx, "spare", tenant.ID, ""))
@@ -226,7 +255,7 @@ func TestDeviceListIsTenantScoped(t *testing.T) {
 	ctxA, tenantA := testTenantCtx(t, st, 0)
 	ctxB, _ := testTenantCtx(t, st, 0)
 	fake := newFakeDeviceUsecase()
-	dev, err := fake.AddDevice(context.Background(), "main", nil)
+	dev, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, "966561853319@s.whatsapp.net", "966561853319")
 	require.NoError(t, st.MapDevice(context.Background(), "966561853319@s.whatsapp.net", tenantA.ID, ""))
@@ -251,7 +280,7 @@ func TestDeviceCrossTenantAccessIs404(t *testing.T) {
 	ctxA, tenantA := testTenantCtx(t, st, 0)
 	ctxB, _ := testTenantCtx(t, st, 0)
 	fake := newFakeDeviceUsecase()
-	dev, err := fake.AddDevice(context.Background(), "main", nil)
+	dev, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, "966561853319@s.whatsapp.net", "966561853319")
 	require.NoError(t, st.MapDevice(context.Background(), "966561853319@s.whatsapp.net", tenantA.ID, ""))
@@ -343,7 +372,7 @@ func TestDeviceLoginQRAndImage(t *testing.T) {
 	require.NoError(t, os.WriteFile(qrPath, png, 0o600))
 	fake.loginResp = domainApp.LoginResponse{ImagePath: qrPath, Duration: 30}
 
-	dev, err := fake.AddDevice(context.Background(), "main", nil)
+	dev, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
 
@@ -384,7 +413,7 @@ func TestDeviceLoginCode(t *testing.T) {
 	st := openTestStore(t)
 	ctx, tenant := testTenantCtx(t, st, 0)
 	fake := newFakeDeviceUsecase()
-	_, err := fake.AddDevice(context.Background(), "main", nil)
+	_, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
 
@@ -416,7 +445,7 @@ func TestDeviceAliasMigrationDoesNotDoubleCount(t *testing.T) {
 	st := openTestStore(t)
 	ctx, tenant := testTenantCtx(t, st, 2)
 	fake := newFakeDeviceUsecase()
-	dev, err := fake.AddDevice(context.Background(), "main", nil)
+	dev, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, "Main line"))
 	fake.setLoggedIn(dev.ID, "966561853319@s.whatsapp.net", "966561853319")
@@ -561,7 +590,7 @@ func TestDeviceStatusAndQRImageSuperAdmin(t *testing.T) {
 	qrPath := filepath.Join(t.TempDir(), "scan-qr-test.png")
 	require.NoError(t, os.WriteFile(qrPath, png, 0o600))
 	fake.loginResp = domainApp.LoginResponse{ImagePath: qrPath, Duration: 30}
-	_, err := fake.AddDevice(context.Background(), "main", nil)
+	_, err := fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "main"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
 
@@ -665,7 +694,7 @@ func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
 	require.Equal(t, "Renamed line", alias)
 
 	// Grandfathering: a pre-existing non-English device still lists/reads.
-	_, err = fake.AddDevice(context.Background(), "legacy", nil)
+	_, err = fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "legacy"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "legacy", tenant.ID, "حساب قديم"))
 	list, _, err := svc.ListDevices(ctx)

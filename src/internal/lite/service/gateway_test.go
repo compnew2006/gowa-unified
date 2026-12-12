@@ -39,7 +39,7 @@ func newMockGowaServer(t *testing.T) *mockGowaServer {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
 		m.seenAuth = append(m.seenAuth, r.Header.Get("Authorization"))
-		writeGowaEnvelope(w, m.devices)
+		writeGowaEnvelope(w, gowaDevicesPage(m.devices))
 	})
 	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
 		m.seenAuth = append(m.seenAuth, r.Header.Get("Authorization"))
@@ -81,6 +81,18 @@ func newMockGowaServer(t *testing.T) *mockGowaServer {
 	m.srv = httptest.NewServer(mux)
 	t.Cleanup(m.srv.Close)
 	return m
+}
+
+// gowaDevicesPage wraps a device list in the v10 GET /devices results
+// shape: pagination.Page {data, pagination} (v9 returned the bare
+// array — see TestGowaClientV9BareDevices for that fallback).
+func gowaDevicesPage(devices []map[string]any) map[string]any {
+	return map[string]any{
+		"data": devices,
+		"pagination": map[string]any{
+			"limit": 0, "offset": 0, "total": len(devices),
+		},
+	}
 }
 
 func writeGowaEnvelope(w http.ResponseWriter, results any) {
@@ -183,6 +195,35 @@ func TestGowaClientProbe(t *testing.T) {
 	require.Equal(t, 1, probe.DevicesCount)
 	require.NotNil(t, probe.Info)
 	require.Equal(t, "1.0.0", probe.Info.Version)
+}
+
+// A v9 remote gateway returns GET /devices results as a bare array;
+// Probe and ListDevices must keep decoding it (dual-shape, like the
+// webhook/chats paths) even though v10 wraps it in pagination.Page.
+func TestGowaClientV9BareDevices(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/devices", func(w http.ResponseWriter, _ *http.Request) {
+		writeGowaEnvelope(w, []map[string]any{
+			{"id": "remote-1", "state": "logged_in", "jid": "966500000001@s.whatsapp.net"},
+		})
+	})
+	mux.HandleFunc("/app/info", func(w http.ResponseWriter, _ *http.Request) {
+		writeGowaEnvelope(w, map[string]any{"version": "9.0.0", "os": "linux"})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	client, err := service.NewGowaClient(service.GowaConfig{URL: srv.URL})
+	require.NoError(t, err)
+
+	devices, err := client.ListDevices(context.Background())
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	require.Equal(t, "remote-1", devices[0].ID)
+
+	probe := client.Probe(context.Background())
+	require.True(t, probe.OK)
+	require.Equal(t, 1, probe.DevicesCount)
 }
 
 func TestValidateGowaURL(t *testing.T) {

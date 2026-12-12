@@ -1507,7 +1507,7 @@ func (s *LifecycleService) syncChatStateWithRemote(ctx context.Context, target *
 func (s *LifecycleService) callEmbeddedChatState(ctx context.Context, kind, chatJID string, value bool) (synced bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if authErr, ok := r.(pkgError.AuthError); ok &&
+			if authErr, ok := r.(pkgError.DeviceStateError); ok &&
 				(authErr == pkgError.ErrNotConnected || authErr == pkgError.ErrNotLoggedIn) {
 				synced, err = false, nil
 				return

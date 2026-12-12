@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
@@ -78,7 +80,7 @@ func (f *handlerFakeScheduleBackend) CreateMedia(_ context.Context, deviceID, ph
 func (f *handlerFakeScheduleBackend) List(_ context.Context, deviceID string, filter domainSend.ScheduleFilter) (domainSend.ScheduleListResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := domainSend.ScheduleListResponse{Pagination: domainSend.PaginationResponse{Limit: filter.Limit, Offset: filter.Offset}}
+	out := domainSend.ScheduleListResponse{Pagination: pagination.Metadata{Limit: filter.Limit, Offset: filter.Offset}}
 	for _, s := range f.byDev[deviceID] {
 		if filter.Status != "" && s.Status != filter.Status {
 			continue
@@ -157,7 +159,7 @@ func mustScheduleTenant(t *testing.T, app *fiber.App, st *store.Store, fake *han
 	user, err := st.GetUserByUsername(context.Background(), "admin-"+tag)
 	require.NoError(t, err)
 	require.NotNil(t, user.TenantID)
-	_, err = fake.AddDevice(context.Background(), deviceID, nil)
+	_, err = fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: deviceID})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), deviceID, *user.TenantID, ""))
 	return token, *user.TenantID

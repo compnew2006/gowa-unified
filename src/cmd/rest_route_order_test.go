@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestDeviceGroupIsRegisteredLast pins the ordering invariant in restServer.
+// TestDeviceGroupIsRegisteredLast pins the ordering invariant in buildApp.
 //
 // apiGroup.Group("", DeviceMiddleware(dm)) does not scope the middleware to
 // the returned group: fiber registers it as a root "use" route that matches
@@ -19,9 +19,10 @@ import (
 // DeviceMiddleware — which is what broke the chatwoot config endpoints in
 // multi-device setups (#837).
 //
-// restServer builds a live listener, so there is no runtime seam to assert
-// this on. The invariant is therefore checked against the source: the device
-// group must be the last thing registered on apiGroup.
+// The invariant is checked against the source: the device group must be
+// the last thing registered on apiGroup. (Upstream deleted its copy of
+// this test in v10 in favor of TestAdminListsPagination; ours stays
+// because it also pins the Lite mounts above the device group.)
 func TestDeviceGroupIsRegisteredLast(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "rest.go", nil, 0)
@@ -29,12 +30,12 @@ func TestDeviceGroupIsRegisteredLast(t *testing.T) {
 
 	var body *ast.BlockStmt
 	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "restServer" {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "buildApp" {
 			body = fn.Body
 			break
 		}
 	}
-	require.NotNil(t, body, "restServer not found in rest.go")
+	require.NotNil(t, body, "buildApp not found in rest.go")
 
 	isAPIGroup := func(e ast.Expr) bool {
 		id, ok := e.(*ast.Ident)
@@ -72,7 +73,7 @@ func TestDeviceGroupIsRegisteredLast(t *testing.T) {
 		return true
 	})
 
-	require.NotZero(t, groupPos, `apiGroup.Group("", DeviceMiddleware(dm)) not found in restServer`)
+	require.NotZero(t, groupPos, `apiGroup.Group("", DeviceMiddleware(dm)) not found in buildApp`)
 	require.NotEmpty(t, mounts, "no apiGroup registrations found — test is not checking anything")
 
 	for _, m := range mounts {

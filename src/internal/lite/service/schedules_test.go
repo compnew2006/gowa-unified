@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -93,7 +95,7 @@ func (f *fakeScheduleBackend) CreateMedia(_ context.Context, deviceID, phone str
 func (f *fakeScheduleBackend) List(_ context.Context, deviceID string, filter domainSend.ScheduleFilter) (domainSend.ScheduleListResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := domainSend.ScheduleListResponse{Pagination: domainSend.PaginationResponse{Limit: filter.Limit, Offset: filter.Offset}}
+	out := domainSend.ScheduleListResponse{Pagination: pagination.Metadata{Limit: filter.Limit, Offset: filter.Offset}}
 	for _, s := range f.byDev[deviceID] {
 		if filter.Status != "" && s.Status != filter.Status {
 			continue
@@ -202,7 +204,7 @@ func newScheduleTestEnv(t *testing.T, tag string) *scheduleTestEnv {
 		ctx, "Sched "+tag, plan.ID, nil, "sched-admin-"+tag, "pw123456", "Sched Admin")
 	require.NoError(t, err)
 	fake := newFakeDeviceUsecase()
-	_, err = fake.AddDevice(ctx, "dev-"+tag, nil)
+	_, err = fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "dev-" + tag})
 	require.NoError(t, err)
 	// The fake device is never logged in, so its handle is the slot
 	// alias; map the alias to the tenant.
@@ -230,7 +232,7 @@ func (e *scheduleTestEnv) addTenant(t *testing.T, tag string) *scheduleTestEnv {
 	tenant, admin, err := tenants.CreateTenantWithAdmin(
 		ctx, "Sched "+tag, plan.ID, nil, "sched-admin-"+tag, "pw123456", "Sched Admin")
 	require.NoError(t, err)
-	_, err = e.fake.AddDevice(ctx, "dev-"+tag, nil)
+	_, err = e.fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "dev-" + tag})
 	require.NoError(t, err)
 	require.NoError(t, e.st.MapDevice(ctx, "dev-"+tag, tenant.ID, ""))
 	return &scheduleTestEnv{st: e.st, ctx: service.WithTenant(ctx, tenant.ID, false),

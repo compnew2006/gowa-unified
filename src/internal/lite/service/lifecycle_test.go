@@ -8,6 +8,7 @@ import (
 	"time"
 
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
@@ -90,10 +91,10 @@ func newLifeEnv(t *testing.T) *lifeEnv {
 	tenantB, adminB, err := tenants.CreateTenantWithAdmin(ctx, "Life B", plan.ID, nil, "life-admin-b", "pw123456", "Life Admin B")
 	require.NoError(t, err)
 
-	devA, err := fake.AddDevice(ctx, "main-a", nil)
+	devA, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(devA.ID, lifeDevA, "1111111111")
-	devB, err := fake.AddDevice(ctx, "main-b", nil)
+	devB, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-b"})
 	require.NoError(t, err)
 	fake.setLoggedIn(devB.ID, lifeDevB, "2222222222")
 	require.NoError(t, st.MapDevice(ctx, lifeDevA, tenantA.ID, "Line A"))

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -45,7 +46,7 @@ func TestBusinessHoursHTTPFlow(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 	fake := newHandlerFakeDevices()
-	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
 

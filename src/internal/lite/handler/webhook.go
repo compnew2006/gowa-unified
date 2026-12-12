@@ -84,7 +84,7 @@ func handleGowaWebhook(c fiber.Ctx, ingest *service.EventIngest, gateways *servi
 		})
 	}
 	if strings.TrimSpace(env.Event) == "" ||
-		(strings.TrimSpace(env.DeviceID) == "" && strings.TrimSpace(env.SessionID) == "") {
+		env.CanonicalDeviceID() == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"code": "INVALID_WEBHOOK_PAYLOAD", "message": "webhook payload requires an event and a device_id",
 		})

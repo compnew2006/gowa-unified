@@ -68,24 +68,138 @@ func init() {
 		"accept Chatwoot webhooks when no webhook secret is configured (INSECURE)",
 	)
 }
+
+func restFiberConfig() fiber.Config {
+	return fiber.Config{
+		BodyLimit:          int(config.WhatsappSettingMaxVideoSize),
+		TrustProxy:         true,
+		TrustProxyConfig:   fiber.TrustProxyConfig{Proxies: config.AppTrustedProxies},
+		ProxyHeader:        fiber.HeaderXForwardedFor,
+		EnableIPValidation: true,
+	}
+}
+
 func restServer(_ *cobra.Command, _ []string) {
-	// registerMcpOAuth depends on these values being loaded after flag parsing.
+	initEnvConfig()
 	loadMcpOAuthEnvConfig()
 	loadHTTPHardeningConfig()
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+	defer stopWorkers()
 	ensureWebhookSigningSecret()
 	enforceAuthenticationPolicy()
-	fiberConfig := fiber.Config{
-		TrustProxy: true,
-		BodyLimit:  int(config.WhatsappSettingMaxVideoSize),
+	svc := initApp(workerCtx)
+	app, err := buildApp(workerCtx, svc, withLite())
+	if err != nil {
+		// Lite jobs/ingest may have started inside buildApp before
+		// the failure; Fatal's os.Exit would skip cleanup (L-17).
+		stopLite()
+		logrus.WithError(err).Fatal("Failed to build HTTP server")
+	}
+	// L-17: one Lite cleanup for every restServer exit. stopLite is
+	// once-only: the explicit calls below (listen error, after the
+	// HTTP drain) win, and this defer covers the early returns.
+	defer stopLite()
+
+	var workers sync.WaitGroup
+	if config.ChatwootEnabled {
+		initChatwootForwarding(svc.repo)
+		workers.Go(func() { whatsapp.RunChatwootForwardRetryWorker(workerCtx, svc.repo) })
+	}
+	go websocket.RunHub()
+
+	workers.Go(func() { helpers.SetAutoConnectAfterBooting(workerCtx, svc.App) })
+	startPresencePulseSchedulerIfEnabled(workerCtx, svc.dm)
+
+	// Listen in a goroutine so we can trap SIGINT/SIGTERM and drain the
+	// server cleanly. Without this, Fiber's Listen blocks until the OS
+	// kills the process, leaking the Chatwoot Postgres importer pool and
+	// the chat storage DB connection.
+	listenErr := make(chan error, 1)
+	go func() {
+		listenErr <- app.Listen(config.AppHost+":"+config.AppPort, fiber.ListenConfig{ListenerNetwork: "tcp"})
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	select {
+	case err := <-listenErr:
+		if err != nil {
+			// Lite jobs/ingest started before Listen; Fatalln's
+			// os.Exit would skip the deferred stopLite (L-17).
+			stopLite()
+			logrus.Fatalln("Failed to start: ", err.Error())
+		}
+	case sig := <-sigCh:
+		logrus.Infof("Received %s — shutting down", sig)
 	}
 
-	// Configure proxy settings if trusted proxies are specified
-	if len(config.AppTrustedProxies) > 0 {
-		fiberConfig.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: config.AppTrustedProxies}
-		fiberConfig.ProxyHeader = fiber.HeaderXForwardedHost
+	stopWorkers()
+	// An interrupted scheduled send is recovered on the next boot.
+	select {
+	case <-svc.scheduleDone:
+	case <-time.After(10 * time.Second):
+		logrus.Warn("Timed out waiting for scheduled sends")
 	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := app.ShutdownWithContext(shutdownCtx); err != nil {
+		logrus.Warnf("HTTP server shutdown: %v", err)
+		return // A handler could still be using storage or starting an async send.
+	}
+	// Lite stops after the HTTP drain (no in-flight handler touches
+	// the store after close) and before the chat storage close
+	// (Lite sends read it via the inbox) (L-17).
+	stopLite()
 
-	app := fiber.New(fiberConfig)
+	// Wait for the boot reconnect before taking the final client snapshot.
+	// Keep storage open until already admitted events and deliveries finish.
+	drained := make(chan struct{})
+	go func() {
+		workers.Wait()
+		svc.dm.DisconnectAll()
+		// Even a scheduler that exceeded its grace period can still enqueue
+		// a sent-message write. Stop all producers before waiting on those writes.
+		<-svc.scheduleDone
+		svc.waitSends()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-shutdownCtx.Done():
+		logrus.Warn("Timed out draining WhatsApp clients and workers before exit")
+		return
+	}
+	if err := chatwoot.CloseAllSyncServices(); err != nil {
+		logrus.Warnf("Chatwoot sync close: %v", err)
+	}
+	if err := svc.db.Close(); err != nil {
+		logrus.Warnf("Chat storage close: %v", err)
+	}
+}
+
+// buildOptions tunes buildApp. The zero value is the upstream GOWA
+// surface only, so tests with injected dependencies stay hermetic.
+type buildOptions struct {
+	lite bool
+}
+
+// withLite mounts the Lite /api group and /ws hub (registerLiteAPI).
+// restServer always passes it; buildApp tests do not, so they never
+// open the real Lite store or start its jobs.
+func withLite() func(*buildOptions) {
+	return func(o *buildOptions) { o.lite = true }
+}
+
+// buildApp mounts the production routes without listening or connecting devices.
+func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) (*fiber.App, error) {
+	var opts buildOptions
+	for _, fn := range optFns {
+		fn(&opts)
+	}
+	app := fiber.New(restFiberConfig())
+	dm := svc.dm
 
 	// CORS must precede the static routes so cross-origin UIs (gowa-ui) can
 	// fetch media under /statics and authenticate with the headers below.
@@ -98,9 +212,6 @@ func restServer(_ *cobra.Command, _ []string) {
 	if config.AppDebug {
 		app.Use(logger.New())
 	}
-
-	// Device manager - needed for chatwoot webhook and health check
-	dm := whatsapp.GetDeviceManager()
 
 	// Health check endpoint (public, no auth)
 	// Registered at root path (ignoring AppBasePath) to ensure fixed availability
@@ -118,14 +229,10 @@ func restServer(_ *cobra.Command, _ []string) {
 	// authenticated sync routes registered below.
 	var chatwootHandler *rest.ChatwootHandler
 	if config.ChatwootEnabled {
-		// Auto-provision the inbox, install the per-device client registry, then
-		// start the retry worker (registry before worker — see initChatwootForwarding).
-		initChatwootForwarding(chatStorageRepo)
-
 		if config.ChatwootWebhookAllowUnsigned {
 			logrus.Warn("CHATWOOT_WEBHOOK_ALLOW_UNSIGNED is enabled: Chatwoot webhooks are accepted when the effective secret is empty. Leave this off unless the endpoint is only reachable on a trusted network.")
 		}
-		chatwootHandler = rest.NewChatwootHandler(appUsecase, sendUsecase, messageUsecase, dm, chatStorageRepo)
+		chatwootHandler = rest.NewChatwootHandler(svc.App, svc.Send, svc.Message, dm, svc.repo)
 		webhookPath := "/chatwoot/webhook"
 		if config.AppBasePath != "" {
 			webhookPath = config.AppBasePath + webhookPath
@@ -147,18 +254,14 @@ func restServer(_ *cobra.Command, _ []string) {
 	// existing grants are reconciled and MCP is mounted in its historical location below.
 	accounts, err := parseBasicAuthAccounts(config.AppBasicAuthCredential)
 	if err != nil {
-		logrus.Fatal(err)
+		return nil, err
 	}
-	oauthServer, mcpOAuthRegistered, err := registerMcpOAuth(app, dm, accounts)
+	oauthServer, err := registerMcpOAuth(app, dm, svc.Deps, accounts)
 	if err != nil {
-		logrus.Fatalln("Failed to initialize MCP OAuth: ", err.Error())
+		return nil, fmt.Errorf("initialize MCP OAuth: %w", err)
 	}
 	if oauthServer != nil {
-		defer func() {
-			if err := oauthServer.Close(); err != nil {
-				logrus.Warnf("MCP OAuth storage close: %v", err)
-			}
-		}()
+		app.Hooks().OnPostShutdown(func(error) error { return oauthServer.Close() })
 	}
 
 	if len(accounts) > 0 {
@@ -171,6 +274,7 @@ func restServer(_ *cobra.Command, _ []string) {
 	// unchanged. Non-browser clients that send no Origin or Referer are still
 	// accepted.
 	app.Use(middleware.BrowserOriginGuard())
+	app.Use(middleware.IdempotencyKey())
 
 	// Create base path group or use app directly
 	var apiGroup fiber.Router = app
@@ -178,44 +282,21 @@ func restServer(_ *cobra.Command, _ []string) {
 		apiGroup = app.Group(config.AppBasePath)
 	}
 
-	registerDeviceScopedRoutes := func(r fiber.Router) {
-		rest.InitRestApp(r, appUsecase)
-		rest.InitRestCall(r, callUsecase)
-		rest.InitRestChat(r, chatUsecase)
-		rest.InitRestSend(r, sendUsecase)
-		rest.InitRestSchedule(r, scheduleUsecase)
-		rest.InitRestUser(r, userUsecase)
-		rest.InitRestMessage(r, messageUsecase, sendUsecase)
-		rest.InitRestGroup(r, groupUsecase)
-		rest.InitRestNewsletter(r, newsletterUsecase)
-		websocket.RegisterRoutes(r, appUsecase)
-	}
-
 	// Device management routes (no device_id required)
-	rest.InitRestDevice(apiGroup, deviceUsecase)
+	rest.InitRestDevice(apiGroup, svc.Device)
 
 	// App info (version, limits) for standalone UIs; no device required
-	rest.InitRestAppInfo(apiGroup)
+	rest.InitRestAppInfo(apiGroup, dm)
 
 	// MCP endpoint — same usecase instances as REST, so both surfaces share
 	// one whatsmeow session. With OAuth disabled it keeps the existing global
 	// Basic Auth behavior; OAuth-enabled MCP was already mounted above.
-	if config.McpEnabled && !mcpOAuthRegistered {
-		uimcp.Register(apiGroup, dm, uimcp.Deps{
-			App:        appUsecase,
-			Send:       sendUsecase,
-			Schedule:   scheduleUsecase,
-			Chat:       chatUsecase,
-			User:       userUsecase,
-			Message:    messageUsecase,
-			Group:      groupUsecase,
-			Newsletter: newsletterUsecase,
-		})
+	if config.McpEnabled && oauthServer == nil {
+		uimcp.Register(apiGroup, dm, svc.Deps)
 	}
 
-	// Chatwoot sync + per-device config routes - require authentication (the
-	// webhooks are registered earlier without auth). Registered before
-	// headerDeviceGroup so they are not intercepted by DeviceMiddleware.
+	// Chatwoot sync and per-device configuration require authentication but
+	// select their own device, so mount them before DeviceMiddleware.
 	if config.ChatwootEnabled {
 		apiGroup.Post("/chatwoot/sync", chatwootHandler.SyncHistory)
 		apiGroup.Get("/chatwoot/sync/status", chatwootHandler.SyncStatus)
@@ -227,27 +308,24 @@ func restServer(_ *cobra.Command, _ []string) {
 
 	// Lite API (PR2, spec D1/D3/D20): the ONE mount point for the Lite
 	// backend under /api. Later PRs extend registerLiteAPI; no further
-	// apiGroup mounts for Lite routes belong in restServer. This must
+	// apiGroup mounts for Lite routes belong in buildApp. This must
 	// stay above the device-scoped group (see
 	// TestDeviceGroupIsRegisteredLast). A Lite store failure is NON-FATAL
 	// (fix round 1, Finding 1): the error is logged and the server
 	// continues without the Lite /api group, so a corrupt gowa-lite.db
 	// never removes pre-existing GOWA function (spec D11).
-	liteHub, err := registerLiteAPI(apiGroup)
-	if err != nil {
-		logrus.Warnf("Lite API disabled: failed to initialize Lite store: %v", err)
-	} else {
-		// L-17: one Lite cleanup for every restServer exit — this
-		// defer covers the normal return; the signal branch calls
-		// stopLite explicitly after the HTTP drain (before the
-		// chat-storage close), and the listen-error branch calls it
-		// before Fatalln (os.Exit skips defers). stopLite is
-		// once-only, so the defer is then a no-op.
-		defer stopLite()
-		if liteHub != nil {
+	// Registration is opt-in (withLite) so buildApp tests with injected
+	// dependencies never open the real Lite store or start its jobs;
+	// restServer always passes it, and owns stopLite on every exit.
+	if opts.lite {
+		liteHub, err := registerLiteAPI(apiGroup, svc)
+		if err != nil {
+			logrus.Warnf("Lite API disabled: failed to initialize Lite store: %v", err)
+		} else if liteHub != nil {
 			// Live Lite WS at /ws (PR6): ticket auth, tenant-scoped
 			// subscriptions. Mounted here — before the device-scoped
 			// group — so DeviceMiddleware never intercepts the handshake.
+			// No ticket falls through to the host hub (L-01).
 			app.Get("/ws", liteHub.Handler())
 		}
 	}
@@ -256,73 +334,34 @@ func restServer(_ *cobra.Command, _ []string) {
 	// gowa-ui — a separate project released as one HTML file, served from
 	// the runtime-downloaded copy — moved to "/gowa". Both sit behind
 	// basic auth like the rest of the API surface.
-	uiCtx, uiCancel := context.WithCancel(context.Background())
-	defer uiCancel()
-	registerUIRoute(apiGroup, uiCtx)
+	registerUIRoute(apiGroup, ctx)
 
 	// Device-scoped operations (header-based). This must stay the LAST
 	// registration on apiGroup: Group("") registers a root "use" route that
 	// matches every path, so DeviceMiddleware would also run for anything
 	// mounted after it. TestDeviceGroupIsRegisteredLast pins the order.
 	headerDeviceGroup := apiGroup.Group("", middleware.DeviceMiddleware(dm))
-	registerDeviceScopedRoutes(headerDeviceGroup)
+	registerDeviceScopedRoutes(headerDeviceGroup, svc)
+	return app, nil
+}
 
-	go websocket.RunHub()
-
-	// Set auto reconnect to whatsapp server after booting
-	go helpers.SetAutoConnectAfterBooting(appUsecase)
-
-	// Set auto reconnect checking with a guaranteed client instance
-	startAutoReconnectCheckerIfClientAvailable()
-
-	// Set daily presence pulse scheduler when enabled
-	startPresencePulseSchedulerIfEnabled()
-
-	// Listen in a goroutine so we can trap SIGINT/SIGTERM and drain the
-	// server cleanly. Without this, Fiber's Listen blocks until the OS
-	// kills the process, leaking the Chatwoot Postgres importer pool and
-	// the chat storage DB connection.
-	listenErr := make(chan error, 1)
-	go func() {
-		listenErr <- app.Listen(config.AppHost+":"+config.AppPort, fiber.ListenConfig{ListenerNetwork: "tcp"})
-	}()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	select {
-	case err := <-listenErr:
-		if err != nil {
-			// Lite jobs/ingest started before Listen; Fatalln's
-			// os.Exit would skip the deferred stopLite (L-17).
-			stopLite()
-			logrus.Fatalln("Failed to start: ", err.Error())
-		}
-	case sig := <-sigCh:
-		logrus.Infof("Received %s — shutting down", sig)
-		if scheduleStop != nil {
-			scheduleStop()
-		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := app.ShutdownWithContext(shutdownCtx); err != nil {
-			logrus.Warnf("HTTP server shutdown: %v", err)
-		}
-		// Lite stops after the HTTP drain (no in-flight handler
-		// touches the store after close) and before the chat
-		// storage close (Lite sends read it via the inbox).
-		stopLite()
-		// Release any Chatwoot direct-Postgres importer pools opened by per-device
-		// sync services. Safe when Chatwoot is disabled or none were initialized.
-		if err := chatwoot.CloseAllSyncServices(); err != nil {
-			logrus.Warnf("Chatwoot sync close: %v", err)
-		}
-		if chatStorageDB != nil {
-			if err := chatStorageDB.Close(); err != nil {
-				logrus.Warnf("Chat storage close: %v", err)
-			}
-		}
-	}
+// registerDeviceScopedRoutes mounts the header-device-scoped GOWA
+// routes (X-Device-Id) plus the host /ws hub on r. It must be called
+// LAST in buildApp: r's DeviceMiddleware is a root "use" route that
+// also runs for anything registered after it
+// (TestDeviceGroupIsRegisteredLast), and the host /ws registration
+// must stay behind the Lite hub mount so the L-01 no-ticket
+// fall-through reaches it (TestLiteWsRouteRegistrationOrder).
+func registerDeviceScopedRoutes(r fiber.Router, svc services) {
+	rest.InitRestCall(r, svc.Call)
+	rest.InitRestChat(r, svc.Chat)
+	rest.InitRestSend(r, svc.Send)
+	rest.InitRestSchedule(r, svc.Schedule)
+	rest.InitRestUser(r, svc.User)
+	rest.InitRestMessage(r, svc.Message, svc.Send)
+	rest.InitRestGroup(r, svc.Group)
+	rest.InitRestNewsletter(r, svc.Newsletter)
+	websocket.RegisterRoutes(r, svc.Device)
 }
 
 // liteShutdownOnce makes stopLite run at most once per process: it
@@ -462,7 +501,7 @@ var liteCloseRatingStop func()
 //	public HMAC webhook routes register on api BEFORE authed exists,
 //	or RequireAuth runs ahead of the signature check.
 //	TestWebhookRoutesRegisteredBeforeAuthedGroup pins both orders.
-func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
+func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 	// PR15: every migration run is preceded by a pre-migration
 	// backup (Lite makeBackup in migrate-multi-gateway.ts) — the
 	// hook is set before the store opens, so even the first boot's
@@ -491,7 +530,7 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	utils.RegisterMediaDownloadHooks(tenants.GuardMediaDownload, tenants.RecordMediaDownload)
 	auth := liteservice.NewAuthService(st, tenants)
 	gateways := liteservice.NewGatewayService(st)
-	devices := liteservice.NewDeviceService(st, tenants, deviceUsecase, gateways)
+	devices := liteservice.NewDeviceService(st, tenants, svc.Device, gateways)
 	// Boot guard (spec D6, Lite Task 1.4/S7): ADMIN_PASSCODE is a
 	// first-admin bootstrap credential only. Once a super-admin exists
 	// it is dead — it can neither bootstrap nor log anyone in — so a
@@ -514,8 +553,13 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// delivery without a Lite session got 401 before the signature
 	// check. Only construction moved up; the tenant routes still
 	// register on authed below, and the admin group stays last.
-	inbox := liteservice.NewInboxService(st, tenants, devices, gateways, chatStorageRepo,
-		liteEmbeddedMediaFetcher, liteEmbeddedAvatarFetcher)
+	inbox := liteservice.NewInboxService(st, tenants, devices, gateways, svc.repo,
+		func(ctx context.Context, deviceID, chatJID, messageID string) (string, string, int64, error) {
+			return liteEmbeddedMediaFetcher(ctx, svc.Message, deviceID, chatJID, messageID)
+		},
+		func(ctx context.Context, deviceID, jid string) (string, []byte, error) {
+			return liteEmbeddedAvatarFetcher(ctx, svc.User, deviceID, jid)
+		})
 	hub := litews.NewHub(auth.ConsumeWsTicket, liteservice.NewWsUserResolver(st), liteBridgeStatusProvider(devices))
 	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
 	// device + chat); a hub without a checker denies everything.
@@ -529,7 +573,7 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	liteWSHub = hub
 	liteEventIngest = ingest
 	sendSvc := liteservice.NewSendService(st, tenants, devices, gateways, inbox,
-		sendUsecase, messageUsecase, chatUsecase, hub, liteEmbeddedDeviceContext)
+		svc.Send, svc.Message, svc.Chat, hub, liteEmbeddedDeviceContext)
 	litehandler.RegisterWebhookRoutes(api, ingest, gateways)
 
 	// One shared authed group for the tenant-scoped routes; the admin
@@ -574,7 +618,7 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// duplicated). The startWorker hook is nil here — root.go owns
 	// the worker lifetime (scheduleStop). Mounted on the shared authed
 	// group, BEFORE the admin group (which stays last).
-	liteScheduler := litejobs.NewScheduler(scheduleUsecase, sendUsecase, liteEmbeddedDeviceContext, nil)
+	liteScheduler := litejobs.NewScheduler(svc.Schedule, svc.Send, liteEmbeddedDeviceContext, nil)
 	schedules := liteservice.NewScheduleService(st, devices, liteScheduler, hub)
 	litehandler.RegisterScheduleRoutes(authed, schedules)
 
@@ -602,14 +646,14 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// to GOWA's group usecase (embedded) or the remote gateway's
 	// /group/* endpoints (remote). Mounted on the shared authed group,
 	// BEFORE the admin group (which stays last).
-	groups := liteservice.NewGroupService(st, devices, groupUsecase, userUsecase, liteEmbeddedDeviceContext)
+	groups := liteservice.NewGroupService(st, devices, svc.Group, svc.User, liteEmbeddedDeviceContext)
 	litehandler.RegisterGroupRoutes(authed, groups)
 
 	// Lifecycle + notes + chat state + ratings (PR12): notes, close
 	// ratings, claim/assign/close/release/reopen, archive/pin/block/
 	// clear/delete. Mounted on the shared authed group, BEFORE the
 	// admin group (which stays last).
-	lifecycle := liteservice.NewLifecycleService(st, devices, chatUsecase, liteEmbeddedDeviceContext, hub)
+	lifecycle := liteservice.NewLifecycleService(st, devices, svc.Chat, liteEmbeddedDeviceContext, hub)
 	litehandler.RegisterLifecycleRoutes(authed, lifecycle)
 
 	// Settings + backups (PR15): GOWA server settings, inbox policy,
@@ -772,7 +816,7 @@ func liteBridgeDeviceStatus(state string) string {
 // embedded device via the message usecase (PR5). deviceID is the
 // canonical storage id (a JID); the device manager resolves it to the
 // live instance. The service validated tenancy before calling this.
-func liteEmbeddedMediaFetcher(ctx context.Context, deviceID, chatJID, messageID string) (string, string, int64, error) {
+func liteEmbeddedMediaFetcher(ctx context.Context, messageUsecase domainMessage.IMessageUsecase, deviceID, chatJID, messageID string) (string, string, int64, error) {
 	inst, _, err := whatsapp.GetDeviceManager().ResolveDevice(deviceID)
 	if err != nil {
 		return "", "", 0, err
@@ -788,7 +832,7 @@ func liteEmbeddedMediaFetcher(ctx context.Context, deviceID, chatJID, messageID 
 // liteEmbeddedAvatarFetcher fetches one JID's avatar on the embedded
 // device via the user usecase, then downloads the CDN URL through the
 // SSRF-safe public fetch (PR5). An unset avatar is ErrAvatarNotSet.
-func liteEmbeddedAvatarFetcher(ctx context.Context, deviceID, jid string) (string, []byte, error) {
+func liteEmbeddedAvatarFetcher(ctx context.Context, userUsecase domainUser.IUserUsecase, deviceID, jid string) (string, []byte, error) {
 	inst, _, err := whatsapp.GetDeviceManager().ResolveDevice(deviceID)
 	if err != nil {
 		return "", nil, err
@@ -876,9 +920,10 @@ func newCORSMiddleware() fiber.Handler {
 		}
 	}
 	return cors.New(cors.Config{
-		AllowOrigins: origins,
-		AllowMethods: []string{"GET", "POST", "HEAD", "PUT", "PATCH", "DELETE"},
-		AllowHeaders: []string{"Origin", "Content-Type", "Accept", "Authorization", middleware.DeviceIDHeader},
+		AllowOrigins:  origins,
+		AllowMethods:  []string{"GET", "POST", "HEAD", "PUT", "PATCH", "DELETE"},
+		AllowHeaders:  []string{"Origin", "Content-Type", "Accept", "Authorization", middleware.DeviceIDHeader, "Idempotency-Key", "Mcp-Session-Id", "Mcp-Protocol-Version"},
+		ExposeHeaders: []string{"Mcp-Session-Id"},
 		Next: func(c fiber.Ctx) bool {
 			return oauthAuthorizePath != "" && c.Path() == oauthAuthorizePath
 		},

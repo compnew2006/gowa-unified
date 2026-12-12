@@ -198,15 +198,14 @@ func (f *fakeGroupUsecase) GroupInfo(ctx context.Context, req domainGroup.GroupI
 	if err != nil {
 		return domainGroup.GroupInfoResponse{}, err
 	}
-	info := types.GroupInfo{
-		JID:              mustParseJID(g.jid),
-		GroupName:        types.GroupName{Name: g.name},
-		GroupTopic:       types.GroupTopic{Topic: g.topic},
-		GroupLocked:      types.GroupLocked{IsLocked: g.locked},
-		GroupAnnounce:    types.GroupAnnounce{IsAnnounce: g.announce},
+	return domainGroup.GroupInfoResponse{
+		JID:              g.jid,
+		Name:             g.name,
+		Topic:            g.topic,
+		IsLocked:         g.locked,
+		IsAnnounce:       g.announce,
 		ParticipantCount: len(g.participants),
-	}
-	return domainGroup.GroupInfoResponse{Data: info}, nil
+	}, nil
 }
 
 func (f *fakeGroupUsecase) ManageParticipant(ctx context.Context, req domainGroup.ParticipantRequest) ([]domainGroup.ParticipantStatus, error) {
@@ -240,17 +239,17 @@ func (f *fakeGroupUsecase) GetGroupParticipants(ctx context.Context, req domainG
 	}
 	resp := domainGroup.GetGroupParticipantsResponse{GroupID: g.jid, Name: g.name}
 	for _, p := range g.participants {
-		resp.Participants = append(resp.Participants, domainGroup.GroupParticipant{
+		resp.Data = append(resp.Data, domainGroup.GroupParticipant{
 			JID: p, PhoneNumber: strings.TrimSuffix(p, "@s.whatsapp.net"), DisplayName: "Member " + p,
 		})
 	}
 	return resp, nil
 }
 
-func (f *fakeGroupUsecase) GetGroupRequestParticipants(ctx context.Context, req domainGroup.GetGroupRequestParticipantsRequest) ([]domainGroup.GetGroupRequestParticipantsResponse, error) {
+func (f *fakeGroupUsecase) GetGroupRequestParticipants(ctx context.Context, req domainGroup.GetGroupRequestParticipantsRequest) (domainGroup.GroupJoinRequestsResponse, error) {
 	g, err := f.group(ctx, req.GroupID)
 	if err != nil {
-		return nil, err
+		return domainGroup.GroupJoinRequestsResponse{}, err
 	}
 	out := make([]domainGroup.GetGroupRequestParticipantsResponse, 0, len(g.requests))
 	for _, p := range g.requests {
@@ -260,7 +259,7 @@ func (f *fakeGroupUsecase) GetGroupRequestParticipants(ctx context.Context, req 
 			RequestedAt: time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC),
 		})
 	}
-	return out, nil
+	return domainGroup.GroupJoinRequestsResponse{Data: out}, nil
 }
 
 func (f *fakeGroupUsecase) ManageGroupRequestParticipants(ctx context.Context, req domainGroup.GroupRequestParticipantsRequest) ([]domainGroup.ParticipantStatus, error) {
@@ -406,14 +405,21 @@ func (f *fakeGroupLister) fail(deviceID string, err error) {
 	f.errs[deviceID] = err
 }
 
-func (f *fakeGroupLister) MyListGroups(ctx context.Context) (domainUser.MyListGroupsResponse, error) {
+func (f *fakeGroupLister) MyListGroups(ctx context.Context, _ domainUser.MyListGroupsRequest) (domainUser.MyListGroupsResponse, error) {
 	dev := groupTestDeviceFromCtx(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.errs[dev]; err != nil {
 		return domainUser.MyListGroupsResponse{}, err
 	}
-	return domainUser.MyListGroupsResponse{Data: append([]types.GroupInfo{}, f.groups[dev]...)}, nil
+	out := make([]domainUser.GroupSummary, 0, len(f.groups[dev]))
+	for _, g := range f.groups[dev] {
+		out = append(out, domainUser.GroupSummary{
+			JID: g.JID.String(), Name: g.Name,
+			ParticipantCount: g.ParticipantCount, CreatedAt: g.GroupCreated,
+		})
+	}
+	return domainUser.MyListGroupsResponse{Data: out}, nil
 }
 
 func testGroupInfo(jid, name, topic string, count int, participants ...types.GroupParticipant) types.GroupInfo {
@@ -502,7 +508,8 @@ func TestGroupList(t *testing.T) {
 	require.Len(t, groups, 2)
 	require.Equal(t, groupAlphaJID, groups[0].JID.String())
 	require.Equal(t, "Alpha Group", groups[0].GroupName.Name)
-	require.Equal(t, "Alpha topic", groups[0].GroupTopic.Topic)
+	// v10 group summaries carry no topic; GroupInfo still does.
+	require.Equal(t, "", groups[0].GroupTopic.Topic)
 	require.Equal(t, 3, groups[0].ParticipantCount)
 	require.Equal(t, groupBetaJID, groups[1].JID.String())
 	require.Equal(t, 1, groups[1].ParticipantCount)
@@ -822,14 +829,14 @@ func TestGroupListUnifiedDedupeAcrossDevices(t *testing.T) {
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
 			writeGowaEnvelope(w, map[string]any{"data": []map[string]any{{
-				"JID": groupAlphaJID, "Name": "Alpha Group",
-				"ParticipantCount": 5,
+				"jid": groupAlphaJID, "name": "Alpha Group",
+				"participant_count": 5,
 			}}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -874,14 +881,16 @@ func stubRemoteAlphaGroup(t *testing.T, st *store.Store, tenantA *store.Tenant, 
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
+			// v10 summary shape: no topic on list endpoints.
+			_ = topic
 			writeGowaEnvelope(w, map[string]any{"data": []map[string]any{{
-				"JID": groupAlphaJID, "Name": name, "Topic": topic,
-				"ParticipantCount": count,
+				"jid": groupAlphaJID, "name": name,
+				"participant_count": count,
 			}}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -926,7 +935,7 @@ func TestGroupListUnifiedMergeSyncsEmbeddedName(t *testing.T) {
 	}
 	require.Equal(t, "Alpha Group", alpha.Name)
 	require.Equal(t, "Alpha Group", alpha.Group.GroupName.Name)
-	require.Equal(t, "Alpha topic", alpha.Group.GroupTopic.Topic)
+	require.Equal(t, "", alpha.Group.GroupTopic.Topic) // v10 summary: no topic
 	require.Equal(t, 3, alpha.ParticipantCount)
 }
 
@@ -952,7 +961,7 @@ func TestGroupListUnifiedMergeHigherCountKeepsExistingTopic(t *testing.T) {
 	require.Equal(t, 5, alpha.ParticipantCount) // max(3 embedded, 5 remote)
 	require.Equal(t, "Alpha Group", alpha.Name)
 	require.Equal(t, "Alpha Group", alpha.Group.GroupName.Name)
-	require.Equal(t, "Alpha topic", alpha.Group.GroupTopic.Topic)
+	require.Equal(t, "", alpha.Group.GroupTopic.Topic) // v10 summary: no topic
 }
 
 func TestGroupListUnifiedRemoteFailureIsDeviceError(t *testing.T) {
@@ -967,10 +976,10 @@ func TestGroupListUnifiedRemoteFailureIsDeviceError(t *testing.T) {
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/devices":
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 		case r.Method == http.MethodGet && r.URL.Path == "/user/my/groups":
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "BOOM", "message": "upstream down"})
@@ -1042,16 +1051,16 @@ func TestGroupRemoteList(t *testing.T) {
 
 	remote := newStubGowaServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/devices" {
-			writeGowaEnvelope(w, []map[string]any{{
+			writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{{
 				"id": "remote-1", "jid": "966500000001@s.whatsapp.net",
 				"display_name": "Remote One", "state": "logged_in",
-			}})
+			}}))
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/user/my/groups" {
 			require.Equal(t, "remote-1", r.Header.Get("X-Device-Id"))
 			writeGowaEnvelope(w, map[string]any{"data": []map[string]any{{
-				"JID": groupRemoteJID, "Name": "Remote Group", "ParticipantCount": 4,
+				"jid": groupRemoteJID, "name": "Remote Group", "participant_count": 4,
 			}}})
 			return
 		}

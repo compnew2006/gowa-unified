@@ -76,11 +76,30 @@ type RevokeChange struct {
 }
 
 // GowaWebhookEnvelope is the GOWA webhook body (docs/webhook-payload.md).
+// GOWA v10: device_id is the REST device ID (slot id) and the account
+// JID moved to device_jid; session_id was removed. v9 senders put the
+// account JID in device_id (and session_id). Lite's canonical device
+// identity is the storage JID, so resolution prefers device_jid and
+// falls back to the v9 fields — a v10 remote gateway and a v9 one both
+// ingest under the same identity.
 type GowaWebhookEnvelope struct {
 	Event     string         `json:"event"`
 	DeviceID  string         `json:"device_id"`
+	DeviceJID string         `json:"device_jid"`
 	SessionID string         `json:"session_id"`
 	Payload   map[string]any `json:"payload"`
+}
+
+// CanonicalDeviceID resolves the envelope's device identity (storage
+// JID) across GOWA v9 and v10 senders; "" when none is present.
+func (env GowaWebhookEnvelope) CanonicalDeviceID() string {
+	if id := strings.TrimSpace(env.DeviceJID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(env.DeviceID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(env.SessionID)
 }
 
 // EventIngestOption tunes an EventIngest.
@@ -1085,12 +1104,9 @@ var ErrWebhookMalformed = errors.New("lite events: malformed webhook envelope")
 // onto the normalized path. Unknown event codes are a no-op (the
 // route answers 204).
 func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, env GowaWebhookEnvelope) error {
-	deviceID := strings.TrimSpace(env.DeviceID)
+	deviceID := env.CanonicalDeviceID()
 	if deviceID == "" {
-		deviceID = strings.TrimSpace(env.SessionID)
-	}
-	if deviceID == "" {
-		return fmt.Errorf("%w: webhook envelope has no device_id or session_id", ErrWebhookMalformed)
+		return fmt.Errorf("%w: webhook envelope has no device_jid, device_id or session_id", ErrWebhookMalformed)
 	}
 	// I2: the connection whose secret verified this delivery must own
 	// the device it names — a secret from tenant B never ingests into

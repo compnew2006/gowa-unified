@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 )
 
@@ -455,6 +456,30 @@ type GowaDevice struct {
 	CreatedAt   string `json:"created_at"`
 }
 
+// gowaDeviceList decodes GET /devices results in either gateway
+// shape: v10 wraps the list in pagination.Page {data, pagination}
+// (limit=0 by default, so data still carries every device), while a
+// v9 remote gateway returns the bare array. Dual-shape like the
+// webhook/chats paths, so a v9 gateway stays connectable.
+type gowaDeviceList []GowaDevice
+
+func (l *gowaDeviceList) UnmarshalJSON(data []byte) error {
+	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '{' {
+		var page pagination.Page[GowaDevice]
+		if err := json.Unmarshal(data, &page); err != nil {
+			return err
+		}
+		*l = page.Data
+		return nil
+	}
+	var devices []GowaDevice
+	if err := json.Unmarshal(data, &devices); err != nil {
+		return err
+	}
+	*l = devices
+	return nil
+}
+
 // GowaAppInfo mirrors Lite's GowaAppInfo.
 type GowaAppInfo struct {
 	Version      string `json:"version"`
@@ -873,7 +898,7 @@ func (c *GowaClient) fetchBinary(ctx context.Context, rawURL, deviceID string) (
 // Probe mirrors Lite's probeGowa: GET /devices (8s) + GET /app/info
 // (6s, best-effort). It never returns an error — failures are in the result.
 func (c *GowaClient) Probe(ctx context.Context) ProbeResult {
-	var devices []GowaDevice
+	var devices gowaDeviceList
 	if err := c.fetchWithTimeout(ctx, http.MethodGet, "/devices", nil, nil, &devices, gowaProbeDevicesTimeout); err != nil {
 		if gwErr, ok := err.(*GatewayError); ok {
 			return ProbeResult{OK: false, DevicesCount: 0, Error: gwErr.Msg, Code: gwErr.Code}
@@ -890,14 +915,14 @@ func (c *GowaClient) Probe(ctx context.Context) ProbeResult {
 
 // Device calls against the remote gateway (GOWA REST device surface).
 func (c *GowaClient) ListDevices(ctx context.Context) ([]GowaDevice, error) {
-	var devices []GowaDevice
+	var devices gowaDeviceList
 	if err := c.Fetch(ctx, http.MethodGet, "/devices", nil, nil, &devices); err != nil {
 		return nil, err
 	}
 	if devices == nil {
-		devices = []GowaDevice{}
+		devices = gowaDeviceList{}
 	}
-	return devices, nil
+	return []GowaDevice(devices), nil
 }
 
 func (c *GowaClient) CreateDevice(ctx context.Context, deviceID string) (*GowaDevice, error) {
