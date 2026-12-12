@@ -64,7 +64,7 @@ serves the Lite UI + GOWA API with no extra setup.
 | 21 | PR18 Groups unread badge cleanup — prune cached_messages of removed devices (R-E3 fix) | DONE 2026-12-12 (PR #19, merge 8fcd94b; CI green — Go 2m22s, Frontend 14s) |
 | 22 | PR19 Setup passcode field (D34 fix) | DONE 2026-12-12 (PR #20, merge 2854839; CI green — Go 1m59s, Frontend 11s) |
 | 23 | PR20 GitHub release v0.0.1 prep (D35) | DONE 2026-12-12 (PR #22, merge a4f5ab7; CI green — Go 2m4s, Frontend 21s; tag v0.0.1 pushed, release published with 8 artifacts + 2 checksums) |
-| 24 | PR21 Misc Statuses & Channels unavailable state (D33 fix) | TODO (after PR20 — Instinct local test 2026-12-12 00:55 EET; spec D33) |
+| 24 | PR21 Misc Statuses & Channels unavailable state (D33 fix) | DONE 2026-12-12 (PR #25, merge 96fe352; CI green — Go 2m27s, Frontend 13s; Lite 9366c12) |
 | 25 | PR22 English-only device/account names on creation | TODO (was PR16 — resequenced 2026-12-11, owner order ~22:35 EET) |
 | 26 | PR23 real per-tenant storage limit (disk quota) | TODO (was PR17 — resequenced 2026-12-11, owner order ~22:37 EET) |
 | 27 | PR24 super-admin first-run landing | TODO (was PR18 — resequenced 2026-12-11, owner bug report ~22:47 EET) |
@@ -700,3 +700,7 @@ serves the Lite UI + GOWA API with no extra setup.
   2. Two readme lines falsely claim no releases/tags: line 44 "**Not yet:** no releases or tags are published" and line 229 "release/docker workflows ... present but unused; no tags exist yet" — v0.0.1 is published; correct both (keep the no-live-deploy part of line 44-45, still true).
   3. Quick start missing download/checksum step + binary name (e.g. linux-amd64 artifact `whatsapp_0.0.1_linux_amd64.zip`, checksums.txt) — add.
   4. Licence tension — PENDING OWNER DECISION, do NOT resolve, do NOT change licence text: readme/NOTICE prohibit distribution without a written commercial UI licence while binaries publish on GitHub Releases. Parent flags to owner in 09:00 summary.
+
+**PR21 DONE (PR #25, merge 96fe352, 2026-12-12 ~05:05 EET; CI green Go 2m27s, Frontend 13s)**
+- D33 fixed Lite-side only (Lite 9366c12 pushed; pin both spots; re-vendored; zero Go, no migration, D30 clean): Statuses + Channels tabs show «غير متاح في الإصدار ده» / "Not available in this version", queries enabled:false, no path (incl. header refresh on Calls — review round 1 Important, fixed + scoped re-review GO) fires unimplemented routes; Calls tab loads. No permission expansion, no backend. Lite suite 1111/1111; 24 D29 screenshots; smoke tenant 403/no-auth 401 unchanged (super-admin 404-vs-400 state-dependent fall-through pre-existing, R-M3 follow-up unchanged). Deferred minors: header 0 counter on Calls; substring enabled:false assertion.
+- Next: docs fix PR (Instinct release findings 1-3; finding 4 licence tension pending owner decision, untouched), then PR22 (D21 English-only names).
