@@ -800,3 +800,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **INSTINCT D26 RETEST PASSED 4/4 (2026-12-12 10:45 EET, main a193207) — D26 CLOSED**
 - Minor docs queued after D27 repair: LICENSE-GOWA-LITE evaluation clause source-inspection only vs NOTICE/readme official-binary exception. Unify exact scope source+vendored, --check.
+
+**D27 REPAIR DONE (PR #34, 2026-12-12 ~11:35 EET, CI Go 2m54s Frontend 15s)**
+- 5 failures fixed, pin 3380c82 all spots. Snippet privacy owner decision pending. Next LICENSE text unify, then Phase 0 L-01.
