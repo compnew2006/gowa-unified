@@ -755,3 +755,6 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 - Record only: L-08 SetMaxOpenConns(1) defer split. Verify+queue later: L-15 audit log, L-19 UI served API failed, L-22 disk declared-size fail-open, L-23 webhook replay, L-24 PKs tenant_id.
 - Pending owner product decisions, do NOT implement: L-20 LITE_ENABLED, L-21 base-path, Q3 NOTICE cover Go backend semantics.
 - Final verify add: schedule send-dedup guarantee unverified; audit acceptance + backup-restore + real-send policy.
+
+**OWNER RELEASE DECISION (2026-12-12 09:35 EET, «استنى للفحص النهائي»)**
+- NO v0.0.2 hotfix. Audit fixes merge to main Phase0→1→2. Next release only after Final verify complete + Instinct latest evaluation no open blockers + owner confirms production-ready. Do not tag/publish before that.
