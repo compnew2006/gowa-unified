@@ -688,3 +688,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **NOTICE PIN FIX DONE (PR #23, merge 2eb999f, 2026-12-12 ~04:05 EET; CI green Go 2m53s, Frontend 15s)**
 - `NOTICE.md:20`: `0814ff8` -> full pin `b79c7eeacb8b5d21c4b0ed5f867f7fcf28b9409b`, byte-identical in all three spots (NOTICE, `scripts/rebuild-lite-ui.sh` PINNED_COMMIT, `lite-ci.yml` ref). One file, 1+/1-. License split unchanged. Reviewer GO 0/0/0. Outside feature-queue numbering.
 - Next: `.env.example` Lite vars PR, then PR21 (D33).
+
+**.ENV.EXAMPLE LITE VARS DONE (PR #24, merge 6763737, 2026-12-12 ~04:10 EET; CI green Go 2m36s, Frontend 18s)**
+- All 10 Lite vars (8 readme rows) documented in `src/.env.example` with code-verified defaults; none invented, secrets empty. Key finding documented in both files: Lite vars read process env only (`os.Getenv`); Viper-loaded `.env` does not populate process env (direct run: `.env`-only vars have no effect; shipped Compose passes `src/.env` as `env_file`, so under Compose they work). Readme Configuration sentence fixed. Reviewer GO-WITH-MINORS (minor 1 Compose qualification fixed + scoped re-review GO; minors 2-3 deferred to final triage: LITE_DB_PATH absolute-path note, allowlist hostname shorthand). Outside feature-queue numbering.
+- Next: PR21 (D33 misc Statuses & Channels unavailable state).
