@@ -19,6 +19,14 @@
 //   - every event is tenant-scoped: a client only ever receives events
 //     for its own tenant. The platform super-admin owns no tenant's
 //     devices and receives no tenant events.
+//   - content-bearing frames (audit L-31) are additionally filtered
+//     per recipient through ContentFilter: a plain agent receives a
+//     redacted frame (content fields emptied, metadata kept, so list
+//     refresh/unread still work) for chats that are unassigned,
+//     assigned to someone else, or closed — the same rule the chat
+//     list snippet and the messages endpoint apply. A hub with no
+//     filter wired redacts content frames for everyone (fail closed,
+//     like PresenceChecker).
 //   - the session behind the ticket is revalidated for the life of
 //     the socket (audit L-11): the ticket consumer returns a
 //     SessionCheck closure and the hub re-runs it every
@@ -31,6 +39,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"sync"
 	"time"
 
@@ -55,6 +64,13 @@ type WsUser struct {
 	TenantID     *string
 	IsSuperAdmin bool
 	IsActive     bool
+	// SupervisorView is the chat-content supervisor flag (admin role
+	// or chats:view_all), resolved once at connect by the
+	// UserResolver for the L-31 content filter. Staleness is bounded
+	// by L-11: a user-level role/device-access change deletes the
+	// session rows, so the socket closes within one
+	// RevalidateInterval and the flag is recomputed on reconnect.
+	SupervisorView bool
 }
 
 // BridgeConnection is one upstream connection in a BRIDGE_STATUS frame.
@@ -93,6 +109,16 @@ type StatusProvider func(ctx context.Context, user *WsUser) (BridgeStatus, error
 // PresenceChecker authorizes a presence frame: the user must be allowed
 // on the device and allowed to read the chat.
 type PresenceChecker func(ctx context.Context, user *WsUser, connectionID, deviceID, chatJID string) bool
+
+// ContentFilter decides, once per broadcast of a content-bearing
+// frame, which recipients get a replacement (redacted) frame instead
+// of the original (audit L-31). It receives every recipient of the
+// tenant so the assignment lookup happens once per event, not once
+// per recipient. A user id absent from the returned map receives the
+// original frame; a nil map means nobody is filtered. The service
+// layer implements it over the shared chat-content predicate; the
+// hub only knows frame shapes, never the access rule.
+type ContentFilter func(tenantID string, event WsEvent, recipients []*WsUser) map[int64]WsEvent
 
 // Broadcaster is what services use to fan events out to WS clients.
 type Broadcaster interface {
@@ -146,6 +172,9 @@ type Hub struct {
 	RevalidateInterval time.Duration
 	// PresenceChecker authorizes presence frames; nil denies all.
 	PresenceChecker PresenceChecker
+	// ContentFilter redacts content-bearing frames per recipient
+	// (L-31); nil redacts them for every recipient (fail closed).
+	ContentFilter ContentFilter
 
 	mu       sync.Mutex
 	clients  map[*client]struct{}
@@ -441,9 +470,117 @@ func mustMarshal(v any) []byte {
 	return data
 }
 
+// contentEventCodes are the broadcast frames that carry chat
+// content (audit L-31 inventory). Every other broadcast frame is
+// metadata-only by construction: MESSAGE_REVOKED /
+// CONVERSATION_NOTE_UPDATED / CHAT_UPDATED / SCHEDULE_UPDATED carry
+// ids and an action, DEVICE_* carry no chat, BRIDGE_STATUS and
+// CHAT_VIEWERS never go through Broadcast. MESSAGE is the
+// business-hours away reply (full text); CHAT_LIFECYCLE_UPDATED
+// carries the lifecycle event's free-text note.
+var contentEventCodes = map[string]bool{
+	"MESSAGE_RECEIVED":       true,
+	"MESSAGE_EDITED":         true,
+	"MESSAGE":                true,
+	"MESSAGE_REACTION":       true,
+	"CHAT_LIFECYCLE_UPDATED": true,
+}
+
+// IsContentEvent reports whether a frame code carries chat content
+// and must pass the L-31 per-recipient filter.
+func IsContentEvent(code string) bool { return contentEventCodes[code] }
+
+// RedactContentEvent returns a copy of a content-bearing frame with
+// the content fields emptied and content_redacted/redaction_reason
+// set, preserving the metadata the UI needs to refresh the chat
+// list and unread counts (chat, message id, timestamp, sender,
+// media type). The Lite UI already understands this shape:
+// extractWsIncomingMessage refuses to patch a content_redacted
+// frame (falling back to query invalidation) and notifications
+// blank the body. The original event and its result map are never
+// mutated — other recipients may still get the full frame.
+func RedactContentEvent(event WsEvent, reason string) WsEvent {
+	result, ok := event.Result.(map[string]any)
+	if !ok {
+		// No map payload to scrub: drop the payload entirely
+		// rather than risk leaking an unrecognized shape.
+		event.Result = map[string]any{
+			"content_redacted": true,
+			"redaction_reason": reason,
+		}
+		return event
+	}
+	redacted := make(map[string]any, len(result)+2)
+	for k, v := range result {
+		redacted[k] = v
+	}
+	switch event.Code {
+	case "MESSAGE_REACTION":
+		redacted["emoji"] = ""
+		redacted["sender_display_name"] = ""
+	case "CHAT_LIFECYCLE_UPDATED":
+		// The assignment summary stays (the UI's lifecycle map and
+		// list tabs need status/assignee); only the event's
+		// free-text note is content, mirroring GetLifecycle.
+		if ev, present := redacted["event"]; present {
+			redacted["event"] = blankNoteField(ev)
+		}
+	default: // MESSAGE_RECEIVED / MESSAGE_EDITED / MESSAGE
+		redacted["content"] = ""
+		redacted["filename"] = ""
+		redacted["url"] = ""
+		redacted["file_length"] = 0
+		delete(redacted, "context_metadata")
+	}
+	redacted["content_redacted"] = true
+	redacted["redaction_reason"] = reason
+	event.Result = redacted
+	return event
+}
+
+// blankNoteField copies a lifecycle-event payload with its Note
+// blanked. The service broadcasts the store struct (or a map in
+// tests); the hub cannot import the store, so the copy is made
+// structurally. An unrecognized shape is dropped to nil — fail
+// closed, never pass an unscrubbed payload through.
+func blankNoteField(ev any) any {
+	if ev == nil {
+		return nil
+	}
+	if m, ok := ev.(map[string]any); ok {
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		cp["note"] = ""
+		return cp
+	}
+	v := reflect.ValueOf(ev)
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	cp := reflect.New(v.Type())
+	cp.Elem().Set(v)
+	note := cp.Elem().FieldByName("Note")
+	if !note.IsValid() || note.Kind() != reflect.String || !note.CanSet() {
+		return nil
+	}
+	note.SetString("")
+	return cp.Interface()
+}
+
 // Broadcast delivers an event to every connected client of the owning
 // tenant. MESSAGE_REACTION bypasses the batch queue (Lite: reactions
 // are latency-sensitive); other events accumulate for the flush.
+// Content-bearing frames pass the L-31 ContentFilter once for the
+// whole recipient set; with no filter wired they are redacted for
+// everyone (fail closed).
 func (h *Hub) Broadcast(tenantID string, event WsEvent) {
 	h.mu.Lock()
 	targets := make([]*client, 0, len(h.clients))
@@ -453,13 +590,33 @@ func (h *Hub) Broadcast(tenantID string, event WsEvent) {
 		}
 	}
 	h.mu.Unlock()
+	var replacements map[int64]WsEvent
+	if IsContentEvent(event.Code) && len(targets) > 0 {
+		if h.ContentFilter == nil {
+			redacted := RedactContentEvent(event, "pending")
+			replacements = make(map[int64]WsEvent, len(targets))
+			for _, cl := range targets {
+				replacements[cl.user.ID] = redacted
+			}
+		} else {
+			recipients := make([]*WsUser, 0, len(targets))
+			for _, cl := range targets {
+				recipients = append(recipients, cl.user)
+			}
+			replacements = h.ContentFilter(tenantID, event, recipients)
+		}
+	}
 	for _, cl := range targets {
-		if event.Code == "MESSAGE_REACTION" {
-			cl.sendNow(event)
+		frame := event
+		if r, ok := replacements[cl.user.ID]; ok {
+			frame = r
+		}
+		if frame.Code == "MESSAGE_REACTION" {
+			cl.sendNow(frame)
 			continue
 		}
 		cl.mu.Lock()
-		cl.pending = append(cl.pending, event)
+		cl.pending = append(cl.pending, frame)
 		flush := len(cl.pending) >= h.BatchMax
 		cl.mu.Unlock()
 		if flush {

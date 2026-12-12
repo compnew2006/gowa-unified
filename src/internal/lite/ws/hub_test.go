@@ -43,6 +43,7 @@ func testHub(t *testing.T) (*Hub, *testUsers, func(int64) string) {
 		1: {ID: 1, Username: "alice", DisplayName: "Alice", TenantID: strptr("tnt_a"), IsActive: true},
 		2: {ID: 2, Username: "bob", DisplayName: "Bob", TenantID: strptr("tnt_b"), IsActive: true},
 		3: {ID: 3, Username: "root", DisplayName: "Root", TenantID: nil, IsSuperAdmin: true, IsActive: true},
+		4: {ID: 4, Username: "carol", DisplayName: "Carol", TenantID: strptr("tnt_a"), IsActive: true},
 	}}
 	// Single-use tickets bound to a session, like the real
 	// AuthService.IssueWsTicket / ConsumeWsTicket (30s TTL, one
@@ -532,4 +533,66 @@ func TestWsNilSessionCheckRejected(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 	}
 	require.Equal(t, 0, hub.ClientCount())
+}
+
+// L-31: a content-bearing broadcast is filtered per recipient —
+// the replacement frame goes only to the user the filter names,
+// everyone else in the tenant gets the original, and other tenants
+// get nothing. On the pre-fix hub both tenant clients received the
+// full content.
+func TestWsBroadcastContentFilterPerRecipient(t *testing.T) {
+	hub, _, issue := testHub(t)
+	hub.ContentFilter = func(tenantID string, event WsEvent, recipients []*WsUser) map[int64]WsEvent {
+		require.Equal(t, "tnt_a", tenantID)
+		require.Len(t, recipients, 2, "one filter call for the whole recipient set")
+		return map[int64]WsEvent{4: RedactContentEvent(event, "assigned_other")}
+	}
+	url, _ := testApp(t, hub)
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+	connC := dialWS(t, url, issue(4))
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connC).Code)
+	connB := dialWS(t, url, "good-b")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connB).Code)
+
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_RECEIVED", DeviceID: "111@s.whatsapp.net",
+		Result: map[string]any{"id": "m1", "chat_jid": "333@s.whatsapp.net", "content": "secret text"}})
+
+	full := readRaw(t, connA)
+	require.Equal(t, "secret text", full["result"].(map[string]any)["content"])
+	redacted := readRaw(t, connC)
+	result := redacted["result"].(map[string]any)
+	require.Equal(t, "", result["content"])
+	require.Equal(t, true, result["content_redacted"])
+	require.Equal(t, "assigned_other", result["redaction_reason"])
+	require.Equal(t, "m1", result["id"], "metadata survives for list/unread refresh")
+
+	// Cross-tenant: nothing at all.
+	_ = connB.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, err := connB.ReadMessage()
+	require.Error(t, err, "tenant B must not receive tenant A's event")
+}
+
+// L-31 fail-closed: a hub with no ContentFilter wired redacts
+// content-bearing frames for every recipient (like the nil
+// PresenceChecker), while metadata-only frames pass through.
+func TestWsBroadcastNilContentFilterRedacts(t *testing.T) {
+	hub, _, _ := testHub(t)
+	require.Nil(t, hub.ContentFilter)
+	url, _ := testApp(t, hub)
+	conn := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, conn).Code)
+
+	hub.Broadcast("tnt_a", WsEvent{Code: "MESSAGE_EDITED", DeviceID: "111@s.whatsapp.net",
+		Result: map[string]any{"id": "m1", "chat_jid": "333@s.whatsapp.net", "content": "secret text"}})
+	result := readRaw(t, conn)["result"].(map[string]any)
+	require.Equal(t, "", result["content"])
+	require.Equal(t, true, result["content_redacted"])
+
+	hub.Broadcast("tnt_a", WsEvent{Code: "CHAT_UPDATED", Message: "deleted",
+		Result: map[string]any{"chat_jid": "333@s.whatsapp.net"}})
+	frame := readRaw(t, conn)
+	require.Equal(t, "CHAT_UPDATED", frame["code"])
+	_, redacted := frame["result"].(map[string]any)["content_redacted"]
+	require.False(t, redacted, "metadata-only frames are not redacted")
 }
