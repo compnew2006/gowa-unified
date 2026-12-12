@@ -92,6 +92,11 @@ func TestWriteErrorMappedErrorsUnchanged(t *testing.T) {
 		{"send in progress wrapped", fmt.Errorf("send key-1: %w", service.ErrSendInProgress),
 			http.StatusConflict, "SEND_ALREADY_IN_PROGRESS",
 			"send key-1: lite send: send already in progress"},
+		// Same exception: the wrap carries only the caller's own
+		// idempotency key, so echoing it back is acceptable.
+		{"idempotency conflict wrapped", fmt.Errorf("send key-1: %w", service.ErrIdempotencyConflict),
+			http.StatusConflict, "IDEMPOTENCY_KEY_CONFLICT",
+			"send key-1: lite send: idempotency key belongs to a different send"},
 		{"forbidden", service.ErrForbidden, http.StatusForbidden, "FORBIDDEN", "forbidden"},
 	}
 	for _, tc := range cases {
@@ -104,4 +109,21 @@ func TestWriteErrorMappedErrorsUnchanged(t *testing.T) {
 			require.Empty(t, logged)
 		})
 	}
+}
+
+// L-07 review blocker: a mapped sentinel joined with a raw internal
+// error (service.DeleteUser joins ErrCannotDeleteSelf with whatever
+// guardLastAdmin hit, e.g. a DB error) must render only the
+// sentinel's fixed message — err.Error() would leak the raw half.
+func TestWriteErrorJoinedSentinelDoesNotLeakRaw(t *testing.T) {
+	joined := errors.Join(service.ErrCannotDeleteSelf,
+		errors.New("sqlite: SELECT secret FROM users failed at /var/lib/gowa/lite.db: RAW_JOIN_MARKER"))
+	status, body, decoded, _ := runWriteError(t, joined)
+
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Equal(t, "CANNOT_DELETE_SELF", decoded["code"])
+	require.Equal(t, service.ErrCannotDeleteSelf.Error(), decoded["message"])
+	require.NotContains(t, body, "RAW_JOIN_MARKER")
+	require.NotContains(t, body, "sqlite")
+	require.NotContains(t, body, "/var/lib/gowa")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -939,9 +940,23 @@ func (s *LifecycleService) BulkLifecycle(ctx context.Context, user *store.Sessio
 			res, err = s.ReopenChat(ctx, user, it.DeviceID, it.ChatJID, it.ConnectionID, opts)
 		}
 		if err != nil {
+			code := bulkFailureCode(err)
+			message := err.Error()
+			if code == "INTERNAL_ERROR" {
+				// L-07: never render the raw internal error in a
+				// per-item failure (same generic message as
+				// writeError's 500); log the detail server-side.
+				// No intended message is lost: PolicyError (the
+				// Arabic policy refusals) is produced only by
+				// EnforceInboxPolicyBeforeSend on the send path —
+				// bulk close/release/assign/reopen never return it.
+				log.Printf("lite lifecycle: bulk %s failed for device %s chat %s: %v",
+					action, it.DeviceID, it.ChatJID, err)
+				message = "حدث خطأ داخلي في الخادم"
+			}
 			out.Failed = append(out.Failed, BulkLifecycleFailure{
 				DeviceID: it.DeviceID, ChatJID: it.ChatJID,
-				Code: bulkFailureCode(err), Message: err.Error(),
+				Code: code, Message: message,
 			})
 			continue
 		}
