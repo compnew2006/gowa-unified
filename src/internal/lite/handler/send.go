@@ -30,7 +30,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			return err
 		}
 		res, err := svc.SendText(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
 			body.Message, body.ReplyMessageID, body.IdempotencyKey)
 		if err != nil {
 			return writeError(c, err)
@@ -55,7 +55,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			})
 		}
 		res, err := svc.SendMedia(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
 			service.MediaUpload{
 				File:     fh,
 				Filename: fh.Filename,
@@ -84,8 +84,8 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			return err
 		}
 		res, err := svc.ReactToMessage(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
-			c.Params("messageId"), body.Emoji)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
+			decodedParam(c, "messageId"), body.Emoji)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -96,8 +96,8 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 
 	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/revoke", service.RequireAnyPermission("chats:revoke", "chats:revoke_own"), func(c fiber.Ctx) error {
 		res, err := svc.RevokeMessage(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
-			c.Params("messageId"))
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
+			decodedParam(c, "messageId"))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -126,8 +126,8 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			})
 		}
 		res, err := svc.ForwardMessage(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c),
-			c.Params("messageId"),
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
+			decodedParam(c, "messageId"),
 			body.TargetDeviceID, body.TargetJID, body.TargetConnection,
 			body.Content, body.MediaType, body.Filename, body.IdempotencyKey)
 		if err != nil {
@@ -151,7 +151,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			return err
 		}
 		res, err := svc.RequestHistory(c.Context(), userID,
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), body.Count)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.Count)
 		if err != nil {
 			return writeError(c, err)
 		}

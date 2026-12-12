@@ -332,3 +332,100 @@ func TestInboxMediaProxyRoundTrip(t *testing.T) {
 	require.Equal(t, "image/png", header.Get("Content-Type"))
 	require.Equal(t, pngBuf.Bytes(), raw)
 }
+
+// D27 repair (Instinct PR26 failures 2/4/5): has_media must filter
+// the chat list, pagination total/offset must reflect all chats (not
+// just the fetched page), and percent-encoded JIDs (%40, as the Lite
+// UI sends via encodeURIComponent) must resolve like literal ones.
+func TestInboxD27MediaPaginationEncodedJID(t *testing.T) {
+	st := openTestStore(t)
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := chatstorage.NewStorageRepository(db)
+	require.NoError(t, repo.InitializeSchema())
+
+	fake := newHandlerFakeDevices()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Six chats; only the last has a media message, the rest text.
+	for i := 0; i < 6; i++ {
+		jid := fmt.Sprintf("333333333%d@s.whatsapp.net", i)
+		require.NoError(t, repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: hInboxDevA, JID: jid, Name: fmt.Sprintf("QA %02d", i),
+			LastMessageTime: now.Add(-time.Duration(i) * time.Hour), CreatedAt: now, UpdatedAt: now,
+		}))
+		msg := &domainChatStorage.Message{
+			ID: fmt.Sprintf("d27m%d", i), ChatJID: jid, DeviceID: hInboxDevA, Sender: jid,
+			Content: "text", Timestamp: now, CreatedAt: now, UpdatedAt: now,
+		}
+		if i == 5 {
+			msg.MediaType = "image"
+			msg.Content = ""
+		}
+		require.NoError(t, repo.StoreMessage(msg))
+	}
+	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
+
+	app := testInboxApp(t, st, fake, repo)
+	tokenA := mustTenantAdmin(t, app, st, 0, "inbox-d27")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantA, "Line A"))
+
+	page := func(path string) (map[string]any, []any, map[string]any) {
+		status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
+		require.Equal(t, http.StatusOK, status, "body: %v", body)
+		results, _ := body["results"].(map[string]any)
+		data, _ := results["data"].([]any)
+		pagination, _ := results["pagination"].(map[string]any)
+		return results, data, pagination
+	}
+
+	// Pagination: limit=2 of 6 → total 6, has_more; offset=4 → last 2.
+	results, data, pagination := page("/api/unified/chats?limit=2&offset=0")
+	require.Len(t, data, 2)
+	require.Equal(t, float64(6), results["total"])
+	require.Equal(t, float64(6), pagination["total"])
+	require.Equal(t, true, pagination["has_more"])
+	require.Equal(t, float64(2), pagination["next_offset"])
+	_, data, pagination = page("/api/unified/chats?limit=2&offset=4")
+	require.Len(t, data, 2, "offset page must not be empty")
+	require.Equal(t, float64(6), pagination["total"])
+	require.Equal(t, false, pagination["has_more"])
+
+	// Media only: only the image chat survives, total counts it alone.
+	results, data, pagination = page("/api/unified/chats?limit=100&has_media=true")
+	require.Len(t, data, 1, "has_media must drop text-only chats")
+	require.Equal(t, float64(1), results["total"])
+	require.Equal(t, float64(1), pagination["total"])
+	row, _ := data[0].(map[string]any)
+	require.Equal(t, "3333333335@s.whatsapp.net", row["jid"])
+
+	// Encoded JIDs: %40 in device and chat params resolves (200),
+	// exactly like the literal form.
+	enc := "/api/unified/chats/1111111111%40s.whatsapp.net/3333333330%40s.whatsapp.net/messages?limit=50"
+	status, body, _ := doReq(t, app, "GET", enc, nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	data, _ = results["data"].([]any)
+	require.Len(t, data, 1)
+
+	// Encoded favourite mutation hits the same chat (not a phantom).
+	status, body, _ = doReq(t, app, "POST",
+		"/api/unified/chats/1111111111%40s.whatsapp.net/3333333330%40s.whatsapp.net/favourite",
+		map[string]any{"favourite": true}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	_, data, _ = page("/api/unified/chats?limit=100")
+	found := false
+	for _, r := range data {
+		row, _ := r.(map[string]any)
+		if row["jid"] == "3333333330@s.whatsapp.net" {
+			found = true
+			require.Equal(t, true, row["is_favourite"])
+		}
+	}
+	require.True(t, found)
+}

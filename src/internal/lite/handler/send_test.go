@@ -361,3 +361,15 @@ func mustAgentTokenForSend(t *testing.T, st *store.Store, app *fiber.App, adminT
 	require.NoError(t, err)
 	return loginAs(t, app, "send-agent", "password123")
 }
+
+// D27 repair (Instinct PR26 failure 5): history with percent-encoded
+// JIDs (%40, as Chrome/Lite UI sends) must resolve like literal @.
+func TestSendHistoryEncodedJID(t *testing.T) {
+	_, _, _, _, app, tokenA, _ := seedSendEnv(t)
+	status, body, _ := doReq(t, app, "POST",
+		"/api/unified/chats/1111111111%40s.whatsapp.net/3333333333%40s.whatsapp.net/history",
+		map[string]any{"count": 10}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	require.Equal(t, hInboxChatA1, results["chat_jid"])
+}
