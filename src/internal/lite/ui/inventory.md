@@ -353,3 +353,16 @@ full-replace — the UI sends every field, including the current
 | PUT | `/api/admin/tenants/:id/plan` | auth: session; super-admin only |
 | PUT | `/api/admin/tenants/:id/expiry` | auth: session; super-admin only |
 | DELETE | `/api/admin/tenants/:id` | auth: session; super-admin only |
+
+## Settings sections by task (PR25, D26)
+
+No API route/call changes. Frontend routes only: the stacked
+`/settings` page split into routed sections — `/settings`
+(server connections), `/settings/canned` (canned replies),
+`/settings/business-hours` (per-account business hours, reusing the
+account-workspace panel + the existing
+`GET|PUT /api/accounts/:deviceId/business-hours` above; tab/route
+gated `accounts:write` as in the workspace), `/settings/inbox`
+(inbox policy) — beside the existing `/settings/users` (team) and
+`/settings/roles`. Section visibility reuses the existing
+permission gates; nothing widened.
