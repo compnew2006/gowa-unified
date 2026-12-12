@@ -428,3 +428,5 @@
 > **تحديث 12 ديسمبر 12:54 EET:** L-04/L-26 اتدمج في PR #38 (دمج `0961b33`، CI أخضر): المفتاح لا يتولد/يُستبدل بصمت، نسخة مفتاح مقترنة بكل backup ومتحقق منها ضد الـsnapshot، صلاحيات DB/backups مضيقة، وrestore drill ناجح. التالي L-02 بوابة صلاحيات bulk-lifecycle.
 
 > **تحديث 12 ديسمبر 13:09 EET:** L-02 اتدمج في PR #39 (دمج `12b6442`، CI أخضر)، وبكده Phase 0 خلصت. التالي Phase 1: L-03 claim+persist في transaction واحدة وتوصيل purge jobs.
+
+> **تحديث 12 ديسمبر 13:41 EET:** L-03 اتدمج في PR #40 (دمج `16c19ad`، CI أخضر Go 2m26s/Frontend 24s بعد إعادة تشغيل): claim + فحص tombstone + persist بقوا transaction واحدة، وأي فشل persist يرجّع الـclaim عشان إعادة التسليم تنجح مرة واحدة؛ purge للـfingerprints/idempotency المنتهية بيشتغل مع Start وكل ساعة. أول CI وقع في `TestScheduleInboxRoutes` غير المرتبط، وعدّى standalone ‏20 مرة وإعادة CI خضراء — متسجل كـflake. التالي تصحيح توثيق استرجاع L-04 ثم L-05.
