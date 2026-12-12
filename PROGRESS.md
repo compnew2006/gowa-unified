@@ -692,3 +692,11 @@ serves the Lite UI + GOWA API with no extra setup.
 **.ENV.EXAMPLE LITE VARS DONE (PR #24, merge 6763737, 2026-12-12 ~04:10 EET; CI green Go 2m36s, Frontend 18s)**
 - All 10 Lite vars (8 readme rows) documented in `src/.env.example` with code-verified defaults; none invented, secrets empty. Key finding documented in both files: Lite vars read process env only (`os.Getenv`); Viper-loaded `.env` does not populate process env (direct run: `.env`-only vars have no effect; shipped Compose passes `src/.env` as `env_file`, so under Compose they work). Readme Configuration sentence fixed. Reviewer GO-WITH-MINORS (minor 1 Compose qualification fixed + scoped re-review GO; minors 2-3 deferred to final triage: LITE_DB_PATH absolute-path note, allowlist hostname shorthand). Outside feature-queue numbering.
 - Next: PR21 (D33 misc Statuses & Channels unavailable state).
+
+**INSTINCT RELEASE EVALUATION + DOC FINDINGS QUEUED (2026-12-12 ~04:16 EET, parent relay)**
+- Instinct evaluated published v0.0.1: PASSED all 4 D35 items — D35 CLOSED. PR19 (D34) already passed earlier.
+- Four doc findings (STATE.md open item 12) queued as ONE docs fix PR after PR21 (outside feature numbering, Ponytail-full, no live deploy):
+  1. Stale `readme.md` inside the release zip — packaging must carry the current readme (verify GoReleaser files/archive config in release.yml; note release.yml is GOWA-owned — D30 exception already granted for PR20 release config; a packaging-files change there is the same release-config scope, record it in the PR).
+  2. Two readme lines falsely claim no releases/tags: line 44 "**Not yet:** no releases or tags are published" and line 229 "release/docker workflows ... present but unused; no tags exist yet" — v0.0.1 is published; correct both (keep the no-live-deploy part of line 44-45, still true).
+  3. Quick start missing download/checksum step + binary name (e.g. linux-amd64 artifact `whatsapp_0.0.1_linux_amd64.zip`, checksums.txt) — add.
+  4. Licence tension — PENDING OWNER DECISION, do NOT resolve, do NOT change licence text: readme/NOTICE prohibit distribution without a written commercial UI licence while binaries publish on GitHub Releases. Parent flags to owner in 09:00 summary.
