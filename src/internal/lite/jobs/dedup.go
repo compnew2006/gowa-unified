@@ -55,7 +55,7 @@ const (
 	DefaultDedupInterval     = 15 * time.Minute
 	DefaultDedupStartupDelay = 5 * time.Minute
 	dedupRecentWindow        = 60 * time.Second
-	dedupBackupRandomBytes   = 8
+	dedupTempRandomBytes     = 8
 )
 
 // DedupSweepResult is one sweep's counts (Lite's
@@ -86,6 +86,11 @@ type DedupJob struct {
 	running    bool // overlap guard: a concurrent sweep is a no-op
 	timer      *time.Timer
 	generation uint64 // invalidates a previous Start's reschedule chain
+	// wg counts armed timer firings: Add(1) when a firing is armed,
+	// Done when it finishes or when stopLocked disarms it before it
+	// fires. Stop waits on it so shutdown never returns while a
+	// tick is still mutating files (L-09; ingest/rating pattern).
+	wg sync.WaitGroup
 }
 
 // DedupOption tunes a DedupJob. Only DryRun is normally set by
@@ -139,6 +144,7 @@ func (j *DedupJob) Start(ctx context.Context) func() {
 	j.stopLocked()
 	j.generation++
 	gen := j.generation
+	j.wg.Add(1)
 	j.timer = time.AfterFunc(j.startupDelay, func() { j.tickLoop(ctx, gen) })
 	return j.Stop
 }
@@ -147,25 +153,36 @@ func (j *DedupJob) Start(ctx context.Context) func() {
 // — unless Stop (or a re-Start) invalidated this chain in the
 // meantime. One self-rescheduling timer, no goroutine to leak.
 func (j *DedupJob) tickLoop(ctx context.Context, gen uint64) {
+	defer j.wg.Done()
 	j.tick(ctx)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {
+		j.wg.Add(1)
 		j.timer = time.AfterFunc(j.interval, func() { j.tickLoop(ctx, gen) })
 	}
 }
 
-// Stop disarms the timers. Safe to call repeatedly and before Start.
+// Stop disarms the timers and waits for a tick already running to
+// finish, so shutdown never returns while a sweep is still
+// mutating files (L-09 — same drain contract as EventIngest.Stop
+// and the rating ticker's stop). Safe to call repeatedly and
+// before Start. Not safe to call from inside a tick (it would wait
+// for itself) or concurrently with Start. A direct Sweep call is
+// the caller's own goroutine and is not waited on.
 func (j *DedupJob) Stop() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.stopLocked()
+	j.mu.Unlock() // tickLoop/Sweep need mu; never wait holding it
+	j.wg.Wait()
 }
 
 func (j *DedupJob) stopLocked() {
 	j.generation++
 	if j.timer != nil {
-		j.timer.Stop()
+		if j.timer.Stop() {
+			j.wg.Done() // disarmed before firing: balance its Add
+		}
 		j.timer = nil
 	}
 }
@@ -173,6 +190,9 @@ func (j *DedupJob) stopLocked() {
 // tick is one timer firing: dir check, sole-tenant check, sweep.
 // It never throws — a failure is logged and the next tick retries.
 func (j *DedupJob) tick(ctx context.Context) {
+	if dedupTestHook != nil {
+		dedupTestHook("tick")
+	}
 	if _, err := os.Stat(j.dir); err != nil {
 		log.Printf("[media-dedup] dir missing, skipping")
 		return
@@ -488,13 +508,23 @@ func hashFile(filePath string) (string, error) {
 }
 
 // linkDuplicateToCanonical replaces the duplicate with a hardlink to
-// the canonical copy (Lite's function, same name). It never deletes
-// the last copy of any content: the canonical's bytes are verified
-// (size + SHA-256) before anything is unlinked, the duplicate is
-// renamed to a same-directory backup before linking so a failed
-// link can never destroy the sole copy of its bytes, and the link
-// is re-hashed after creation — on any failure the backup is
-// restored. A failed link leaves the file untouched.
+// the canonical copy (Lite's function, same name). Crash-safe order
+// (L-09): the canonical's bytes are verified (size + SHA-256) first,
+// then the hardlink is created under a temp name in the duplicate's
+// directory and re-hashed, and only then renamed over the duplicate
+// — an atomic same-directory replace. The duplicate path therefore
+// exists at every instant and always holds either its original bytes
+// or the verified canonical bytes; a crash before the rename leaves
+// the duplicate untouched plus a harmless extra link name (never a
+// missing path with the bytes orphaned under a backup name, as the
+// old rename-away-then-link order did). Every failure before the
+// rename — link EXDEV across filesystems, canonical deleted
+// concurrently, hash mismatch — leaves the duplicate untouched; the
+// temp link is removed. It never deletes the last copy of any
+// content: the duplicate's inode is unlinked only by the rename-over,
+// after a verified hardlink to the canonical inode already exists,
+// and that temp link keeps the canonical bytes alive even if the
+// canonical path is deleted concurrently.
 func linkDuplicateToCanonical(duplicatePath, canonicalPath string) (linked bool, reason string) {
 	canonicalStat, err := os.Stat(canonicalPath)
 	if err != nil {
@@ -529,51 +559,48 @@ func linkDuplicateToCanonical(duplicatePath, canonicalPath string) (linked bool,
 	} else if hash != expectedHash {
 		return false, "duplicate hash changed before unlink"
 	}
-	backupPath := filepath.Join(filepath.Dir(duplicatePath),
-		fmt.Sprintf(".dedup-bak-%d-%s", os.Getpid(), randomHex(dedupBackupRandomBytes)))
-	if err := os.Rename(duplicatePath, backupPath); err != nil {
-		return false, fmt.Sprintf("cannot back up duplicate: %v", err)
-	}
-	if err := os.Link(canonicalPath, duplicatePath); err != nil {
-		if restoreErr := os.Rename(backupPath, duplicatePath); restoreErr != nil {
-			log.Printf("[media-dedup] link failed for %s -> %s AND backup restore failed: original bytes survive only at %s: %v",
-				duplicatePath, canonicalPath, backupPath, restoreErr)
-		}
+	tempPath := filepath.Join(filepath.Dir(duplicatePath),
+		fmt.Sprintf(".dedup-link-%d-%s", os.Getpid(), randomHex(dedupTempRandomBytes)))
+	if err := dedupLink(canonicalPath, tempPath); err != nil {
 		return false, fmt.Sprintf("link failed: %v", err)
 	}
-	linkedHash, err := hashFile(duplicatePath)
-	if err != nil {
-		// The link exists but cannot be read: remove it and restore
-		// the backup.
-		_ = os.Remove(duplicatePath)
-		if restoreErr := os.Rename(backupPath, duplicatePath); restoreErr != nil {
-			log.Printf("[media-dedup] cannot re-hash linked file %s; original bytes may survive only at %s.",
-				duplicatePath, backupPath)
-		}
+	// Verify the linked bytes before they replace the duplicate.
+	// Never copy bytes over the link: the temp path IS the canonical
+	// inode, so writing through it would corrupt the canonical.
+	if linkedHash, err := hashFile(tempPath); err != nil {
+		_ = os.Remove(tempPath)
 		return false, fmt.Sprintf("cannot re-hash linked file: %v", err)
-	}
-	if linkedHash != expectedHash {
-		// Defensive-only now: the canonical hash was already verified
-		// before linking. Never copy bytes over the link: after link
-		// the duplicate path IS the canonical inode, so writing
-		// through it would corrupt the canonical. Unlink the bad
-		// link and restore the duplicate from backup.
-		_ = os.Remove(duplicatePath)
-		if restoreErr := os.Rename(backupPath, duplicatePath); restoreErr != nil {
-			log.Printf("[media-dedup] post-link hash mismatch for %s -> %s: could not restore the duplicate; original bytes may survive only at %s.",
-				duplicatePath, canonicalPath, backupPath)
-		}
-		log.Printf("[media-dedup] post-link hash mismatch for %s -> %s: unlinked the bad link; canonical untouched.",
+	} else if linkedHash != expectedHash {
+		_ = os.Remove(tempPath)
+		log.Printf("[media-dedup] post-link hash mismatch for %s -> %s: removed the bad temp link; duplicate and canonical untouched.",
 			duplicatePath, canonicalPath)
 		return false, "hash mismatch after link"
 	}
-	if err := os.Remove(backupPath); err != nil {
-		// The link succeeded; the leftover backup is a wasted copy,
-		// not data loss.
-		log.Printf("[media-dedup] could not delete backup %s: %v", backupPath, err)
+	// The duplicate must still be the file we verified; if a writer
+	// replaced it meanwhile, leave the new file alone.
+	if stat, err := os.Stat(duplicatePath); err != nil || !os.SameFile(stat, duplicateStat) {
+		_ = os.Remove(tempPath)
+		return false, "duplicate changed before replace"
+	}
+	if err := dedupRename(tempPath, duplicatePath); err != nil {
+		_ = os.Remove(tempPath)
+		return false, fmt.Sprintf("cannot replace duplicate: %v", err)
 	}
 	return true, ""
 }
+
+// dedupTestHook, when set by tests, runs at named points inside
+// the job (backupTestHook precedent). Nil in production.
+var dedupTestHook func(stage string)
+
+// dedupLink and dedupRename are seams for fault-injection tests
+// (L-09): tests replace them to fail a step of
+// linkDuplicateToCanonical deterministically. Production always
+// uses os.Link/os.Rename.
+var (
+	dedupLink   = os.Link
+	dedupRename = os.Rename
+)
 
 func randomHex(n int) string {
 	b := make([]byte, n)
