@@ -787,3 +787,7 @@ Verify each in code, label PR26 regression vs pre-existing:
 1 Favourites second panel stays «اختر محادثة». 2 media-only backend not filtering (35 text). 3 mobile 390 scroll lost back (explicit D27 acceptance). 4 pagination limit/total/offset broken. 5 history 404 %40 vs literal @ 200.
 Decision item: agent last-message snippet permission/privacy verify/report owner, do not change permissions.
 Queue rationale coordinator: D26 repair already running + licence docs small; D27 repair immediately after licence, before Phase 0 (regression #3 explicit acceptance), split PRs if backend/UI separate. Screenshots UI fixes.
+
+**OWNER PARALLEL WORKFLOW (2026-12-12 10:13 EET)**
+- Owner also raises PRs/fixes parallel. Fetch before branch/PR/merge/ledger; rebase/merge main if landed. Unknown branch/PR/commit = owner's; never force/rebase/close/rewrite his. Spot owner PR: review+CI, merge if green/non-conflicting record owner-authored; conflict/red record+flag untouched. Overlap in-flight: owner wins adapt ours.
+- Owner fix landed: 8bf8dc4 labelled logout platform admin, merge 9817d84 feat/lite-admin-logout (+96885a6 handoff, d6597bf merge). No open PRs at check.
