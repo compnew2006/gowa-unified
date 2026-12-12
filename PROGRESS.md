@@ -925,3 +925,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-18 DONE (PR #56, 2026-12-12 ~20:40 EET; CI green incl. new Race + govulncheck jobs)**
 - Push-to-main CI, coverage summary (baseline ~64.2%), race scoped jobs/store/ui/ws, govulncheck, Go 1.26.12 in Lite CI. Flags: release.yml still Go 1.26.0 (44 stdlib vulns in shipped binaries) — D30 exception decision pending owner; handler/service race excluded until test bcrypt/app.Test timeout fix (follow-up candidate L-32).
 - Next: L-25, L-27, L-31, PR27.
+
+**L-25 DONE (PR #57, 2026-12-12 ~20:55 EET; CI green)**
+- Schedule cross-tenant tests now one DB, real schedules, full attack matrix; production scoping holds; other 24 CrossTenant tests single-DB.
+- Next: L-27 trusted proxies template, L-31 WS filtering, PR27.
