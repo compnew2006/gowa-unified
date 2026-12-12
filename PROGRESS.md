@@ -704,3 +704,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **PR21 DONE (PR #25, merge 96fe352, 2026-12-12 ~05:05 EET; CI green Go 2m27s, Frontend 13s)**
 - D33 fixed Lite-side only (Lite 9366c12 pushed; pin both spots; re-vendored; zero Go, no migration, D30 clean): Statuses + Channels tabs show «غير متاح في الإصدار ده» / "Not available in this version", queries enabled:false, no path (incl. header refresh on Calls — review round 1 Important, fixed + scoped re-review GO) fires unimplemented routes; Calls tab loads. No permission expansion, no backend. Lite suite 1111/1111; 24 D29 screenshots; smoke tenant 403/no-auth 401 unchanged (super-admin 404-vs-400 state-dependent fall-through pre-existing, R-M3 follow-up unchanged). Deferred minors: header 0 counter on Calls; substring enabled:false assertion.
 - Next: docs fix PR (Instinct release findings 1-3; finding 4 licence tension pending owner decision, untouched), then PR22 (D21 English-only names).
+
+**RELEASE-DOCS FIX DONE (PR #26, merge ca2d7d6, 2026-12-12 ~05:10 EET; CI green Go 2m26s, Frontend 11s)**
+- Findings 1-3 fixed: both GoReleaser archive configs explicitly list `readme.md`/`NOTICE.md`/`LICENCE.txt` (defaults missed NOTICE + British-spelled LICENCE; takes effect next tag, v0.0.1 zips unchanged); readme no-releases claims corrected + status refreshed (PR0-PR21, pin 9366c12); Quick start download/checksum/binary steps added. Licence text untouched — finding 4 still PENDING OWNER DECISION. Reviewer GO-WITH-MINORS (1 cosmetic line-wrap, deferred).
+- Next: PR22 (D21 English-only device/account names).
