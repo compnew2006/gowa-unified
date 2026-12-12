@@ -978,3 +978,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - A platform/admin 253/259, B inbox/messaging 146/173, C features 165/170. Total 564/602.
 - Reports: ~/workspace/.scenarios-{a,b,c}/REPORT.md
 - Defect queue: S1 inbox tabs/filters dead (P1); S2 reaction/forward policy bypass (P1); S3 encoded deviceId 404 groups/schedules + wrong-connection misroute; S4 away-reply never sends (userID 0 policy); S5 payload drops reactions/is_revoked/sender/is_pinned/is_blocked; S6 bare device grant assign; S7 A-batch 409s (dup admin username, delete in-use plan), grant validation, probe envelope; S8 missing routes masked 403 (statuses/newsletters/calls/edit-send) — implement or unavailable-state; S9 presence viewer leak, avatar 204, restore orphan slot, pre-existing gateway devices adopt, dedup job re-arm.
+
+**S1 DONE (PR #65, 2026-12-13 ~00:35 EET; CI green)** — inbox tabs/filters/counts wired; reviewer blocker assignedTo-other fixed. Next S2+S4 send policy.
