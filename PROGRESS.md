@@ -969,3 +969,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **OWNER OVERNIGHT ORDER (2026-12-12 23:08 EET)** — «كمل انت بناء ومراجعة واختبارات حقيقية لحد ما اصحي اختبر كل السيناريوهات اللي ممكن يستخدمها المستخدم». No questions; synthetic data only; no live deploy/release. Queue: upstream v10 merge → full user-journey scenario testing (setup, super-admin, tenant admin, agent inbox, schedules, canned, business hours, analytics, groups, backups, quotas/expiry, privacy, cross-tenant) → defect PRs → morning summary ~09:00 EET.
 
 **OWNER ADDITION (2026-12-12 23:10 EET)** — exhaustive scenario inventory from spec+UI+routes, test EVERY item: send/receive/react/forward/claim/assign/close/rate, favourites/archive/mute/pin if present, search/filters/pagination, groups, statuses/channels unavailable, calls, schedules, canned, business hours, analytics, notes, backups, quotas, expiry, permissions per role, cross-tenant, WS privacy, webhook HMAC/replay, multi-gateway. Synthetic/fake gateway only. Morning summary: coverage count + untested with reason.
+
+**UPSTREAM v10 MERGED (PR #64, 2026-12-12 ~23:40 EET; CI green)**
+- D31 done: upstream 7834bf8 in. Reviewer NO-GO (/devices Page decode) fixed dual-shape. Behavior: group directory topic/roster loss, remote v10 required for groups, webhook device_jid, pagination.
+- Final verify upstream FAIL closed. Next: exhaustive scenario inventory + testing (owner overnight order).
