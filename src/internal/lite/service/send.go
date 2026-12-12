@@ -44,6 +44,11 @@ var ErrSendInProgress = errors.New("lite send: send already in progress")
 // different send (HTTP 409 IDEMPOTENCY_KEY_CONFLICT).
 var ErrIdempotencyConflict = errors.New("lite send: idempotency key belongs to a different send")
 
+// ErrPolicyEnforcerNotWired is returned by user sends when no inbox
+// policy enforcer is wired: fail closed, never silently skip the
+// policy (S2). System sends (SendSystemText) do not need one.
+var ErrPolicyEnforcerNotWired = errors.New("lite send: inbox policy enforcer not wired")
+
 // MaxMediaUploadBytes is Lite's 20 MiB media cap.
 const MaxMediaUploadBytes = 20 * 1024 * 1024
 
@@ -108,23 +113,39 @@ type SendService struct {
 	hub       ws.Broadcaster
 	deviceCtx EmbeddedDeviceContext
 
-	// policyEnforcer, when set, enforces the inbox policy before
-	// a user send (PR15: Lite enforceInboxPolicyBeforeSend, wired
-	// from cmd/rest.go to LifecycleService.EnforceSendPolicy).
-	// System sends (rating prompts) bypass it via SendSystemText.
+	// policyEnforcer enforces the inbox policy before a user send
+	// (PR15: Lite enforceInboxPolicyBeforeSend, wired from
+	// cmd/rest.go to LifecycleService.EnforceSendPolicy). It is
+	// required for user sends — text, media, reaction, forward and
+	// revoke all run it (S2); a nil enforcer fails closed with
+	// ErrPolicyEnforcerNotWired. System sends (rating prompts,
+	// away replies) bypass it via SendSystemText.
 	policyEnforcer func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error
 }
 
-// SetPolicyEnforcer wires the inbox-policy hook (nil disables it).
+// SetPolicyEnforcer wires the inbox-policy hook. Passing nil does
+// not disable the policy: user sends then fail closed.
 func (s *SendService) SetPolicyEnforcer(fn func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error) {
 	s.policyEnforcer = fn
 }
 
+// enforceSendPolicy runs the inbox policy for one user send,
+// failing closed when no enforcer is wired.
+func (s *SendService) enforceSendPolicy(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
+	if s.policyEnforcer == nil {
+		return ErrPolicyEnforcerNotWired
+	}
+	return s.policyEnforcer(ctx, userID, deviceID, chatJID, connectionID)
+}
+
 // SendSystemText sends one text message as the system (PR15: the
-// close-rating prompt). It skips the inbox-policy enforcement —
-// the prompt goes to a closed chat, which the policy blocks for
-// users by design — but keeps idempotency, tenancy and caching.
-// The caller passes a fresh idempotency key per attempt.
+// close-rating prompt; S4: the business-hours away reply). It skips
+// the inbox-policy enforcement — the prompt goes to a closed chat,
+// which the policy blocks for users by design, and a system send
+// has no user for the policy to evaluate — but keeps idempotency,
+// tenancy and caching. The caller passes a fresh idempotency key
+// per attempt (the away reply passes its pending-row key, so a
+// retried fire replays instead of double-sending).
 func (s *SendService) SendSystemText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error) {
 	return s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, "", idempotencyKey, false)
 }
@@ -156,8 +177,8 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	if err != nil {
 		return SendResult{}, err
 	}
-	if enforcePolicy && s.policyEnforcer != nil {
-		if err := s.policyEnforcer(ctx, userID, deviceID, chatJID, connectionID); err != nil {
+	if enforcePolicy {
+		if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
 			return SendResult{}, err
 		}
 	}
@@ -244,10 +265,8 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if err != nil {
 		return SendResult{}, err
 	}
-	if s.policyEnforcer != nil {
-		if err := s.policyEnforcer(ctx, userID, deviceID, chatJID, connectionID); err != nil {
-			return SendResult{}, err
-		}
+	if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
+		return SendResult{}, err
 	}
 	if err := s.tenants.CheckStorageQuota(ctx, tenantID, size); err != nil {
 		return SendResult{}, err
@@ -375,10 +394,16 @@ func mediaKindFor(mime string) string {
 }
 
 // ReactToMessage reacts to a message (empty emoji removes the
-// reaction). The reaction is recorded locally and broadcast.
+// reaction). The reaction is recorded locally and broadcast. Like
+// text/media it enforces the inbox policy first (S2): an agent may
+// not react on another agent's or a closed chat; supervisors and
+// groups are exempt exactly as the policy defines for text.
 func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID, chatJID, connectionID, messageID, emoji string) (SendResult, error) {
 	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
 	if err != nil {
+		return SendResult{}, err
+	}
+	if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
 		return SendResult{}, err
 	}
 	if target.Embedded {
@@ -447,6 +472,15 @@ func (s *SendService) RevokeMessage(ctx context.Context, caller *store.SessionUs
 	if err != nil {
 		return SendResult{}, err
 	}
+	// Same inbox policy as text/media (S2): the chats:revoke
+	// ownership bypass below must not become a way to act on
+	// another agent's or a closed chat.
+	if caller == nil || caller.User == nil {
+		return SendResult{}, &ValidationError{Msg: "caller is required"}
+	}
+	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
+		return SendResult{}, err
+	}
 	if !HasPermission(caller, "chats:revoke") {
 		if err := s.verifyRevokeOwnership(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID); err != nil {
 			return SendResult{}, err
@@ -496,6 +530,18 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 	}
 	if _, err := s.devices.ResolveDevice(ctx, targetDeviceID, targetConnectionID); err != nil {
 		return SendResult{}, err
+	}
+	// Same inbox policy as text/media (S2), on both ends: the
+	// source (forwarding must not exfiltrate a message from
+	// another agent's or a closed chat) and the target (the
+	// forwarded message lands there, like a text send).
+	if err := s.enforceSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+		return SendResult{}, err
+	}
+	if targetDeviceID != srcDeviceID || targetChatJID != srcChatJID || targetConnectionID != srcConnectionID {
+		if err := s.enforceSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
+			return SendResult{}, err
+		}
 	}
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, srcConnectionID, srcDeviceID, srcChatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot forward a revoked message"}

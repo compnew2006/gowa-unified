@@ -337,8 +337,8 @@ const (
 )
 
 // AwayReplySender sends one away reply. The sender persists the sent
-// message as a from-me cached message (SendService.SendText does this
-// in cacheSentText); the service does not cache again. The
+// message as a from-me cached message (SendService.SendSystemText
+// does this in cacheSentText); the service does not cache again. The
 // idempotency key is "away-reply-<pending id>", so a retried fire
 // never double-sends.
 type AwayReplySender interface {
@@ -349,12 +349,15 @@ type AwayReplySender interface {
 // The send runs under the owning tenant (no session exists on the
 // fire path) with user id 0 — the system sender: Lite's server-side
 // send has no user either, and sent_message_idempotency.user_id
-// carries no foreign key.
+// carries no foreign key. It must go through SendSystemText, like
+// the close-rating prompt (S4): the user-send path enforces the
+// inbox policy, which loads user 0 and fails not-found, so the
+// away reply never sent and the pending row was dropped.
 type SendServiceAwayReplySender struct{ Send *SendService }
 
 // SendAwayReply implements AwayReplySender.
 func (a SendServiceAwayReplySender) SendAwayReply(ctx context.Context, tenantID, connectionID, deviceID, jid, text, idempotencyKey string) (string, error) {
-	res, err := a.Send.SendText(WithTenant(ctx, tenantID, false), 0, deviceID, jid, connectionID, text, "", idempotencyKey)
+	res, err := a.Send.SendSystemText(WithTenant(ctx, tenantID, false), 0, deviceID, jid, connectionID, text, idempotencyKey)
 	if err != nil {
 		return "", err
 	}

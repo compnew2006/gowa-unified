@@ -188,6 +188,10 @@ func newSendEnv(t *testing.T) *sendEnv {
 	env.svc = service.NewSendService(ienv.st, service.NewTenantService(ienv.st), ienv.devices, ienv.gateways, ienv.svc,
 		sender, messenger, chatter, hub,
 		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+	// User sends fail closed without a policy enforcer (S2); the
+	// default test wiring is permissive, policy tests wire the
+	// real LifecycleService enforcer (send_policy_test.go).
+	env.svc.SetPolicyEnforcer(func(context.Context, int64, string, string, string) error { return nil })
 	return env
 }
 
