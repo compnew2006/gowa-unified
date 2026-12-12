@@ -219,6 +219,7 @@ type planResponse struct {
 	MaxDevices        int    `json:"max_devices"`
 	MaxUsers          int    `json:"max_users"`
 	StorageQuotaBytes int64  `json:"storage_quota_bytes"`
+	DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
 	DurationDays      int    `json:"duration_days"`
 	CreatedAt         string `json:"created_at"`
 	UpdatedAt         string `json:"updated_at"`
@@ -227,7 +228,7 @@ type planResponse struct {
 func toPlanResponse(p *store.Plan) planResponse {
 	return planResponse{
 		ID: p.ID, Name: p.Name, MaxDevices: p.MaxDevices, MaxUsers: p.MaxUsers,
-		StorageQuotaBytes: p.StorageQuotaBytes, DurationDays: p.DurationDays,
+		StorageQuotaBytes: p.StorageQuotaBytes, DiskQuotaBytes: p.DiskQuotaBytes, DurationDays: p.DurationDays,
 		CreatedAt: formatTime(p.CreatedAt), UpdatedAt: formatTime(p.UpdatedAt),
 	}
 }

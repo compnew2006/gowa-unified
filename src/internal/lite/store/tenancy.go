@@ -35,9 +35,13 @@ type Plan struct {
 	MaxDevices        int
 	MaxUsers          int
 	StorageQuotaBytes int64
-	DurationDays      int
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// DiskQuotaBytes caps inbound downloaded media on disk (PR23,
+	// spec D22); 0 = unlimited. StorageQuotaBytes above keeps its
+	// outbound-sent-media meaning — the two are never merged.
+	DiskQuotaBytes int64
+	DurationDays   int
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // Tenant is one row of tenants: a customer organisation with a plan and
@@ -119,7 +123,7 @@ func scanPlan(row rowScanner) (*Plan, error) {
 	var p Plan
 	var created, updated int64
 	if err := row.Scan(&p.ID, &p.Name, &p.MaxDevices, &p.MaxUsers,
-		&p.StorageQuotaBytes, &p.DurationDays, &created, &updated); err != nil {
+		&p.StorageQuotaBytes, &p.DiskQuotaBytes, &p.DurationDays, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -183,9 +187,9 @@ func (s *Store) CreatePlan(ctx context.Context, p *Plan) (*Plan, error) {
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, duration_days, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DurationDays,
+INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
 		unix(p.CreatedAt), unix(p.UpdatedAt))
 	if err != nil {
 		return nil, fmt.Errorf("lite store: create plan: %w", err)
@@ -196,14 +200,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 // GetPlan returns one plan by ID, or ErrNotFound.
 func (s *Store) GetPlan(ctx context.Context, id string) (*Plan, error) {
 	return scanPlan(s.db.QueryRowContext(ctx, `
-SELECT id, name, max_devices, max_users, storage_quota_bytes, duration_days, created_at, updated_at
+SELECT id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days, created_at, updated_at
 FROM plans WHERE id = ?`, id))
 }
 
 // ListPlans returns all plans ordered by name.
 func (s *Store) ListPlans(ctx context.Context) ([]*Plan, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, max_devices, max_users, storage_quota_bytes, duration_days, created_at, updated_at
+SELECT id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days, created_at, updated_at
 FROM plans ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -225,8 +229,8 @@ func (s *Store) UpdatePlan(ctx context.Context, p *Plan) error {
 	p.UpdatedAt = time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
 UPDATE plans SET name = ?, max_devices = ?, max_users = ?, storage_quota_bytes = ?,
-  duration_days = ?, updated_at = ? WHERE id = ?`,
-		p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DurationDays,
+  disk_quota_bytes = ?, duration_days = ?, updated_at = ? WHERE id = ?`,
+		p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
 		unix(p.UpdatedAt), p.ID)
 	if err != nil {
 		return fmt.Errorf("lite store: update plan: %w", err)

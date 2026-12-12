@@ -58,7 +58,18 @@ func DownloadReuploadedMedia(ctx context.Context, client *whatsmeow.Client, dire
 	if client == nil {
 		return ReuploadedMedia{}, whatsmeow.ErrClientIsNil
 	}
-	return downloadReuploadedMedia(ctx, client.DangerousInternals(), directPath, mediaFile, storageLocation)
+	// Per-tenant disk quota (PR23, spec D22/R-S3): same guard/recorder
+	// hooks as ExtractMedia — expired-media recovery is also an inbound
+	// download and must not bypass the quota.
+	deviceID := mediaDeviceID(client)
+	if err := consultMediaGuard(ctx, deviceID, storageLocation, announcedMediaSize(mediaFile)); err != nil {
+		return ReuploadedMedia{}, err
+	}
+	media, err := downloadReuploadedMedia(ctx, client.DangerousInternals(), directPath, mediaFile, storageLocation)
+	if err == nil {
+		recordMediaDownload(ctx, deviceID, storageLocation, media.MediaPath, int64(media.FileLength))
+	}
+	return media, err
 }
 
 func downloadReuploadedMedia(ctx context.Context, downloader mediaDownloader, directPath string, mediaFile whatsmeow.DownloadableMessage, storageLocation string) (ReuploadedMedia, error) {
