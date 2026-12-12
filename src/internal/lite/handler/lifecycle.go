@@ -79,9 +79,18 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 	// either bulk permission (403 otherwise, like any bulk action
 	// the caller may not perform) before the service's 400
 	// validation, so unauthorized callers get a uniform 403 and no
-	// state changes either way. The action is trimmed exactly as
-	// the service trims it, so " close " cannot slip past the
-	// chats:close gate into the service.)
+	// state changes either way. The unknown-action denial is
+	// deliberately NOT RequireAnyPermission: its 403 message
+	// ("access this resource") differs from RequirePermission's
+	// ("perform this action"), which would leak action validity
+	// to unauthorized callers. Instead, a caller holding either
+	// bulk permission (and not the R20 super-admin) proceeds to
+	// the service's 400, and everyone else falls through the
+	// chats:close RequirePermission gate, whose 401 (no session)
+	// / 403 (missing permission, R20 super-admin) body is then
+	// byte-identical to a valid action's denial. The action is
+	// trimmed exactly as the service trims it, so " close "
+	// cannot slip past the chats:close gate into the service.)
 	r.Post("/unified/chats/bulk-lifecycle", func(c fiber.Ctx) error {
 		var body bulkLifecycleBody
 		if err := decodeJSON(c, &body); err != nil {
@@ -94,7 +103,14 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		case "assign", "release":
 			return service.RequirePermission("chats", "assign")(c)
 		default:
-			return service.RequireAnyPermission("chats:close", "chats:assign")(c)
+			// Unknown action (see comment above): either bulk
+			// permission proceeds to the service's 400; everyone
+			// else gets the chats:close gate's identical denial.
+			if su := service.SessionUserFromLocals(c); su != nil && !su.IsSuperAdmin &&
+				service.HasAnyPermission(su, "chats:close", "chats:assign") {
+				return c.Next()
+			}
+			return service.RequirePermission("chats", "close")(c)
 		}
 	}, func(c fiber.Ctx) error {
 		body := c.Locals(bulkLifecycleBodyKey).(*bulkLifecycleBody)

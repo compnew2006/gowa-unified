@@ -293,8 +293,9 @@ func TestLifecycleHTTPBulk(t *testing.T) {
 // chats:assign). A chats:read-only role gets 403 FORBIDDEN for every
 // action with no state change; holding one of the two permissions
 // allows only its actions; the super-admin is denied at the gate
-// (R20); an unknown action is 403 without either permission and the
-// service's 400 VALIDATION_ERROR with one; a cross-tenant item
+// (R20); an unknown action is a 403 identical to a valid action's
+// without either permission and the service's 400
+// VALIDATION_ERROR with one; a cross-tenant item
 // stays a per-item NOT_FOUND with no state change.
 func TestLifecycleHTTPBulkPermissionGate(t *testing.T) {
 	st := openTestStore(t)
@@ -400,13 +401,28 @@ func TestLifecycleHTTPBulkPermissionGate(t *testing.T) {
 	}
 	requirePending()
 
-	// Unknown action: 403 without either bulk permission (uniform
-	// with the valid actions above), 400 validation with one.
-	requireBulkForbidden(readToken, "explode", nil)
-	requireBulkForbidden(superToken, "explode", nil)
-	status, body = bulk(closeToken, "explode", nil)
-	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
-	require.Equal(t, "VALIDATION_ERROR", body["code"])
+	// Unknown action: 403 without either bulk permission, with a
+	// body identical to a valid action's 403 (exact message and
+	// whole-body equality — no action-validity oracle), for both
+	// the read-only role and the R20 super-admin; 401 with no
+	// session; 400 validation with either bulk permission.
+	_, validReadBody := bulk(readToken, "close", nil)
+	status, body = bulk(readToken, "explode", nil)
+	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
+	require.Equal(t, validReadBody["message"], body["message"])
+	require.Equal(t, validReadBody, body)
+	_, validSuperBody := bulk(superToken, "close", nil)
+	status, body = bulk(superToken, "explode", nil)
+	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
+	require.Equal(t, validSuperBody["message"], body["message"])
+	require.Equal(t, validSuperBody, body)
+	status, _ = bulk("", "explode", nil)
+	require.Equal(t, http.StatusUnauthorized, status)
+	for _, token := range []string{closeToken, assignToken} {
+		status, body = bulk(token, "explode", nil)
+		require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+		require.Equal(t, "VALIDATION_ERROR", body["code"])
+	}
 	requirePending()
 
 	// Cross-tenant: tenant B's admin passes the gate but the item is
