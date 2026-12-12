@@ -20,8 +20,9 @@ import (
 //     arrives from one proxy IP, and even if the client IP is
 //     spoofed (TrustProxy is on in rest.go; trusted-proxy hardening
 //     is audit L-27, separate). A successful login clears the key,
-//     so a legitimate user is never locked out for longer than the
-//     remainder of one window after 10 failures.
+//     so failures before it don't carry over; a user at the cap
+//     waits out at most the remainder of the window — though an
+//     attacker who keeps failing can re-fill the next one.
 //   - per client IP: 30 failed attempts / 15 minutes,
 //     catching credential stuffing across many usernames from one
 //     source. The limit is higher because a branch NAT / reverse
@@ -30,7 +31,8 @@ import (
 //   - setup passcode: 5 attempts / 15 minutes, keyed
 //     globally AND per IP. Setup is a one-time bootstrap, so a
 //     global cap is safe (worst case the real first setup waits out
-//     one window) and it holds even if IPs are spoofed/rotated.
+//     a window; a persistent guesser can re-fill the next) and it
+//     holds even if IPs are spoofed/rotated.
 //
 // The limiter is in-memory: a process restart resets all counters.
 // Acceptable for the single-binary deployment; the window is short
@@ -39,7 +41,10 @@ import (
 // Attempts are reserved (counted) BEFORE the credential check, under
 // one lock, so a concurrent burst cannot slip past the cap while
 // bcrypt compares are still in flight. Blocked attempts are not
-// counted and do not extend the window.
+// counted and do not extend the window. Settlement on success
+// (clear/refund) is scoped to the reservation's window: if the
+// window rolled while the check ran, it must not wipe or refund
+// the new window's counter.
 const (
 	defaultLoginUserLimit = 10
 	defaultLoginIPLimit   = 30
@@ -69,14 +74,25 @@ type limitKey struct {
 type limitEntry struct {
 	count       int
 	windowStart time.Time
+	// window is this entry's epoch: a fresh id per created entry,
+	// so a reservation can tell its own window from a later one
+	// (rollover, or reset+recreate) even at the same clock instant.
+	window uint64
 }
+
+// attemptReservation records, per key, the window epoch an attempt
+// was reserved in. Settlement (refund/reset) applies only while the
+// key's current entry is still that window.
+type attemptReservation map[string]uint64
 
 // attemptLimiter is a fixed-window, in-memory attempt counter.
 type attemptLimiter struct {
-	mu      sync.Mutex
-	entries map[string]*limitEntry
-	window  time.Duration
-	now     func() time.Time // seam for tests
+	mu         sync.Mutex
+	entries    map[string]*limitEntry
+	window     time.Duration
+	now        func() time.Time // seam for tests
+	nextWindow uint64
+	lastPrune  time.Time
 }
 
 func newAttemptLimiter(window time.Duration) *attemptLimiter {
@@ -89,8 +105,10 @@ func newAttemptLimiter(window time.Duration) *attemptLimiter {
 
 // reserve counts one attempt against every key atomically. If any
 // key is already at its limit in the current window, nothing is
-// counted and the returned error carries the longest wait.
-func (l *attemptLimiter) reserve(keys []limitKey) error {
+// counted and the returned error carries the longest wait. On
+// success it returns the reservation to settle (refund/reset)
+// against once the credential check resolves.
+func (l *attemptLimiter) reserve(keys []limitKey) (attemptReservation, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -108,45 +126,54 @@ func (l *attemptLimiter) reserve(keys []limitKey) error {
 		}
 	}
 	if retryAfter > 0 {
-		return &RateLimitError{RetryAfter: retryAfter}
+		return nil, &RateLimitError{RetryAfter: retryAfter}
 	}
+	res := make(attemptReservation, len(keys))
 	for _, k := range keys {
 		e := l.entries[k.key]
 		if e == nil || !now.Before(e.windowStart.Add(l.window)) {
-			e = &limitEntry{windowStart: now}
+			l.nextWindow++
+			e = &limitEntry{windowStart: now, window: l.nextWindow}
 			l.entries[k.key] = e
 		}
 		e.count++
+		res[k.key] = e.window
 	}
-	return nil
+	return res, nil
 }
 
 // refund returns one previously reserved attempt (e.g. a successful
 // login's IP reservation: only failures should accumulate there).
-func (l *attemptLimiter) refund(key string) {
+// No-op if the key has moved to a newer window since the reservation.
+func (l *attemptLimiter) refund(res attemptReservation, key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e := l.entries[key]; e != nil && e.count > 0 {
+	if e := l.entries[key]; e != nil && e.window == res[key] && e.count > 0 {
 		e.count--
 	}
 }
 
 // reset clears a key entirely (successful login clears the username
-// counter, including earlier failures in the window).
-func (l *attemptLimiter) reset(key string) {
+// counter, including earlier failures in the window). No-op if the
+// key has moved to a newer window since the reservation.
+func (l *attemptLimiter) reset(res attemptReservation, key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.entries, key)
+	if e := l.entries[key]; e != nil && e.window == res[key] {
+		delete(l.entries, key)
+	}
 }
 
 // pruneLocked drops expired entries once the map grows large, so
 // spraying random usernames/IPs cannot grow it without bound.
 // Entries inside their window are kept (they are the ones that
 // matter); the map is then bounded by distinct keys per window.
+// The O(n) scan under the mutex runs at most once a minute.
 func (l *attemptLimiter) pruneLocked(now time.Time) {
-	if len(l.entries) < 4096 {
+	if len(l.entries) < 4096 || now.Sub(l.lastPrune) < time.Minute {
 		return
 	}
+	l.lastPrune = now
 	for k, e := range l.entries {
 		if !now.Before(e.windowStart.Add(l.window)) {
 			delete(l.entries, k)
