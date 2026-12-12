@@ -684,3 +684,7 @@ serves the Lite UI + GOWA API with no extra setup.
 - Tag `v0.0.1` (annotated) pushed on merge `a4f5ab7`. Release workflow run 48915768004 SUCCESS (build-linux-windows 5m43s, build-macos 2m32s, release-sdks skipped). Release verified via `gh release view v0.0.1`: https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.1 — not draft/prerelease, published 2026-12-12T01:56:18Z, 8 artifacts (`whatsapp_0.0.1_{darwin_amd64,darwin_arm64,linux_386,linux_amd64,linux_arm64,linux_armv7,windows_386,windows_amd64}.zip`) + `checksums.txt` + `checksums-macos.txt`.
 - Note: the tag push also triggered upstream's Build Docker Image workflow, which FAILED in 15s (separate from Release; registry/1Password access). Not part of D35 acceptance; recorded, not chased.
 - Next: NOTICE pin fix PR, then `.env.example` Lite vars PR, then PR21 (D33).
+
+**NOTICE PIN FIX DONE (PR #23, merge 2eb999f, 2026-12-12 ~04:05 EET; CI green Go 2m53s, Frontend 15s)**
+- `NOTICE.md:20`: `0814ff8` -> full pin `b79c7eeacb8b5d21c4b0ed5f867f7fcf28b9409b`, byte-identical in all three spots (NOTICE, `scripts/rebuild-lite-ui.sh` PINNED_COMMIT, `lite-ci.yml` ref). One file, 1+/1-. License split unchanged. Reviewer GO 0/0/0. Outside feature-queue numbering.
+- Next: `.env.example` Lite vars PR, then PR21 (D33).
