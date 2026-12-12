@@ -58,6 +58,12 @@ import (
 //     tenant_media_inventory. Created by migration 014; no later PR
 //     re-creates them. The inventory starts empty: pre-existing media
 //     files are grandfathered/uncounted (R-S5).
+//   - L-05 (ingest drops): ingest_dropped_events. Created by
+//     migration 015; no later PR re-creates it. tenant_id is NULLABLE
+//     only for unknown-device drops (no tenant owns the device, so no
+//     tenant may see the row — tenant-scoped reads filter it out),
+//     the same deliberate platform-scope exception as
+//     users/sessions.tenant_id for the super-admin.
 //
 // Auth inventory (PR3, Step 1).
 //
@@ -1111,6 +1117,35 @@ CREATE TABLE IF NOT EXISTS tenant_media_inventory (
 );
 CREATE INDEX IF NOT EXISTS idx_tenant_media_inventory_tenant_id
   ON tenant_media_inventory(tenant_id);
+`,
+	},
+	{
+		version: 15,
+		name:    "015_ingest_drops",
+		sql: `
+-- L-05 durable ingest-drop records: an event dropped because the
+-- bounded ingest queue was full (or enqueued after Stop) leaves one
+-- row here instead of only a log line, so the loss is countable and
+-- attributable after a restart. tenant_id is NULLABLE only for
+-- unknown-device drops (no tenant owns the device); every
+-- tenant-scoped read filters WHERE tenant_id = ?, so a NULL row is
+-- invisible to all tenants and can never leak into one. Identity
+-- columns are best-effort (empty when the event carried none);
+-- dropped_at_ms is unix milliseconds (drops can burst within one
+-- second, and ordering by id already gives arrival order).
+CREATE TABLE IF NOT EXISTS ingest_dropped_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
+  connection_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  code TEXT NOT NULL DEFAULT '',
+  chat_jid TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL CHECK(reason IN ('queue_full', 'stopped')),
+  dropped_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_dropped_events_tenant_id
+  ON ingest_dropped_events(tenant_id, id DESC);
 `,
 	},
 }
