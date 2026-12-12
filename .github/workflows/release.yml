@@ -140,6 +140,8 @@ jobs:
                 - readme.md
                 - NOTICE.md
                 - LICENCE.txt
+                - src: src/internal/lite/ui/LICENSE-GOWA-LITE
+                  dst: LICENSE-GOWA-LITE
 
           checksum:
             name_template: "checksums.txt"
@@ -218,6 +220,8 @@ jobs:
                 - readme.md
                 - NOTICE.md
                 - LICENCE.txt
+                - src: src/internal/lite/ui/LICENSE-GOWA-LITE
+                  dst: LICENSE-GOWA-LITE
 
           checksum:
             name_template: "checksums-macos.txt"

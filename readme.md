@@ -119,7 +119,7 @@ already covered.
   `/api/admin`; tenant routes reject it by design (R20).
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with `go:embed`,
   built from the Gowa-Lite commit pinned in `scripts/rebuild-lite-ui.sh`
-  (currently `9366c12`). Edit the Gowa-Lite source and re-vendor with the script;
+  (currently `2be6627`). Edit the Gowa-Lite source and re-vendor with the script;
   never patch the built assets.
 - `AppVersion` is `v0.0.1` (PR20). Release v0.0.1 is published on GitHub
   with binaries for macOS, Windows, and Linux.
@@ -293,6 +293,8 @@ This repository has **two licenses**. See [NOTICE.md](./NOTICE.md):
 The combined binary contains both parts. Do not distribute the binary, or the
 vendored UI, without that commercial license. GitHub's "MIT" label comes from
 the GOWA license file alone and does not cover the UI.
+
+Downloading and running the official GitHub release binaries is permitted for evaluation; production, commercial, or hosted use, redistribution, and sublicensing require a written commercial license from Noiemany Mostafa Mohamed.
 
 This project is unofficial and not affiliated with WhatsApp. Use the official
 WhatsApp Business Platform when you need a supported, production-grade

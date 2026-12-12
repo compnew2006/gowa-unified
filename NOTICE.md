@@ -17,7 +17,7 @@ See `LICENCE.txt` (Copyright (c) 2022 Aldino Kemal).
 
 The web interface served at `/` is the Gowa-Lite frontend, built from
 [compnew2006/Gowa-Lite](https://github.com/compnew2006/Gowa-Lite) at
-commit `b79c7eeacb8b5d21c4b0ed5f867f7fcf28b9409b` and vendored under `src/internal/lite/ui/dist/`
+commit `2be66275f6b285ac58933d3f59713dd9ec5afecc` and vendored under `src/internal/lite/ui/dist/`
 (rebuilt by `scripts/rebuild-lite-ui.sh`, spec D5).
 
 It is under the **Proprietary License of Gowa Lite**
@@ -40,6 +40,8 @@ The single binary built from this repository contains both parts.
 commercially or otherwise — without a written commercial license for
 the Gowa-Lite UI from its copyright holder.** The MIT license of the
 GOWA part grants no right over the UI part.
+
+Downloading and running the official GitHub release binaries is permitted for evaluation; production, commercial, or hosted use, redistribution, and sublicensing require a written commercial license from Noiemany Mostafa Mohamed.
 
 The copyright holder of the Gowa-Lite UI is the owner of this
 repository (@compnew2006). Only he can relicense the UI (for example
