@@ -213,13 +213,29 @@ func TestIngestEnqueuesFromWhatsmeowWithoutBlocking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "via whatsmeow", got.Content)
 
-	// A full queue drops (never blocks the whatsmeow event loop).
+	// A full queue drops (never blocks the whatsmeow event loop) —
+	// and the drop is counted and recorded durably, not only logged
+	// (L-05).
 	small := service.NewEventIngest(env.st, service.NewTenantService(env.st),
 		&fakeBroadcaster{}, service.WithQueueSize(1))
-	small.Enqueue(service.IngestEvent{DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
-		Message: inboundMsg(inboxDevA, inboxChatA1, "q1", "one", false)})
+	require.True(t, small.Enqueue(service.IngestEvent{DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "q1", "one", false)}))
 	require.False(t, small.Enqueue(service.IngestEvent{DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
 		Message: inboundMsg(inboxDevA, inboxChatA1, "q2", "two", false)}))
+	require.Equal(t, int64(1), small.DroppedEvents())
+	require.Equal(t, int64(0), small.DroppedUnrecordedEvents())
+	require.Eventually(t, func() bool {
+		drops, err := env.st.ListIngestDrops(context.Background(), env.tenantA.ID, 10)
+		return err == nil && len(drops) == 1 &&
+			drops[0].MessageID == "q2" && drops[0].Reason == "queue_full" &&
+			drops[0].DeviceID == inboxDevA && drops[0].ChatJID == inboxChatA1 &&
+			drops[0].Code == "MESSAGE_RECEIVED" && drops[0].DroppedAtMs > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	// Stop (never Started) drains the accepted q1 and flushes drops.
+	small.Stop()
+	got, err = env.st.GetCachedMessage(context.Background(), env.tenantA.ID, "", inboxDevA, inboxChatA1, "q1")
+	require.NoError(t, err)
+	require.Equal(t, "one", got.Content)
 }
 
 func TestIngestWebhookEnvelope(t *testing.T) {
@@ -542,4 +558,135 @@ func TestEventIngestPurgeLifecycle(t *testing.T) {
 	claimed, err = env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-after-stop")
 	require.NoError(t, err)
 	require.False(t, claimed)
+}
+
+// L-05: Stop drains queued events — everything accepted before Stop
+// is persisted and broadcast before Stop returns, with no waiting
+// afterwards. Stop is idempotent.
+func TestEventIngestStopDrainsQueuedEvents(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+
+	ingest := service.NewEventIngest(env.st, service.NewTenantService(env.st),
+		&fakeBroadcaster{onBroadcast: func(tenantID string, ev ws.WsEvent) {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			env.frames = append(env.frames, broadcastedFrame{tenantID, ev})
+		}}, service.WithQueueSize(8))
+	ingest.Start()
+	for _, id := range []string{"drain-1", "drain-2", "drain-3"} {
+		require.True(t, ingest.Enqueue(service.IngestEvent{
+			DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+			Message: inboundMsg(inboxDevA, inboxChatA1, id, "queued "+id, false),
+		}))
+	}
+	ingest.Stop()
+
+	// No Eventually: by the time Stop returned, all three landed.
+	for _, id := range []string{"drain-1", "drain-2", "drain-3"} {
+		got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, id)
+		require.NoError(t, err)
+		require.Equal(t, "queued "+id, got.Content)
+	}
+	require.Len(t, env.framesFor(env.tenantA.ID), 3)
+	require.Equal(t, int64(0), ingest.DroppedEvents())
+
+	ingest.Stop() // repeated Stop: safe, no panic, no re-drain
+	require.Len(t, env.framesFor(env.tenantA.ID), 3)
+}
+
+// L-05: enqueue after Stop is refused, counted and recorded durably
+// (reason "stopped"); Stop before Start is safe and also drains.
+func TestEventIngestEnqueueAfterStopDroppedAndRecorded(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+
+	ingest := service.NewEventIngest(env.st, service.NewTenantService(env.st), &fakeBroadcaster{})
+	ingest.Start()
+	ingest.Stop()
+
+	require.False(t, ingest.Enqueue(service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "after-stop", "late", false),
+	}))
+	require.Equal(t, int64(1), ingest.DroppedEvents())
+	// The record is written asynchronously even though the pipeline
+	// is stopped; a repeated Stop also flushes it deterministically.
+	ingest.Stop()
+	drops, err := env.st.ListIngestDrops(ctx, env.tenantA.ID, 10)
+	require.NoError(t, err)
+	require.Len(t, drops, 1)
+	require.Equal(t, "after-stop", drops[0].MessageID)
+	require.Equal(t, "stopped", drops[0].Reason)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "after-stop")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Stop before Start: safe, drains what was accepted, and a later
+	// Start does not resurrect the pipeline.
+	never := service.NewEventIngest(env.st, service.NewTenantService(env.st), &fakeBroadcaster{})
+	require.True(t, never.Enqueue(service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "pre-start", "queued", false),
+	}))
+	never.Stop()
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "pre-start")
+	require.NoError(t, err)
+	require.Equal(t, "queued", got.Content)
+	never.Start()
+	require.False(t, never.Enqueue(service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "post-stop-start", "late", false),
+	}))
+	never.Stop()
+	require.Equal(t, int64(1), never.DroppedEvents())
+}
+
+// L-05 cross-tenant: tenant A's drop records are invisible to tenant
+// B (list and count), tenant B's own drops are its own, and an
+// unknown-device drop leaks into neither tenant.
+func TestIngestDropsCrossTenantInvisible(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+
+	// Queue size 1, never started: first enqueue fills it, the rest
+	// drop — one per tenant device plus one unknown device.
+	ingest := service.NewEventIngest(env.st, service.NewTenantService(env.st),
+		&fakeBroadcaster{}, service.WithQueueSize(1))
+	require.True(t, ingest.Enqueue(service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "fill", "fill", false),
+	}))
+	for _, tc := range []struct{ device, id string }{
+		{inboxDevA, "drop-a"},
+		{inboxDevB, "drop-b"},
+		{"000@s.whatsapp.net", "drop-unknown"},
+	} {
+		require.False(t, ingest.Enqueue(service.IngestEvent{
+			DeviceID: tc.device, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+			Message: inboundMsg(tc.device, inboxChatA1, tc.id, "lost", false),
+		}))
+	}
+	require.Equal(t, int64(3), ingest.DroppedEvents())
+	ingest.Stop() // drains "fill", flushes all three drop records
+	require.Equal(t, int64(0), ingest.DroppedUnrecordedEvents())
+
+	dropsA, err := env.st.ListIngestDrops(ctx, env.tenantA.ID, 10)
+	require.NoError(t, err)
+	require.Len(t, dropsA, 1)
+	require.Equal(t, "drop-a", dropsA[0].MessageID)
+	require.Equal(t, env.tenantA.ID, dropsA[0].TenantID)
+
+	dropsB, err := env.st.ListIngestDrops(ctx, env.tenantB.ID, 10)
+	require.NoError(t, err)
+	require.Len(t, dropsB, 1)
+	require.Equal(t, "drop-b", dropsB[0].MessageID)
+
+	countA, err := env.st.CountIngestDrops(ctx, env.tenantA.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), countA)
+	countB, err := env.st.CountIngestDrops(ctx, env.tenantB.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), countB)
+	// The unknown-device drop exists durably but under no tenant:
+	// neither list above contains it, and the counts sum to 2 of 3.
 }

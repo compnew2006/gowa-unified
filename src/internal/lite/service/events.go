@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -29,9 +30,13 @@ import (
 // The sink NEVER blocks the whatsmeow event loop: HandleWhatsmeowEvent
 // only normalizes cheaply (protobuf access, no I/O) and enqueues to a
 // bounded channel; a worker goroutine does the store + broadcast work.
-// A full queue drops (logged) instead of stalling dispatch —
-// whatsmeow calls handlers synchronously in the dispatching goroutine
-// (client.go dispatchEvent), so a slow handler would stall the socket.
+// A full queue drops instead of stalling dispatch — whatsmeow calls
+// handlers synchronously in the dispatching goroutine (client.go
+// dispatchEvent), so a slow handler would stall the socket. A drop is
+// never silent (L-05): it increments DroppedEvents and an async
+// recorder persists it to ingest_dropped_events (no I/O on the
+// enqueue path). Stop drains the queue: every accepted event is
+// ingested before Stop returns.
 //
 // Mirrors Lite server/ws-bridge/upstream-relay.ts (relayScopedEvent +
 // claimGatewayEvent), server/db/messages-repo.ts (upsertCachedMessages,
@@ -130,8 +135,34 @@ type EventIngest struct {
 	queue         chan IngestEvent
 	done          chan struct{}
 	wg            sync.WaitGroup
-	stopOnce      sync.Once
+
+	// L-05 drop accounting + lifecycle gate. mu serializes the
+	// stopped check with the non-blocking queue send in Enqueue and
+	// with Stop flipping stopped, so an event is either accepted
+	// before Stop (and drained by it) or refused after Stop (and
+	// recorded as dropped) — never accepted-then-abandoned.
+	// pendingDrops is the recorder's backlog, capped at
+	// maxPendingDrops; recorderRunning/cond let Stop wait for the
+	// backlog to reach the DB without a WaitGroup Add/Wait race
+	// (drops can arrive after Stop, from a late whatsmeow dispatch).
+	mu              sync.Mutex
+	cond            *sync.Cond
+	started         bool
+	stopped         bool
+	pendingDrops    []store.IngestDrop
+	recorderRunning bool
+	drainOnce       sync.Once
+
+	dropped           atomic.Int64
+	droppedUnrecorded atomic.Int64
 }
+
+// maxPendingDrops caps the in-memory drop backlog awaiting the async
+// recorder. Under sustained overload beyond it, drops still increment
+// DroppedEvents (and DroppedUnrecordedEvents) and log loudly, but no
+// durable row is written — bounded memory beats an unbounded slice,
+// and the counter keeps the loss observable, never silent.
+const maxPendingDrops = 4096
 
 // NewEventIngest builds the ingest pipeline (not started: call Start).
 func NewEventIngest(st *store.Store, tenants *TenantService, hub ws.Broadcaster, opts ...EventIngestOption) *EventIngest {
@@ -141,23 +172,80 @@ func NewEventIngest(st *store.Store, tenants *TenantService, hub ws.Broadcaster,
 	}
 	e.queue = make(chan IngestEvent, e.queueSize)
 	e.done = make(chan struct{})
+	e.cond = sync.NewCond(&e.mu)
 	return e
 }
+
+// DroppedEvents is the observable count of events Enqueue refused
+// (queue full or after Stop) since boot. Each one also leaves a
+// durable ingest_dropped_events row unless DroppedUnrecordedEvents
+// says otherwise.
+func (e *EventIngest) DroppedEvents() int64 { return e.dropped.Load() }
+
+// DroppedUnrecordedEvents counts drops whose durable record could
+// not be written: pending-backlog overflow under sustained overload,
+// or a recorder DB failure (both also log loudly). Zero in normal
+// operation; nonzero means DroppedEvents exceeds the durable rows.
+func (e *EventIngest) DroppedUnrecordedEvents() int64 { return e.droppedUnrecorded.Load() }
 
 // Start launches the worker goroutine and the dedup-state purge
 // goroutine (L-03). Production wiring already calls Start/Stop from
 // cmd/rest.go, so the purge needs no GOWA-owned wiring change (D30).
+// Idempotent, and a no-op after Stop (a stopped pipeline stays
+// stopped; Enqueue keeps refusing + recording drops).
 func (e *EventIngest) Start() {
+	e.mu.Lock()
+	if e.started || e.stopped {
+		e.mu.Unlock()
+		return
+	}
+	e.started = true
 	e.wg.Add(2)
+	e.mu.Unlock()
 	go e.run()
 	go e.purgeLoop()
 }
 
-// Stop drains nothing (queued events are dropped) and waits for the
-// worker and the purge goroutine to exit.
+// Stop refuses new enqueues, drains every event accepted before it
+// (ingested, or logged on failure, before Stop returns), flushes
+// pending drop records to the DB, and waits for the worker and the
+// purge goroutine to exit. Idempotent and safe before Start (the
+// queue is drained synchronously here) and when repeated. An
+// Enqueue racing Stop is either accepted-and-drained or
+// refused-and-recorded (see the mu gate); one arriving after Stop
+// is refused and its drop record is still written asynchronously.
 func (e *EventIngest) Stop() {
-	e.stopOnce.Do(func() { close(e.done) })
-	e.wg.Wait()
+	e.mu.Lock()
+	started := e.started
+	if !e.stopped {
+		e.stopped = true
+		close(e.done)
+	}
+	e.mu.Unlock()
+
+	if started {
+		e.wg.Wait() // run() drains the queue before exiting
+	} else {
+		// Never started: no worker will drain, so do it here, once.
+		e.drainOnce.Do(e.drainQueue)
+	}
+	e.flushDrops()
+}
+
+// drainQueue ingests everything currently queued, in order. Only
+// called once Stop has flipped stopped, so no new event can be
+// accepted behind it.
+func (e *EventIngest) drainQueue() {
+	for {
+		select {
+		case evt := <-e.queue:
+			if err := e.Ingest(context.Background(), evt); err != nil {
+				log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
+			}
+		default:
+			return
+		}
+	}
 }
 
 // purgeLoop purges expired gateway-event fingerprints and idempotency
@@ -206,21 +294,168 @@ func (e *EventIngest) run() {
 				log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
 			}
 		case <-e.done:
+			// Stop: ingest everything accepted before it, then exit.
+			// stopped already flipped under mu, so the queue can
+			// only shrink from here.
+			e.drainQueue()
 			return
 		}
 	}
 }
 
-// Enqueue offers one event to the worker without blocking. False means
-// the queue is full and the event was dropped (never block the caller
-// — the whatsmeow event loop).
+// Enqueue offers one event to the worker without blocking (never
+// block the caller — the whatsmeow event loop). False means the
+// event was dropped: the queue was full, or the pipeline is
+// stopped. Either way the drop increments DroppedEvents and is
+// recorded durably by the async recorder (L-05) — Enqueue itself
+// does no I/O, only a mutex, a non-blocking send and, on drop, a
+// capped slice append.
 func (e *EventIngest) Enqueue(evt IngestEvent) bool {
-	select {
-	case e.queue <- evt:
-		return true
-	default:
-		log.Printf("lite events: ingest queue full, dropping %s for device %s", evt.Code, evt.DeviceID)
+	e.mu.Lock()
+	if !e.stopped {
+		select {
+		case e.queue <- evt:
+			e.mu.Unlock()
+			return true
+		default:
+		}
+		e.mu.Unlock()
+		e.recordDrop(evt, "queue_full")
 		return false
+	}
+	e.mu.Unlock()
+	e.recordDrop(evt, "stopped")
+	return false
+}
+
+// recordDrop counts one refused event and queues its durable record
+// for the async recorder, starting it if needed. The recorder is
+// deliberately not tied to Start/Stop: a drop before Start or after
+// Stop is recorded exactly like one in between, and the goroutine
+// exits as soon as the backlog is empty (no leak). Tenant resolution
+// happens in the recorder, never here.
+func (e *EventIngest) recordDrop(evt IngestEvent, reason string) {
+	e.dropped.Add(1)
+	drop := store.IngestDrop{
+		ConnectionID: evt.ConnectionID,
+		DeviceID:     evt.DeviceID,
+		Code:         evt.Code,
+		ChatJID:      evt.ChatJID,
+		MessageID:    ingestEventMessageID(evt),
+		Reason:       reason,
+		DroppedAtMs:  time.Now().UTC().UnixMilli(),
+	}
+	if drop.ChatJID == "" {
+		drop.ChatJID = ingestEventChatJID(evt)
+	}
+	log.Printf("lite events: dropping %s for device %s (%s, dropped total %d)",
+		evt.Code, evt.DeviceID, reason, e.dropped.Load())
+
+	e.mu.Lock()
+	if len(e.pendingDrops) >= maxPendingDrops {
+		e.mu.Unlock()
+		e.droppedUnrecorded.Add(1)
+		log.Printf("lite events: WARNING drop backlog full (%d), durable record skipped for %s device %s (unrecorded total %d)",
+			maxPendingDrops, evt.Code, evt.DeviceID, e.droppedUnrecorded.Load())
+		return
+	}
+	e.pendingDrops = append(e.pendingDrops, drop)
+	if !e.recorderRunning {
+		e.recorderRunning = true
+		go e.dropRecorder()
+	}
+	e.mu.Unlock()
+}
+
+// dropRecorder persists pending drop records in batches until the
+// backlog is empty, then exits. A DB failure logs loudly and counts
+// the batch unrecorded (the DroppedEvents counter already moved);
+// it never blocks Enqueue and never retries forever against a dead
+// DB, so Stop cannot hang on it beyond one batch write.
+func (e *EventIngest) dropRecorder() {
+	for {
+		e.mu.Lock()
+		if len(e.pendingDrops) == 0 {
+			e.recorderRunning = false
+			e.cond.Broadcast()
+			e.mu.Unlock()
+			return
+		}
+		batch := e.pendingDrops
+		e.pendingDrops = nil
+		e.mu.Unlock()
+
+		ctx := context.Background()
+		// One tenant lookup per device per batch: a drop burst is
+		// usually one hot device, and the DB is already the bottleneck.
+		tenants := make(map[string]string)
+		for i := range batch {
+			if tenantID, ok := tenants[batch[i].DeviceID]; ok {
+				batch[i].TenantID = tenantID
+				continue
+			}
+			tenantID, err := e.st.GetDeviceTenant(ctx, batch[i].DeviceID)
+			switch {
+			case err == nil:
+				batch[i].TenantID = tenantID
+				tenants[batch[i].DeviceID] = tenantID
+			case errors.Is(err, store.ErrNotFound):
+				// Unknown device: tenant stays "" (NULL row,
+				// invisible to every tenant).
+				tenants[batch[i].DeviceID] = ""
+			default:
+				log.Printf("lite events: WARNING resolving tenant for dropped %s device %s failed, recording unattributed: %v",
+					batch[i].Code, batch[i].DeviceID, err)
+			}
+		}
+		if err := e.st.RecordIngestDrops(ctx, batch); err != nil {
+			e.droppedUnrecorded.Add(int64(len(batch)))
+			log.Printf("lite events: WARNING recording %d ingest drops failed (unrecorded total %d): %v",
+				len(batch), e.droppedUnrecorded.Load(), err)
+		}
+	}
+}
+
+// flushDrops waits until every pending drop record has been handed
+// to the DB (or counted unrecorded on failure). Called by Stop so a
+// clean shutdown never abandons a queued drop record.
+func (e *EventIngest) flushDrops() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.pendingDrops) > 0 && !e.recorderRunning {
+		e.recorderRunning = true
+		go e.dropRecorder()
+	}
+	for e.recorderRunning || len(e.pendingDrops) > 0 {
+		e.cond.Wait()
+	}
+}
+
+// ingestEventMessageID is the dropped event's message identity,
+// where it carries one.
+func ingestEventMessageID(evt IngestEvent) string {
+	switch {
+	case evt.Message != nil:
+		return evt.Message.ID
+	case evt.Reaction != nil:
+		return evt.Reaction.MessageID
+	case evt.Revoke != nil:
+		return evt.Revoke.MessageID
+	default:
+		return ""
+	}
+}
+
+func ingestEventChatJID(evt IngestEvent) string {
+	switch {
+	case evt.Message != nil:
+		return evt.Message.ChatJID
+	case evt.Reaction != nil:
+		return evt.Reaction.ChatJID
+	case evt.Revoke != nil:
+		return evt.Revoke.ChatJID
+	default:
+		return ""
 	}
 }
 
