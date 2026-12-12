@@ -20,10 +20,14 @@ on:
 permissions:
   contents: read
 
-# Superseded PR runs are wasted minutes; main pushes always finish so
-# every main commit keeps a verdict.
+# Superseded PR runs are wasted minutes, so PRs group per-ref and
+# cancel in progress. Main pushes group per-SHA instead: with a
+# per-ref group a pending main run could be replaced by the next
+# push before it ever starts, leaving that commit with no verdict.
+# Per-SHA, every main commit keeps its own run and none is cancelled
+# or replaced.
 concurrency:
-  group: lite-ci-${{ github.ref }}
+  group: lite-ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -52,7 +56,8 @@ jobs:
         run: go test -coverprofile=coverage.out ./...
 
       # Baseline only, no threshold gate (L-18). Total lands in the
-      # job summary so drift is visible across runs.
+      # job summary so drift is visible across runs. Reporting must
+      # never add a failure of its own, hence the trailing || true.
       - name: Coverage summary
         if: always()
         run: |
@@ -61,7 +66,21 @@ jobs:
             echo "### Coverage" >> "$GITHUB_STEP_SUMMARY"
             echo "\`$total\`" >> "$GITHUB_STEP_SUMMARY"
             echo "$total"
-          fi
+          fi || true
+
+      # Keep the raw profile for inspection (per-file drill-down,
+      # diffing runs). Short retention: it is a baseline record,
+      # not a release artifact. Path is workspace-relative (uses:
+      # steps ignore defaults.run.working-directory), so src/ prefix.
+      # Missing profile (test step died early) must not fail the job.
+      - name: Upload coverage profile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lite-coverage
+          path: src/coverage.out
+          retention-days: 14
+          if-no-files-found: ignore
 
   race:
     name: Race (Lite packages)
