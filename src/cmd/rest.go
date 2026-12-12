@@ -516,10 +516,13 @@ func registerLiteAPI(apiGroup fiber.Router) (*litews.Hub, error) {
 	// register on authed below, and the admin group stays last.
 	inbox := liteservice.NewInboxService(st, tenants, devices, gateways, chatStorageRepo,
 		liteEmbeddedMediaFetcher, liteEmbeddedAvatarFetcher)
-	hub := litews.NewHub(auth.ConsumeWsTicket, liteWsUserResolver(st), liteBridgeStatusProvider(devices))
+	hub := litews.NewHub(auth.ConsumeWsTicket, liteservice.NewWsUserResolver(st), liteBridgeStatusProvider(devices))
 	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
 	// device + chat); a hub without a checker denies everything.
 	hub.PresenceChecker = liteservice.NewPresenceChecker(devices, inbox)
+	// L-31: content-bearing frames are redacted per recipient (agent
+	// vs supervisor/assignee); a hub without a filter redacts for all.
+	hub.ContentFilter = liteservice.NewWsContentFilter(st)
 	// The worker starts after the business-hours hook is wired below
 	// (PR13): the hook must be set before the first event is ingested.
 	ingest := liteservice.NewEventIngest(st, tenants, hub)
@@ -706,22 +709,6 @@ func liteEmbeddedDeviceContext(ctx context.Context, deviceID string) (context.Co
 		return nil, err
 	}
 	return whatsapp.ContextWithDevice(ctx, inst), nil
-}
-
-// liteWsUserResolver resolves a WS ticket's user id to a ws.WsUser
-// (the hub checks IsActive on every connect: a revoked session
-// closes the socket).
-func liteWsUserResolver(st *litestore.Store) litews.UserResolver {
-	return func(ctx context.Context, userID int64) (*litews.WsUser, error) {
-		u, err := st.GetUserByID(ctx, userID)
-		if err != nil {
-			return nil, err
-		}
-		return &litews.WsUser{
-			ID: u.ID, Username: u.Username, DisplayName: u.DisplayName,
-			TenantID: u.TenantID, IsSuperAdmin: u.Role == "super_admin", IsActive: u.IsActive,
-		}, nil
-	}
 }
 
 // liteBridgeStatusProvider builds the BRIDGE_STATUS payload for one WS
