@@ -3,13 +3,34 @@ name: Lite CI
 # Gates per PR (spec D12): go build, go vet, go test ./... from src/,
 # plus a vendored-frontend check: rebuild the Lite UI from the pinned
 # Lite commit and fail if src/internal/lite/ui/dist/ differs.
+#
+# L-18 hardening: also run on push to main (direct commits/merges land
+# there without a PR), race-test the Lite packages (our code, where the
+# concurrency lives), report coverage, and run govulncheck. Race and
+# govulncheck are separate jobs so a failure is attributable and does
+# not mask the base gate. No coverage threshold yet: record the
+# baseline first, gate later if it proves stable.
 on:
   pull_request:
+  push:
+    branches: [main]
+
+# Least privilege: every job only reads the repo (frontend job also
+# checks out the public Gowa-Lite repo, which needs no token scope).
+permissions:
+  contents: read
+
+# Superseded PR runs are wasted minutes; main pushes always finish so
+# every main commit keeps a verdict.
+concurrency:
+  group: lite-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   go:
     name: Go (build, vet, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: src
@@ -19,7 +40,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.0"
+          go-version: "1.26.12"
 
       - name: Build
         run: go build ./...
@@ -27,12 +48,79 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: go test ./...
+      - name: Test (with coverage profile)
+        run: go test -coverprofile=coverage.out ./...
+
+      # Baseline only, no threshold gate (L-18). Total lands in the
+      # job summary so drift is visible across runs.
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f coverage.out ]; then
+            total=$(go tool cover -func=coverage.out | tail -1)
+            echo "### Coverage" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`$total\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "$total"
+          fi
+
+  race:
+    name: Race (Lite packages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.12"
+
+      # Scoped (L-18): full ./... -race is slow and inherits upstream
+      # GOWA flakes. handler+service are excluded for now, measured
+      # locally 2026-12-12: zero data races, but bcrypt DefaultCost in
+      # nearly every test setup makes -race blow Fiber app.Test's 1s
+      # default timeout (78 i/o-timeout failures in handler) and the
+      # service suite past 20m on a small VM — a flaky gate, not a
+      # race signal. Re-add them when test bcrypt cost is lowered or
+      # app.Test gets an explicit timeout. ws (hub), jobs and store
+      # passed locally under -race and carry the concurrency that
+      # can be gated today.
+      - name: Test with race detector
+        run: go test -race -count=1 ./internal/lite/jobs/... ./internal/lite/store/... ./internal/lite/ui/... ./internal/lite/ws/...
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.12"
+
+      # Official scanner, low noise: reports only vulnerabilities
+      # reachable from our code. Version pinned; bump deliberately.
+      # Go pin is 1.26.12 in every job (L-18): at 1.26.0 govulncheck
+      # reports 44 reachable stdlib vulnerabilities, all fixed by
+      # 1.26.12, where the scan is clean (verified locally). Keep
+      # the patch pin current or this job goes red on stdlib CVEs.
+      # staticcheck/gosec deliberately not added (L-18): both flood
+      # pre-existing findings on this codebase; go vet is the gate.
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   frontend:
     name: Frontend (vendored dist matches pinned Lite build)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
