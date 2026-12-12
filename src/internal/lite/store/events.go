@@ -329,18 +329,17 @@ func (s *Store) GetCachedMessage(ctx context.Context, tenantID, connectionID, de
 	return s.getCachedMessageTx(ctx, tx, tenantID, connectionID, deviceID, chatJID, id)
 }
 
-func (s *Store) getCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID, connectionID, deviceID, chatJID, id string) (*CachedMessage, error) {
+const cachedMessageColumns = `
+  connection_id, device_id, chat_jid, id, seq, sender_jid, sender_display_name,
+  content, timestamp, timestamp_ms, is_from_me, media_type, reactions_json,
+  context_metadata, filename, url, file_length, is_revoked, revoked_at, revoked_by,
+  is_edited, edited_at, is_unread_candidate, cached_at, updated_at`
+
+func scanCachedMessage(row interface{ Scan(...any) error }) (*CachedMessage, error) {
 	var m CachedMessage
 	var isFromMe, isRevoked, isEdited, isUnread int64
 	var revokedAt, revokedBy, editedAt sql.NullString
-	err := tx.QueryRowContext(ctx, `
-SELECT connection_id, device_id, chat_jid, id, seq, sender_jid, sender_display_name,
-  content, timestamp, timestamp_ms, is_from_me, media_type, reactions_json,
-  context_metadata, filename, url, file_length, is_revoked, revoked_at, revoked_by,
-  is_edited, edited_at, is_unread_candidate, cached_at, updated_at
-FROM cached_messages
-WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
-		tenantID, connectionID, deviceID, chatJID, id).Scan(
+	err := row.Scan(
 		&m.ConnectionID, &m.DeviceID, &m.ChatJID, &m.ID, &m.Seq,
 		&m.SenderJID, &m.SenderDisplayName, &m.Content, &m.Timestamp, &m.TimestampMs,
 		&isFromMe, &m.MediaType, &m.ReactionsJSON, &m.ContextMetadata,
@@ -366,6 +365,51 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND
 		m.EditedAt = editedAt.String
 	}
 	return &m, nil
+}
+
+func (s *Store) getCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID, connectionID, deviceID, chatJID, id string) (*CachedMessage, error) {
+	return scanCachedMessage(tx.QueryRowContext(ctx, `
+SELECT `+cachedMessageColumns+`
+FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
+		tenantID, connectionID, deviceID, chatJID, id))
+}
+
+// ListCachedMessagesByIDs returns the cached rows for one page of
+// message ids in one chat, keyed by id — the messages endpoint's
+// batched overlay source (S5: sender display name, reactions_json,
+// revoked/edited flags the live row may not carry; Lite
+// syncAndMergeChatMessages' cachedPage). Ids with no cached row are
+// absent from the map.
+func (s *Store) ListCachedMessagesByIDs(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, ids []string) (map[string]CachedMessage, error) {
+	out := map[string]CachedMessage{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+4)
+	args = append(args, tenantID, connectionID, deviceID, chatJID)
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT `+cachedMessageColumns+`
+FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND id IN (`+strings.Join(placeholders, ", ")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		m, err := scanCachedMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[m.ID] = *m
+	}
+	return out, rows.Err()
 }
 
 // MarkCachedMessageRevoked flags a cached message as revoked. Returns

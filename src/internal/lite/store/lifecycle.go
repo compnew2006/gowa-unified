@@ -650,6 +650,31 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
 		tenantID, connectionID, deviceID, chatJID))
 }
 
+// ListChatDeviceStates returns every chat_device_states row for one
+// device, keyed by chat JID — the chat list's batched pin/block
+// enrichment (S5; Lite getChatDeviceStatesMap). A chat with no row is
+// absent from the map (not pinned, not blocked).
+func (s *Store) ListChatDeviceStates(ctx context.Context, tenantID, connectionID, deviceID string) (map[string]ChatDeviceState, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT `+chatDeviceStateColumns+`
+FROM chat_device_states
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
+		tenantID, connectionID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]ChatDeviceState{}
+	for rows.Next() {
+		st, err := scanChatDeviceState(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[st.ChatJID] = *st
+	}
+	return out, rows.Err()
+}
+
 // SetChatPinState upserts the pin (Lite setChatPinState): unpinning
 // zeroes pinned_at_ms.
 func (s *Store) SetChatPinState(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, pinned bool, nowMs int64) (*ChatDeviceState, error) {

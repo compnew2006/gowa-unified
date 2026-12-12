@@ -22,6 +22,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -103,21 +104,27 @@ type UnifiedChat struct {
 	// PR26 (D27): account identity per chat — the Lite UI names the
 	// account in the row + conversation header when more than one
 	// number is in the inbox.
-	DeviceDisplayName string  `json:"device_display_name"`
-	DeviceState       string  `json:"device_state"`
-	ConnectionID      string  `json:"connection_id"`
-	ConnectionName    string  `json:"connection_name,omitempty"`
-	JID               string  `json:"jid"`
-	Name              string  `json:"name"`
-	LastMessageTime   string  `json:"last_message_time,omitempty"`
-	LastMessageText   string  `json:"last_message_text,omitempty"`
-	LastMessageType   string  `json:"last_message_type,omitempty"`
-	Archived          bool    `json:"archived"`
-	UnreadCount       int     `json:"unread_count"`
-	IsFavourite       bool    `json:"is_favourite"`
-	IsMuted           bool    `json:"is_muted"`
-	MutedUntilMs      int64   `json:"muted_until_ms"`
-	ListIDs           []int64 `json:"list_ids"`
+	DeviceDisplayName string `json:"device_display_name"`
+	DeviceState       string `json:"device_state"`
+	ConnectionID      string `json:"connection_id"`
+	ConnectionName    string `json:"connection_name,omitempty"`
+	JID               string `json:"jid"`
+	Name              string `json:"name"`
+	LastMessageTime   string `json:"last_message_time,omitempty"`
+	LastMessageText   string `json:"last_message_text,omitempty"`
+	LastMessageType   string `json:"last_message_type,omitempty"`
+	Archived          bool   `json:"archived"`
+	// S5: pin/block state from chat_device_states (Lite UnifiedChat
+	// is_pinned/pinned_at_ms/is_blocked) — the UI's pin badge,
+	// pinned-first sort, blocked badge and pin/unpin menu state.
+	IsPinned     bool    `json:"is_pinned"`
+	PinnedAtMs   int64   `json:"pinned_at_ms"`
+	IsBlocked    bool    `json:"is_blocked"`
+	UnreadCount  int     `json:"unread_count"`
+	IsFavourite  bool    `json:"is_favourite"`
+	IsMuted      bool    `json:"is_muted"`
+	MutedUntilMs int64   `json:"muted_until_ms"`
+	ListIDs      []int64 `json:"list_ids"`
 }
 
 // ChatsPagination is the page window of the unified chat list
@@ -147,19 +154,40 @@ type UnifiedChatsResult struct {
 	PartialResults       bool `json:"partial_results"`
 }
 
-// UnifiedMessage is one message in a chat.
+// ReactionInfo is one emoji reaction on a message (Lite
+// ReactionInfo, src/api/contracts/chats.ts).
+type ReactionInfo struct {
+	Emoji             string `json:"emoji"`
+	SenderJID         string `json:"sender_jid"`
+	SenderDisplayName string `json:"sender_display_name,omitempty"`
+	IsFromMe          bool   `json:"is_from_me"`
+	Timestamp         string `json:"timestamp"`
+}
+
+// UnifiedMessage is one message in a chat (Lite MessageInfo).
+// SenderDisplayName / Reactions / IsRevoked / IsEdited (S5) come
+// from the live row where it carries them (gateway MessageInfo,
+// embedded reactions table) and from the cached_messages overlay
+// where it does not (Lite syncAndMergeChatMessages).
 type UnifiedMessage struct {
-	ID         string `json:"id"`
-	ChatJID    string `json:"chat_jid"`
-	DeviceID   string `json:"device_id,omitempty"`
-	SenderJID  string `json:"sender_jid"`
-	Content    string `json:"content"`
-	Timestamp  string `json:"timestamp"`
-	IsFromMe   bool   `json:"is_from_me"`
-	MediaType  string `json:"media_type"`
-	Filename   string `json:"filename"`
-	URL        string `json:"url"`
-	FileLength uint64 `json:"file_length"`
+	ID                string         `json:"id"`
+	ChatJID           string         `json:"chat_jid"`
+	DeviceID          string         `json:"device_id,omitempty"`
+	SenderJID         string         `json:"sender_jid"`
+	SenderDisplayName string         `json:"sender_display_name,omitempty"`
+	Content           string         `json:"content"`
+	Timestamp         string         `json:"timestamp"`
+	IsFromMe          bool           `json:"is_from_me"`
+	MediaType         string         `json:"media_type"`
+	Reactions         []ReactionInfo `json:"reactions"`
+	Filename          string         `json:"filename"`
+	URL               string         `json:"url"`
+	FileLength        uint64         `json:"file_length"`
+	IsRevoked         bool           `json:"is_revoked,omitempty"`
+	RevokedAt         string         `json:"revoked_at,omitempty"`
+	RevokedBy         string         `json:"revoked_by,omitempty"`
+	IsEdited          bool           `json:"is_edited,omitempty"`
+	EditedAt          string         `json:"edited_at,omitempty"`
 }
 
 // Pagination is the page window of a message list.
@@ -209,6 +237,7 @@ type chatEnrichment struct {
 	reads       map[string]store.ChatReadState
 	lists       map[string][]int64
 	assignments map[string]*store.ChatAssignment
+	states      map[string]store.ChatDeviceState
 }
 
 // listedChat is one merged-list chat with its lifecycle assignment
@@ -321,6 +350,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 			reads:       map[string]store.ChatReadState{},
 			lists:       map[string][]int64{},
 			assignments: map[string]*store.ChatAssignment{},
+			states:      map[string]store.ChatDeviceState{},
 		}
 		// Assignments drive snippet redaction and the lifecycle
 		// tabs/counts. A load error degrades to the empty map —
@@ -342,6 +372,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		}
 		if m, err := s.st.ListChatListMemberships(ctx, tenantID, userID, dev.ConnectionID, dev.StorageID); err == nil {
 			e.lists = m
+		}
+		// Pin/block state (S5). A load error degrades to no states —
+		// every chat reads unpinned/unblocked rather than failing
+		// the whole list, like the other enrichment maps.
+		if m, err := s.st.ListChatDeviceStates(ctx, tenantID, dev.ConnectionID, dev.StorageID); err == nil {
+			e.states = m
 		}
 		enrich[key] = e
 		return e
@@ -621,6 +657,11 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 	// (Lite countUnreadScoped); a manual-unread flag forces at least 1
 	// inside GetUnreadCounts. The preview is the latest non-revoked
 	// cached message with text or media.
+	if st, ok := e.states[row.JID]; ok {
+		c.IsPinned = st.IsPinned
+		c.PinnedAtMs = st.PinnedAtMs
+		c.IsBlocked = st.IsBlocked
+	}
 	key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: row.JID})
 	c.UnreadCount = unread[key]
 	if p, ok := previews[key]; ok {
@@ -653,6 +694,11 @@ func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatIn
 		c.IsFavourite = p.IsFavourite
 		c.MutedUntilMs = p.MutedUntilMs
 		c.IsMuted = p.MutedUntilMs == -1 || p.MutedUntilMs > time.Now().UnixMilli()
+	}
+	if st, ok := e.states[info.JID]; ok {
+		c.IsPinned = st.IsPinned
+		c.PinnedAtMs = st.PinnedAtMs
+		c.IsBlocked = st.IsBlocked
 	}
 	key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: info.JID})
 	c.UnreadCount = unread[key]
@@ -726,10 +772,68 @@ func (s *InboxService) ListMessagesForUser(ctx context.Context, user *store.Sess
 }
 
 func (s *InboxService) listMessagesForTarget(ctx context.Context, target *ResolvedDevice, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	var res *ChatMessagesResult
+	var err error
 	if target.Embedded {
-		return s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, search, mediaOnly)
+		res, err = s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, search, mediaOnly)
+	} else {
+		res, err = s.listRemoteMessages(ctx, target, chatJID, limit, offset, search, mediaOnly)
 	}
-	return s.listRemoteMessages(ctx, target, chatJID, limit, offset, search, mediaOnly)
+	if err != nil {
+		return nil, err
+	}
+	s.overlayCachedMessageFields(ctx, target, chatJID, res.Data)
+	return res, nil
+}
+
+// overlayCachedMessageFields folds the cached_messages row into each
+// message of the page (S5; Lite syncAndMergeChatMessages' enrich
+// step): the revoked/edited flags exist only in the cache (the
+// gateway MessageInfo and the embedded message row carry neither),
+// the sender display name falls back to the cached one, and
+// reactions fall back to reactions_json when the live row carries
+// none (a gateway that omits the field; webhook reaction merges keep
+// the cache current, so a removal is already reflected there). This
+// runs only on the content path — ListMessagesForUser returns the
+// empty redacted page before reaching here, so no reaction or sender
+// content leaks to a caller without content access. A cache error
+// degrades to the live rows alone, never fails the page.
+func (s *InboxService) overlayCachedMessageFields(ctx context.Context, target *ResolvedDevice, chatJID string, msgs []UnifiedMessage) {
+	if len(msgs) == 0 {
+		return
+	}
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return
+	}
+	ids := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		ids = append(ids, m.ID)
+	}
+	cached, err := s.st.ListCachedMessagesByIDs(ctx, tenantID, target.ConnectionID, target.StorageID, chatJID, ids)
+	if err != nil {
+		return
+	}
+	for i := range msgs {
+		c, ok := cached[msgs[i].ID]
+		if !ok {
+			continue
+		}
+		if msgs[i].SenderDisplayName == "" {
+			msgs[i].SenderDisplayName = c.SenderDisplayName
+		}
+		if len(msgs[i].Reactions) == 0 && c.ReactionsJSON != "" && c.ReactionsJSON != "[]" {
+			var reactions []ReactionInfo
+			if err := json.Unmarshal([]byte(c.ReactionsJSON), &reactions); err == nil && reactions != nil {
+				msgs[i].Reactions = reactions
+			}
+		}
+		msgs[i].IsRevoked = c.IsRevoked
+		msgs[i].RevokedAt = c.RevokedAt
+		msgs[i].RevokedBy = c.RevokedBy
+		msgs[i].IsEdited = c.IsEdited
+		msgs[i].EditedAt = c.EditedAt
+	}
 }
 
 // VerifyEmbeddedChat verifies one chat exists on one embedded device
@@ -861,11 +965,23 @@ func (s *InboxService) listRemoteMessages(ctx context.Context, target *ResolvedD
 	}
 	msgs := make([]UnifiedMessage, 0, len(resp.Data))
 	for _, m := range resp.Data {
+		// The gateway omits reactions when there are none (Lite
+		// inbox-message-fetch.ts:111); normalize to [] so the UI
+		// always reads an array.
+		reactions := make([]ReactionInfo, 0, len(m.Reactions))
+		for _, r := range m.Reactions {
+			reactions = append(reactions, ReactionInfo{
+				Emoji: r.Emoji, SenderJID: r.SenderJID,
+				SenderDisplayName: r.SenderDisplayName,
+				IsFromMe:          r.IsFromMe, Timestamp: r.Timestamp,
+			})
+		}
 		msgs = append(msgs, UnifiedMessage{
 			ID: m.ID, ChatJID: m.ChatJID, DeviceID: target.StorageID,
-			SenderJID: m.SenderJID, Content: m.Content, Timestamp: m.Timestamp,
-			IsFromMe: m.IsFromMe, MediaType: m.MediaType, Filename: m.Filename,
-			URL: m.URL, FileLength: m.FileLength,
+			SenderJID: m.SenderJID, SenderDisplayName: m.SenderDisplayName,
+			Content: m.Content, Timestamp: m.Timestamp,
+			IsFromMe: m.IsFromMe, MediaType: m.MediaType, Reactions: reactions,
+			Filename: m.Filename, URL: m.URL, FileLength: m.FileLength,
 		})
 	}
 	return &ChatMessagesResult{Data: msgs, Pagination: Pagination{Limit: resp.Pagination.Limit, Offset: resp.Pagination.Offset, Total: resp.Pagination.Total}}, nil
@@ -874,12 +990,23 @@ func (s *InboxService) listRemoteMessages(ctx context.Context, target *ResolvedD
 func mapMessages(deviceID string, rows []*domainChatStorage.Message) []UnifiedMessage {
 	out := make([]UnifiedMessage, 0, len(rows))
 	for _, m := range rows {
+		// Embedded reactions are hydrated by the chatstorage repo
+		// (loadMessageReactions); they carry no display name — the
+		// cached overlay fills sender names where it has them.
+		reactions := make([]ReactionInfo, 0, len(m.Reactions))
+		for _, r := range m.Reactions {
+			reactions = append(reactions, ReactionInfo{
+				Emoji: r.Emoji, SenderJID: r.ReactorJID,
+				IsFromMe:  r.IsFromMe,
+				Timestamp: r.Timestamp.UTC().Format(time.RFC3339),
+			})
+		}
 		out = append(out, UnifiedMessage{
 			ID: m.ID, ChatJID: m.ChatJID, DeviceID: deviceID,
 			SenderJID: m.Sender, Content: m.Content,
 			Timestamp: m.Timestamp.UTC().Format(time.RFC3339),
-			IsFromMe:  m.IsFromMe, MediaType: m.MediaType, Filename: m.Filename,
-			URL: m.URL, FileLength: m.FileLength,
+			IsFromMe:  m.IsFromMe, MediaType: m.MediaType, Reactions: reactions,
+			Filename: m.Filename, URL: m.URL, FileLength: m.FileLength,
 		})
 	}
 	return out
