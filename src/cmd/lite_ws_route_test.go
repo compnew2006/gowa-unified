@@ -30,11 +30,13 @@ import (
 
 func liteWsTestHub() *litews.Hub {
 	return litews.NewHub(
-		func(ticket string) (int64, bool) {
+		func(ticket string) (int64, litews.SessionCheck, bool) {
 			if ticket == "good" {
-				return 1, true
+				// L-11: a valid ticket must carry a non-nil
+				// SessionCheck or the hub fails closed.
+				return 1, func() bool { return true }, true
 			}
-			return 0, false
+			return 0, nil, false
 		},
 		func(_ context.Context, id int64) (*litews.WsUser, error) {
 			return &litews.WsUser{ID: id, Username: "alice", IsActive: true}, nil

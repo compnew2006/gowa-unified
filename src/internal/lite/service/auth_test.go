@@ -304,10 +304,12 @@ func TestWsTicketIssueAndConsume(t *testing.T) {
 	require.NotEmpty(t, ticket)
 
 	// Single-use: the first consume succeeds, the second does not.
-	userID, ok := auth.ConsumeWsTicket(ticket)
+	userID, check, ok := auth.ConsumeWsTicket(ticket)
 	require.True(t, ok)
 	require.Equal(t, admin.ID, userID)
-	_, ok = auth.ConsumeWsTicket(ticket)
+	require.NotNil(t, check)
+	require.True(t, check())
+	_, _, ok = auth.ConsumeWsTicket(ticket)
 	require.False(t, ok)
 
 	// A ticket for a revoked session does not consume.
@@ -316,8 +318,57 @@ func TestWsTicketIssueAndConsume(t *testing.T) {
 	ticket2, err := auth.IssueWsTicket(ctx, admin.ID, token2)
 	require.NoError(t, err)
 	require.NoError(t, auth.Logout(ctx, token2))
-	_, ok = auth.ConsumeWsTicket(ticket2)
+	_, _, ok = auth.ConsumeWsTicket(ticket2)
 	require.False(t, ok)
+}
+
+// L-11: the SessionCheck returned at consume time is what closes an
+// open WS socket on revocation. It must flip false on logout, on
+// the delete-all-sessions wipe behind password/role/device-access
+// change and deactivation (UpdateUser), and on tenant expiry
+// (which leaves the session row in place).
+func TestWsTicketSessionCheckRevocation(t *testing.T) {
+	st, auth := openAuthService(t)
+	ctx := context.Background()
+	expires := time.Now().Add(time.Hour)
+	tenant, admin := mustTenantAdmin(t, st, "Revoke Co", "revoke-admin", &expires)
+
+	consume := func() func() bool {
+		t.Helper()
+		token, _, err := auth.Login(ctx, "revoke-admin", "password123", "")
+		require.NoError(t, err)
+		ticket, err := auth.IssueWsTicket(ctx, admin.ID, token)
+		require.NoError(t, err)
+		_, check, ok := auth.ConsumeWsTicket(ticket)
+		require.True(t, ok)
+		require.True(t, check())
+		return check
+	}
+
+	// Logout of the issuing session.
+	token, _, err := auth.Login(ctx, "revoke-admin", "password123", "")
+	require.NoError(t, err)
+	ticket, err := auth.IssueWsTicket(ctx, admin.ID, token)
+	require.NoError(t, err)
+	_, check, ok := auth.ConsumeWsTicket(ticket)
+	require.True(t, ok)
+	require.True(t, check())
+	require.NoError(t, auth.Logout(ctx, token))
+	require.False(t, check(), "logout must revoke the open socket's check")
+
+	// Delete-all-sessions (password/role/device change, deactivate).
+	check = consume()
+	_, err = st.DeleteAllSessionsForUser(ctx, admin.ID, "")
+	require.NoError(t, err)
+	require.False(t, check(), "session wipe must revoke the check")
+
+	// Tenant expiry: session row survives, check still flips.
+	check = consume()
+	_, err = st.ExecForTest(ctx,
+		`UPDATE tenants SET expires_at = ? WHERE id = ?`,
+		time.Now().Add(-time.Hour).Unix(), tenant.ID)
+	require.NoError(t, err)
+	require.False(t, check(), "tenant expiry must revoke the check")
 }
 
 func TestSetupReopensWhenNoActiveSuperAdmin(t *testing.T) {

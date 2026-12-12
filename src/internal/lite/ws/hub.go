@@ -19,6 +19,13 @@
 //   - every event is tenant-scoped: a client only ever receives events
 //     for its own tenant. The platform super-admin owns no tenant's
 //     devices and receives no tenant events.
+//   - the session behind the ticket is revalidated for the life of
+//     the socket (audit L-11): the ticket consumer returns a
+//     SessionCheck closure and the hub re-runs it every
+//     RevalidateInterval, closing the socket when it fails — logout,
+//     password/role/device-access change, deactivation, deletion,
+//     session expiry, and tenant expiry all revoke the open socket
+//     within one interval instead of never.
 package ws
 
 import (
@@ -65,12 +72,19 @@ type BridgeStatus struct {
 	Connections []BridgeConnection
 }
 
-// TicketConsumer consumes a single-use WS ticket (AuthService.
-// ConsumeWsTicket) and returns the user id it was issued for.
-type TicketConsumer func(ticket string) (userID int64, ok bool)
+// SessionCheck reports whether the session that issued a WS ticket
+// is still live (audit L-11). The hub runs it once before upgrade
+// and then every RevalidateInterval for the life of the socket,
+// closing the socket when it returns false. A nil check fails
+// closed: no check, no socket.
+type SessionCheck func() bool
 
-// UserResolver loads the live user behind a ticket (session revocation
-// is checked here: a revoked session closes the socket).
+// TicketConsumer consumes a single-use WS ticket (AuthService.
+// ConsumeWsTicket) and returns the user id it was issued for plus
+// the SessionCheck bound to the issuing session.
+type TicketConsumer func(ticket string) (userID int64, check SessionCheck, ok bool)
+
+// UserResolver loads the live user behind a ticket.
 type UserResolver func(ctx context.Context, userID int64) (*WsUser, error)
 
 // StatusProvider builds the BRIDGE_STATUS payload for one user.
@@ -107,6 +121,11 @@ const (
 	defaultViewerTTL = 45 * time.Second
 	// defaultPresenceSweepInterval matches Lite's 15s presence sweep.
 	defaultPresenceSweepInterval = 15 * time.Second
+	// defaultRevalidateInterval bounds how long a revoked session
+	// keeps an open socket (audit L-11): revocation closes the
+	// socket within one interval. 30s keeps the per-connection
+	// session+tenant lookups negligible against a local SQLite DB.
+	defaultRevalidateInterval = 30 * time.Second
 )
 
 // Hub is the Lite WS hub: ticket-authenticated, tenant-scoped,
@@ -122,6 +141,9 @@ type Hub struct {
 	ClientQueueSize       int
 	ViewerTTL             time.Duration
 	PresenceSweepInterval time.Duration
+	// RevalidateInterval is the L-11 session revalidation period
+	// (staleness bound for revocation on an open socket).
+	RevalidateInterval time.Duration
 	// PresenceChecker authorizes presence frames; nil denies all.
 	PresenceChecker PresenceChecker
 
@@ -156,6 +178,7 @@ func NewHub(consume TicketConsumer, resolve UserResolver, status StatusProvider)
 		ClientQueueSize:       defaultClientQueueSize,
 		ViewerTTL:             defaultViewerTTL,
 		PresenceSweepInterval: defaultPresenceSweepInterval,
+		RevalidateInterval:    defaultRevalidateInterval,
 		clients:               make(map[*client]struct{}),
 		viewers:               make(map[presenceKey]map[*client]viewer),
 		stopCh:                make(chan struct{}),
@@ -167,6 +190,7 @@ type client struct {
 	hub       *Hub
 	conn      wsConn
 	user      *WsUser
+	check     SessionCheck
 	tenantID  string
 	send      chan []byte
 	done      chan struct{}
@@ -199,7 +223,7 @@ func (h *Hub) Handler() fiber.Handler {
 			return c.Next()
 		}
 		ticket := c.Query("ticket")
-		userID, ok := h.consume(ticket)
+		userID, check, ok := h.consume(ticket)
 		if !ok {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 				"code": "UNAUTHORIZED", "message": "invalid or expired ticket",
@@ -214,19 +238,28 @@ func (h *Hub) Handler() fiber.Handler {
 				"code": "UNAUTHORIZED", "message": "session revoked",
 			})
 		}
+		// L-11: the issuing session must still be live at upgrade
+		// (tenant expiry included) — and a missing check fails
+		// closed rather than opening an unrevocable socket.
+		if check == nil || !check() {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"code": "UNAUTHORIZED", "message": "session revoked",
+			})
+		}
 		return websocket.New(func(conn *websocket.Conn) {
-			h.serveConn(conn, user)
+			h.serveConn(conn, user, check)
 		})(c)
 	}
 }
 
 // serveConn runs the read loop for one socket; the write/flush pump
 // runs in its own goroutine.
-func (h *Hub) serveConn(conn wsConn, user *WsUser) {
+func (h *Hub) serveConn(conn wsConn, user *WsUser, check SessionCheck) {
 	cl := &client{
 		hub:      h,
 		conn:     conn,
 		user:     user,
+		check:    check,
 		tenantID: h.tenantOf(user),
 		send:     make(chan []byte, h.ClientQueueSize),
 		done:     make(chan struct{}),
@@ -268,18 +301,38 @@ type wsError struct{ msg string }
 
 func (e *wsError) Error() string { return e.msg }
 
-// pump writes queued frames and flushes the batch queue on a ticker.
+// pump writes queued frames, flushes the batch queue on a ticker,
+// and revalidates the issuing session (audit L-11): a revoked
+// session closes the socket within one RevalidateInterval, so live
+// events stop instead of flowing to a logged-out/deactivated/
+// tenant-expired user indefinitely. disconnect closes the conn,
+// which ends serveConn's read loop and removes the client.
 func (c *client) pump() {
 	ticker := time.NewTicker(c.hub.FlushInterval)
 	defer ticker.Stop()
+	revalidate := time.NewTicker(c.hub.RevalidateInterval)
+	defer revalidate.Stop()
 	for {
 		select {
 		case data := <-c.send:
+			// A frame queued before disconnect must not be written
+			// after it (select would otherwise pick randomly when
+			// both cases are ready).
+			select {
+			case <-c.done:
+				return
+			default:
+			}
 			if !c.write(data) {
 				return
 			}
 		case <-ticker.C:
 			c.flushPending()
+		case <-revalidate.C:
+			if c.check == nil || !c.check() {
+				c.disconnect()
+				return
+			}
 		case <-c.done:
 			return
 		}
