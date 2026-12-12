@@ -629,11 +629,36 @@ func (s *LifecycleService) AssignChat(ctx context.Context, user *store.SessionUs
 	return &LifecycleResult{Assignment: saved, Event: event}, nil
 }
 
+// deviceGrantAllows reports whether a user's device allow-list
+// covers one resolved (connection, device): an empty allow-list is
+// unrestricted; a scoped grant must match the pair exactly; a bare
+// grant (legacy Lite shape, connection_id = ”) names the device on
+// whichever connection it resolves to in the tenant (S6). The bare
+// form is how the grant was stored before connections existed, and
+// inbox/claim never distinguished it — demanding an exact pair here
+// made bare-grant agents silently unassignable on remote devices
+// (the resolved connection is the gateway id, never ”). A bare
+// grant for a different device, or a scoped grant for a different
+// connection, still does not match.
+func deviceGrantAllows(su *store.SessionUser, connectionID, deviceID string) bool {
+	if su == nil || len(su.AllowedDevicePairs) == 0 {
+		return true
+	}
+	for _, p := range store.NormalizeDeviceAccessEntries(su.AllowedDevicePairs) {
+		if p.DeviceID != deviceID {
+			continue
+		}
+		if p.ConnectionID == "" || p.ConnectionID == connectionID {
+			return true
+		}
+	}
+	return false
+}
+
 // assertTargetCanUseDevice enforces Lite's assign target checks:
 // the target must hold a chat permission (chats:read or
 // chats:write) and, when they carry an explicit device allow-list,
-// the device must be on it (empty allow-list = unrestricted, the
-// same rule analytics.go uses).
+// the device must be on it (deviceGrantAllows).
 func (s *LifecycleService) assertTargetCanUseDevice(ctx context.Context, targetUser *store.User, connectionID, deviceID string) error {
 	su, err := s.st.SessionUserForUser(ctx, targetUser)
 	if err != nil {
@@ -642,15 +667,10 @@ func (s *LifecycleService) assertTargetCanUseDevice(ctx context.Context, targetU
 	if !HasAnyPermission(su, "chats:read", "chats:write") {
 		return &ValidationError{Msg: "the target user's role does not include chat access"}
 	}
-	if len(su.AllowedDevicePairs) == 0 {
-		return nil
+	if !deviceGrantAllows(su, connectionID, deviceID) {
+		return ErrForbidden
 	}
-	for _, p := range store.NormalizeDeviceAccessEntries(su.AllowedDevicePairs) {
-		if p.ConnectionID == connectionID && p.DeviceID == deviceID {
-			return nil
-		}
-	}
-	return ErrForbidden
+	return nil
 }
 
 // ReleaseChat releases a chat back to waiting (Lite releaseChat).
@@ -1043,17 +1063,8 @@ func (s *LifecycleService) ListAssignableAgents(ctx context.Context, user *store
 		if !HasAnyPermission(su, "chats:read", "chats:write") {
 			continue
 		}
-		if len(su.AllowedDevicePairs) > 0 {
-			allowed := false
-			for _, p := range store.NormalizeDeviceAccessEntries(su.AllowedDevicePairs) {
-				if p.ConnectionID == connID && p.DeviceID == storageID {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				continue
-			}
+		if !deviceGrantAllows(su, connID, storageID) {
+			continue
 		}
 		out = append(out, AssignableAgent{
 			ID: u.ID, Username: u.Username, DisplayName: u.DisplayName,
