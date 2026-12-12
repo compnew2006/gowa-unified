@@ -726,3 +726,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **PR24 DONE (PR #29, merge 9f2b2c8, 2026-12-12 ~06:50 EET; CI green Go 2m47s, Frontend 16s)**
 - D23: super-admin lands /admin tenants/plans CRUD, role routing/nav gating, R20 untouched, R-L6 covered, Lite 157d44e. Reviewer GO-WITH-MINORS (4 deferred: zero-plans form hint, expiry truncation, DOM test bypasses shell, raw-bytes inputs).
 - Next: device_id collision fix (Instinct PR22 side note), then PR25 (D26 nav/settings).
+
+**DEVICE_ID COLLISION FIX DONE (PR #30, merge af44770, 2026-12-12 ~07:00 EET; CI green Go 2m53s, Frontend 21s)**
+- 409 DEVICE_ID_TAKEN byte-identical same/cross-tenant, no leak/orphan, isolation test. Reviewer GO-WITH-MINORS. Global lite service: prefix deferred.
+- Next: PR25 (D26 navigation + settings by task).
