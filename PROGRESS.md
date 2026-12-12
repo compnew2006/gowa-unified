@@ -764,3 +764,7 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 - L-26 NEW Phase 0: gowa-lite.db 0644 world-readable (bcrypt/session hashes/encrypted secrets), OpenLiteDB MkdirAll 0755 no chmod. Fix dir 0700 DB+wal/shm 0600, tighten existing on boot; stat acceptance fresh+upgrade.
 - L-04 corroborated: .key lazy/absent, backups only .bak.db.
 - Housekeeping checked coordinator: 127.0.0.1:3000 = PID 2391 ./whatsapp rest cwd ~/workspace/go-whatsapp-web-multidevice/src since 05:56 EET = Instinct loop GOWA gateway, NOT stray unified, left running. No listener on 3001 now; auditor PID 55364 gone.
+
+**PR26 DONE (PR #32, merge b6d26cd, 2026-12-12 ~09:45 EET; CI green Go 2m49s, Frontend 14s)**
+- D27 inbox empty states/mobile, Lite a6eb0b1, Go inbox contract+avatar gaps fixed. Reviewer GO-WITH-MINORS.
+- Next: D26 repair, licence docs (+L-14 pins/LICENSE archive), Phase 0 audit.
