@@ -56,7 +56,7 @@ churn is not worth it; the feature queue stays PR19–PR27 + Final Task 28).
   pairing by QR code or pairing code" is wrong for the Lite flow. The Lite
   layer has NO pairing-code path (grep: no `PairingCode`/`LoginWithCode` in
   `src/internal/lite/`; Lite login is `LoginQR` only). Pairing codes exist
-  only in upstream GOWA: REST `GET /app/login-code`
+  only in upstream GOWA: REST `GET /app/login-with-code`
   (`src/ui/rest/app.go:128`) and the MCP `login_code` tool
   (`src/ui/mcp/app.go:81`). Reword the bullet to: "Device pairing by QR code
   (pairing codes are available through the GOWA REST/MCP API, not the Lite
