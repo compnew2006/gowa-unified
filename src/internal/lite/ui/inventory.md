@@ -121,7 +121,7 @@ affected PR must re-check parity.
 | GET | `/api/unified/chats/:deviceId/:jid/lifecycle` | auth: session; permission chats:read; device-param access |
 | POST | `/api/unified/chats/:deviceId/:jid/release` | auth: session; permission chats:assign; device-param access |
 | POST | `/api/unified/chats/:deviceId/:jid/reopen` | auth: session; permission chats:close; device-param access |
-| POST | `/api/unified/chats/bulk-lifecycle` | auth: session |
+| POST | `/api/unified/chats/bulk-lifecycle` | auth: session; permission chats:close (close/reopen) \| chats:assign (assign/release) — L-02 gate by action (Lite: no gate) |
 
 ### `devices.ts` (12)
 
