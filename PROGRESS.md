@@ -774,3 +774,7 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 - L-01 fall-through hub.go Lite-owned, no UI rebuild/D30: no ticket -> c.Next() GOWA /ws; invalid ticket -> 401 no fall-through; valid serve. Update hub comment. Acceptance 426 no-ticket, garbage 401 guard not invoked, valid upgrade Lite, upgrade no-ticket GOWA, byte-identical GOWA behavior, ws/cmd tests. Named tests incl router-level TestHostWsReachableBehindLiteHub + AST order guard.
 - L-04 2a never overwrite existing key; missing+enc rows loud error no generate; env rotation loud. 2b per-backup same-stamp key copy 0600 atomic, extend backupFileRe prune pairing. 2c restore docs. L-26 same step DB/wal/shm 0600 dir/backups 0700 tighten boot. Acceptance 8 items incl restore drill decrypt + restore without key loud boot. Named tests, prune pairing most important.
 - AppBasePath empty, L-21 owner decision. No prod deployment/no .key/no enc rows to break.
+
+**AUDITOR FOLLOW-UP 3 (2026-12-12 09:41 EET)**
+- HANDOFF D35 stale pre-release entry corrected to post-release (v0.0.1 published 01:56:18Z, tag a4f5ab7, AppVersion v0.0.1, carve-out stands).
+- L-27 [conditional] Phase 2: .env.example APP_TRUSTED_PROXIES=0.0.0.0/0 + X-Forwarded-Host trust can spoof CSRF origin guards behind proxy forwarding client header; running instance safe unset. Fix template empty/commented warning + readme proxy note. Acceptance fresh template trusts none.
