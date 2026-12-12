@@ -708,3 +708,7 @@ serves the Lite UI + GOWA API with no extra setup.
 **RELEASE-DOCS FIX DONE (PR #26, merge ca2d7d6, 2026-12-12 ~05:10 EET; CI green Go 2m26s, Frontend 11s)**
 - Findings 1-3 fixed: both GoReleaser archive configs explicitly list `readme.md`/`NOTICE.md`/`LICENCE.txt` (defaults missed NOTICE + British-spelled LICENCE; takes effect next tag, v0.0.1 zips unchanged); readme no-releases claims corrected + status refreshed (PR0-PR21, pin 9366c12); Quick start download/checksum/binary steps added. Licence text untouched — finding 4 still PENDING OWNER DECISION. Reviewer GO-WITH-MINORS (1 cosmetic line-wrap, deferred).
 - Next: PR22 (D21 English-only device/account names).
+
+**PR22 DONE (PR #27, merge 317f6cc, 2026-12-12 ~05:35 EET; CI green Go 2m12s, Frontend 15s)**
+- D21: English-only names on creation (`^[A-Za-z][A-Za-z0-9 _-]*$`, both name fields, 400 naming rule, rename inherits, grandfathered reads). 3 files +124/-0 lite-only, reviewer GO. Blank/blank + rename-to-empty 400 accepted per R-N1/R-N2.
+- Next: PR23 (D22 real per-tenant disk quota, migration 014, granted D30 download-guard hook + mandatory e2e regression test).
