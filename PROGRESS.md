@@ -954,3 +954,10 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **PR27 D28 DONE (PR #62, 2026-12-12 ~22:20 EET; CI green; Lite pin b20154e) — Instinct test owed**
 - Named user actions, delete-with-username, system-role label + copy-to-custom, unsaved-leave warning; reviewer GO; screenshots 390/1280.
 - Core queue complete. Next: Final verify + converge + archive. Release gated on Final + Instinct no blockers + owner confirmation.
+
+**FINAL VERIFY (2026-12-12 ~22:30 EET) — code PASS, docs FAIL, upstream FAIL**
+- PASS: build/vet/test (21 pkgs; only sandbox sticker flake; CI green same SHA), smoke 45/45, backup-restore drill incl wrong/missing key loud, audit acceptance L-01/L-02/snippet/L-31/L-27, schedule dedup at-least-once+pinned ID (not exactly-once), inbox policy on text/media send path.
+- FAIL docs: HANDOFF/readme stale (PR22-27 TODO, old pin/main, fixed limitations listed), AppBasePath warning missing readme/.env.example, spec not archived. Fix: docs converge PR.
+- FAIL upstream: 5 behind, v10 breaking (aa68582), 6 merge conflicts incl rest.go + deleted route-order test. D31 merge = real PR after docs.
+- Policy gaps to confirm intent: reaction/forward/schedule/GOWA-direct bypass inbox policy; nil enforcer fail-open.
+- Release gate still: Instinct retests (PR27/L-31/L-33/L-18 caveats/snippet) + owner confirmation. No release.
