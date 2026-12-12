@@ -814,3 +814,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **L-04/L-26 DONE (PR #38, merge 0961b33, CI Go 2m42s Frontend 14s)**
 - 2a fail-loudly + atomic key publish; 2b snapshot-validated per-backup key copy/prune pairing; 2c restore docs; L-26 DB/backups perms 0700/0600. Review NEEDS FIXES -> fix round -> re-review GO. Restore drill + wrong/missing-key loud failure covered; Final drill should include wrong-key restore. Next L-02 bulk-lifecycle permission gate.
+
+**L-02 DONE (PR #39, merge 12b6442, CI Go 2m27s Frontend 13s) — Phase 0 complete**
+- Bulk lifecycle gated by action (close/reopen chats:close; assign/release chats:assign), R20 preserved, uniform invalid-action 403. Review oracle fix -> re-review GO. Next Phase 1 L-03 claim+persist transaction + purge wiring.
