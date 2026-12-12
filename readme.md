@@ -170,8 +170,11 @@ Notes:
 
 ## Configuration
 
-Lite-specific environment variables (process environment; they are not in
-`src/.env.example`):
+Lite-specific environment variables (documented in
+[src/.env.example](./src/.env.example), but read from the process
+environment only — the `.env` file is loaded through Viper and does not
+populate the process environment, so set these in the shell or the
+container environment, e.g. Docker `env_file`):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
