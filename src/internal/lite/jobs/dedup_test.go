@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -332,4 +333,48 @@ func TestDedupStartRunsFirstSweep(t *testing.T) {
 	c := writeMediaFile(t, dir, "c.bin", content, 2*time.Minute)
 	time.Sleep(150 * time.Millisecond)
 	require.False(t, sameFile(t, a, c), "no sweep may run after Stop")
+}
+
+// TestDedupSweepSkipsTempNames (L-09b blocker 2): retained dedup
+// temp files (.dedup-preserve-* kept for manual recovery,
+// .dedup-link-* crash orphans) must never enter the sweep index —
+// indexing one could make it canonical for its hash or dedup the
+// preserved bytes away. A temp row indexed by an older sweep is
+// pruned from the index (file untouched) and canonical promotion
+// still lets the real duplicates link.
+func TestDedupSweepSkipsTempNames(t *testing.T) {
+	ctx := context.Background()
+	st, ids := openDedupStore(t, "Tenant")
+	dir := t.TempDir()
+	content := []byte("the same bytes, twice")
+	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
+	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
+	preserve := writeMediaFile(t, dir, ".dedup-preserve-123-abcdef", content, 2*time.Minute)
+	linkTmp := writeMediaFile(t, dir, ".dedup-link-123-abcdef", content, 2*time.Minute)
+
+	// Legacy index row for the preserve file, canonical for the
+	// hash, as a pre-fix sweep would have written it.
+	pStat, err := os.Stat(preserve)
+	require.NoError(t, err)
+	require.NoError(t, st.UpsertDedupFile(ctx, ids[0], store.DedupFile{
+		Path: preserve, SHA256: sha256Hex(content), SizeBytes: pStat.Size(),
+		MtimeMs: pStat.ModTime().UnixMilli(), IsCanonical: true,
+	}))
+
+	job := jobs.NewDedupJob(st, ids[0], dir)
+	result := job.Sweep(ctx)
+
+	require.Equal(t, 2, result.Hashed, "only the real files are hashed")
+	require.Equal(t, 1, result.Linked, "real duplicates still link")
+	require.True(t, sameFile(t, a, b))
+	for _, temp := range []string{preserve, linkTmp} {
+		_, err := st.FindDedupFileByPath(ctx, ids[0], temp)
+		require.True(t, errors.Is(err, store.ErrNotFound),
+			"temp file %s must not be in the index, got err=%v", temp, err)
+		require.Equal(t, content, readFile(t, temp), "temp file bytes untouched")
+		require.False(t, sameFile(t, temp, a), "temp file must not be linked to the canonical")
+	}
+	rows, err := st.FindDedupFilesByHash(ctx, ids[0], sha256Hex(content))
+	require.NoError(t, err)
+	require.Len(t, rows, 2, "index holds only the real files")
 }
