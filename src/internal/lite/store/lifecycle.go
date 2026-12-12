@@ -119,6 +119,31 @@ WHERE ca.tenant_id = ? AND ca.connection_id = ? AND ca.device_id = ? AND ca.chat
 		tenantID, connectionID, deviceID, chatJID))
 }
 
+// ListChatAssignments returns one tenant's assignment rows for one
+// device, keyed by chat JID — the batched read behind the chat
+// list's snippet redaction (one query per device, like the other
+// list enrichments; a chat with no row is absent from the map and
+// reads as the default pending assignment).
+func (s *Store) ListChatAssignments(ctx context.Context, tenantID, connectionID, deviceID string) (map[string]*ChatAssignment, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT `+chatAssignmentColumns+chatAssignmentJoins+`
+WHERE ca.tenant_id = ? AND ca.connection_id = ? AND ca.device_id = ?`,
+		tenantID, connectionID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]*ChatAssignment{}
+	for rows.Next() {
+		a, err := scanChatAssignmentRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[a.ChatJID] = a
+	}
+	return out, rows.Err()
+}
+
 // SaveAssignmentEvent upserts the assignment and inserts one
 // lifecycle event in a single transaction (Lite's
 // withImmediateTransaction around upsertChatAssignmentRow +

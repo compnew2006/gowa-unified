@@ -10,10 +10,12 @@
 // (GetChat/GetMessageByID) are never used for user-facing flows.
 //
 // Per-user rows (read states, preferences, chat lists) live in the
-// Lite DB (migration 004). Lifecycle state (archive/pin/block, delete)
-// lives in PR12's chat_device_states and is NOT read here: with no
-// lifecycle assignments every chat is unassigned, so tab=pending shows
-// all chats and tab=me/open/closed are empty.
+// Lite DB (migration 004). Lifecycle assignments are read here for
+// exactly one thing — snippet redaction (owner decision 2026-12-12:
+// «اخفي المقتطف عن غير المسندة ليه»): last_message_text is served
+// only when the messages endpoint would serve content to the caller
+// (contentAccessDecision). Tab filtering is still PR5 behavior (no
+// lifecycle tabs: tab=pending shows all chats, me/open/closed empty).
 package service
 
 import (
@@ -201,9 +203,10 @@ type ImageThumbnail struct {
 // chats (preferences + read states + list memberships), fetched once
 // per device per list call so one chat never costs a query.
 type chatEnrichment struct {
-	prefs map[string]store.ChatPreferences
-	reads map[string]store.ChatReadState
-	lists map[string][]int64
+	prefs       map[string]store.ChatPreferences
+	reads       map[string]store.ChatReadState
+	lists       map[string][]int64
+	assignments map[string]*store.ChatAssignment
 }
 
 func clampChatLimit(limit int) int {
@@ -219,11 +222,19 @@ func clampChatLimit(limit int) int {
 // ListChats returns the unified chat list across the caller's devices:
 // embedded chats from the chat-storage repo, remote chats from each
 // enabled gateway (device-scoped by header). A down gateway
-// contributes a connection error, never its chats.
-func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQuery) (*UnifiedChatsResult, error) {
-	tenantID, _, err := TenantFromSession(ctx)
+// contributes a connection error, never its chats. The caller is the
+// full session user (not just an id) because snippet redaction needs
+// the supervisor/view-all half of contentAccessDecision — the same
+// predicate the messages endpoint applies, so the list never shows
+// text the conversation view would redact.
+func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q ChatListQuery) (*UnifiedChatsResult, error) {
+	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {
 		return nil, err
+	}
+	var userID int64
+	if user != nil && user.User != nil {
+		userID = user.User.ID
 	}
 	limit := clampChatLimit(q.Limit)
 	offset := q.Offset
@@ -255,9 +266,17 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 			return e
 		}
 		e := &chatEnrichment{
-			prefs: map[string]store.ChatPreferences{},
-			reads: map[string]store.ChatReadState{},
-			lists: map[string][]int64{},
+			prefs:       map[string]store.ChatPreferences{},
+			reads:       map[string]store.ChatReadState{},
+			lists:       map[string][]int64{},
+			assignments: map[string]*store.ChatAssignment{},
+		}
+		// Assignments drive snippet redaction. A load error degrades
+		// to the empty map — every chat reads as pending, so agent
+		// snippets redact (fail closed) while supervisors, who need
+		// no assignment row, still see theirs.
+		if rows, err := s.st.ListChatAssignments(ctx, tenantID, dev.ConnectionID, dev.StorageID); err == nil {
+			e.assignments = rows
 		}
 		if rows, err := s.st.ListChatPreferences(ctx, tenantID, userID, dev.ConnectionID, dev.StorageID); err == nil {
 			for _, r := range rows {
@@ -280,6 +299,13 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 	remoteTotal := 0
 	for _, dev := range scoped {
 		e := enrichFor(dev)
+		// Snippet visibility per chat on this device: the messages
+		// endpoint's own predicate over the batched assignments
+		// (missing row = pending = redacted for a plain agent).
+		snippetVisible := func(chatJID string) bool {
+			allowed, _ := contentAccessDecision(user, isSuper, tenantID, chatJID, e.assignments[chatJID])
+			return allowed
+		}
 		if dev.Embedded {
 			rows, err := s.chatRepo.GetChats(&domainChatStorage.ChatFilter{
 				DeviceID: dev.StorageID, Limit: fetchLimit, SearchName: q.Search, HasMedia: q.HasMedia,
@@ -289,7 +315,7 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 			}
 			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
 			for _, row := range rows {
-				chats = append(chats, s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews))
+				chats = append(chats, s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible))
 			}
 			continue
 		}
@@ -315,7 +341,7 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 		}
 		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(resp.Data))
 		for _, info := range resp.Data {
-			chats = append(chats, s.enrichRemoteChat(dev, info, e, unread, previews))
+			chats = append(chats, s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible))
 		}
 	}
 
@@ -324,9 +350,9 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 		return chats[i].LastMessageTime > chats[j].LastMessageTime
 	})
 
-	// Tabs: no lifecycle assignments exist in PR5 (PR12 owns them), so
-	// every chat is unassigned: all/pending show everything,
-	// me/open/closed are empty.
+	// Tabs: still PR5 behavior (assignments are read only for
+	// snippet redaction, not tab filtering): all/pending show
+	// everything, me/open/closed are empty.
 	filtered := chats[:0]
 	for _, c := range chats {
 		switch strings.ToLower(strings.TrimSpace(q.Tab)) {
@@ -458,7 +484,7 @@ func remoteChatJIDs(infos []domainChat.ChatInfo) []string {
 	return out
 }
 
-func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview) UnifiedChat {
+func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview, snippetVisible func(string) bool) UnifiedChat {
 	c := UnifiedChat{
 		DeviceID: dev.StorageID, DeviceDisplayName: dev.DisplayName, DeviceState: dev.State,
 		ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
@@ -481,8 +507,12 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 	key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: row.JID})
 	c.UnreadCount = unread[key]
 	if p, ok := previews[key]; ok {
-		c.LastMessageText = p.Text
+		// Type/time/unread stay (owner decision); only the text is
+		// content, and it follows the messages endpoint's rule.
 		c.LastMessageType = p.MediaType
+		if snippetVisible(row.JID) {
+			c.LastMessageText = p.Text
+		}
 	}
 	return c
 }
@@ -491,7 +521,7 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 // chat. Remote unread counts come from the same cached_messages store
 // (remote messages land there via the webhook/event sink); a chat with
 // no cached rows shows 0, as in PR5.
-func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatInfo, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview) UnifiedChat {
+func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatInfo, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview, snippetVisible func(string) bool) UnifiedChat {
 	c := UnifiedChat{
 		DeviceID: dev.StorageID, DeviceDisplayName: dev.DisplayName, DeviceState: dev.State,
 		ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
@@ -510,8 +540,10 @@ func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatIn
 	key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: info.JID})
 	c.UnreadCount = unread[key]
 	if p, ok := previews[key]; ok {
-		c.LastMessageText = p.Text
 		c.LastMessageType = p.MediaType
+		if snippetVisible(info.JID) {
+			c.LastMessageText = p.Text
+		}
 	}
 	return c
 }

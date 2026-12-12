@@ -108,6 +108,16 @@ func newInboxEnv(t *testing.T) *inboxEnv {
 	return env
 }
 
+// sessionA/sessionB are the tenant admins' session users (role
+// admin → supervisor view, so snippets stay visible for them).
+func (e *inboxEnv) sessionA() *store.SessionUser {
+	return &store.SessionUser{User: e.userA, TenantID: &e.tenantA.ID}
+}
+
+func (e *inboxEnv) sessionB() *store.SessionUser {
+	return &store.SessionUser{User: e.userB, TenantID: &e.tenantB.ID}
+}
+
 // writeTestPNG writes a solid-gradient PNG to a temp file and returns
 // its path + size.
 func writeTestPNG(t *testing.T, w, h int) (string, int64) {
@@ -187,7 +197,7 @@ func TestInboxCrossDeviceLeak(t *testing.T) {
 	env := newInboxEnv(t)
 
 	// Tenant A lists chats: only device A's chats, never B's.
-	res, err := env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, res.Data, 2)
 	for _, c := range res.Data {
@@ -210,7 +220,7 @@ func TestInboxCrossTenantLeak(t *testing.T) {
 	env := newInboxEnv(t)
 
 	// Tenant B lists chats: only its own device's chats.
-	res, err := env.svc.ListChats(env.ctxB, env.userB.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(env.ctxB, env.sessionB(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, res.Data, 1)
 	require.Equal(t, inboxChatB1, res.Data[0].JID)
@@ -221,7 +231,7 @@ func TestInboxCrossTenantLeak(t *testing.T) {
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Tenant B's list/search must not surface A's chats either.
-	res, err = env.svc.ListChats(env.ctxB, env.userB.ID, service.ChatListQuery{Limit: 100, Search: "Alice"})
+	res, err = env.svc.ListChats(env.ctxB, env.sessionB(), service.ChatListQuery{Limit: 100, Search: "Alice"})
 	require.NoError(t, err)
 	require.Empty(t, res.Data)
 }
@@ -282,7 +292,7 @@ func TestInboxChatLists(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{created.ID}, saved)
 
-	res, err := env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	for _, c := range res.Data {
 		if c.JID == inboxChatA1 {
@@ -325,7 +335,7 @@ func TestInboxReadFavouriteMute(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, mutedUntil, time.Now().UnixMilli())
 
-	res, err := env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	for _, c := range res.Data {
 		if c.JID == inboxChatA1 {
@@ -542,7 +552,7 @@ func TestAssignableAccountsFallBackToCachedDevices(t *testing.T) {
 	require.Equal(t, conn.ID, cached.ConnectionID)
 
 	// The chat list, however, never serves chats from a down gateway.
-	res, err := env.svc.ListChats(ctx, env.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(ctx, env.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, res.Data, 2, "only the embedded chats; no remote chats while down")
 	require.NotEmpty(t, res.ConnectionErrors)
@@ -609,7 +619,7 @@ func TestInboxRemoteChats(t *testing.T) {
 	require.Equal(t, 1, n, "list populated the device cache")
 
 	// The unified list now includes the remote chat, tagged per connection.
-	res, err := env.svc.ListChats(ctx, env.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(ctx, env.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, res.Data, 3)
 	var remote *service.UnifiedChat
@@ -629,7 +639,7 @@ func TestInboxRemoteChats(t *testing.T) {
 	require.Equal(t, "remote hello", msgs.Data[0].Content)
 
 	// Tenant B must not see the remote chat (it is mapped to A only).
-	res, err = env.svc.ListChats(env.ctxB, env.userB.ID, service.ChatListQuery{Limit: 100})
+	res, err = env.svc.ListChats(env.ctxB, env.sessionB(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	for _, c := range res.Data {
 		require.NotEqual(t, "7777777777@s.whatsapp.net", c.JID)
@@ -644,7 +654,7 @@ func TestInboxRemoteChats(t *testing.T) {
 func TestInboxListChatsAccountsAndDeviceName(t *testing.T) {
 	env := newInboxEnv(t)
 
-	res, err := env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, res.Accounts, 1, "only tenant A's account")
 	require.Equal(t, inboxDevA, res.Accounts[0].ID)
@@ -659,7 +669,7 @@ func TestInboxListChatsAccountsAndDeviceName(t *testing.T) {
 	}
 
 	// Search with no match: data empty, accounts still present.
-	res, err = env.svc.ListChats(env.ctxA, env.userA.ID, service.ChatListQuery{Limit: 100, Search: "zzz-no-match"})
+	res, err = env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100, Search: "zzz-no-match"})
 	require.NoError(t, err)
 	require.Empty(t, res.Data)
 	require.Len(t, res.Accounts, 1)
@@ -685,4 +695,139 @@ func TestInboxAvatarDisconnectedPanicIsNoAvatar(t *testing.T) {
 	_, _, found, err := env.svc.Avatar(env.ctxA, inboxDevA, "1999999999@s.whatsapp.net", "", false)
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+// Snippet privacy (owner decision 2026-12-12 «اخفي المقتطف عن غير
+// المسندة ليه»): the chat list serves last_message_text only when
+// the messages endpoint would serve content to that caller —
+// supervisor/view-all, or open + assigned to the caller (plus
+// non-lifecycle JIDs, exactly like the messages endpoint).
+// Unassigned, assigned-to-other and closed chats keep
+// name/JID/time/type/unread with an empty snippet.
+func TestListChatsSnippetRedaction(t *testing.T) {
+	env := newInboxEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	const (
+		chatClosed     = "6666666666@s.whatsapp.net" // closed, was agent1's
+		chatUnassigned = "7777777777@s.whatsapp.net" // no assignment row
+		chatGroup      = "120363000000000000@g.us"   // non-lifecycle
+	)
+	for jid, name := range map[string]string{
+		chatClosed: "Closed", chatUnassigned: "Pending", chatGroup: "Group",
+	} {
+		require.NoError(t, env.repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: inboxDevA, JID: jid, Name: name,
+			LastMessageTime: now, CreatedAt: now, UpdatedAt: now,
+		}))
+	}
+
+	mkAgent := func(username string) *store.User {
+		u, err := env.st.CreateUser(ctx, &store.User{
+			TenantID: &env.tenantA.ID, Username: username, DisplayName: username,
+			Role: "agent", PasswordHash: "x", IsActive: true,
+		})
+		require.NoError(t, err)
+		return u
+	}
+	agent1 := mkAgent("snippet-agent-1")
+	agent2 := mkAgent("snippet-agent-2")
+	viewer := mkAgent("snippet-viewer")
+	session := func(u *store.User, perms ...string) *store.SessionUser {
+		return &store.SessionUser{User: u, TenantID: &env.tenantA.ID, Permissions: perms}
+	}
+
+	assign := func(chatJID, status string, assignee *int64) {
+		_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+			&store.ChatAssignment{
+				ConnectionID: "", DeviceID: inboxDevA, ChatJID: chatJID,
+				Status: status, AssignedUserID: assignee,
+			},
+			&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
+		require.NoError(t, err)
+	}
+	assign(inboxChatA1, "open", &agent1.ID)  // agent1's open chat
+	assign(inboxChatA2, "open", &agent2.ID)  // assigned to other
+	assign(chatClosed, "closed", &agent1.ID) // closed, even for its agent
+	// chatUnassigned + chatGroup: no assignment row (pending / n/a).
+
+	// One cached preview per chat (the snippet source). A2's is a
+	// media caption, to pin type-kept/text-redacted.
+	previews := []store.CachedMessage{
+		{DeviceID: inboxDevA, ChatJID: inboxChatA1, ID: "s1", SenderJID: inboxChatA1, Content: "secret-mine", TimestampMs: now.UnixMilli()},
+		{DeviceID: inboxDevA, ChatJID: inboxChatA2, ID: "s2", SenderJID: inboxChatA2, Content: "secret-other", MediaType: "image", TimestampMs: now.UnixMilli()},
+		{DeviceID: inboxDevA, ChatJID: chatClosed, ID: "s3", SenderJID: chatClosed, Content: "secret-closed", TimestampMs: now.UnixMilli()},
+		{DeviceID: inboxDevA, ChatJID: chatUnassigned, ID: "s4", SenderJID: chatUnassigned, Content: "secret-pending", TimestampMs: now.UnixMilli()},
+		{DeviceID: inboxDevA, ChatJID: chatGroup, ID: "s5", SenderJID: inboxChatA1, Content: "group hello", TimestampMs: now.UnixMilli()},
+	}
+	_, err := env.st.UpsertCachedMessages(ctx, env.tenantA.ID, previews, store.UpsertCachedOptions{MarkUnreadCandidate: true})
+	require.NoError(t, err)
+
+	snippets := func(user *store.SessionUser) map[string]service.UnifiedChat {
+		res, err := env.svc.ListChats(env.ctxA, user, service.ChatListQuery{Limit: 100})
+		require.NoError(t, err)
+		out := map[string]service.UnifiedChat{}
+		for _, c := range res.Data {
+			out[c.JID] = c
+		}
+		return out
+	}
+
+	// Plain agent: only own open chat (+ non-lifecycle group, same
+	// as the messages endpoint) shows text.
+	got := snippets(session(agent1, "chats:read"))
+	require.Equal(t, "secret-mine", got[inboxChatA1].LastMessageText)
+	require.Empty(t, got[inboxChatA2].LastMessageText, "assigned to other")
+	require.Empty(t, got[chatClosed].LastMessageText, "closed")
+	require.Empty(t, got[chatUnassigned].LastMessageText, "unassigned/pending")
+	require.Equal(t, "group hello", got[chatGroup].LastMessageText, "non-lifecycle, as messages endpoint")
+	// Redaction removes only the text: identity/type/time/unread stay.
+	other := got[inboxChatA2]
+	require.Equal(t, "Bob", other.Name)
+	require.Equal(t, "image", other.LastMessageType)
+	require.NotEmpty(t, other.LastMessageTime)
+	require.Positive(t, other.UnreadCount)
+
+	// The other agent sees the mirror image.
+	got = snippets(session(agent2, "chats:read"))
+	require.Empty(t, got[inboxChatA1].LastMessageText)
+	require.Equal(t, "secret-other", got[inboxChatA2].LastMessageText)
+	require.Empty(t, got[chatClosed].LastMessageText)
+	require.Empty(t, got[chatUnassigned].LastMessageText)
+
+	// chats:view_all (no admin role) and the tenant admin
+	// (supervisor) see every snippet.
+	for name, user := range map[string]*store.SessionUser{
+		"view_all": session(viewer, "chats:read", "chats:view_all"),
+		"admin":    env.sessionA(),
+	} {
+		got = snippets(user)
+		require.Equal(t, "secret-mine", got[inboxChatA1].LastMessageText, name)
+		require.Equal(t, "secret-other", got[inboxChatA2].LastMessageText, name)
+		require.Equal(t, "secret-closed", got[chatClosed].LastMessageText, name)
+		require.Equal(t, "secret-pending", got[chatUnassigned].LastMessageText, name)
+	}
+
+	// Cross-tenant: B's list never carries A's chats or secrets,
+	// and B reading A's messages is still 404 (ErrNotFound).
+	resB, err := env.svc.ListChats(env.ctxB, env.sessionB(), service.ChatListQuery{Limit: 100})
+	require.NoError(t, err)
+	for _, c := range resB.Data {
+		require.NotContains(t, c.LastMessageText, "secret-")
+		require.NotEqual(t, inboxDevA, c.DeviceID)
+	}
+	_, err = env.svc.ListMessagesForUser(env.ctxB, env.sessionB(), inboxDevA, inboxChatA1, "", 50, 0, "", false)
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Messages endpoint behavior unchanged: same caller, same rule.
+	msgs, err := env.svc.ListMessagesForUser(env.ctxA, session(agent1, "chats:read"), inboxDevA, inboxChatA2, "", 50, 0, "", false)
+	require.NoError(t, err)
+	require.True(t, msgs.ContentRedacted)
+	require.Equal(t, "assigned_other", msgs.RedactionReason)
+	require.Empty(t, msgs.Data)
+	msgs, err = env.svc.ListMessagesForUser(env.ctxA, session(agent1, "chats:read"), inboxDevA, inboxChatA1, "", 50, 0, "", false)
+	require.NoError(t, err)
+	require.False(t, msgs.ContentRedacted)
+	require.NotEmpty(t, msgs.Data)
 }

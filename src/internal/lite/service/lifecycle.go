@@ -328,12 +328,29 @@ func hasSupervisorView(user *store.SessionUser) bool {
 	return isScheduleSupervisor(user)
 }
 
+// contentAccessDecision is the single chat-content predicate every
+// surface shares (messages list, schedules list, chat-list snippet):
+// super-admins and non-lifecycle JIDs are always allowed, tenantID
+// == "" (super-admin with no tenant of its own) also allows, and
+// everyone else goes through evaluateContentAccess (supervisor, or
+// open + assigned to the caller). A nil assignment is the default
+// pending one. Callers differ only in how they load the assignment
+// (one row, or the list's batched per-device map) — never in the rule.
+func contentAccessDecision(user *store.SessionUser, isSuper bool, tenantID, chatJID string, assignment *store.ChatAssignment) (bool, string) {
+	if isSuper || tenantID == "" || !isLifecycleChat(chatJID) {
+		return true, ""
+	}
+	if assignment == nil {
+		assignment = store.DefaultChatAssignment("", chatJID)
+	}
+	return evaluateContentAccess(user, assignment)
+}
+
 // chatContentAccess is Lite's getChatContentAccessState for
-// non-lifecycle reads (schedules list, messages list): super-admins
-// and non-lifecycle JIDs are always allowed, and a role-admin is
-// never manage-but-blind (hasSupervisorView); everyone else goes
-// through the access state. tenantID == "" (super-admin with no
-// tenant of its own) also allows.
+// non-lifecycle reads (schedules list, messages list): the
+// contentAccessDecision predicate, loading the one assignment row
+// only when the caller is not already allowed without it (a
+// role-admin is never manage-but-blind — hasSupervisorView).
 func chatContentAccess(ctx context.Context, st *store.Store, tenantID, connectionID, storageID, chatJID string, user *store.SessionUser, isSuper bool) (bool, string, error) {
 	if isSuper || tenantID == "" || !isLifecycleChat(chatJID) || hasSupervisorView(user) {
 		return true, "", nil
@@ -344,7 +361,7 @@ func chatContentAccess(ctx context.Context, st *store.Store, tenantID, connectio
 	} else if err != nil {
 		return false, "", err
 	}
-	allowed, reason := evaluateContentAccess(user, assignment)
+	allowed, reason := contentAccessDecision(user, isSuper, tenantID, chatJID, assignment)
 	return allowed, reason, nil
 }
 

@@ -21,7 +21,6 @@ import (
 // RegisterInboxRoutes mounts the 14 unified-inbox routes.
 func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	r.Get("/unified/chats", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
 		q := service.ChatListQuery{
 			Limit:      queryInt(c, "limit", 100),
 			Offset:     queryInt(c, "offset", 0),
@@ -31,7 +30,9 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			ListID:     int64(queryInt(c, "list_id", 0)),
 			HasMedia:   c.Query("has_media") == "true" || c.Query("has_media") == "1",
 		}
-		res, err := svc.ListChats(c.Context(), userID, q)
+		// Full session user: snippet redaction needs the
+		// supervisor/view-all half of the content-access rule.
+		res, err := svc.ListChats(c.Context(), service.SessionUserFromLocals(c), q)
 		if err != nil {
 			return writeError(c, err)
 		}

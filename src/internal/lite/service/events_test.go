@@ -351,7 +351,7 @@ func TestIngestFeedsInboxList(t *testing.T) {
 		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
 		Message: inboundMsg(inboxDevA, inboxChatA1, "w-list", "hello list", false),
 	}))
-	res, err := ienv.svc.ListChats(ienv.ctxA, ienv.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err := ienv.svc.ListChats(ienv.ctxA, ienv.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	found := false
 	for _, c := range res.Data {
@@ -368,7 +368,7 @@ func TestIngestFeedsInboxList(t *testing.T) {
 	seq, err := ienv.svc.MarkChatRead(ienv.ctxA, ienv.userA.ID, inboxDevA, inboxChatA1, "")
 	require.NoError(t, err)
 	require.Greater(t, seq, int64(0))
-	res, err = ienv.svc.ListChats(ienv.ctxA, ienv.userA.ID, service.ChatListQuery{Limit: 100})
+	res, err = ienv.svc.ListChats(ienv.ctxA, ienv.sessionA(), service.ChatListQuery{Limit: 100})
 	require.NoError(t, err)
 	for _, c := range res.Data {
 		if c.JID == inboxChatA1 {
