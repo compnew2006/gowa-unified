@@ -864,3 +864,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **INSTINCT PR #43 EVALUATION PASSED 5/5 (2026-12-12 ~16:45 EET) — L-28/L-29 CLOSED**
 - Note: L-05 stress test times out under single scheduler both before and after merge — not a regression. L-16 test request sent to Instinct; evaluation pending.
+
+**L-09 DONE (PR #45, 2026-12-12 ~17:00 EET; CI green) — Phase 1 complete (L-03, L-05, L-16, L-09; L-28/L-29 closed by Instinct)**
+- Dedup link order crash-safe (temp hardlink + atomic rename-over, path never missing, never-delete-last-copy); Stop() waits for running tick (WaitGroup, ingest/rating pattern). Reviewer GO. Non-blocking: crash-leftover .dedup-link-* never cleaned (harmless hardlink); backup/disk-quota jobs share old Stop shape — fold into Phase 2 L-17 area if verified.
+- Next: Phase 2 — L-06 login rate limit + dummy bcrypt, L-07, L-10, L-11, L-12, L-13, L-17, L-18, L-25, L-27 (L-08 defer).
