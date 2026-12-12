@@ -4,6 +4,19 @@
 > (2026-12-11). Lite UI source: `~/workspace/Gowa-Lite @ main@0814ff8`. Ledger:
 > `~/workspace/gowa-unified/PROGRESS.md`.**
 
+> **Converge note (2026-12-12):** This spec is implemented — the core queue
+> PR0-PR27 is merged on main (PR27 = GitHub PR #62, Lite pin `b20154e`), and
+> final verification on 2026-12-12 passed the code (documentation and the
+> upstream merge were the open FAILs). Where the implementation deviated from
+> this spec, the deviation and its rationale are recorded in
+> [PROGRESS.md](../../../PROGRESS.md) and [HANDOFF.md](../../../HANDOFF.md)
+> (HANDOFF §12 summarizes L-18 → PR27 + final verification); those two files
+> win over this spec on any conflict. The plan's task checkboxes
+> (`docs/superpowers/plans/2026-12-11-single-binary.md`) were left as-is and
+> do not reflect completion — PROGRESS.md is the completion record. The next
+> release stays gated on the upstream merge (D31), Instinct retests with no
+> open blockers, and owner confirmation of production readiness.
+
 ## 1. Why (two lines)
 
 GOWA and Gowa-Lite are two projects, two deploys, and two configs for one
