@@ -349,14 +349,17 @@ func TestHubHandlerFallsThroughWithoutTicket(t *testing.T) {
 		return c.SendStatus(fiber.StatusUpgradeRequired)
 	})
 
-	// No ticket, no upgrade: host handler answers (its 426 guard).
+	// No ticket param, no upgrade: host handler answers (its 426 guard).
 	resp, err := app.Test(newRequest(t, "GET", "/ws"))
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
 	require.Equal(t, 1, hostHits)
 
-	// Empty ticket value is still "no ticket".
-	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket="))
+	// Other params but still no ticket param: also the host's. Only
+	// complete absence of the ticket param falls through — a present
+	// but empty ticket is Lite's 401 (pinned in
+	// TestHubHandlerStillRejectsInvalidTicket).
+	resp, err = app.Test(newRequest(t, "GET", "/ws?foo=bar"))
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
 	require.Equal(t, 2, hostHits)
@@ -377,6 +380,8 @@ func TestHubHandlerFallsThroughWithoutTicket(t *testing.T) {
 // L-01 guard rail: a PRESENT but invalid ticket is a Lite client with
 // a bad ticket — 401 from Lite, never fall-through to the host hub
 // (falling through would let a garbage ticket reach the host socket).
+// Empty counts as present: ?ticket= and bare ?ticket are bad Lite
+// tickets, not "no ticket" — only complete absence falls through.
 func TestHubHandlerStillRejectsInvalidTicket(t *testing.T) {
 	hub, _, _ := testHub(t)
 	app := fiber.New()
@@ -392,6 +397,26 @@ func TestHubHandlerStillRejectsInvalidTicket(t *testing.T) {
 	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
 	require.Equal(t, 0, hostHits, "invalid ticket must not fall through to the host handler")
 
+	// Present but empty (?ticket=): Lite's 401, host untouched.
+	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket="))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, 0, hostHits, "empty ticket must not fall through to the host handler")
+
+	// Present with no '=' at all (?ticket): same.
+	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, 0, hostHits, "bare ticket param must not fall through to the host handler")
+
+	// Duplicate params: presence is what matters, value is the first
+	// (c.Query, unchanged) — an empty first ticket stays a 401 even
+	// with a valid one behind it.
+	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket=&ticket=good-a"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, 0, hostHits)
+
 	// Same with an upgrade request: still Lite's 401, host untouched.
 	req := newRequest(t, "GET", "/ws?ticket=garbage")
 	req.Header.Set("Connection", "Upgrade")
@@ -401,5 +426,13 @@ func TestHubHandlerStillRejectsInvalidTicket(t *testing.T) {
 	resp, err = app.Test(req)
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusUnauthorized, resp.StatusCode)
+	require.Equal(t, 0, hostHits)
+
+	// Valid ticket still Lite's: consumed, then 426 (no upgrade
+	// here), host untouched. (good-a survived the duplicate case
+	// above because the empty first value never consumed it.)
+	resp, err = app.Test(newRequest(t, "GET", "/ws?ticket=good-a"))
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusUpgradeRequired, resp.StatusCode)
 	require.Equal(t, 0, hostHits)
 }
