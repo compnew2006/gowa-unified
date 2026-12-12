@@ -961,3 +961,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - FAIL upstream: 5 behind, v10 breaking (aa68582), 6 merge conflicts incl rest.go + deleted route-order test. D31 merge = real PR after docs.
 - Policy gaps to confirm intent: reaction/forward/schedule/GOWA-direct bypass inbox policy; nil enforcer fail-open.
 - Release gate still: Instinct retests (PR27/L-31/L-33/L-18 caveats/snippet) + owner confirmation. No release.
+
+**DOCS CONVERGE DONE (PR #63, 2026-12-12 ~22:45 EET; CI green after flake rerun)**
+- HANDOFF/readme current, AppBasePath warning, spec converge note. Final docs FAIL closed.
+- Remaining Final item: upstream v10 merge (D31). Then Instinct retests + owner confirmation gate release.
