@@ -781,3 +781,9 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 
 **L-21 RECORDING CORRECTION (auditor 2026-12-12 09:43 EET, adopted verbatim in HANDOFF)**
 - Empty AppBasePath is deployment constraint from Lite-layer defect, NOT permanent design/D30 decision. L-21 fix touches rest.go:242, pending D30 exception + owner decision. Supersedes earlier framing. Blocker plans approved: fall-through -> 2a -> 2b (L-26 prerequisite) -> restore drill.
+
+**INSTINCT PR26 EVALUATION NO FULL ACCEPTANCE (2026-12-12 09:57 EET, C118BD61A8741A6FE6) — D27 OPEN**
+Verify each in code, label PR26 regression vs pre-existing:
+1 Favourites second panel stays «اختر محادثة». 2 media-only backend not filtering (35 text). 3 mobile 390 scroll lost back (explicit D27 acceptance). 4 pagination limit/total/offset broken. 5 history 404 %40 vs literal @ 200.
+Decision item: agent last-message snippet permission/privacy verify/report owner, do not change permissions.
+Queue rationale coordinator: D26 repair already running + licence docs small; D27 repair immediately after licence, before Phase 0 (regression #3 explicit acceptance), split PRs if backend/UI separate. Screenshots UI fixes.
