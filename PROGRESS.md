@@ -861,3 +861,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-16 DONE (PR #44, 2026-12-12 ~16:45 EET; CI green on rerun — first run failed known flake TestScheduleInboxRoutes, same as PR #40)**
 - Verified [مؤكد]: close-rating claim had no timestamp; post-claim bare returns + crash/restart stuck rows in 'sending' forever (ticker/startup only list 'queued'). Fix: 15m lease stamped at claim into next_retry_at, tenant-scoped ReclaimStaleSendingRatings via existing FailRatingPrompt backoff (terminal 24h), failClaimed() on post-claim errors, no migration, pre-fix stuck rows reclaim first tick. Reviewer GO, test proven failing on base. Instinct retest owed (with PR #43).
 - Phase 1 remaining: L-09 (verify). Then Phase 2.
+
+**INSTINCT PR #43 EVALUATION PASSED 5/5 (2026-12-12 ~16:45 EET) — L-28/L-29 CLOSED**
+- Note: L-05 stress test times out under single scheduler both before and after merge — not a regression. L-16 test request sent to Instinct; evaluation pending.
