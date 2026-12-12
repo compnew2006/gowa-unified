@@ -938,3 +938,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - (1) Pending main CI run can be replaced/cancelled by newer push (concurrency group per ref, GitHub keeps one pending). Fix: concurrency group per-SHA for main (PRs per-ref + cancel), so every main commit keeps its run. Wording in workflow comment corrected to match.
 - (2) Coverage profile not saved as artifact. Fix: upload-artifact step for coverage.out (retention short).
 - L-18 not clean 5/5 until this lands + Instinct retest.
+
+**L-31 DONE (PR #59, 2026-12-12 ~21:35 EET; CI green) — Instinct test owed**
+- Per-recipient WS content filtering, fail-closed, reviewer GO. Residuals: L-33 role-permission edit doesn't delete holders' sessions (SupervisorView stale on open socket; fix delete sessions on permission change, before Final); device allow-list not applied on WS (view_all restricted user gets other-device content; group frames to users without chats:read); CloseReason/CachedTitle in redacted lifecycle assignment (consistent with HTTP).
+- Next: L-18 caveat fix, L-33, PR27, Final verify.
