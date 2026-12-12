@@ -19,6 +19,12 @@ var ErrSuperAdminExists = errors.New("lite store: a super-admin already exists")
 // USERNAME_TAKEN; usernames are globally unique, COLLATE NOCASE).
 var ErrUsernameTaken = errors.New("lite store: username already taken")
 
+// ErrDeviceIDTaken is returned when a device id is already mapped to a
+// tenant (Lite: DEVICE_ID_TAKEN; device ids are a global namespace).
+// The message names no owner: same-tenant and cross-tenant collisions
+// are indistinguishable to the caller.
+var ErrDeviceIDTaken = errors.New("lite store: device id already taken")
+
 // isUniqueViolation reports whether err is a SQLite UNIQUE constraint
 // failure.
 func isUniqueViolation(err error) bool {
@@ -642,7 +648,7 @@ func (s *Store) MapDevice(ctx context.Context, deviceID, tenantID, alias string)
 			"SELECT tenant_id FROM tenant_devices WHERE device_id = ?", deviceID).Scan(&owner)
 		switch {
 		case err == nil && owner != tenantID:
-			return fmt.Errorf("lite store: device %s already belongs to another tenant", deviceID)
+			return ErrDeviceIDTaken
 		case err != nil && !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
@@ -673,7 +679,7 @@ func (s *Store) MigrateDeviceMapping(ctx context.Context, oldDeviceID, newDevice
 			"SELECT tenant_id FROM tenant_devices WHERE device_id = ?", newDeviceID).Scan(&owner)
 		switch {
 		case err == nil && owner != tenantID:
-			return fmt.Errorf("lite store: device %s already belongs to another tenant", newDeviceID)
+			return ErrDeviceIDTaken
 		case err != nil && !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
