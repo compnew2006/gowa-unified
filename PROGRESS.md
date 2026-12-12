@@ -883,3 +883,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **INSTINCT L-06 EVALUATION (2026-12-12 17:38 EET): normal paths pass, L-06 OPEN — window-settlement finding**
 - Code-review finding (not execution failure): success settlement (username clear / IP refund) keyed only by key, not original reservation/window; window roll mid-attempt (bcrypt straddling rollover) lets settlement clear/refund the NEW window's counter. Requirement: settlement applies only to the original reservation/window. Matches reviewer minor #2. Fix as own PR after L-09 item2, before Phase 2 remainder (L-10 onward). Retest on merge via loop.
+
+**L-09 ITEM 2 FIX DONE (PR #48, 2026-12-12 ~18:05 EET; CI green) — Instinct retest owed**
+- Preserve-hardlink pin + final bracketed hash re-verify (duplicate + canonical) + post-rename restore; sweep skips/prunes .dedup-* temps. Review NO-GO blockers (canonical stat-only guard, temp index pollution) fixed. Residual pathname races documented.
+- Next: L-06 window-settlement fix, then Phase 2 remainder L-10 onward.
