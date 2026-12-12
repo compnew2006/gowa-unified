@@ -1241,3 +1241,15 @@ nothing; no verbatim logic duplication is mandated. Scan complete.
   in that tenant — periodic sweep needs a D30 exception in a
   follow-up PR and/or a one-off manual prune on the production Lite
   DB after a backup. PR19 IN PROGRESS next (D34).
+
+- MANUAL BADGE CLEANUP — NOT EXECUTED (owner decision 2026-12-12
+  01:56 EET, «نظّف الشارة مرة واحدة يدويًا»): the DB behind the "1"
+  is NOT on this VM — full read-only inventory of every reachable
+  gowa-lite.db (smoke/test/backup copies + Gowa-Lite source DB) shows
+  0 cached rows everywhere; the "1" was seen in the owner's /
+  Instinct's local test env (main @915de0f, test data), unreachable
+  from here. No backup taken, no rows deleted, production
+  /opt/gowa-lite untouched (not even read). Alternatives: Instinct
+  runs the one-off prune on his machine (PR18 store method, backup
+  first), or the badge self-cleans on the tenant's next device
+  removal.
