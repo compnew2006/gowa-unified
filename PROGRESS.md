@@ -917,3 +917,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **WS CONTENT BROADCAST LEAK FOUND (2026-12-12, during snippet PR) — L-31 queued**
 - MESSAGE_RECEIVED/MESSAGE_EDITED WS frames broadcast full message content (service/events.go messageResult) to all connected tenant clients; hub filters tenant-only, no per-recipient assignment/permission check. Agent can capture new message text live via WS even though list snippet now redacted. Owner snippet decision was scoped to GET chats; full privacy needs per-recipient hub filtering using same contentAccessDecision. Queue L-31 after Phase 2 remainder, before PR27/Final — parent to confirm priority with owner.
+
+**SNIPPET REDACTION DONE (PR #55, 2026-12-12 ~19:45 EET; CI green) — Instinct test owed**
+- Owner strictest decision implemented; shared predicate, fail-closed, reviewer GO. Non-lifecycle snippets visible matching messages endpoint. L-31 WS leak still open.
+- Next: L-18 CI hardening, L-25, L-27, L-31, PR27.
