@@ -225,7 +225,10 @@ const settingsEncPrefix = "enc:v1:"
 // naming the path, never overwritten. A missing key file is generated
 // (0600) only when secretsExist reports no enc:v1: rows; generating
 // one over existing encrypted secrets would orphan them forever, so
-// that case errors instead and writes nothing.
+// that case errors instead and writes nothing. Generation publishes
+// atomically (temp file + hard link, no overwrite) so a concurrent
+// reader never sees a partial key, and a dangling symlink at the key
+// path is an explicit error, never a retry loop.
 func settingsEncryptionKey(keyPath string, secretsExist func() (bool, error)) ([]byte, error) {
 	if envSecret := strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")); envSecret != "" {
 		sum := sha256.Sum256([]byte(envSecret))
@@ -239,21 +242,12 @@ func settingsEncryptionKey(keyPath string, secretsExist func() (bool, error)) ([
 		}
 		return key, nil
 	}
-	raw, err := os.ReadFile(keyPath)
-	if err == nil {
-		buf, derr := hex.DecodeString(strings.TrimSpace(string(raw)))
-		if derr != nil || len(buf) != 32 {
-			return nil, fmt.Errorf("lite service: settings key file %s is corrupt (want 64 hex chars); "+
-				"restore the original key file from backup — it will not be overwritten, "+
-				"and stored gateway secrets cannot be decrypted without it", keyPath)
-		}
-		if err := os.Chmod(keyPath, 0o600); err != nil {
-			return nil, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
-		}
-		return buf, nil
+	key, found, err := readSettingsKeyFile(keyPath)
+	if err != nil {
+		return nil, err
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("lite service: read settings key file %s: %w", keyPath, err)
+	if found {
+		return key, nil
 	}
 	if secretsExist != nil {
 		exist, err := secretsExist()
@@ -271,25 +265,87 @@ func settingsEncryptionKey(keyPath string, secretsExist func() (bool, error)) ([
 	if _, err := rand.Read(generated); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+	dir := filepath.Dir(keyPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	// O_EXCL: never overwrite a key file that appeared concurrently.
-	f, err := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// Publish atomically: write+sync a 0600 temp file in the same
+	// directory, then hard-link it onto the key path. Link never
+	// overwrites, so a key that appeared concurrently wins whole —
+	// no reader can observe a partially written key file.
+	tmp, err := os.CreateTemp(dir, ".key-tmp-*")
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return settingsEncryptionKey(keyPath, secretsExist)
+		return nil, fmt.Errorf("lite service: create settings key file %s: %w", keyPath, err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
+	}
+	if _, err := tmp.WriteString(hex.EncodeToString(generated)); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("lite service: write settings key file %s: %w", keyPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("lite service: write settings key file %s: %w", keyPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("lite service: write settings key file %s: %w", keyPath, err)
+	}
+	if err := os.Link(tmpPath, keyPath); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("lite service: create settings key file %s: %w", keyPath, err)
 		}
-		return nil, err
-	}
-	if _, err := f.WriteString(hex.EncodeToString(generated)); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
+		// Lost the race: re-read the winner's key exactly once
+		// (bounded — no recursion). A re-read ENOENT means the path
+		// is a dangling symlink, which readSettingsKeyFile reports
+		// as an explicit error naming the path.
+		key, found, err := readSettingsKeyFile(keyPath)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("lite service: settings key file %s vanished while it was being "+
+				"created; refusing to guess — check the path and retry", keyPath)
+		}
+		return key, nil
 	}
 	return generated, nil
+}
+
+// readSettingsKeyFile reads and validates an existing key file.
+// found=false means the path genuinely does not exist. A dangling
+// symlink (Lstat sees it, ReadFile gets ENOENT) and a corrupt file
+// are explicit errors naming the path. The file is tightened to
+// 0600 only when it is a regular file — a symlink's target is never
+// chmodded through the link.
+func readSettingsKeyFile(keyPath string) (key []byte, found bool, err error) {
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("lite service: read settings key file %s: %w", keyPath, err)
+		}
+		if _, lerr := os.Lstat(keyPath); lerr == nil {
+			return nil, false, fmt.Errorf("lite service: settings key file %s is a dangling symlink "+
+				"(its target does not exist); restore the original key file from backup or remove "+
+				"the symlink — stored gateway secrets cannot be decrypted without the original key", keyPath)
+		}
+		return nil, false, nil
+	}
+	buf, derr := hex.DecodeString(strings.TrimSpace(string(raw)))
+	if derr != nil || len(buf) != 32 {
+		return nil, false, fmt.Errorf("lite service: settings key file %s is corrupt (want 64 hex chars); "+
+			"restore the original key file from backup — it will not be overwritten, "+
+			"and stored gateway secrets cannot be decrypted without it", keyPath)
+	}
+	if info, lerr := os.Lstat(keyPath); lerr == nil && info.Mode().IsRegular() {
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			return nil, false, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
+		}
+	}
+	return buf, true, nil
 }
 
 func encryptSecret(plain, keyPath string, secretsExist func() (bool, error)) (string, error) {

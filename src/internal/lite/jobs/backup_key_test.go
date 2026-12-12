@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -148,4 +149,95 @@ func TestBackupTightensExistingPerms(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), p)
 	}
+}
+
+// TestBackupFailsWhenKeyCorrupt: a corrupt key file fails the backup
+// loudly naming the key path, with or without enc:v1: rows, and no
+// backup file is left behind.
+func TestBackupFailsWhenKeyCorrupt(t *testing.T) {
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	st, ids := openDedupStore(t, "Tenant")
+	ctx := context.Background()
+	require.NoError(t, st.SetSetting(ctx, ids[0], "gowa_password", "enc:v1:aa:bb:cc"))
+	dbPath := st.Path()
+	require.NoError(t, os.WriteFile(dbPath+".key", []byte("not-hex"), 0o600))
+	destDir := jobs.BackupDir(dbPath)
+
+	_, err := jobs.BackupDatabase(dbPath, destDir)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), dbPath+".key")
+	entries, readErr := os.ReadDir(destDir)
+	if readErr == nil {
+		require.Empty(t, entries, "no unrestorable backup may be left behind")
+	}
+}
+
+// TestBackupFailsWhenConnectionSecretKeyMissing: the
+// gowa_connections enc:v1: branch (password_enc and
+// webhook_secret_enc) fails the backup when the key file is missing,
+// exactly like the settings branch.
+func TestBackupFailsWhenConnectionSecretKeyMissing(t *testing.T) {
+	for _, field := range []string{"password", "webhook"} {
+		t.Run(field, func(t *testing.T) {
+			t.Setenv("GOWA_SETTINGS_SECRET", "")
+			st, ids := openDedupStore(t, "Tenant")
+			ctx := context.Background()
+			conn := &store.GatewayConnection{
+				TenantID: ids[0], Name: "gw", URL: "http://127.0.0.1:3000",
+				Enabled: true, Status: "connected",
+			}
+			if field == "password" {
+				conn.PasswordEnc = "enc:v1:aa:bb:cc"
+			} else {
+				conn.WebhookSecretEnc = "enc:v1:aa:bb:cc"
+			}
+			_, err := st.CreateGatewayConnection(ctx, conn)
+			require.NoError(t, err)
+			dbPath := st.Path()
+			destDir := jobs.BackupDir(dbPath)
+
+			_, err = jobs.BackupDatabase(dbPath, destDir)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), dbPath+".key")
+			entries, readErr := os.ReadDir(destDir)
+			if readErr == nil {
+				require.Empty(t, entries, "no unrestorable backup may be left behind")
+			}
+		})
+	}
+}
+
+// TestBackupVirginDBHasNoKeySibling: no key file and no enc:v1: rows
+// backs up fine with no key sibling.
+func TestBackupVirginDBHasNoKeySibling(t *testing.T) {
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	st, _ := openDedupStore(t, "Tenant")
+	dbPath := st.Path()
+
+	result, err := jobs.BackupDatabase(dbPath, jobs.BackupDir(dbPath))
+	require.NoError(t, err)
+	require.Empty(t, result.KeyPath)
+	_, err = os.Stat(result.Path + ".key")
+	require.True(t, os.IsNotExist(err))
+}
+
+// TestPruneBackupsAgesOutKeyTempLeftovers: a .key-tmp-* crash
+// leftover older than the periodic retention is pruned; a fresh one
+// (possibly an in-flight copy) is kept.
+func TestPruneBackupsAgesOutKeyTempLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	write := func(name string, age time.Duration) {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte("x"), 0o600))
+		mtime := now.Add(-age)
+		require.NoError(t, os.Chtimes(p, mtime, mtime))
+	}
+	write(".key-tmp-stale", 8*24*time.Hour)
+	write(".key-tmp-fresh", time.Hour)
+
+	deleted, kept := jobs.PruneBackups(dir, now)
+	require.Equal(t, []string{".key-tmp-stale"}, deleted)
+	require.Equal(t, 1, kept)
+	require.Equal(t, []string{".key-tmp-fresh"}, backupFileNames(t, dir))
 }

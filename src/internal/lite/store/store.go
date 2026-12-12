@@ -62,7 +62,15 @@ func (s *Store) Close() error {
 // Permissions (L-26): the DB holds bcrypt/session hashes and encrypted
 // secrets, so its directory is 0700 and the DB/-wal/-shm files are
 // 0600 — created that way and tightened on every open, so an upgrade
-// from a world-readable install is fixed at boot.
+// from a world-readable install is fixed at boot. Note the directory
+// tightening applies to whatever directory holds the DB (default the
+// shared storages/, which also holds GOWA's whatsapp.db): do not
+// point LITE_DB_PATH into a directory other users or services need
+// to traverse. The home directory, filesystem root, working
+// directory and shared temp dir are never tightened. On Windows
+// os.Chmod only toggles the read-only bit and does not set ACLs, so
+// 0700/0600 are not enforced there — restrict the directory with
+// NTFS ACLs instead.
 //
 // Settings key (L-04): when GOWA_SETTINGS_SECRET is unset, stored
 // enc:v1: secrets are encrypted with <path>.key. A missing or corrupt
@@ -121,15 +129,17 @@ func OpenLiteDB(path string) (*Store, error) {
 // it already exists) and pre-creates the DB file 0600 so SQLite never
 // creates it world-readable; an existing DB file is tightened to 0600.
 // The directory is left alone when it is the working directory, the
-// filesystem root, or the shared temp dir — tightening those would
-// break unrelated processes; the DB file itself is always 0600.
+// filesystem root, the shared temp dir, the user's home directory,
+// or a symlink — tightening those would break unrelated processes or
+// chmod a shared target through the link; the DB file itself is
+// always 0600 (unless it is a symlink, whose target is likewise
+// never chmodded through the link).
 func prepareDBFile(path string) error {
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("lite store: create db directory %s: %w", dir, err)
 		}
-		if abs, err := filepath.Abs(dir); err == nil &&
-			abs != string(filepath.Separator) && abs != filepath.Clean(os.TempDir()) {
+		if info, err := os.Lstat(dir); err == nil && info.IsDir() && !isSharedDir(dir) {
 			if err := os.Chmod(dir, 0o700); err != nil {
 				return fmt.Errorf("lite store: chmod db directory %s: %w", dir, err)
 			}
@@ -147,10 +157,46 @@ func prepareDBFile(path string) error {
 	} else if info.IsDir() {
 		return fmt.Errorf("lite store: db path %s is a directory", path)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := chmodRegularFile(path, 0o600); err != nil {
 		return fmt.Errorf("lite store: chmod db file %s: %w", path, err)
 	}
 	return nil
+}
+
+// isSharedDir reports whether dir must never be tightened to 0700:
+// the filesystem root, the shared temp dir, or the user's home
+// directory (LITE_DB_PATH=~/gowa-lite.db must not lock down $HOME).
+func isSharedDir(dir string) bool {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return true
+	}
+	if abs == string(filepath.Separator) || abs == filepath.Clean(os.TempDir()) {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if absHome, err := filepath.Abs(home); err == nil && abs == absHome {
+			return true
+		}
+	}
+	return false
+}
+
+// chmodRegularFile chmods path only when it is a regular file: a
+// symlink's target (which may be shared) is never chmodded through
+// the link, and a missing file is not an error.
+func chmodRegularFile(path string, mode os.FileMode) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	return os.Chmod(path, mode)
 }
 
 // tightenDBFiles chmods the DB and its WAL sidecars to 0600 when they
@@ -158,7 +204,7 @@ func prepareDBFile(path string) error {
 // it creates later; this fixes sidecars left by older installs.
 func tightenDBFiles(path string) error {
 	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := chmodRegularFile(p, 0o600); err != nil {
 			return fmt.Errorf("lite store: chmod %s: %w", p, err)
 		}
 	}
@@ -183,13 +229,18 @@ func validateSettingsKey(db *sql.DB, path string) error {
 				"restore the original key file from backup — it will not be overwritten, "+
 				"and stored gateway secrets cannot be decrypted without it", keyPath)
 		}
-		if err := os.Chmod(keyPath, 0o600); err != nil {
+		if err := chmodRegularFile(keyPath, 0o600); err != nil {
 			return fmt.Errorf("lite store: chmod settings key file %s: %w", keyPath, err)
 		}
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lite store: read settings key file %s: %w", keyPath, err)
+	}
+	if _, lerr := os.Lstat(keyPath); lerr == nil {
+		return fmt.Errorf("lite store: settings key file %s is a dangling symlink "+
+			"(its target does not exist); restore the original key file from backup or remove "+
+			"the symlink — stored gateway secrets cannot be decrypted without the original key", keyPath)
 	}
 	exist, err := hasEncryptedSecrets(context.Background(), db)
 	if err != nil {

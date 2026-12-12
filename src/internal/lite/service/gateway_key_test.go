@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -209,4 +210,105 @@ func TestRestoreWithoutKeyFailsLoudly(t *testing.T) {
 	require.Contains(t, err.Error(), restoredPath+".key")
 	_, statErr = os.Stat(restoredPath + ".key")
 	require.True(t, os.IsNotExist(statErr))
+}
+
+// TestSettingsEncryptionKeyDanglingSymlink: a dangling symlink at the
+// key path is an explicit error naming the path — bounded, never the
+// old generate/EEXIST/recurse loop — and the symlink is left alone.
+func TestSettingsEncryptionKeyDanglingSymlink(t *testing.T) {
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "gowa-lite.db.key")
+	require.NoError(t, os.Symlink(filepath.Join(dir, "gone.key"), keyPath))
+
+	_, err := settingsEncryptionKey(keyPath, secretsExistNo)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), keyPath)
+	require.Contains(t, err.Error(), "dangling symlink")
+
+	_, err = encryptSecret("new-secret", keyPath, secretsExistNo)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), keyPath)
+
+	info, err := os.Lstat(keyPath)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "symlink must be left in place")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "no temp key leftovers")
+}
+
+// TestSettingsEncryptionKeyConcurrentGeneration: concurrent first
+// use publishes exactly one whole key atomically — every caller gets
+// the same key, the file is valid 0600, and no temp files remain.
+func TestSettingsEncryptionKeyConcurrentGeneration(t *testing.T) {
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "gowa-lite.db.key")
+
+	const callers = 16
+	keys := make([][]byte, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			keys[i], errs[i] = settingsEncryptionKey(keyPath, secretsExistNo)
+		}()
+	}
+	wg.Wait()
+	for i := range callers {
+		require.NoError(t, errs[i])
+		require.Equal(t, keys[0], keys[i], "every caller must see the one published key")
+	}
+	info, err := os.Stat(keyPath)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "temp key files must be cleaned up")
+
+	enc, err := encryptSecret("gateway-password", keyPath, secretsExistYes)
+	require.NoError(t, err)
+	plain, err := decryptSecret(enc, keyPath)
+	require.NoError(t, err)
+	require.Equal(t, "gateway-password", plain)
+}
+
+// TestUpdateGowaSettingsRotatedSecretWritesNothing (M-5): keeping
+// the saved password after GOWA_SETTINGS_SECRET rotation fails the
+// update before any write — the saved URL/username must not be
+// half-updated. Same for a new password that cannot be encrypted
+// because the key file is gone over existing secrets.
+func TestUpdateGowaSettingsRotatedSecretWritesNothing(t *testing.T) {
+	st, tenantID, _ := seedEncryptedStore(t)
+	ctx := WithTenant(context.Background(), tenantID, false)
+	svc := NewSettingsService(st, NewGatewayService(st), nil)
+	require.NoError(t, st.SetSetting(ctx, tenantID, "gowa_url", "http://127.0.0.1:3000"))
+	require.NoError(t, st.SetSetting(ctx, tenantID, "gowa_username", "admin"))
+
+	// Rotate to an env secret that cannot decrypt the stored value,
+	// then try to change only the URL (password kept).
+	t.Setenv("GOWA_SETTINGS_SECRET", "rotated-secret")
+	newURL := "http://127.0.0.1:4000"
+	_, err := svc.UpdateGowaSettings(ctx, GowaSettingsInput{URL: &newURL})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "GOWA_SETTINGS_SECRET")
+	storedURL, ok, err := st.GetSetting(ctx, tenantID, "gowa_url")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "http://127.0.0.1:3000", storedURL, "failed update must not partially write")
+
+	// New password, key file removed over existing secrets: the
+	// encrypt failure must also precede every write.
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	require.NoError(t, os.Remove(st.Path()+".key"))
+	newPassword := "new-password"
+	_, err = svc.UpdateGowaSettings(ctx, GowaSettingsInput{URL: &newURL, Password: &newPassword})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), st.Path()+".key")
+	storedURL, _, err = st.GetSetting(ctx, tenantID, "gowa_url")
+	require.NoError(t, err)
+	require.Equal(t, "http://127.0.0.1:3000", storedURL, "failed update must not partially write")
 }

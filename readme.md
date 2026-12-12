@@ -220,7 +220,13 @@ control the dashboard at `/gowa`). The full documented list is in the
   `<db dir>/backups/` at boot, then every 6 hours, and before migrations, and
   prunes old files. SQLite runs in WAL mode; use the backup files, not a raw
   copy of a live database. The DB directory and `backups/` are mode 0700 and
-  the DB, its `-wal`/`-shm` sidecars and backup files are 0600.
+  the DB, its `-wal`/`-shm` sidecars and backup files are 0600. The
+  tightening applies to whatever directory holds the DB — by default the
+  shared `storages/` (which also holds GOWA's `whatsapp.db`) — so do not
+  point `LITE_DB_PATH` into a directory other users or services need to
+  traverse (the home directory, filesystem root and shared temp dir are
+  never tightened). On Windows these modes are not enforced (Go's chmod
+  does not set ACLs); restrict the directory with NTFS ACLs instead.
 - Stored gateway credentials are encrypted with `<db path>.key` (or
   `GOWA_SETTINGS_SECRET`). Each backup carries its key beside it as
   `<backup>.bak.db.key`, pruned together with its database. To restore:

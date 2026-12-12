@@ -110,3 +110,40 @@ func TestOpenLiteDBMissingKeyWithSecretsFailsLoudly(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st2.Close())
 }
+
+// TestOpenLiteDBDoesNotTightenHomeDir (M-1): LITE_DB_PATH directly
+// in $HOME must not chmod the home directory to 0700; the DB file
+// itself is still 0600.
+func TestOpenLiteDBDoesNotTightenHomeDir(t *testing.T) {
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	home := t.TempDir()
+	require.NoError(t, os.Chmod(home, 0o755))
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "gowa-lite.db")
+
+	st, err := store.OpenLiteDB(path)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	require.Equal(t, os.FileMode(0o755), permOf(t, home), "home directory must not be tightened")
+	require.Equal(t, os.FileMode(0o600), permOf(t, path))
+}
+
+// TestOpenLiteDBSymlinkTargetsNotChmodded: a DB directory or key
+// file reached through a symlink is never chmodded through the link
+// (the target may be shared).
+func TestOpenLiteDBSymlinkTargetsNotChmodded(t *testing.T) {
+	t.Setenv("GOWA_SETTINGS_SECRET", "")
+	realDir := filepath.Join(t.TempDir(), "real")
+	require.NoError(t, os.MkdirAll(realDir, 0o755))
+	require.NoError(t, os.Chmod(realDir, 0o755))
+	linkDir := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(realDir, linkDir))
+	path := filepath.Join(linkDir, "gowa-lite.db")
+
+	st, err := store.OpenLiteDB(path)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	require.Equal(t, os.FileMode(0o755), permOf(t, realDir),
+		"symlinked DB directory target must not be chmodded")
+	require.Equal(t, os.FileMode(0o600), permOf(t, path))
+}
