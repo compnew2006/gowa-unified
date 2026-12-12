@@ -806,3 +806,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **LICENSE TEXT UNIFY DONE (PR #35, CI Go 2m55s Frontend 20s)**
 - Pin 9fea930. Next Phase 0 L-01 fall-through.
+
+**L-01 DONE (PR #36, CI Go 2m56s Frontend 13s)** fall-through. Next L-04 2a/2b/2c+L-26.
