@@ -791,3 +791,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **OWNER PARALLEL WORKFLOW (2026-12-12 10:13 EET)**
 - Owner also raises PRs/fixes parallel. Fetch before branch/PR/merge/ledger; rebase/merge main if landed. Unknown branch/PR/commit = owner's; never force/rebase/close/rewrite his. Spot owner PR: review+CI, merge if green/non-conflicting record owner-authored; conflict/red record+flag untouched. Overlap in-flight: owner wins adapt ours.
 - Owner fix landed: 8bf8dc4 labelled logout platform admin, merge 9817d84 feat/lite-admin-logout (+96885a6 handoff, d6597bf merge). No open PRs at check.
+
+**D26 REPAIR LANDED VIA OWNER PIN (2026-12-12 ~10:25 EET) — branch closed unmerged**
+- Reviewer GO-WITH-MINORS code, NO-GO merge bec2657: owner logout merge 9817d84 pinned Lite 2be6627, direct child of D26 Lite 25f5a5a; main dist already contains team-user-card + logout. Merging branch would downgrade pin/erase logout. Coordinator verified pin/dist on main. D26 repair in main, Instinct retest owed. Next licence docs.
