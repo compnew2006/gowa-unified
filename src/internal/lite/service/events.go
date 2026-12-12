@@ -687,17 +687,21 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		return nil
 	case "MESSAGE_REACTION":
 		if evt.Reaction != nil {
-			if err := e.recordReaction(ctx, tenantID, evt); err != nil {
+			effective, err := e.recordReaction(ctx, tenantID, evt)
+			if err != nil {
 				return err
 			}
+			// Broadcast the effective (newest persisted) change, not
+			// the delivery's payload: a stale redelivery must not
+			// regress live clients either (B1).
 			e.broadcast(tenantID, evt, map[string]any{
-				"chat_jid":            evt.Reaction.ChatJID,
-				"message_id":          evt.Reaction.MessageID,
-				"emoji":               evt.Reaction.Emoji,
-				"sender_jid":          evt.Reaction.ActorJID,
-				"sender_display_name": evt.Reaction.SenderDisplayName,
-				"is_from_me":          evt.Reaction.IsFromMe,
-				"timestamp":           evt.Reaction.Timestamp.UTC().Format(time.RFC3339),
+				"chat_jid":            effective.ChatJID,
+				"message_id":          effective.MessageID,
+				"emoji":               effective.Emoji,
+				"sender_jid":          effective.ActorJID,
+				"sender_display_name": effective.SenderDisplayName,
+				"is_from_me":          effective.IsFromMe,
+				"timestamp":           effective.Timestamp.UTC().Format(time.RFC3339),
 			})
 		} else {
 			e.broadcast(tenantID, evt, nil)
@@ -789,38 +793,73 @@ func messageResult(m store.CachedMessage) map[string]any {
 }
 
 // recordReaction stores the change (newer timestamp wins, empty emoji
-// removes) and folds it into the cached message's reactions_json
-// (Lite storeMessageReaction + mergeMessageReactions).
-func (e *EventIngest) recordReaction(ctx context.Context, tenantID string, evt IngestEvent) error {
+// removes) and folds the effective change into the cached message's
+// reactions_json (Lite storeMessageReaction + mergeMessageReactions).
+// It returns the effective change for the broadcast. A message that
+// was never cached merges into nothing: the change row is enough.
+func (e *EventIngest) recordReaction(ctx context.Context, tenantID string, evt IngestEvent) (*ReactionChange, error) {
 	r := evt.Reaction
-	_, err := e.st.RecordReactionChange(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
+	changed, err := e.st.RecordReactionChange(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
 		r.ChatJID, r.MessageID, reactionActor(r.ActorJID, r.IsFromMe), r.Emoji, r.ActorJID,
 		r.SenderDisplayName, r.IsFromMe, r.Timestamp.UnixMilli())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// No "unchanged → done" shortcut (L-29): if a first delivery
-	// persisted the change row but failed the cached merge below,
-	// the redelivery sees the change as unchanged and must still
-	// complete the merge. The merge is idempotent per actor.
-	cached, err := e.st.GetCachedMessage(ctx, tenantID, evt.ConnectionID, evt.DeviceID, r.ChatJID, r.MessageID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil // the message was never cached: the change row is enough
-	}
+	effective, err := effectiveReactionChange(ctx, e.st, tenantID, evt.ConnectionID, evt.DeviceID, *r, changed)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	merged, err := mergeReactions(cached.ReactionsJSON, *r)
+	if _, err := e.st.MergeCachedReactions(ctx, tenantID, evt.ConnectionID, evt.DeviceID, r.ChatJID, r.MessageID,
+		mergeReactionsJSON(effective)); err != nil {
+		return nil, err
+	}
+	return &effective, nil
+}
+
+// effectiveReactionChange resolves which change to merge and
+// broadcast after RecordReactionChange. When the store accepted the
+// delivery (changed), it is the delivery itself. When it did not —
+// an identical redelivery, or an older event redelivered after a
+// newer one already landed — the persisted row is authoritative
+// (B1): merging the stale payload would regress reactions_json to
+// the older emoji, while merging the persisted state still completes
+// a merge that failed on first delivery (L-29) and can only move the
+// display forward.
+func effectiveReactionChange(ctx context.Context, st *store.Store, tenantID, connectionID, deviceID string, change ReactionChange, changed bool) (ReactionChange, error) {
+	if changed {
+		return change, nil
+	}
+	persisted, err := st.GetReactionChange(ctx, tenantID, connectionID, deviceID,
+		change.ChatJID, change.MessageID, reactionActor(change.ActorJID, change.IsFromMe))
 	if err != nil {
-		return err
+		// Includes ErrNotFound: !changed means a row existed at
+		// record time, so a missing row is a concurrent cleanup —
+		// a transient inconsistency the sender should redeliver,
+		// never a reason to merge the stale payload.
+		return ReactionChange{}, err
 	}
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return err
+	return ReactionChange{
+		ChatJID:           change.ChatJID,
+		MessageID:         change.MessageID,
+		ActorJID:          persisted.SenderJID,
+		Emoji:             persisted.Emoji,
+		SenderDisplayName: persisted.SenderDisplayName,
+		IsFromMe:          persisted.IsFromMe,
+		Timestamp:         time.UnixMilli(persisted.TimestampMs).UTC(),
+	}, nil
+}
+
+// mergeReactionsJSON adapts mergeReactions to the store's
+// transactional snapshot merge (MergeCachedReactions).
+func mergeReactionsJSON(change ReactionChange) func(snapshot string) (string, error) {
+	return func(snapshot string) (string, error) {
+		merged, err := mergeReactions(snapshot, change)
+		if err != nil {
+			return "", err
+		}
+		raw, err := json.Marshal(merged)
+		return string(raw), err
 	}
-	cached.ReactionsJSON = string(raw)
-	_, err = e.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{*cached}, store.UpsertCachedOptions{})
-	return err
 }
 
 // reactionActor is Lite's reactionActor: 'me' for own reactions, else

@@ -404,15 +404,20 @@ func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID
 		ChatJID: chatJID, MessageID: messageID, ActorJID: "me", Emoji: emoji,
 		IsFromMe: true, Timestamp: now,
 	}
-	if _, err := s.st.RecordReactionChange(ctx, tenantID, connectionID, deviceID,
+	// Merge/broadcast the effective (newest persisted) change, not
+	// blindly this one (B1): a newer own reaction may already be
+	// recorded, and the merge must not write a stale full-row
+	// snapshot back over the cached message.
+	if changed, err := s.st.RecordReactionChange(ctx, tenantID, connectionID, deviceID,
 		chatJID, messageID, "me", emoji, "me", "", true, now.UnixMilli()); err != nil {
 		log.Printf("lite send: record own reaction failed: %v", err)
-	} else if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil {
-		if merged, err := mergeReactions(cached.ReactionsJSON, change); err == nil {
-			if raw, err := json.Marshal(merged); err == nil {
-				cached.ReactionsJSON = string(raw)
-				_, _ = s.st.UpsertCachedMessages(ctx, tenantID, []store.CachedMessage{*cached}, store.UpsertCachedOptions{})
-			}
+	} else if effective, err := effectiveReactionChange(ctx, s.st, tenantID, connectionID, deviceID, change, changed); err != nil {
+		log.Printf("lite send: resolve own reaction failed: %v", err)
+	} else {
+		change = effective
+		if _, err := s.st.MergeCachedReactions(ctx, tenantID, connectionID, deviceID, chatJID, messageID,
+			mergeReactionsJSON(change)); err != nil {
+			log.Printf("lite send: merge own reaction failed: %v", err)
 		}
 	}
 	if s.hub != nil {
@@ -421,10 +426,10 @@ func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID
 			Result: map[string]any{
 				"chat_jid":   chatJID,
 				"message_id": messageID,
-				"emoji":      emoji,
+				"emoji":      change.Emoji,
 				"sender_jid": target.StorageID,
 				"is_from_me": true,
-				"timestamp":  now.Format(time.RFC3339),
+				"timestamp":  change.Timestamp.Format(time.RFC3339),
 			},
 		})
 	}
