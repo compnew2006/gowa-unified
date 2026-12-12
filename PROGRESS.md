@@ -929,3 +929,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-25 DONE (PR #57, 2026-12-12 ~20:55 EET; CI green)**
 - Schedule cross-tenant tests now one DB, real schedules, full attack matrix; production scoping holds; other 24 CrossTenant tests single-DB.
 - Next: L-27 trusted proxies template, L-31 WS filtering, PR27.
+
+**L-27 DONE (PR #58, 2026-12-12 ~21:05 EET; CI green on rerun — first run flake TestSettingsEncryptionKeyConcurrentGeneration) — Phase 2 audit items complete**
+- Template trusts none + warning, readme note, template test. Flagged GOWA-owned: root.go flag help/settings comment wildcard example + startup warn-log (owner exception decision).
+- Next: L-31 WS per-recipient filtering, then PR27, Final verify. Open owner decisions: L-20, L-21, backend licence scope, release.yml Go bump, root.go wildcard docs, snippet WS scope (L-31 covers).
