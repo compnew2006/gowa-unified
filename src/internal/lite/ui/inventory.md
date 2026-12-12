@@ -329,3 +329,27 @@ implement them (D11: every Lite UI feature stays functional).
 | POST | `/api/webhooks/gowa/:connectionId` |
 | PUT | `/api/settings/gowa` |
 
+
+## Unified-only routes with UI callers (PR24, D23)
+
+Not part of the Lite server scan above (these exist only in
+gowa-unified): the platform admin area (`src/pages/platform-admin.tsx`,
+caller layer `src/api/requests/platform-admin.ts`) consumes the
+super-admin `/api/admin` surface. Responses are raw JSON, no
+`{code, results}` envelope: lists wrap as `{plans: [...]}` /
+`{tenants: [...]}`, single objects are bare, tenant-create with
+admin credentials answers `{tenant, admin}`. Plan update is
+full-replace — the UI sends every field, including the current
+`disk_quota_bytes`, or omitted fields reset to 0 (unlimited).
+
+| Method | Path | Auth / permission |
+| ------ | ---- | ----------------- |
+| GET | `/api/admin/plans` | auth: session; super-admin only |
+| POST | `/api/admin/plans` | auth: session; super-admin only |
+| PUT | `/api/admin/plans/:id` | auth: session; super-admin only |
+| DELETE | `/api/admin/plans/:id` | auth: session; super-admin only |
+| GET | `/api/admin/tenants` | auth: session; super-admin only |
+| POST | `/api/admin/tenants` | auth: session; super-admin only |
+| PUT | `/api/admin/tenants/:id/plan` | auth: session; super-admin only |
+| PUT | `/api/admin/tenants/:id/expiry` | auth: session; super-admin only |
+| DELETE | `/api/admin/tenants/:id` | auth: session; super-admin only |
