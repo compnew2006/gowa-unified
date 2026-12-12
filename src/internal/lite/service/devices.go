@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -974,6 +975,21 @@ func (s *DeviceService) listAccounts(ctx context.Context, includeCached bool) ([
 	return accounts, connErrs, reachable, nil
 }
 
+// deviceNameRegexp is the English-only creation-name rule (spec D21
+// R-N1): starts with an English letter, then English letters, digits,
+// space, hyphen or underscore.
+var deviceNameRegexp = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9 _-]*$`)
+
+// validateDeviceName rejects a device/account name that breaks the
+// English-only rule (D21). Shared by creation and rename (R-N2);
+// existing non-English names are grandfathered — reads never call it.
+func validateDeviceName(name string) error {
+	if !deviceNameRegexp.MatchString(name) {
+		return &ValidationError{Msg: "device name must be in English only: start with an English letter, then English letters, digits, spaces, hyphens or underscores"}
+	}
+	return nil
+}
+
 // CreateDevice creates a device on the embedded manager (default) or a
 // remote connection, maps it to the caller's tenant, and enforces
 // plans.max_devices (spec D17/R-T5 — the quota error names the limit).
@@ -981,6 +997,19 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// English-only names (D21): every name the caller supplies
+	// (device_id slot alias and/or display_name) must match the rule,
+	// and at least one name is required (empty is rejected, R-N1).
+	if deviceID == "" && displayName == "" {
+		return nil, validateDeviceName("")
+	}
+	for _, name := range []string{deviceID, displayName} {
+		if name != "" {
+			if err := validateDeviceName(name); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := s.tenants.CheckDeviceQuota(ctx, tenantID); err != nil {
 		return nil, err
@@ -1044,6 +1073,11 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID string) (string, string, error) {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
+		return "", "", err
+	}
+	// Rename shares the creation helper, so it inherits the
+	// English-only rule (D21 R-N2).
+	if err := validateDeviceName(alias); err != nil {
 		return "", "", err
 	}
 	alias = strings.TrimSpace(alias)

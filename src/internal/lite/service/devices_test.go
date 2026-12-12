@@ -615,3 +615,76 @@ func TestDeviceDeletePrunesCachedMessages(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "hi", kept.Content)
 }
+
+// PR22 (D21 R-N1–R-N3): creation names are English-only; existing
+// non-English names are grandfathered (list/read untouched).
+func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
+	st := openTestStore(t)
+	ctx, tenant := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	svc := testDeviceService(t, st, fake)
+
+	invalid := []struct{ deviceID, displayName string }{
+		{"arabic", "حساب المبيعات"}, // Arabic display name
+		{"حساب", "Sales"},           // Arabic device id
+		{"cjk", "销售"},               // other script
+		{"sym", "!!!"},
+		{"", ""},              // empty name
+		{"digit", "1Sales"},   // leading digit
+		{"space", " Sales"},   // leading space
+		{"-lead", "Sales"},    // leading hyphen (device id)
+		{"dot", "Sales.Line"}, // symbol inside
+	}
+	for _, tc := range invalid {
+		_, err := svc.CreateDevice(ctx, tc.deviceID, tc.displayName, "")
+		require.Error(t, err, "device_id=%q display_name=%q", tc.deviceID, tc.displayName)
+		var valErr *service.ValidationError
+		require.ErrorAs(t, err, &valErr)
+		require.Contains(t, valErr.Error(), "English")
+	}
+
+	valid := []struct{ deviceID, displayName string }{
+		{"main", "Main line"},
+		{"sales-2", "Sales_2 backup"},
+		{"", "Display Only"},
+		{"id-only", ""},
+		{"A", "Z9"},
+	}
+	for _, tc := range valid {
+		_, err := svc.CreateDevice(ctx, tc.deviceID, tc.displayName, "")
+		require.NoError(t, err, "device_id=%q display_name=%q", tc.deviceID, tc.displayName)
+	}
+
+	// Rename shares the helper and inherits the rule (R-N2).
+	_, _, err := svc.SetAlias(ctx, "main", "اسم عربي", "")
+	require.Error(t, err)
+	var valErr *service.ValidationError
+	require.ErrorAs(t, err, &valErr)
+	_, alias, err := svc.SetAlias(ctx, "main", "Renamed line", "")
+	require.NoError(t, err)
+	require.Equal(t, "Renamed line", alias)
+
+	// Grandfathering: a pre-existing non-English device still lists/reads.
+	_, err = fake.AddDevice(context.Background(), "legacy", nil)
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(context.Background(), "legacy", tenant.ID, "حساب قديم"))
+	list, _, err := svc.ListDevices(ctx)
+	require.NoError(t, err)
+	found := false
+	for _, d := range list {
+		if d.ID == "legacy" {
+			found = true
+			require.Equal(t, "حساب قديم", d.Alias)
+		}
+	}
+	require.True(t, found, "grandfathered device must still list: %+v", list)
+	accounts, err := svc.ListUnifiedAccounts(ctx)
+	require.NoError(t, err)
+	found = false
+	for _, a := range accounts {
+		if a.ID == "legacy" && a.DisplayName == "حساب قديم" {
+			found = true
+		}
+	}
+	require.True(t, found, "grandfathered account must still list: %+v", accounts)
+}

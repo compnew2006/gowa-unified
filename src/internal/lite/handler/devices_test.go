@@ -460,3 +460,20 @@ func TestDeviceHTTPRemoteDevicesEndToEnd(t *testing.T) {
 	results, _ = body["results"].([]any)
 	require.Empty(t, results)
 }
+
+// PR22 (D21): Arabic creation name → 400 naming the rule; English → 201.
+func TestDeviceHTTPCreateEnglishOnlyName(t *testing.T) {
+	st := openTestStore(t)
+	app := testDevicesApp(st, newHandlerFakeDevices())
+	token := mustTenantAdmin(t, app, st, 0, "names")
+
+	status, body, _ := doReq(t, app, "POST", "/api/devices",
+		map[string]any{"device_id": "sales", "display_name": "حساب المبيعات"}, token)
+	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+	require.Equal(t, "VALIDATION_ERROR", body["code"])
+	require.Contains(t, body["message"], "English")
+
+	status, body, _ = doReq(t, app, "POST", "/api/devices",
+		map[string]any{"device_id": "sales", "display_name": "Sales line"}, token)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+}
