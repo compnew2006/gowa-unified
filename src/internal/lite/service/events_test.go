@@ -2,7 +2,10 @@ package service_test
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -689,4 +692,82 @@ func TestIngestDropsCrossTenantInvisible(t *testing.T) {
 	require.Equal(t, int64(1), countB)
 	// The unknown-device drop exists durably but under no tenant:
 	// neither list above contains it, and the counts sum to 2 of 3.
+}
+
+// L-05 fix round: a producer enqueueing continuously through Stop
+// must not hang Stop (flush waits only for its snapshot, not for
+// quiescence), accepted events are all ingested (none abandoned),
+// and once the producer halts every refused drop is accounted:
+// durable rows + unrecorded == DroppedEvents.
+func TestEventIngestStopReturnsUnderContinuousProducer(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+
+	ingest := service.NewEventIngest(env.st, service.NewTenantService(env.st),
+		&fakeBroadcaster{onBroadcast: func(tenantID string, ev ws.WsEvent) {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			env.frames = append(env.frames, broadcastedFrame{tenantID, ev})
+		}}, service.WithQueueSize(4))
+	ingest.Start()
+
+	var accepted, refused atomic.Int64
+	halt := make(chan struct{})
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		for i := 0; ; i++ {
+			select {
+			case <-halt:
+				return
+			default:
+			}
+			id := fmt.Sprintf("prod-%d", i)
+			if ingest.Enqueue(service.IngestEvent{
+				DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+				Message: inboundMsg(inboxDevA, inboxChatA1, id, "x", false),
+			}) {
+				accepted.Add(1)
+			} else {
+				refused.Add(1)
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	// Let the producer fill the queue and start dropping, then Stop
+	// while it is still enqueueing: Stop must return within the
+	// bound despite continuous post-Stop refusals.
+	require.Eventually(t, func() bool { return refused.Load() > 0 },
+		5*time.Second, time.Millisecond)
+	stopped := make(chan struct{})
+	go func() {
+		ingest.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not return under continuous producer")
+	}
+
+	// Producer is still refusing after Stop returned (snapshot
+	// semantics: those drops are async, they did not block Stop).
+	refusedAtStop := refused.Load()
+	require.Eventually(t, func() bool { return refused.Load() > refusedAtStop },
+		5*time.Second, time.Millisecond)
+	close(halt)
+	<-producerDone
+
+	// Final Stop flushes every remaining refusal; accounting is
+	// exact and every accepted event was ingested + broadcast.
+	ingest.Stop()
+	require.Equal(t, refused.Load(), ingest.DroppedEvents())
+	durable, err := env.st.CountIngestDrops(ctx, env.tenantA.ID)
+	require.NoError(t, err)
+	require.Equal(t, ingest.DroppedEvents(), durable+ingest.DroppedUnrecordedEvents(),
+		"durable %d + unrecorded %d != dropped %d",
+		durable, ingest.DroppedUnrecordedEvents(), ingest.DroppedEvents())
+	require.Equal(t, accepted.Load(), int64(len(env.framesFor(env.tenantA.ID))),
+		"accepted events must all be ingested before Stop returns")
 }
