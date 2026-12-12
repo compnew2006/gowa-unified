@@ -16,12 +16,14 @@ import (
 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // handlerFakeDevices is the in-memory device usecase for the HTTP tests
@@ -38,7 +40,7 @@ func newHandlerFakeDevices() *handlerFakeDevices {
 	return &handlerFakeDevices{devices: map[string]*domainDevice.Device{}}
 }
 
-func (f *handlerFakeDevices) ListDevices(_ context.Context) ([]domainDevice.Device, error) {
+func (f *handlerFakeDevices) ListDevices(_ context.Context, _ pagination.Request) (pagination.Page[domainDevice.Device], error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]domainDevice.Device, 0, len(f.devices))
@@ -46,7 +48,7 @@ func (f *handlerFakeDevices) ListDevices(_ context.Context) ([]domainDevice.Devi
 		out = append(out, *d)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return pagination.Page[domainDevice.Device]{Data: out, Pagination: pagination.Metadata{Total: len(out)}}, nil
 }
 
 func (f *handlerFakeDevices) GetDevice(_ context.Context, deviceID string) (*domainDevice.Device, error) {
@@ -59,7 +61,34 @@ func (f *handlerFakeDevices) GetDevice(_ context.Context, deviceID string) (*dom
 	return nil, fmt.Errorf("device %s not found", deviceID)
 }
 
-func (f *handlerFakeDevices) AddDevice(_ context.Context, deviceID string, _ *chatstorage.DeviceWebhookConfig) (*domainDevice.Device, error) {
+// v10 per-device proxy surface; Lite does not call it yet.
+func (f *handlerFakeDevices) SetDeviceProxy(_ context.Context, _, _ string) (domainDevice.ProxySettings, error) {
+	return domainDevice.ProxySettings{}, nil
+}
+
+func (f *handlerFakeDevices) GetDeviceProxy(_ context.Context, _ string) (domainDevice.ProxySettings, error) {
+	return domainDevice.ProxySettings{}, nil
+}
+
+func (f *handlerFakeDevices) CheckDeviceProxy(_ context.Context, _, _ string) (domainDevice.ProxyCheck, error) {
+	return domainDevice.ProxyCheck{}, nil
+}
+
+// v10 passkey pairing surface; Lite does not call it yet.
+func (f *handlerFakeDevices) PasskeyChallenge(_ context.Context, _ string) (domainApp.PasskeyChallengeResponse, error) {
+	return domainApp.PasskeyChallengeResponse{}, nil
+}
+
+func (f *handlerFakeDevices) PasskeyResponse(_ context.Context, _ string, _ *types.WebAuthnResponse) error {
+	return nil
+}
+
+func (f *handlerFakeDevices) PasskeyConfirm(_ context.Context, _ string) error {
+	return nil
+}
+
+func (f *handlerFakeDevices) AddDevice(_ context.Context, req domainDevice.AddRequest) (*domainDevice.Device, error) {
+	deviceID := req.DeviceID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if deviceID == "" {
@@ -139,8 +168,8 @@ func (f *handlerFakeDevices) GetDeviceWebhook(_ context.Context, _ string) (stri
 	return "", nil
 }
 
-func (f *handlerFakeDevices) SetDeviceWebhookConfig(_ context.Context, _ string, _ *chatstorage.DeviceWebhookConfig) error {
-	return nil
+func (f *handlerFakeDevices) PatchDeviceWebhookConfig(_ context.Context, _ string, _ chatstorage.DeviceWebhookPatch) (*chatstorage.DeviceWebhookConfig, error) {
+	return &chatstorage.DeviceWebhookConfig{}, nil
 }
 
 func (f *handlerFakeDevices) GetDeviceWebhookConfig(_ context.Context, _ string) (*chatstorage.DeviceWebhookConfig, error) {

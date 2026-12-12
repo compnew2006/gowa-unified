@@ -12,6 +12,7 @@ import (
 
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
@@ -133,7 +134,7 @@ func seedSendEnv(t *testing.T) (*store.Store, *handlerFakeDevices, domainChatSto
 		DeviceID: hInboxDevA, JID: hInboxChatA1, Name: "Alice",
 		LastMessageTime: now, CreatedAt: now, UpdatedAt: now,
 	}))
-	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
 

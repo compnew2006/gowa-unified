@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// L-01: Lite and the host (GOWA) hub share GET /ws. restServer mounts
+// L-01: Lite and the host (GOWA) hub share GET /ws. buildApp mounts
 // the Lite hub first; the host routes arrive later via
 // registerDeviceScopedRoutes. The Lite handler must fall through
 // (c.Next) when no ?ticket= is present so the host hub stays
@@ -47,7 +47,7 @@ func liteWsTestHub() *litews.Hub {
 	)
 }
 
-// registerWsStack mirrors restServer's registration order for /ws:
+// registerWsStack mirrors buildApp's registration order for /ws:
 // Lite hub first, host routes second. The nil host service is only
 // touched by a FETCH_DEVICES frame, which these tests never send.
 func registerWsStack(app *fiber.App) {
@@ -132,10 +132,10 @@ func TestHostWsReachableBehindLiteHub(t *testing.T) {
 }
 
 // TestLiteWsRouteRegistrationOrder pins the source order the
-// fall-through depends on: in restServer the Lite /ws mount must come
-// BEFORE the registerDeviceScopedRoutes(headerDeviceGroup) call that
-// registers the host /ws routes (websocket.RegisterRoutes inside that
-// closure). If the order flips, the host guard answers Lite clients
+// fall-through depends on: in buildApp the Lite /ws mount must come
+// BEFORE the registerDeviceScopedRoutes(headerDeviceGroup, svc) call
+// that registers the host /ws routes (websocket.RegisterRoutes inside
+// that helper). If the order flips, the host guard answers Lite clients
 // (426) and the Lite ticket path dies; if the Lite mount moves after
 // the device group it also inherits DeviceMiddleware.
 func TestLiteWsRouteRegistrationOrder(t *testing.T) {
@@ -145,12 +145,12 @@ func TestLiteWsRouteRegistrationOrder(t *testing.T) {
 
 	var body *ast.BlockStmt
 	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "restServer" {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "buildApp" {
 			body = fn.Body
 			break
 		}
 	}
-	require.NotNil(t, body, "restServer not found in rest.go")
+	require.NotNil(t, body, "buildApp not found in rest.go")
 
 	var litePos, hostCallPos token.Pos
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -168,31 +168,27 @@ func TestLiteWsRouteRegistrationOrder(t *testing.T) {
 				}
 			}
 		}
-		// registerDeviceScopedRoutes(headerDeviceGroup) — the call
-		// that registers the host routes, not the closure definition.
-		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "registerDeviceScopedRoutes" && len(call.Args) == 1 {
+		// registerDeviceScopedRoutes(headerDeviceGroup, svc) — the
+		// call that registers the host routes.
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "registerDeviceScopedRoutes" && len(call.Args) == 2 {
 			if arg, ok := call.Args[0].(*ast.Ident); ok && arg.Name == "headerDeviceGroup" {
 				hostCallPos = call.Pos()
 			}
 		}
 		return true
 	})
-	require.NotZero(t, litePos, `app.Get("/ws", liteHub.Handler()) not found in restServer`)
-	require.NotZero(t, hostCallPos, "registerDeviceScopedRoutes(headerDeviceGroup) call not found in restServer")
+	require.NotZero(t, litePos, `app.Get("/ws", liteHub.Handler()) not found in buildApp`)
+	require.NotZero(t, hostCallPos, "registerDeviceScopedRoutes(headerDeviceGroup, svc) call not found in buildApp")
 
-	// The closure that call invokes must really contain the host WS
+	// The helper that call invokes must really contain the host WS
 	// registration, otherwise the order assertion guards nothing.
 	hostRoutes := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		assign, ok := n.(*ast.AssignStmt)
-		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
-			return true
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "registerDeviceScopedRoutes" {
+			continue
 		}
-		id, ok := assign.Lhs[0].(*ast.Ident)
-		if !ok || id.Name != "registerDeviceScopedRoutes" {
-			return true
-		}
-		ast.Inspect(assign.Rhs[0], func(inner ast.Node) bool {
+		ast.Inspect(fn.Body, func(inner ast.Node) bool {
 			call, ok := inner.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -204,12 +200,11 @@ func TestLiteWsRouteRegistrationOrder(t *testing.T) {
 			}
 			return true
 		})
-		return true
-	})
-	require.True(t, hostRoutes, "websocket.RegisterRoutes not found inside registerDeviceScopedRoutes closure")
+	}
+	require.True(t, hostRoutes, "websocket.RegisterRoutes not found inside registerDeviceScopedRoutes")
 
 	require.Less(t, int(litePos), int(hostCallPos),
-		"Lite /ws mount at %s must precede registerDeviceScopedRoutes(headerDeviceGroup) at %s — "+
+		"Lite /ws mount at %s must precede registerDeviceScopedRoutes(headerDeviceGroup, svc) at %s — "+
 			"the L-01 fall-through needs Lite first, host second",
 		fset.Position(litePos), fset.Position(hostCallPos))
 }

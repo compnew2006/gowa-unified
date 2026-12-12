@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"mime/multipart"
@@ -54,7 +53,7 @@ type LiteGroupUsecase interface {
 	GroupInfo(ctx context.Context, req domainGroup.GroupInfoRequest) (domainGroup.GroupInfoResponse, error)
 	ManageParticipant(ctx context.Context, req domainGroup.ParticipantRequest) ([]domainGroup.ParticipantStatus, error)
 	GetGroupParticipants(ctx context.Context, req domainGroup.GetGroupParticipantsRequest) (domainGroup.GetGroupParticipantsResponse, error)
-	GetGroupRequestParticipants(ctx context.Context, req domainGroup.GetGroupRequestParticipantsRequest) ([]domainGroup.GetGroupRequestParticipantsResponse, error)
+	GetGroupRequestParticipants(ctx context.Context, req domainGroup.GetGroupRequestParticipantsRequest) (domainGroup.GroupJoinRequestsResponse, error)
 	ManageGroupRequestParticipants(ctx context.Context, req domainGroup.GroupRequestParticipantsRequest) ([]domainGroup.ParticipantStatus, error)
 	SetGroupPhoto(ctx context.Context, req domainGroup.SetGroupPhotoRequest) (string, error)
 	SetGroupName(ctx context.Context, req domainGroup.SetGroupNameRequest) error
@@ -66,7 +65,7 @@ type LiteGroupUsecase interface {
 // LiteGroupLister is the GOWA user usecase surface this service needs
 // for the joined-group list (domainUser.IUserListing subset).
 type LiteGroupLister interface {
-	MyListGroups(ctx context.Context) (domainUser.MyListGroupsResponse, error)
+	MyListGroups(ctx context.Context, req domainUser.MyListGroupsRequest) (domainUser.MyListGroupsResponse, error)
 }
 
 // GroupPhotoUpload is one decoded group-photo upload (the handler
@@ -236,7 +235,7 @@ func (s *GroupService) ListGroups(ctx context.Context, deviceID, connectionID st
 		if err != nil {
 			return nil, err
 		}
-		resp, err := s.lister.MyListGroups(devCtx)
+		resp, err := s.lister.MyListGroups(devCtx, domainUser.MyListGroupsRequest{})
 		if err != nil {
 			return nil, err
 		}
@@ -249,14 +248,54 @@ func (s *GroupService) ListGroups(ctx context.Context, deviceID, connectionID st
 	return normalizeGroups(resp.Data), nil
 }
 
-func normalizeGroups(groups []types.GroupInfo) []types.GroupInfo {
-	if groups == nil {
-		return []types.GroupInfo{}
-	}
-	for i := range groups {
-		groups[i] = normalizeGroupCount(groups[i])
+// normalizeGroups maps GOWA v10 group summaries onto the types.GroupInfo
+// shape the Lite API has always returned. v10 lists carry no roster or
+// settings; ParticipantCount is the summary count.
+func normalizeGroups(summaries []domainUser.GroupSummary) []types.GroupInfo {
+	groups := make([]types.GroupInfo, 0, len(summaries))
+	for _, s := range summaries {
+		jid, _ := types.ParseJID(s.JID)
+		groups = append(groups, normalizeGroupCount(types.GroupInfo{
+			JID:              jid,
+			GroupName:        types.GroupName{Name: s.Name},
+			GroupCreated:     s.CreatedAt,
+			ParticipantCount: s.ParticipantCount,
+		}))
 	}
 	return groups
+}
+
+// groupInfoFromResponse maps the v10 snake_case group summary onto
+// types.GroupInfo. The member roster is no longer embedded (read
+// /group/participants); Participants stays empty.
+func groupInfoFromResponse(resp domainGroup.GroupInfoResponse) types.GroupInfo {
+	jid, _ := types.ParseJID(resp.JID)
+	owner, _ := types.ParseJID(resp.OwnerJID)
+	ownerPN, _ := types.ParseJID(resp.OwnerPN)
+	linked, _ := types.ParseJID(resp.LinkedParentJID)
+	return normalizeGroupCount(types.GroupInfo{
+		JID:               jid,
+		OwnerJID:          owner,
+		OwnerPN:           ownerPN,
+		GroupName:         types.GroupName{Name: resp.Name, NameSetAt: resp.NameSetAt},
+		GroupTopic:        types.GroupTopic{Topic: resp.Topic, TopicSetAt: resp.TopicSetAt, TopicDeleted: resp.TopicDeleted},
+		GroupLocked:       types.GroupLocked{IsLocked: resp.IsLocked},
+		GroupAnnounce:     types.GroupAnnounce{IsAnnounce: resp.IsAnnounce},
+		GroupEphemeral:    types.GroupEphemeral{IsEphemeral: resp.IsEphemeral, DisappearingTimer: resp.DisappearingTimer},
+		GroupIncognito:    types.GroupIncognito{IsIncognito: resp.IsIncognito},
+		GroupParent:       types.GroupParent{IsParent: resp.IsParent},
+		GroupLinkedParent: types.GroupLinkedParent{LinkedParentJID: linked},
+		GroupIsDefaultSub: types.GroupIsDefaultSub{IsDefaultSubGroup: resp.IsDefaultSubGroup},
+		GroupMembershipApprovalMode: types.GroupMembershipApprovalMode{
+			IsJoinApprovalRequired: resp.IsJoinApprovalRequired,
+		},
+		AddressingMode:     types.AddressingMode(resp.AddressingMode),
+		GroupCreated:       resp.CreatedAt,
+		CreatorCountryCode: resp.CreatorCountryCode,
+		ParticipantCount:   resp.ParticipantCount,
+		MemberAddMode:      types.GroupMemberAddMode(resp.MemberAddMode),
+		Suspended:          resp.IsSuspended,
+	})
 }
 
 // CreateGroup creates a group on one device (Lite createDeviceGroup).
@@ -370,26 +409,14 @@ func (s *GroupService) GroupInfo(ctx context.Context, deviceID, connectionID, gr
 		if err != nil {
 			return types.GroupInfo{}, err
 		}
-		info, ok := resp.Data.(types.GroupInfo)
-		if !ok {
-			return types.GroupInfo{}, fmt.Errorf("lite groups: unexpected group info type %T", resp.Data)
-		}
-		return normalizeGroupCount(info), nil
+		return groupInfoFromResponse(resp), nil
 	}
 	var resp domainGroup.GroupInfoResponse
 	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/group/info",
 		map[string]string{"group_id": groupID}, nil, &resp, target.GatewayID); err != nil {
 		return types.GroupInfo{}, err
 	}
-	raw, err := json.Marshal(resp.Data)
-	if err != nil {
-		return types.GroupInfo{}, err
-	}
-	var info types.GroupInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return types.GroupInfo{}, err
-	}
-	return normalizeGroupCount(info), nil
+	return groupInfoFromResponse(resp), nil
 }
 
 // LeaveGroup leaves a group on one device (Lite leaveGroup).
@@ -412,30 +439,52 @@ func (s *GroupService) LeaveGroup(ctx context.Context, deviceID, connectionID, g
 		map[string]any{"group_id": groupID}, nil, target.GatewayID)
 }
 
+// ParticipantsResult is the Lite participants wire shape. GOWA v10
+// paginates its own response ({data, pagination, group_id, name});
+// the Lite API keeps the pre-v10 {group_id, name, participants} the
+// vendored UI consumes.
+type ParticipantsResult struct {
+	GroupID      string                         `json:"group_id"`
+	Name         string                         `json:"name"`
+	Participants []domainGroup.GroupParticipant `json:"participants"`
+}
+
+func participantsResult(resp domainGroup.GetGroupParticipantsResponse) ParticipantsResult {
+	participants := resp.Data
+	if participants == nil {
+		participants = []domainGroup.GroupParticipant{}
+	}
+	return ParticipantsResult{GroupID: resp.GroupID, Name: resp.Name, Participants: participants}
+}
+
 // ListParticipants lists one group's participants (Lite
 // listGroupParticipants).
-func (s *GroupService) ListParticipants(ctx context.Context, deviceID, connectionID, groupID string) (domainGroup.GetGroupParticipantsResponse, error) {
+func (s *GroupService) ListParticipants(ctx context.Context, deviceID, connectionID, groupID string) (ParticipantsResult, error) {
 	if err := requireGroupID(groupID); err != nil {
-		return domainGroup.GetGroupParticipantsResponse{}, err
+		return ParticipantsResult{}, err
 	}
 	target, err := s.resolve(ctx, deviceID, connectionID)
 	if err != nil {
-		return domainGroup.GetGroupParticipantsResponse{}, err
+		return ParticipantsResult{}, err
 	}
 	if target.Embedded {
 		devCtx, err := s.embeddedCtx(ctx, target)
 		if err != nil {
-			return domainGroup.GetGroupParticipantsResponse{}, err
+			return ParticipantsResult{}, err
 		}
-		return s.groups.GetGroupParticipants(devCtx, domainGroup.GetGroupParticipantsRequest{GroupID: groupID})
+		resp, err := s.groups.GetGroupParticipants(devCtx, domainGroup.GetGroupParticipantsRequest{GroupID: groupID})
+		if err != nil {
+			return ParticipantsResult{}, err
+		}
+		return participantsResult(resp), nil
 	}
 	var out domainGroup.GetGroupParticipantsResponse
 	err = target.Client.FetchForDevice(ctx, http.MethodGet, "/group/participants",
 		map[string]string{"group_id": groupID}, nil, &out, target.GatewayID)
 	if err != nil {
-		return domainGroup.GetGroupParticipantsResponse{}, err
+		return ParticipantsResult{}, err
 	}
-	return out, nil
+	return participantsResult(out), nil
 }
 
 // ExportParticipants returns the participants CSV (filename +
@@ -483,7 +532,7 @@ func participantsCSV(resp domainGroup.GetGroupParticipantsResponse) []byte {
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{"participant_jid", "phone_number", "lid", "display_name", "role"})
-	for _, p := range resp.Participants {
+	for _, p := range resp.Data {
 		role := "member"
 		if p.IsSuperAdmin {
 			role = "super_admin"
@@ -574,25 +623,25 @@ func (s *GroupService) ListParticipantRequests(ctx context.Context, deviceID, co
 		if err != nil {
 			return nil, err
 		}
-		out, err := s.groups.GetGroupRequestParticipants(devCtx, domainGroup.GetGroupRequestParticipantsRequest{GroupID: groupID})
+		page, err := s.groups.GetGroupRequestParticipants(devCtx, domainGroup.GetGroupRequestParticipantsRequest{GroupID: groupID})
 		if err != nil {
 			return nil, err
 		}
-		if out == nil {
-			out = []domainGroup.GetGroupRequestParticipantsResponse{}
+		if page.Data == nil {
+			page.Data = []domainGroup.GetGroupRequestParticipantsResponse{}
 		}
-		return out, nil
+		return page.Data, nil
 	}
-	var out []domainGroup.GetGroupRequestParticipantsResponse
+	var page domainGroup.GroupJoinRequestsResponse
 	err = target.Client.FetchForDevice(ctx, http.MethodGet, "/group/participant-requests",
-		map[string]string{"group_id": groupID}, nil, &out, target.GatewayID)
+		map[string]string{"group_id": groupID}, nil, &page, target.GatewayID)
 	if err != nil {
 		return nil, err
 	}
-	if out == nil {
-		out = []domainGroup.GetGroupRequestParticipantsResponse{}
+	if page.Data == nil {
+		page.Data = []domainGroup.GetGroupRequestParticipantsResponse{}
 	}
-	return out, nil
+	return page.Data, nil
 }
 
 // DecideParticipantRequests approves or rejects join requests (Lite
@@ -1076,7 +1125,7 @@ func (s *GroupService) listGroupsForScoped(ctx context.Context, dev ScopedDevice
 		if err != nil {
 			return nil, err
 		}
-		resp, err := s.lister.MyListGroups(devCtx)
+		resp, err := s.lister.MyListGroups(devCtx, domainUser.MyListGroupsRequest{})
 		if err != nil {
 			return nil, err
 		}

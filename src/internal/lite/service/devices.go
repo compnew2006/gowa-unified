@@ -12,6 +12,7 @@ import (
 	"time"
 
 	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 )
@@ -243,10 +244,11 @@ func (s *DeviceService) deviceTenant(ctx context.Context, ids ...string) (string
 // any device; a tenant user only its own tenant's (cross-tenant → 404).
 // It returns the device DTO and its slot alias (what the usecase takes).
 func (s *DeviceService) resolveEmbedded(ctx context.Context, id string) (domainDevice.Device, string, error) {
-	devices, err := s.devices.ListDevices(ctx)
+	page, err := s.devices.ListDevices(ctx, pagination.Request{})
 	if err != nil {
 		return domainDevice.Device{}, "", err
 	}
+	devices := page.Data
 	var found *domainDevice.Device
 	for i := range devices {
 		if devices[i].ID == id || devices[i].JID == id {
@@ -554,10 +556,11 @@ func (s *DeviceService) listEmbeddedDevices(ctx context.Context) ([]DeviceInfo, 
 	if err != nil {
 		return nil, nil, err
 	}
-	devices, err := s.devices.ListDevices(ctx)
+	page, err := s.devices.ListDevices(ctx, pagination.Request{})
 	if err != nil {
 		return nil, nil, err
 	}
+	devices := page.Data
 	// Aliases come from the tenant mapping: the caller's own rows, or
 	// every row for the super-admin (platform scope, D20).
 	var mappings []store.DeviceMapping
@@ -1028,7 +1031,7 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 	}
 	alias := strings.TrimSpace(displayName)
 	if strings.TrimSpace(connectionID) == "" {
-		created, err := s.devices.AddDevice(ctx, strings.TrimSpace(deviceID), nil)
+		created, err := s.devices.AddDevice(ctx, domainDevice.AddRequest{DeviceID: strings.TrimSpace(deviceID)})
 		if err != nil {
 			return nil, s.translateDeviceErr(err)
 		}

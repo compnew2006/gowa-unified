@@ -17,6 +17,7 @@ import (
 	"time"
 
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -118,7 +119,7 @@ func TestInboxHTTPFlow(t *testing.T) {
 		ID: "hm1", ChatJID: hInboxChatA1, DeviceID: hInboxDevA, Sender: hInboxChatA1,
 		Content: "hello http", Timestamp: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
 	}))
-	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
 
@@ -220,7 +221,7 @@ func TestInboxMessagesGateLimitedRole(t *testing.T) {
 		ID: "hm-gate", ChatJID: hInboxChatA1, DeviceID: hInboxDevA, Sender: hInboxChatA1,
 		Content: "hello http", Timestamp: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
 	}))
-	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
 
@@ -288,7 +289,7 @@ func TestInboxMediaProxyRoundTrip(t *testing.T) {
 		Content: "a photo", Timestamp: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
 		MediaType: "image", Filename: "photo.png", FileLength: uint64(pngBuf.Len()),
 	}))
-	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
 
@@ -366,7 +367,7 @@ func TestInboxD27MediaPaginationEncodedJID(t *testing.T) {
 		}
 		require.NoError(t, repo.StoreMessage(msg))
 	}
-	dev, err := fake.AddDevice(ctx, "main-a", nil)
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
 	require.NoError(t, err)
 	fake.setLoggedIn(dev.ID, hInboxDevA, "1111111111")
 

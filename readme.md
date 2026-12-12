@@ -97,6 +97,54 @@ already covered.
 - Chatwoot integration, scheduled sends, media storage.
 - The original gowa-ui dashboard, moved from `/` to `/gowa`.
 
+The embedded gateway tracks upstream GOWA v10 (see the
+[v10 migration guide](./docs/migrasi-v10.md) and the upstream
+[documentation](https://docs.gowaoss.dev/)). For direct GOWA API consumers
+this changes behavior; the Lite dashboard and `/api` are unaffected except
+where noted:
+
+- Device lifecycle lives only under `/devices/:device_id/...`. The old
+  `/app/login`, `/app/login-with-code`, `/app/logout`, `/app/reconnect`,
+  `/app/status`, and `/app/devices` routes are removed (`/app` keeps
+  `/app/info` and `/app/metrics`); passkey pairing moved to
+  `/devices/:device_id/passkey`. If you pin the gowa-ui dashboard served at
+  `/gowa`, use gowa-ui v1.14.0 or later.
+- List endpoints return `{data, pagination: {limit, offset, total}}`.
+  Chats, chat messages, schedules, and call logs return 25 items by
+  default and reject `limit=0` or `limit>100`; lists v9 returned whole
+  (groups, participants, contacts, blocklist, followed channels, devices,
+  Chatwoot configs) still return every item unless `limit` is set.
+  Malformed `limit`/`offset` values are rejected instead of ignored.
+- Webhook `device_id` is now the device ID REST uses (`X-Device-Id`,
+  `/devices/:device_id`); the account JID moved to `device_jid` and
+  `session_id` is removed. Consumers that read `device_id` as a JID must
+  switch to `device_jid` — nothing fails loudly. Every webhook carries a
+  top-level `timestamp`. New `device.paired`, `device.connected`,
+  `device.disconnected`, `call.accept`, `call.reject`, and
+  `call.terminate` events reach webhooks whose event list is empty (all
+  events), and `group.info` reports every group setting change in
+  `changes`. Delivery is per-URL parallel with configurable retries
+  (`WHATSAPP_WEBHOOK_MAX_ATTEMPTS`, `_RETRY_DELAY`, `_TIMEOUT`,
+  `_HEADERS`); a device `webhook_url` may list several comma-separated
+  `http(s)` URLs, its credentials are write-only, and `PATCH` preserves
+  omitted fields. `WHATSAPP_WEBHOOK_INCLUDE_OUTGOING=true` also sends
+  API-sent messages as `message` events with `source: "api"` (default
+  off).
+- MCP OAuth tokens carry explicit permissions (`whatsapp:read`,
+  `whatsapp:send`, `whatsapp:manage`, `whatsapp:delete`,
+  `whatsapp:session`) and an optional device allow-list, chosen on a
+  consent page after sign-in. Pre-v10 grants are revoked, so OAuth
+  clients authorize again. Basic Auth keeps full access.
+- `GET /group/info` returns a snake_case summary (`participant_count`,
+  `admin_count`, `is_locked`, ...) without the member roster; use
+  `/group/participants` for members. `GET /user/info` device entries use
+  lowercase keys.
+- New in v10: per-device proxy (`PUT/GET /devices/:device_id/proxy`,
+  `POST /devices/:device_id/proxy/check`, `proxy_url` on device create),
+  Prometheus metrics at `GET /metrics` (Basic Auth), and idempotent
+  sends via the `Idempotency-Key` header. An unavailable device returns
+  `409 DEVICE_NOT_READY`, and a duplicate device ID returns `409`.
+
 ### Known limitations at this revision
 
 - The Statuses and Channels tabs are not implemented in the Go backend; since

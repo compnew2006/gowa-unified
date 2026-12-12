@@ -44,13 +44,15 @@ func TestBuildMediaFieldsSkipsMediaWhenGuardRefuses(t *testing.T) {
 		DirectPath: proto.String("/v/img"),
 	}}
 	payload := map[string]any{"message": "hello"}
-	if err := buildMediaFields(context.Background(), client, msg, payload, "msg-1"); err != nil {
-		t.Fatalf("buildMediaFields error = %v, want nil (message still forwarded)", err)
-	}
+	buildMediaFields(context.Background(), client, msg, func(key string, value any) {
+		payload[key] = value
+	}, "msg-1")
 	if !consulted {
 		t.Fatal("inbound download path never consulted the guard hook")
 	}
-	if _, ok := payload["image"]; ok {
+	// v10 buildMediaFields marks a failed download as an explicit nil
+	// media field; the skipped file itself must not be attached.
+	if payload["image"] != nil {
 		t.Fatalf("payload carries skipped media: %v", payload["image"])
 	}
 	if payload["message"] != "hello" {

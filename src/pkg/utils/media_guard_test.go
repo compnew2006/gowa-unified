@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
-	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
@@ -40,7 +39,7 @@ func TestExtractMediaGuardBlocksBeforeDownload(t *testing.T) {
 	jid, _ := types.ParseJID("628111@s.whatsapp.net")
 	_, err := extractMedia(context.Background(), &jid, dir,
 		&waE2E.ImageMessage{FileLength: proto.Uint64(50), DirectPath: proto.String("/v/img")},
-		func(_ context.Context, _ whatsmeow.File) error {
+		func(_ context.Context, _ *os.File) error {
 			downloaded = true
 			return nil
 		})
@@ -71,7 +70,7 @@ func TestExtractMediaRecordsStoredFileAfterDownload(t *testing.T) {
 	jid, _ := types.ParseJID("628222@s.whatsapp.net")
 	extracted, err := extractMedia(context.Background(), &jid, dir,
 		&waE2E.ImageMessage{FileLength: proto.Uint64(4), DirectPath: proto.String("/v/img")},
-		func(_ context.Context, w whatsmeow.File) error {
+		func(_ context.Context, w *os.File) error {
 			_, err := w.Write([]byte("jpeg"))
 			return err
 		})
@@ -110,7 +109,7 @@ func TestExtractMediaSendItemsExemptFromGuard(t *testing.T) {
 	jid, _ := types.ParseJID("628111@s.whatsapp.net")
 	_, err := extractMedia(context.Background(), &jid, dir,
 		&waE2E.ImageMessage{FileLength: proto.Uint64(4), DirectPath: proto.String("/v/img")},
-		func(_ context.Context, w whatsmeow.File) error {
+		func(_ context.Context, w *os.File) error {
 			_, err := w.Write([]byte("jpeg"))
 			return err
 		})

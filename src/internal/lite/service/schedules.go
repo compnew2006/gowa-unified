@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -103,10 +104,10 @@ type AnnotatedSchedule struct {
 // access gets an empty list with the redaction reason, never the
 // schedule messages.
 type ScheduleList struct {
-	Data            []AnnotatedSchedule           `json:"data"`
-	Pagination      domainSend.PaginationResponse `json:"pagination"`
-	ContentRedacted bool                          `json:"content_redacted,omitempty"`
-	RedactionReason string                        `json:"redaction_reason,omitempty"`
+	Data            []AnnotatedSchedule `json:"data"`
+	Pagination      pagination.Metadata `json:"pagination"`
+	ContentRedacted bool                `json:"content_redacted,omitempty"`
+	RedactionReason string              `json:"redaction_reason,omitempty"`
 }
 
 // ScheduleService serves Lite schedules for one tenant's devices.
@@ -612,7 +613,7 @@ func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.Ses
 	} else if !allowed {
 		return ScheduleList{
 			Data:            []AnnotatedSchedule{},
-			Pagination:      domainSend.PaginationResponse{Limit: 100, Offset: 0, Total: 0},
+			Pagination:      pagination.Metadata{Limit: 100, Offset: 0, Total: 0},
 			ContentRedacted: true,
 			RedactionReason: reason,
 		}, nil
@@ -655,7 +656,7 @@ func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.Ses
 	sortChatSchedules(items)
 	return ScheduleList{
 		Data:       items,
-		Pagination: domainSend.PaginationResponse{Limit: 100, Offset: 0, Total: len(items)},
+		Pagination: pagination.Metadata{Limit: 100, Offset: 0, Total: len(items)},
 	}, nil
 }
 

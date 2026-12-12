@@ -261,12 +261,29 @@ func TestIngestWebhookEnvelope(t *testing.T) {
 	require.Equal(t, "via webhook", got.Content)
 	require.Len(t, env.framesFor(env.tenantA.ID), 1)
 
+	// GOWA v10 envelope: device_id is the REST slot id and the account
+	// JID moved to device_jid. Ingest must resolve the storage JID, or
+	// every v10 remote webhook drops as an unknown device.
+	err = env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{
+		Event: "message", DeviceID: "slot-1", DeviceJID: inboxDevA,
+		Payload: map[string]any{
+			"id": "wh2", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+			"sender_display_name": "N", "timestamp": time.Now().UTC().Format(time.RFC3339),
+			"is_from_me": false, "body": "via v10 webhook",
+		},
+	})
+	require.NoError(t, err)
+	got, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "wh2")
+	require.NoError(t, err)
+	require.Equal(t, "via v10 webhook", got.Content)
+	require.Len(t, env.framesFor(env.tenantA.ID), 2)
+
 	// Unknown event codes are ignored (204-style no-op, no error).
 	err = env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{
 		Event: "presence", DeviceID: inboxDevA, Payload: map[string]any{},
 	})
 	require.NoError(t, err)
-	require.Len(t, env.framesFor(env.tenantA.ID), 1)
+	require.Len(t, env.framesFor(env.tenantA.ID), 2)
 
 	// A webhook reaction maps to MESSAGE_REACTION.
 	err = env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{
@@ -277,8 +294,8 @@ func TestIngestWebhookEnvelope(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.Len(t, env.framesFor(env.tenantA.ID), 2)
-	require.Equal(t, "MESSAGE_REACTION", env.framesFor(env.tenantA.ID)[1].Code)
+	require.Len(t, env.framesFor(env.tenantA.ID), 3)
+	require.Equal(t, "MESSAGE_REACTION", env.framesFor(env.tenantA.ID)[2].Code)
 }
 
 func TestIngestWebhookCrossTenantIsDropped(t *testing.T) {
