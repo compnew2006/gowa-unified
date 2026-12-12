@@ -811,3 +811,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **L-01 EMPTY-TICKET FIX DONE (PR #37, merge b69d43e, CI Go 2m9s Frontend 18s)**
 - Instinct evaluation 4/5: present-but-empty `?ticket=` fell through to host. Adjudicated confirmed in code; acceptance explicit. Hub now discriminates query-param presence: absent only falls through; `?ticket=`/bare `?ticket`/garbage -> Lite 401, host not invoked. Reviewer GO. Next L-04/L-26 re-review, then L-02.
+
+**L-04/L-26 DONE (PR #38, merge 0961b33, CI Go 2m42s Frontend 14s)**
+- 2a fail-loudly + atomic key publish; 2b snapshot-validated per-backup key copy/prune pairing; 2c restore docs; L-26 DB/backups perms 0700/0600. Review NEEDS FIXES -> fix round -> re-review GO. Restore drill + wrong/missing-key loud failure covered; Final drill should include wrong-key restore. Next L-02 bulk-lifecycle permission gate.
