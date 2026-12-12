@@ -1,8 +1,10 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"testing"
 	"time"
 
@@ -146,6 +148,10 @@ func TestSendPolicyEnforcerNilFailsClosed(t *testing.T) {
 func TestAwayReplySendsThroughSendService(t *testing.T) {
 	env := newSendEnv(t)
 	wireRealPolicy(t, env)
+	var logBuf bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevLog)
 	nowMs := bhMondayMs
 	bh := service.NewBusinessHoursService(env.st, env.devices,
 		service.SendServiceAwayReplySender{Send: env.svc}, nil,
@@ -171,6 +177,16 @@ func TestAwayReplySendsThroughSendService(t *testing.T) {
 	require.Equal(t, inboxChatA1, env.sender.lastText.Phone)
 	require.NotContains(t, env.sender.lastText.Message, "{open_time}")
 
+	// S4 cache blocker: the away reply (system send, user 0) must be
+	// cached as a from-me row — the read-state FK used to roll the
+	// cache transaction back and lose it while logging success.
+	cached, err := env.st.GetCachedMessage(context.Background(), env.tenantA.ID, "", inboxDevA, inboxChatA1, "3EB0SEND1")
+	require.NoError(t, err, "away reply must stay cached")
+	require.True(t, cached.IsFromMe)
+	require.Equal(t, env.sender.lastText.Message, cached.Content)
+	require.NotContains(t, logBuf.String(), "FOREIGN KEY")
+	require.NotContains(t, logBuf.String(), "cache sent message")
+
 	// Pending cleared, cooldown log written.
 	_, err = env.st.GetPendingAwayReply(context.Background(), pending.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
@@ -185,4 +201,59 @@ func TestAwayReplySendsThroughSendService(t *testing.T) {
 	require.NoError(t, err)
 	text, _, _ = env.sender.calls()
 	require.Equal(t, 1, text, "a replayed away-reply key must not send twice")
+}
+
+// TestRatingPromptCachesMessage (S4 cache blocker, rating half): the
+// close-rating prompt wired exactly like cmd/rest.go (LifecycleService
+// -> SendService.SendSystemText) must leave a cached from-me row, with
+// no FK/cache-failure log. The rated/closed-by users are nulled
+// before the resume tick (what their deletion does via ON DELETE
+// SET NULL), so the prompt reaches SendSystemText as user 0 — the
+// exact FK-rollback case.
+func TestRatingPromptCachesMessage(t *testing.T) {
+	env := newSendEnv(t)
+	lifecycle := wireRealPolicy(t, env)
+	_, err := service.NewSettingsService(env.st, nil, env.devices).
+		UpdateCloseRatings(env.ctxA, inboxDevA, "", boolptr(true), nil)
+	require.NoError(t, err)
+
+	var logBuf bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevLog)
+
+	agent := lifeAgent(t, env.st, env.tenantA.ID, "s4-rating-agent")
+	_, err = lifecycle.ClaimChat(env.ctxA, agent, inboxDevA, inboxChatA1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	closed, err := lifecycle.CloseChat(env.ctxA, mustSessionUser(t, env.st, env.userA), inboxDevA, inboxChatA1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	require.True(t, closed.RatingQueued)
+
+	// No sender was wired at close, so the prompt is queued. Null the
+	// rated/closed-by users (their deletion does this via SET NULL),
+	// then resume: senderUserID resolves to 0, the system sender.
+	_, err = env.st.ExecForTest(context.Background(),
+		"UPDATE chat_close_ratings SET rated_user_id = NULL, closed_by_user_id = NULL WHERE tenant_id = ? AND closed_event_id = ?",
+		env.tenantA.ID, closed.Event.ID)
+	require.NoError(t, err)
+	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message string) (string, error) {
+		res, err := env.svc.SendSystemText(service.WithTenant(ctx, tenantID, false), userID, deviceID, chatJID, connectionID, message, "")
+		if err != nil {
+			return "", err
+		}
+		return res.MessageID, nil
+	})
+	lifecycle.ResumeQueuedRatings(env.ctxA, env.tenantA.ID)
+
+	row, err := env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, closed.Event.ID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", row.Status)
+	require.NotNil(t, row.PromptMessageID)
+
+	cached, err := env.st.GetCachedMessage(context.Background(), env.tenantA.ID, "", inboxDevA, inboxChatA1, *row.PromptMessageID)
+	require.NoError(t, err, "rating prompt must stay cached")
+	require.True(t, cached.IsFromMe)
+	require.Contains(t, cached.Content, "1 إلى 5")
+	require.NotContains(t, logBuf.String(), "FOREIGN KEY")
+	require.NotContains(t, logBuf.String(), "cache sent message")
 }

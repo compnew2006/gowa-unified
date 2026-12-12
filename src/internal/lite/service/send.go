@@ -724,9 +724,11 @@ func isSendTimeout(err error) bool {
 	return false
 }
 
-// cacheSentText records a sent text message (from-me) and marks the
-// chat read. Best-effort: the message already went out, so a cache
-// failure is logged, not returned (a retry with the same key replays
+// cacheSentText records a sent text message (from-me) and, for a
+// user send, marks the chat read for that user; a system send
+// (userID 0: away reply, rating prompt) caches the row only, with no
+// user-linked read state (store.RecordSentMessage). Best-effort:
+// the message already went out, so a cache failure is logged, not returned (a retry with the same key replays
 // and retries the cache write).
 func (s *SendService) cacheSentText(ctx context.Context, tenantID string, userID int64, connectionID, deviceID, chatJID, messageID, message, replyTo string) {
 	if messageID == "" {

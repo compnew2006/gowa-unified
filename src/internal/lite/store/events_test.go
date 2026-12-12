@@ -252,6 +252,29 @@ func TestRecordSentMessageMarksRead(t *testing.T) {
 	require.Equal(t, "reply", got.Content)
 }
 
+// TestRecordSentMessageSystemUserZero (S4 cache blocker): a system
+// send (away reply / rating prompt) has no user, so userID 0 must
+// cache the message WITHOUT a user_chat_read_states row — that
+// table's user_id FK to users(id) otherwise rolls the whole
+// transaction back and the sent message row is lost.
+func TestRecordSentMessageSystemUserZero(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	seq, err := st.RecordSentMessage(ctx, evTenantA, 0, evMsg("sys-1", evChat1, "away reply", true, now))
+	require.NoError(t, err)
+	require.Greater(t, seq, int64(0))
+
+	got, err := st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "sys-1")
+	require.NoError(t, err, "system-sent message must stay cached")
+	require.True(t, got.IsFromMe)
+	require.Equal(t, "away reply", got.Content)
+
+	_, err = st.GetChatReadState(ctx, evTenantA, 0, "", evDevice, evChat1)
+	require.ErrorIs(t, err, store.ErrNotFound, "no read-state row may be written for user 0")
+}
+
 // TestPruneCachedMessagesForRemovedDevices (PR18, spec D32 R-B5):
 // rows whose device_id has no tenant_devices row for the tenant are
 // pruned; rows for a mapped (live) device are kept; another tenant's
