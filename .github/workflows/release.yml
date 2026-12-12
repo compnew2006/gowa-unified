@@ -143,8 +143,8 @@ jobs:
           release:
             draft: false
             github:
-              owner: "aldinokemal"
-              name: "go-whatsapp-web-multidevice"
+              owner: "compnew2006"
+              name: "gowa-unified"
           EOF
 
       - name: Run GoReleaser for Linux/Windows
@@ -217,8 +217,8 @@ jobs:
           release:
             draft: false
             github:
-              owner: "aldinokemal"
-              name: "go-whatsapp-web-multidevice"
+              owner: "compnew2006"
+              name: "gowa-unified"
           EOF
 
       - name: Run GoReleaser for macOS
@@ -227,7 +227,7 @@ jobs:
         run: goreleaser release --config /tmp/.goreleaser-macos.yml --clean --timeout 60m --skip=validate
 
   release-sdks:
-    if: github.event_name == 'push'
+    if: false
     needs: [build-linux-windows, build-macos]
     permissions:
       contents: read
