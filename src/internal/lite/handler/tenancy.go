@@ -11,6 +11,7 @@
 // PR9 adds: *service.InvalidPermissionError → 400 INVALID_PERMISSION;
 // service.ErrRoleNameTaken → 409 ROLE_NAME_TAKEN; service.ErrRoleInUse →
 // 409 ROLE_IN_USE; store.ErrUsernameTaken → 409 USERNAME_TAKEN;
+// store.ErrDeviceIDTaken → 409 DEVICE_ID_TAKEN (generic message);
 // service.ErrSystemRoleProtected → 403 SYSTEM_ROLE_PROTECTED;
 // service.ErrPrivilegeEscalation → 403 PRIVILEGE_ESCALATION_FORBIDDEN;
 // service.ErrInvalidRole → 400 INVALID_ROLE;
@@ -105,6 +106,12 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.Is(err, store.ErrUsernameTaken):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "USERNAME_TAKEN", "message": err.Error(),
+		})
+	case errors.Is(err, store.ErrDeviceIDTaken):
+		// Fixed generic message: identical same- and cross-tenant, no
+		// owner/existence detail beyond the id being unavailable.
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "DEVICE_ID_TAKEN", "message": "device id is already in use",
 		})
 	case errors.Is(err, service.ErrSystemRoleProtected):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{

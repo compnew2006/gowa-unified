@@ -354,6 +354,61 @@ func TestDeviceHTTPCrossTenantIs404(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
 }
 
+// Cross-tenant device_id collision (Instinct PR22 eval): device ids are
+// a global namespace, so B reusing A's id is a clean 409 DEVICE_ID_TAKEN
+// with a generic message — identical to A's own duplicate, revealing
+// nothing about the owner — never a 500. B still cannot see or touch
+// A's device, and A's device is unchanged.
+func TestDeviceHTTPCrossTenantCreateCollisionIs409(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	app := testDevicesApp(st, fake)
+	tokenA := mustTenantAdmin(t, app, st, 0, "ca")
+	tokenB := mustTenantAdmin(t, app, st, 0, "cb")
+
+	status, body, _ := doReq(t, app, "POST", "/api/devices",
+		map[string]any{"device_id": "main", "display_name": "A line"}, tokenA)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+
+	// B creating the same device_id: 409, generic, no owner leak.
+	status, bodyB, _ := doReq(t, app, "POST", "/api/devices",
+		map[string]any{"device_id": "main", "display_name": "B line"}, tokenB)
+	require.Equal(t, http.StatusConflict, status, "body: %v", bodyB)
+	require.Equal(t, "DEVICE_ID_TAKEN", bodyB["code"])
+	require.NotContains(t, bodyB["message"], "another tenant")
+	require.NotContains(t, bodyB["message"], "A line")
+	require.NotContains(t, bodyB["message"], "lite ")
+
+	// Same-tenant duplicate: byte-identical refusal, so the response
+	// cannot distinguish "mine" from "another tenant's".
+	status, bodyA, _ := doReq(t, app, "POST", "/api/devices",
+		map[string]any{"device_id": "main", "display_name": "A again"}, tokenA)
+	require.Equal(t, http.StatusConflict, status, "body: %v", bodyA)
+	require.Equal(t, bodyB, bodyA)
+
+	// B cannot see, read, rename or delete A's device.
+	status, body, _ = doReq(t, app, "GET", "/api/devices", nil, tokenB)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].([]any)
+	require.Empty(t, results)
+	status, body, _ = doReq(t, app, "GET", "/api/devices/main/status", nil, tokenB)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "PATCH", "/api/devices/main/alias",
+		map[string]any{"alias": "Hijacked"}, tokenB)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "DELETE", "/api/devices/main", nil, tokenB)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+
+	// A's device is untouched: still listed once, original alias.
+	status, body, _ = doReq(t, app, "GET", "/api/devices", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].([]any)
+	require.Len(t, results, 1)
+	row, _ := results[0].(map[string]any)
+	require.Equal(t, "main", row["id"])
+	require.Equal(t, "A line", row["alias"])
+}
+
 func TestDeviceHTTPQuotaIs409(t *testing.T) {
 	st := openTestStore(t)
 	app := testDevicesApp(st, newHandlerFakeDevices())

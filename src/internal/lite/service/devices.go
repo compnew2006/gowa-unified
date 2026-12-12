@@ -1014,6 +1014,18 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 	if err := s.tenants.CheckDeviceQuota(ctx, tenantID); err != nil {
 		return nil, err
 	}
+	// Device ids are a global namespace: an id already mapped to any
+	// tenant (the caller's included) is a 409 DEVICE_ID_TAKEN, checked
+	// before creating anything so a collision never leaves an orphan
+	// slot behind. The refusal is identical same- and cross-tenant, so
+	// it reveals nothing about the owner.
+	if id := strings.TrimSpace(deviceID); id != "" {
+		if _, err := s.store.GetDeviceTenant(ctx, id); err == nil {
+			return nil, store.ErrDeviceIDTaken
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+	}
 	alias := strings.TrimSpace(displayName)
 	if strings.TrimSpace(connectionID) == "" {
 		created, err := s.devices.AddDevice(ctx, strings.TrimSpace(deviceID), nil)
@@ -1038,6 +1050,9 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 	}
 	created, err := client.CreateDevice(ctx, strings.TrimSpace(deviceID))
 	if err != nil {
+		if isDeviceAlreadyExists(err) {
+			return nil, store.ErrDeviceIDTaken
+		}
 		return nil, err
 	}
 	canonical := created.JID
@@ -1406,14 +1421,24 @@ func (s *DeviceService) qrTarget(key string) (qrTarget, bool) {
 	return t, ok
 }
 
+// isDeviceAlreadyExists matches the device manager's duplicate-id
+// failure ("device %s already exists" — no upstream sentinel, D30).
+func isDeviceAlreadyExists(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "already exists")
+}
+
 // translateDeviceErr maps usecase "not found" failures to
-// store.ErrNotFound (→ 404) so a missing device never leaks as a 500.
+// store.ErrNotFound (→ 404) so a missing device never leaks as a 500,
+// and duplicate-id failures to store.ErrDeviceIDTaken (→ 409).
 func (s *DeviceService) translateDeviceErr(err error) error {
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, pkgError.ErrDeviceNotFound) {
 		return store.ErrNotFound
+	}
+	if isDeviceAlreadyExists(err) {
+		return store.ErrDeviceIDTaken
 	}
 	if strings.Contains(strings.ToLower(err.Error()), "not found") {
 		return store.ErrNotFound
