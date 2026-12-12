@@ -358,3 +358,188 @@ func TestIngestFeedsInboxList(t *testing.T) {
 		}
 	}
 }
+
+// L-03: a persist failure must not consume the fingerprint claim —
+// the redelivery persists, broadcasts and hooks exactly once.
+func TestIngestPersistFailureRedeliverySucceeds(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	hooks := 0
+	env.ingest.BusinessHoursHook = func(context.Context, string, service.IngestEvent) { hooks++ }
+	env.ingest.CloseRatingHook = func(context.Context, string, service.IngestEvent) { hooks++ }
+
+	// Deterministic persist failure: a trigger aborting the insert.
+	_, err := env.st.ExecForTest(ctx, `
+CREATE TRIGGER l03_fail_insert BEFORE INSERT ON cached_messages
+WHEN NEW.id = 'l03-boom'
+BEGIN SELECT RAISE(ABORT, 'l03 injected persist failure'); END`)
+	require.NoError(t, err)
+
+	evt := service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "l03-boom", "retry me", false),
+	}
+	require.Error(t, env.ingest.Ingest(ctx, evt))
+	require.Empty(t, env.framesFor(env.tenantA.ID))
+	require.Equal(t, 0, hooks)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "l03-boom")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	_, err = env.st.ExecForTest(ctx, `DROP TRIGGER l03_fail_insert`)
+	require.NoError(t, err)
+
+	// Redelivery succeeds: claim was rolled back with the failed persist.
+	require.NoError(t, env.ingest.Ingest(ctx, evt))
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "l03-boom")
+	require.NoError(t, err)
+	require.Equal(t, "retry me", got.Content)
+	require.Len(t, env.framesFor(env.tenantA.ID), 1)
+	require.Equal(t, 2, hooks) // both hooks, once each, after commit
+}
+
+// L-03: a duplicate redelivery has no side effects — no second
+// broadcast, no hooks, no content change. The same message ID on
+// another tenant's device is independent, and neither tenant can see
+// the other's row.
+func TestIngestDuplicateNoSideEffectsCrossTenantIndependent(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	hooks := 0
+	env.ingest.BusinessHoursHook = func(context.Context, string, service.IngestEvent) { hooks++ }
+	env.ingest.CloseRatingHook = func(context.Context, string, service.IngestEvent) { hooks++ }
+
+	evtA := service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "dup-1", "once", false),
+	}
+	require.NoError(t, env.ingest.Ingest(ctx, evtA))
+	evtA.Message = inboundMsg(inboxDevA, inboxChatA1, "dup-1", "twice", false)
+	require.NoError(t, env.ingest.Ingest(ctx, evtA))
+	require.Len(t, env.framesFor(env.tenantA.ID), 1)
+	require.Equal(t, 2, hooks)
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "dup-1")
+	require.NoError(t, err)
+	require.Equal(t, "once", got.Content)
+
+	// Same message ID + chat on tenant B's device: independent claim.
+	require.NoError(t, env.ingest.Ingest(ctx, service.IngestEvent{
+		DeviceID: inboxDevB, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevB, inboxChatA1, "dup-1", "b copy", false),
+	}))
+	require.Len(t, env.framesFor(env.tenantB.ID), 1)
+	gotB, err := env.st.GetCachedMessage(ctx, env.tenantB.ID, "", inboxDevB, inboxChatA1, "dup-1")
+	require.NoError(t, err)
+	require.Equal(t, "b copy", gotB.Content)
+	// Cross-tenant reads are indistinguishable from missing.
+	_, err = env.st.GetCachedMessage(ctx, env.tenantB.ID, "", inboxDevA, inboxChatA1, "dup-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevB, inboxChatA1, "dup-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// L-03 tombstone: a late message for a deleted chat is dropped (no
+// row, no broadcast, no hooks) and its redelivery stays dropped; a
+// message newer than the deletion persists and broadcasts.
+func TestIngestTombstoneLateDroppedNewerPersists(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	hooks := 0
+	env.ingest.BusinessHoursHook = func(context.Context, string, service.IngestEvent) { hooks++ }
+	env.ingest.CloseRatingHook = func(context.Context, string, service.IngestEvent) { hooks++ }
+
+	deletedAt := time.Now().Add(-time.Hour)
+	_, err := env.st.ExecForTest(ctx, `
+INSERT INTO deleted_chats (tenant_id, connection_id, device_id, chat_jid, deleted_at_ms, deleted_by_name, created_at)
+VALUES (?, '', ?, ?, ?, 'test', ?)`,
+		env.tenantA.ID, inboxDevA, inboxChatA1, deletedAt.UnixMilli(), deletedAt.Unix())
+	require.NoError(t, err)
+
+	lateMsg := inboundMsg(inboxDevA, inboxChatA1, "late-1", "late", false)
+	lateMsg.Timestamp = deletedAt.Add(-time.Minute).UTC().Format(time.RFC3339)
+	lateMsg.TimestampMs = deletedAt.Add(-time.Minute).UnixMilli()
+	late := service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1, Message: lateMsg,
+	}
+	require.NoError(t, env.ingest.Ingest(ctx, late))
+	require.NoError(t, env.ingest.Ingest(ctx, late)) // redelivery stays dropped
+	require.Empty(t, env.framesFor(env.tenantA.ID))
+	require.Equal(t, 0, hooks)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "late-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Newer than the deletion: persists, broadcasts, hooks.
+	require.NoError(t, env.ingest.Ingest(ctx, service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "fresh-1", "back", false),
+	}))
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "fresh-1")
+	require.NoError(t, err)
+	require.Equal(t, "back", got.Content)
+	require.Len(t, env.framesFor(env.tenantA.ID), 1)
+	require.Equal(t, 2, hooks)
+}
+
+// L-03 lifecycle: Start runs the dedup purge (expired gateway
+// fingerprints + idempotency keys, all tenants; fresh rows survive),
+// Stop ends it — no purge after Stop, no leaked goroutine.
+func TestEventIngestPurgeLifecycle(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	seedGateway := func(tenantID, fingerprint string, receivedAt time.Time) {
+		t.Helper()
+		claimed, err := env.st.ClaimGatewayEvent(ctx, tenantID, fingerprint)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		_, err = env.st.ExecForTest(ctx,
+			`UPDATE processed_gateway_events SET received_at = ? WHERE tenant_id = ? AND fingerprint = ?`,
+			receivedAt.UnixMilli(), tenantID, fingerprint)
+		require.NoError(t, err)
+	}
+	seedGateway(env.tenantA.ID, "fp-purge-a", now.Add(-25*time.Hour))
+	seedGateway(env.tenantB.ID, "fp-purge-b", now.Add(-25*time.Hour))
+	seedGateway(env.tenantA.ID, "fp-keep-a", now.Add(-time.Hour))
+
+	// Expired pending idempotency key (claiming it reports in-progress
+	// until the purge removes it, then it claims fresh).
+	meta := store.IdempotencyMeta{UserID: env.userA.ID, DeviceID: inboxDevA, ChatJID: inboxChatA1, Kind: "text"}
+	outcome, _, err := env.st.ClaimIdempotencyKey(ctx, env.tenantA.ID, "k-purge", meta)
+	require.NoError(t, err)
+	require.Equal(t, store.ClaimClaimed, outcome)
+	_, err = env.st.ExecForTest(ctx,
+		`UPDATE sent_message_idempotency SET expires_at = ? WHERE tenant_id = ? AND idempotency_key = ?`,
+		now.Add(-time.Hour).UnixMilli(), env.tenantA.ID, "k-purge")
+	require.NoError(t, err)
+
+	ingest := service.NewEventIngest(env.st, service.NewTenantService(env.st),
+		&fakeBroadcaster{}, service.WithDedupPurgeInterval(10*time.Millisecond))
+	ingest.Start()
+
+	// Expired rows purge across tenants (claimable again afterwards).
+	require.Eventually(t, func() bool {
+		claimed, err := env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-purge-a")
+		return err == nil && claimed
+	}, 5*time.Second, 10*time.Millisecond)
+	claimed, err := env.st.ClaimGatewayEvent(ctx, env.tenantB.ID, "fp-purge-b")
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.Eventually(t, func() bool {
+		outcome, _, err := env.st.ClaimIdempotencyKey(ctx, env.tenantA.ID, "k-purge", meta)
+		return err == nil && outcome == store.ClaimClaimed
+	}, 5*time.Second, 10*time.Millisecond)
+	// The fresh fingerprint survived the purge.
+	claimed, err = env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-keep-a")
+	require.NoError(t, err)
+	require.False(t, claimed)
+
+	ingest.Stop()
+
+	// After Stop nothing purges: a newly expired row stays claimed
+	// across several would-be intervals.
+	seedGateway(env.tenantA.ID, "fp-after-stop", now.Add(-25*time.Hour))
+	time.Sleep(60 * time.Millisecond)
+	claimed, err = env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-after-stop")
+	require.NoError(t, err)
+	require.False(t, claimed)
+}

@@ -817,3 +817,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **L-02 DONE (PR #39, merge 12b6442, CI Go 2m27s Frontend 13s) — Phase 0 complete**
 - Bulk lifecycle gated by action (close/reopen chats:close; assign/release chats:assign), R20 preserved, uniform invalid-action 403. Review oracle fix -> re-review GO. Next Phase 1 L-03 claim+persist transaction + purge wiring.
+
+**L-03 DONE (PR #40, merge 16c19ad, CI Go 2m26s Frontend 24s on rerun)**
+- Gateway claim + tombstone check + cached-message persist are now one transaction; persist failure rolls back the claim so redelivery succeeds exactly once. Duplicate/tombstone semantics preserved; broadcast/hooks only after committed persist. Expired gateway fingerprints + idempotency keys purge on ingest Start and hourly. Reviewer GO. First CI run failed unrelated `TestScheduleInboxRoutes` (drawer list empty); standalone `-count=20` passed and CI rerun was green — recorded as flake, not hidden. Next L-04 restore-docs correction, then L-05.
