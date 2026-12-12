@@ -32,8 +32,8 @@
 // PruneBackups always deletes a key with its database — never an
 // orphan key or DB. When GOWA_SETTINGS_SECRET is set no key is
 // copied (the env secret is never written into a backup): such a
-// backup restores only with the same GOWA_SETTINGS_SECRET. A
-// missing/corrupt key file while
+// backup holding enc:v1: rows restores only with the same
+// GOWA_SETTINGS_SECRET. A missing/corrupt key file while
 // enc:v1: rows exist fails the backup loudly instead of writing an
 // unrestorable one. The decision is validated against the VACUUM
 // snapshot itself, not the live DB before it: a secret (and its key)
@@ -44,9 +44,10 @@
 // Restoring: stop the server, replace gowa-lite.db (+ delete any
 // stale -wal/-shm) with the .bak.db file, restore its sibling
 // .bak.db.key as gowa-lite.db.key (mode 0600) if one is present —
-// or set the original GOWA_SETTINGS_SECRET — then start the
-// server. A missing key while enc:v1: rows exist (or a corrupt key
-// file) fails Lite initialization rather than regenerating a key
+// or, for a backup holding enc:v1: rows, set the original
+// GOWA_SETTINGS_SECRET — then start the server. A missing key
+// while enc:v1: rows exist (or a corrupt key file) fails Lite
+// initialization rather than regenerating a key
 // and orphaning the stored secrets; that failure is NON-FATAL to
 // the host: rest.go logs "Lite API disabled: failed to initialize
 // Lite store: ..." and the GOWA server stays up without the Lite
@@ -294,7 +295,8 @@ func tightenBackupPerms(dbPath, destDir string) {
 // the settings-key bytes the live DB currently implies, or nil when
 // no key copy applies:
 //   - GOWA_SETTINGS_SECRET set: nil — the env secret is never written
-//     into a backup; restore needs the same env secret.
+//     into a backup; restoring enc:v1: rows needs the same env
+//     secret.
 //   - key file present and valid: its bytes.
 //   - key file absent and no enc:v1: rows: nil (virgin DB).
 //   - key file absent/corrupt while enc:v1: rows exist (or corrupt
@@ -326,9 +328,10 @@ func backupKeyPlan(conn *sql.Conn, dbPath string) ([]byte, error) {
 // key material at this point and returns the bytes to copy beside
 // the backup, or nil when no key sibling applies:
 //   - GOWA_SETTINGS_SECRET set now: nil (never written into a
-//     backup; restore needs the same env secret). An env secret that
-//     was present for the pre-check but is gone now, with snapshot
-//     secrets and no key file, is the missing-key error below.
+//     backup; restoring enc:v1: rows needs the same env secret).
+//     An env secret that was present for the pre-check but is gone
+//     now, with snapshot secrets and no key file, is the
+//     missing-key error below.
 //   - key file present and valid: its bytes (copied even when the
 //     snapshot has no secrets yet, as before).
 //   - key file absent and snapshot has no enc:v1: rows: nil — no

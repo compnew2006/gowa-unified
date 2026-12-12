@@ -199,7 +199,7 @@ container environment, e.g. Docker `env_file`):
 | `LITE_DEDUP_DIR` | media storage dir | Directory the media dedup job scans. |
 | `LITE_DEDUP_DRY_RUN` | `false` | `true` makes the dedup job report instead of change. |
 | `GOWA_URL` / `GOWA_USERNAME` / `GOWA_PASSWORD` | (empty) | Default external GOWA gateway connection (the embedded connection needs none). |
-| `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting stored gateway credentials. When set it is never copied into backups — restoring needs the same secret. Changing it does not re-encrypt stored credentials: Lite still starts, but decrypting credentials stored under the old secret fails with an explicit error until the original secret is restored. |
+| `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting stored gateway credentials. When set it is never copied into backups — restoring encrypted credentials needs the same secret. Changing it does not re-encrypt stored credentials: Lite still starts, but decrypting credentials stored under the old secret fails with an explicit error until the original secret is restored. |
 | `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network gateway URLs (loopback excepted); set `false` to allow. |
 | `GOWA_URL_ALLOWLIST` | (empty) | Comma-separated literal IPs to admit as gateway URLs. |
 
@@ -234,10 +234,12 @@ control the dashboard at `/gowa`). The full documented list is in the
   already existed or the snapshot holds encrypted credentials; a
   secret-free snapshot with no pre-existing key has no `.key` sibling.
   Backups taken with `GOWA_SETTINGS_SECRET` set carry no key — restoring
-  one needs the same secret. To restore: stop the server, replace
-  `gowa-lite.db` with the `.bak.db` file (delete any stale `-wal`/`-shm`),
-  restore the sibling `.bak.db.key` as `gowa-lite.db.key` (0600) if one
-  is present — or set the original `GOWA_SETTINGS_SECRET` — then start.
+  encrypted credentials from one needs the same secret. To restore: stop
+  the server, replace `gowa-lite.db` with the `.bak.db` file (delete any
+  stale `-wal`/`-shm`), restore the sibling `.bak.db.key` as
+  `gowa-lite.db.key` (0600) if one is present — or, for a backup holding
+  encrypted credentials, set the original `GOWA_SETTINGS_SECRET` — then
+  start.
   A missing key while encrypted credentials exist (or a corrupt key
   file) fails Lite initialization rather than generating a replacement
   key that would orphan the stored credentials: the host GOWA server
