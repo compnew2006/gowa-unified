@@ -39,6 +39,7 @@ import (
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/webp"
@@ -93,29 +94,52 @@ type ChatListQuery struct {
 
 // UnifiedChat is one chat in the unified list.
 type UnifiedChat struct {
-	DeviceID        string  `json:"device_id"`
-	ConnectionID    string  `json:"connection_id"`
-	ConnectionName  string  `json:"connection_name,omitempty"`
-	JID             string  `json:"jid"`
-	Name            string  `json:"name"`
-	LastMessageTime string  `json:"last_message_time,omitempty"`
-	LastMessageText string  `json:"last_message_text,omitempty"`
-	LastMessageType string  `json:"last_message_type,omitempty"`
-	Archived        bool    `json:"archived"`
-	UnreadCount     int     `json:"unread_count"`
-	IsFavourite     bool    `json:"is_favourite"`
-	IsMuted         bool    `json:"is_muted"`
-	MutedUntilMs    int64   `json:"muted_until_ms"`
-	ListIDs         []int64 `json:"list_ids"`
+	DeviceID string `json:"device_id"`
+	// PR26 (D27): account identity per chat — the Lite UI names the
+	// account in the row + conversation header when more than one
+	// number is in the inbox.
+	DeviceDisplayName string  `json:"device_display_name"`
+	DeviceState       string  `json:"device_state"`
+	ConnectionID      string  `json:"connection_id"`
+	ConnectionName    string  `json:"connection_name,omitempty"`
+	JID               string  `json:"jid"`
+	Name              string  `json:"name"`
+	LastMessageTime   string  `json:"last_message_time,omitempty"`
+	LastMessageText   string  `json:"last_message_text,omitempty"`
+	LastMessageType   string  `json:"last_message_type,omitempty"`
+	Archived          bool    `json:"archived"`
+	UnreadCount       int     `json:"unread_count"`
+	IsFavourite       bool    `json:"is_favourite"`
+	IsMuted           bool    `json:"is_muted"`
+	MutedUntilMs      int64   `json:"muted_until_ms"`
+	ListIDs           []int64 `json:"list_ids"`
+}
+
+// ChatsPagination is the page window of the unified chat list
+// (Lite UnifiedChatsPagination).
+type ChatsPagination struct {
+	Limit      int  `json:"limit"`
+	Offset     int  `json:"offset"`
+	Total      int  `json:"total"`
+	HasMore    bool `json:"has_more"`
+	NextOffset int  `json:"next_offset"`
 }
 
 // UnifiedChatsResult is the unified list page.
 type UnifiedChatsResult struct {
 	Data             []UnifiedChat     `json:"data"`
 	Total            int               `json:"total"`
+	Pagination       ChatsPagination   `json:"pagination"`
 	TabCounts        map[string]int    `json:"tab_counts,omitempty"`
 	MutedKeys        []string          `json:"muted_keys,omitempty"`
+	Accounts         []AccountSummary  `json:"accounts"`
+	DeviceErrors     []ConnectionError `json:"device_errors"`
 	ConnectionErrors []ConnectionError `json:"connection_errors,omitempty"`
+	// The embedded server is always an enabled connection in the
+	// single binary, so this stays false; the field keeps the Lite
+	// contract (its no-enabled-connections empty state).
+	NoEnabledConnections bool `json:"no_enabled_connections"`
+	PartialResults       bool `json:"partial_results"`
 }
 
 // UnifiedMessage is one message in a chat.
@@ -327,11 +351,34 @@ func (s *InboxService) ListChats(ctx context.Context, userID int64, q ChatListQu
 	if connErrs == nil {
 		connErrs = []ConnectionError{}
 	}
+	accounts := make([]AccountSummary, 0, len(scoped))
+	for _, dev := range scoped {
+		var phone *string
+		if dev.PhoneNumber != "" {
+			p := dev.PhoneNumber
+			phone = &p
+		}
+		name := dev.DisplayName
+		if name == "" {
+			name = dev.StorageID
+		}
+		accounts = append(accounts, AccountSummary{
+			ID: dev.StorageID, DisplayName: name, PhoneNumber: phone,
+			State: dev.State, ConnectionID: dev.ConnectionID,
+			ConnectionName: dev.ConnectionName,
+		})
+	}
 	return &UnifiedChatsResult{
-		Data:             filtered,
-		Total:            total,
+		Data:  filtered,
+		Total: total,
+		Pagination: ChatsPagination{
+			Limit: limit, Offset: q.Offset, Total: total,
+			HasMore: q.Offset+len(filtered) < total, NextOffset: q.Offset + limit,
+		},
 		TabCounts:        map[string]int{"all": n, "pending": n, "me": 0, "open": 0, "closed": 0},
 		MutedKeys:        mutedKeys,
+		Accounts:         accounts,
+		DeviceErrors:     []ConnectionError{},
 		ConnectionErrors: connErrs,
 	}, nil
 }
@@ -370,7 +417,8 @@ func remoteChatJIDs(infos []domainChat.ChatInfo) []string {
 
 func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview) UnifiedChat {
 	c := UnifiedChat{
-		DeviceID: dev.StorageID, ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
+		DeviceID: dev.StorageID, DeviceDisplayName: dev.DisplayName, DeviceState: dev.State,
+		ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
 		JID: row.JID, Name: row.Name, Archived: row.Archived,
 		LastMessageTime: row.LastMessageTime.UTC().Format(time.RFC3339),
 		ListIDs:         e.lists[row.JID],
@@ -402,7 +450,8 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 // no cached rows shows 0, as in PR5.
 func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatInfo, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview) UnifiedChat {
 	c := UnifiedChat{
-		DeviceID: dev.StorageID, ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
+		DeviceID: dev.StorageID, DeviceDisplayName: dev.DisplayName, DeviceState: dev.State,
+		ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
 		JID: info.JID, Name: info.Name, Archived: info.Archived,
 		LastMessageTime: info.LastMessageTime,
 		ListIDs:         e.lists[info.JID],
@@ -1122,7 +1171,23 @@ const (
 // contact_avatars (24h for a hit, 1h for a miss); force skips the
 // cache read. A missing avatar is (found=false, err=nil) — the route
 // answers 204.
-func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID string, force bool) (string, []byte, bool, error) {
+func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID string, force bool) (ct string, data []byte, found bool, err error) {
+	// PR26 (D27, proven live): the embedded avatar fetch reaches
+	// GOWA's MustLogin, which PANICS ErrNotConnected for a
+	// disconnected device; Fiber's recover turned it into a 401
+	// AUTHENTICATION_ERROR and the Lite http interceptor logged the
+	// operator out of the inbox. A missing avatar is never an error
+	// (or a panic) to the caller.
+	defer func() {
+		if r := recover(); r != nil {
+			if authErr, ok := r.(pkgError.AuthError); ok &&
+				(authErr == pkgError.ErrNotConnected || authErr == pkgError.ErrNotLoggedIn) {
+				ct, data, found, err = "", nil, false, nil
+				return
+			}
+			panic(r)
+		}
+	}()
 	if jid == "status@broadcast" {
 		return "", nil, false, nil
 	}
@@ -1132,7 +1197,11 @@ func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID s
 	}
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
-		return "", nil, false, err
+		// PR26 (D27): an unresolvable/disconnected device is "no
+		// avatar", never an error — a 401 here made the Lite http
+		// interceptor log the operator out of the inbox. Cross-tenant
+		// devices answer the same 204, leaking nothing.
+		return "", nil, false, nil
 	}
 	now := time.Now().UTC()
 	if !force {
@@ -1149,8 +1218,6 @@ func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID s
 			}
 		}
 	}
-	var ct string
-	var data []byte
 	var avatarURL string
 	if target.Embedded {
 		ct, data, err = s.avatarFetch(ctx, target.StorageID, jid)

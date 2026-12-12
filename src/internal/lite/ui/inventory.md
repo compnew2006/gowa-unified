@@ -366,3 +366,29 @@ gated `accounts:write` as in the workspace), `/settings/inbox`
 (inbox policy) — beside the existing `/settings/users` (team) and
 `/settings/roles`. Section visibility reuses the existing
 permission gates; nothing widened.
+
+## Inbox empty states (PR26, D27)
+
+Backend gap proven by the after-screenshots and fixed in Go:
+`GET /api/unified/chats` now also returns `accounts[]` (tenant-
+filtered, present even when a search matches nothing),
+`pagination`, `device_errors`, `no_enabled_connections`,
+`partial_results`, and per-chat `device_display_name` /
+`device_state` — the Lite contract fields the empty states and
+multi-number account name derive from (previously absent, so
+`accounts` always read empty in the single binary). No new route.
+Second proven gap, same pass: `GET /api/unified/avatar` for a
+disconnected device panicked inside GOWA's MustLogin
+(ErrNotConnected), Fiber's recover answered 401
+AUTHENTICATION_ERROR, and the Lite http interceptor logged the
+operator out of the inbox. Avatar resolve/fetch failures (incl.
+that panic, recovered like lifecycle.go) now answer 204 no-avatar;
+cross-tenant devices answer the same 204, leaking nothing.
+Frontend: distinct inbox empty
+states (no linked account / no chats yet / no search-or-filter
+results / loading / error) derived from the existing unified-chats
+response (`accounts[].state`, `data`, `no_enabled_connections`);
+«ربط واتساب» links to the existing `/accounts` page and is shown
+only with `accounts:write`. Status/display filter grouping, mobile
+list↔conversation flow and account-name labelling are display-only;
+nothing widened.
