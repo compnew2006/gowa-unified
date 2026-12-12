@@ -717,3 +717,47 @@ func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
 	}
 	require.True(t, found, "grandfathered account must still list: %+v", accounts)
 }
+
+// S3: an explicit connection_id must name a connection the device
+// actually lives on. Before the fix resolveRemote routed straight to
+// the named gateway, so device A + connection_id=gwB answered from
+// gwB (its groups/status) instead of 404ing.
+func TestExplicitConnectionMustOwnDevice(t *testing.T) {
+	mockA := newMockGowaServer(t)
+	mockB := newMockGowaServer(t)
+	// gwB lists a different device than gwA.
+	mockB.devices = []map[string]any{
+		{"id": "remote-2", "phone_number": "966500000002", "state": "logged_in",
+			"jid": "966500000002@s.whatsapp.net", "created_at": "2026-12-11T00:00:00Z"},
+	}
+	st := openTestStore(t)
+	ctxA, tenantA := testTenantCtx(t, st, 0)
+	fake := newFakeDeviceUsecase()
+	svc := testDeviceService(t, st, fake)
+	connA := mustRemoteConnection(t, st, ctxA, mockA, "gwA")
+	connB := mustRemoteConnection(t, st, ctxA, mockB, "gwB")
+	jidA := "966500000001@s.whatsapp.net"
+	require.NoError(t, st.MapDevice(context.Background(), jidA, tenantA.ID, "A line"))
+
+	// The owning connection resolves (and maps to the gateway id).
+	target, err := svc.ResolveDevice(ctxA, jidA, connA)
+	require.NoError(t, err)
+	require.Equal(t, connA, target.ConnectionID)
+	require.Equal(t, "remote-1", target.GatewayID)
+	status, err := svc.Status(ctxA, jidA, connA)
+	require.NoError(t, err)
+	require.True(t, status.IsLoggedIn)
+
+	// A foreign connection is 404, never gwB's answer.
+	_, err = svc.ResolveDevice(ctxA, jidA, connB)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = svc.Status(ctxA, jidA, connB)
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// An embedded device named with a remote connection is 404 too.
+	_, err = fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "embedded-1"})
+	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(context.Background(), "embedded-1", tenantA.ID, ""))
+	_, err = svc.Status(ctxA, "embedded-1", connB)
+	require.ErrorIs(t, err, store.ErrNotFound)
+}

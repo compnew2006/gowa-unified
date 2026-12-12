@@ -312,8 +312,8 @@ func (s *DeviceService) deviceVisibleTo(ctx context.Context, tenantID string, id
 
 // remoteTarget is a remote device with its connection resolved: the
 // client, the connection id, the id to pass to the remote gateway, and
-// the matched live device (non-nil only when resolved by probe — the
-// explicit-connection path does not list the gateway).
+// the matched device (cache row or live list entry; nil only if a
+// future path resolves without matching one).
 type remoteTarget struct {
 	client   *GowaClient
 	connID   string
@@ -350,9 +350,78 @@ func (s *DeviceService) resolveRemoteClient(ctx context.Context, id, connectionI
 	return s.gateways.ClientFor(ctx, connectionID)
 }
 
+// resolveRemoteOnConnection resolves a device on one explicit
+// connection, verifying the device actually lives there (S3): the
+// per-connection device cache first, then the gateway's live device
+// list on a cache miss. A device the named connection does not hold
+// (another gateway's device, or an embedded one) is ErrNotFound —
+// never the named gateway's answer for whatever device it does hold
+// under a colliding id. The matched gateway id (not the caller's
+// canonical id) is what remote calls must pass on.
+func (s *DeviceService) resolveRemoteOnConnection(ctx context.Context, id, connectionID string) (*remoteTarget, error) {
+	client, err := s.resolveRemoteClient(ctx, id, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var cached []store.ConnectionDevice
+	if isSuper {
+		cached, err = s.store.ListAllConnectionDevices(ctx, connectionID)
+	} else {
+		cached, err = s.store.ListConnectionDevices(ctx, tenantID, connectionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range cached {
+		if row.DeviceID != id && row.GatewayDeviceID != id && row.JID != id {
+			continue
+		}
+		remoteID := row.GatewayDeviceID
+		if remoteID == "" {
+			remoteID = row.DeviceID
+		}
+		return &remoteTarget{
+			client: client, connID: connectionID, remoteID: remoteID,
+			device: &GowaDevice{
+				ID: remoteID, JID: row.JID, DisplayName: row.DisplayName,
+				PhoneNumber: row.PhoneNumber, State: row.State,
+			},
+		}, nil
+	}
+	live, err := client.ListDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range live {
+		d := &live[i]
+		if remoteCanonical(*d) != id && d.ID != id && d.JID != id {
+			continue
+		}
+		if !isSuper {
+			// Cache the verified membership so later explicit (and
+			// connection-less) calls resolve locally. Best-effort,
+			// like the list refresh.
+			_ = s.store.UpsertConnectionDevice(ctx, store.ConnectionDevice{
+				TenantID: tenantID, ConnectionID: connectionID,
+				DeviceID: remoteCanonical(*d), GatewayDeviceID: d.ID, JID: d.JID,
+				DisplayName: d.DisplayName, PhoneNumber: d.PhoneNumber,
+				State: d.State, LastSeenAt: time.Now().UTC(),
+			})
+		}
+		cp := *d
+		return &remoteTarget{client: client, connID: connectionID, remoteID: d.ID, device: &cp}, nil
+	}
+	return nil, store.ErrNotFound
+}
+
 // resolveRemote resolves a remote device to its gateway client. An
-// explicit connectionID routes there directly (ownership + ClientFor,
-// as before). Without one, the connection is resolved from the local
+// explicit connectionID routes there only after verifying the device
+// lives on that connection (resolveRemoteOnConnection, S3). Without
+// one, the connection is resolved from the local
 // per-connection device cache first (PR5, I2): a device the caller has
 // listed before resolves without any live call. On a cache miss the
 // connection is resolved server-side from the live lists (the PR4
@@ -363,11 +432,7 @@ func (s *DeviceService) resolveRemoteClient(ctx context.Context, id, connectionI
 // connection) — both mirror Lite. (Fix round 1, I2.)
 func (s *DeviceService) resolveRemote(ctx context.Context, id, connectionID string) (*remoteTarget, error) {
 	if strings.TrimSpace(connectionID) != "" {
-		client, err := s.resolveRemoteClient(ctx, id, connectionID)
-		if err != nil {
-			return nil, err
-		}
-		return &remoteTarget{client: client, connID: connectionID, remoteID: id}, nil
+		return s.resolveRemoteOnConnection(ctx, id, connectionID)
 	}
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {

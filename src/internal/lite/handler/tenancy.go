@@ -197,7 +197,12 @@ func writeError(c fiber.Ctx, err error) error {
 // decodedParam is decodeRouteParam for call sites that treat an
 // undecodable param as simply not found downstream (D27 repair:
 // inbox/send routes read :deviceId/:jid raw, so %40 JIDs 404ed
-// while literal @ worked).
+// while literal @ worked; S3 extended it to groups, schedules and
+// the /devices/:id routes — group mark-read 400ed on %40g.us).
+// Every handler param that can carry a device id or JID goes
+// through decodedParam/decodeRouteParam; the remaining raw params
+// are numeric ids (users/roles/canned/notes/chat-lists) or uuids
+// (tenants/plans/gateways/webhook connection), which never encode.
 func decodedParam(c fiber.Ctx, name string) string {
 	decoded, err := decodeRouteParam(c, name)
 	if err != nil {

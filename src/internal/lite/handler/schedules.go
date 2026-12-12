@@ -29,7 +29,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 	// --- device-scoped (schedules.ts) ---
 	r.Get("/devices/:deviceId/schedules", service.RequirePermission("schedules", "read"), func(c fiber.Ctx) error {
 		list, err := svc.ListDeviceSchedules(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), requestConnectionID(c), scheduleListFilter(c))
+			decodedParam(c, "deviceId"), requestConnectionID(c), scheduleListFilter(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -44,7 +44,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 			return err
 		}
 		resp, err := svc.CreateDeviceSchedule(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), requestConnectionID(c), input, nil)
+			decodedParam(c, "deviceId"), requestConnectionID(c), input, nil)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -62,7 +62,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 			return err
 		}
 		resp, err := svc.RescheduleDeviceSchedule(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), requestConnectionID(c), c.Params("id"), body.ScheduledAt, body.Message)
+			decodedParam(c, "deviceId"), requestConnectionID(c), decodedParam(c, "id"), body.ScheduledAt, body.Message)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -71,7 +71,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 
 	r.Post("/devices/:deviceId/schedules/:id/:action", service.RequirePermission("schedules", "manage"), func(c fiber.Ctx) error {
 		if err := svc.ScheduleAction(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), requestConnectionID(c), c.Params("id"), c.Params("action")); err != nil {
+			decodedParam(c, "deviceId"), requestConnectionID(c), decodedParam(c, "id"), decodedParam(c, "action")); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث الجدولة"})
@@ -82,7 +82,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		status := strings.TrimSpace(c.Query("status"))
 		scanAll := c.Query("all_devices") == "1" || strings.EqualFold(strings.TrimSpace(c.Query("all_devices")), "true")
 		list, err := svc.ListChatSchedules(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), status, scanAll)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), status, scanAll)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -97,7 +97,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 			return err
 		}
 		resp, err := svc.CreateChatSchedule(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), input, media)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), input, media)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -115,7 +115,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 			return err
 		}
 		resp, err := svc.RescheduleChatSchedule(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), c.Params("id"), body.ScheduledAt, body.Message)
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), decodedParam(c, "id"), body.ScheduledAt, body.Message)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -124,7 +124,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 
 	r.Post("/unified/chats/:deviceId/:jid/schedules/:id/:action", service.RequirePermission("schedules", "manage"), func(c fiber.Ctx) error {
 		if err := svc.ChatScheduleAction(c.Context(), service.SessionUserFromLocals(c),
-			c.Params("deviceId"), c.Params("jid"), requestConnectionID(c), c.Params("id"), c.Params("action")); err != nil {
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), decodedParam(c, "id"), decodedParam(c, "action")); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث الجدولة"})

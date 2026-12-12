@@ -59,9 +59,10 @@ func TestPresenceCheckerRemote(t *testing.T) {
 		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})
 	})
 	mux.HandleFunc("/chat/7777777777@s.whatsapp.net/messages", func(w http.ResponseWriter, r *http.Request) {
-		// Explicit-connection resolve passes the storage JID as the
-		// gateway device id (ResolveDevice: remoteID = id).
-		require.Equal(t, "966500000001@s.whatsapp.net", r.Header.Get("X-Device-Id"))
+		// Explicit-connection resolve verifies membership and passes
+		// the gateway's own device id (S3 — same as the
+		// connection-less resolution, not the caller's storage JID).
+		require.Equal(t, "remote-1", r.Header.Get("X-Device-Id"))
 		writeGowaEnvelope(w, map[string]any{
 			"data":       []map[string]any{},
 			"pagination": map[string]any{"limit": 1, "offset": 0, "total": 0},

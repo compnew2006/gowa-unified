@@ -668,3 +668,31 @@ func TestGroupPhotoHTTP(t *testing.T) {
 		}, token)
 	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
 }
+
+// S3: the UI percent-encodes :deviceId/:jid (encodeURIComponent), so
+// %40 paths must resolve like literal-@ paths. Before the fix the
+// groups handler read both params raw: the encoded device 404ed and
+// group mark-read 400ed ("invalid group id" — %40g.us is not @g.us).
+func TestGroupEncodedDeviceAndMarkReadHTTP(t *testing.T) {
+	st := openTestStore(t)
+	app := testGroupsApp(st)
+	mustTenantAdminHTTP(t, st, "Groups Encoded Co", "groups-encoded-admin", nil)
+	token := loginAs(t, app, "groups-encoded-admin", "password123")
+	admin, err := st.GetUserByUsername(context.Background(), "groups-encoded-admin")
+	require.NoError(t, err)
+	require.NotNil(t, admin.TenantID)
+	require.NoError(t, st.MapDevice(context.Background(), "dev-a", *admin.TenantID, ""))
+
+	encDevice := "111111111111%40s.whatsapp.net"
+	encGroup := "111111111111-1111111111%40g.us"
+	status, body, _ := doReq(t, app, "POST",
+		"/api/unified/groups/"+encDevice+"/"+encGroup+"/read", nil, token)
+	require.Equal(t, http.StatusOK, status, "encoded mark-read body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	require.Equal(t, groupAlphaHTTPJID, results["chat_jid"])
+
+	status, body, _ = doReq(t, app, "GET", "/api/devices/"+encDevice+"/groups", nil, token)
+	require.Equal(t, http.StatusOK, status, "encoded deviceId list body: %v", body)
+	list, _ := body["results"].([]any)
+	require.Len(t, list, 1)
+}
