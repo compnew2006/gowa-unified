@@ -20,30 +20,30 @@ the original GOWA dashboard at `/gowa`.
 
 ## Project status
 
-As of 2026-12-12 (main @ `a4f5ab7`), the project is under active construction, one
+As of 2026-12-12 (main @ `42a6e49`), the project is under active construction, one
 feature per PR. The live ledger is [HANDOFF.md](./HANDOFF.md) (Arabic) and the full
 history is [PROGRESS.md](./PROGRESS.md).
 
-**Merged (PR0-PR20):** repository layout + CI gates, embedded Lite UI at `/`,
+**Merged (PR0-PR21):** repository layout + CI gates, embedded Lite UI at `/`,
 tenant/plan model + super-admin, authentication and sessions, devices and gateway
 connections, unified inbox (read), send/receive + webhooks + live WebSocket,
 message scheduling, canned responses, RBAC, analytics, groups, notes/ratings/chat
 lifecycle, business hours, media dedup job, backups + settings, embedded-account
 onboarding from the UI, AuthStatus setup gating, the Groups unread-badge prune
 for removed devices, the Setup passcode field when `ADMIN_PASSCODE` is set,
-and the v0.0.1 release prep (release v0.0.1 published on GitHub).
+the v0.0.1 release prep, and the Statuses/Channels "not available in this
+version" notice.
 
-**Next:** two docs/config fixes (NOTICE pin, `.env.example` Lite variables),
-then PR21.
+**Next:** PR22 (English-only device names).
 
-**Queued:** PR21-PR27 (statuses/channels
-availability notice, English-only device names, real per-tenant disk quota,
+**Queued:** PR22-PR27 (English-only device names, real per-tenant disk quota,
 super-admin landing page, UI navigation and inbox-empty states, users table and
 roles screen), then final verification.
 
-**Not yet:** no releases or tags are published. The unified binary has not been
-deployed live (project rule: no live deploy without a separate explicit owner
-decision). Verification so far is GitHub CI plus local QA with synthetic data.
+**Release:** [v0.0.1](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.1)
+is published on GitHub (8 platform artifacts plus checksum files). The unified
+binary has not been deployed live (project rule: no live deploy without a
+separate explicit owner decision). Verification so far is GitHub CI plus local QA with synthetic data.
 Real WhatsApp protocol behavior (pairing, sync, send/receive) runs on the upstream
 GOWA/whatsmeow engine; end-to-end pairing of a real number through the unified
 Lite flow is part of the remaining final verification, not something earlier QA
@@ -89,9 +89,8 @@ already covered.
 - The super-admin lands on a tenant dashboard it cannot read (403) instead of a
   platform page; tenant and plan management works through `/api/admin` (PR24
   queued).
-- The Statuses and Channels tabs are not implemented in the Go backend (PR21
-  will replace the current error with a clear "not available in this version"
-  notice).
+- The Statuses and Channels tabs are not implemented in the Go backend; since
+  PR21 they show a clear "not available in this version" notice.
 - `storage_quota_bytes` currently counts only media successfully sent from Lite
   and never decrements; real per-tenant disk-quota enforcement is PR23 (design
   R-S1-R-S5, hook approved).
@@ -120,7 +119,7 @@ already covered.
   `/api/admin`; tenant routes reject it by design (R20).
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with `go:embed`,
   built from the Gowa-Lite commit pinned in `scripts/rebuild-lite-ui.sh`
-  (currently `b79c7ee`). Edit the Gowa-Lite source and re-vendor with the script;
+  (currently `9366c12`). Edit the Gowa-Lite source and re-vendor with the script;
   never patch the built assets.
 - `AppVersion` is `v0.0.1` (PR20). Release v0.0.1 is published on GitHub
   with binaries for macOS, Windows, and Linux.
@@ -134,6 +133,23 @@ already covered.
 - Docker and Docker Compose for the container path.
 
 ## Quick start
+
+From a release (Linux amd64 shown; pick your platform's
+`whatsapp_0.0.1_<os>_<arch>.zip` from the
+[v0.0.1 release](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.1)):
+
+```bash
+curl -LO https://github.com/compnew2006/gowa-unified/releases/download/v0.0.1/whatsapp_0.0.1_linux_amd64.zip
+curl -LO https://github.com/compnew2006/gowa-unified/releases/download/v0.0.1/checksums.txt
+sha256sum --check --ignore-missing checksums.txt
+unzip whatsapp_0.0.1_linux_amd64.zip
+./linux-amd64 rest
+```
+
+The binary inside each zip is named `<os>-<arch>` (`linux-amd64`,
+`darwin-arm64`, `windows-amd64.exe`, ...). macOS artifacts are verified
+against `checksums-macos.txt` instead of `checksums.txt`. Then open http://localhost:3000; the setup screen
+creates the first super-admin.
 
 From source:
 
@@ -226,7 +242,9 @@ CI (`.github/workflows/lite-ci.yml`) runs on every pull request: a Go job
 the pinned commit, rebuilds the UI, and fails if `dist/` differs. One known
 sandbox-only failure, `usecase/TestStickerGIFConversionFailureCleansUp`
 (ffmpeg permissions), passes on GitHub; CI is the arbiter. The upstream
-release/docker workflows from GOWA are present but unused; no tags exist yet.
+release workflow (`.github/workflows/release.yml`) runs on version tags and
+published v0.0.1; the upstream Docker workflow is present but is not part of
+the release.
 
 Upstream sync policy: merge `upstream/main`
 (`aldinokemal/go-whatsapp-web-multidevice`) weekly and on every upstream
