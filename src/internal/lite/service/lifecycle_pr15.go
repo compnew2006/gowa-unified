@@ -75,14 +75,29 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 		}
 		return
 	}
+	// failClaimed re-queues the claimed row with backoff (or marks
+	// it failed after 24h of retries). Every post-claim exit that
+	// does not send must go through it (or expire/mark-sent): a
+	// bare return leaves the row 'sending' until its claim lease
+	// lapses and the resume tick reclaims it (L-16).
+	failClaimed := func() {
+		outcome, failErr := s.st.FailRatingPrompt(ctx, tenantID, closedEventID, time.Now().UnixMilli())
+		if failErr != nil {
+			log.Printf("[close-rating] fail rating %d failed: %v", closedEventID, failErr)
+		} else if outcome == "failed" {
+			log.Printf("[close-rating] rating prompt for closed event %d needs intervention — gateway send failed over 24h of retries; the row stays 'failed' for manual follow-up", closedEventID)
+		}
+	}
 	enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
 	if err != nil {
 		log.Printf("[close-rating] read setting for %d failed: %v", closedEventID, err)
+		failClaimed()
 		return
 	}
 	blocked, err := s.st.IsChatBlocked(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID)
 	if err != nil {
 		log.Printf("[close-rating] block check for %d failed: %v", closedEventID, err)
+		failClaimed()
 		return
 	}
 	if !enabled || blocked {
@@ -97,9 +112,11 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 	prompt, _, err := closeRatingPrompt(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
 	if err != nil {
 		log.Printf("[close-rating] read prompt for %d failed: %v", closedEventID, err)
+		failClaimed()
 		return
 	}
 	if s.ratingPromptSender == nil {
+		failClaimed()
 		return
 	}
 	senderUserID := userID
@@ -112,20 +129,13 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 	sentAt := time.Now()
 	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt)
 	if err != nil {
-		outcome, failErr := s.st.FailRatingPrompt(ctx, tenantID, closedEventID, sentAt.UnixMilli())
-		if failErr != nil {
-			log.Printf("[close-rating] fail rating %d failed: %v", closedEventID, failErr)
-		} else if outcome == "failed" {
-			log.Printf("[close-rating] rating prompt for closed event %d needs intervention — gateway send failed over 24h of retries; the row stays 'failed' for manual follow-up", closedEventID)
-		}
+		failClaimed()
 		return
 	}
 	if messageID == "" {
 		// A sender that reports no message id is a failed send
 		// (Lite: "Missing gateway message ID").
-		if _, failErr := s.st.FailRatingPrompt(ctx, tenantID, closedEventID, sentAt.UnixMilli()); failErr != nil {
-			log.Printf("[close-rating] fail rating %d failed: %v", closedEventID, failErr)
-		}
+		failClaimed()
 		return
 	}
 	if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, messageID, sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
@@ -134,9 +144,15 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 }
 
 // ResumeQueuedRatings sends every queued prompt that is due for one
-// tenant (Lite resumeQueuedChatCloseRatings).
+// tenant (Lite resumeQueuedChatCloseRatings). It first reclaims
+// abandoned 'sending' claims whose lease lapsed (L-16), so a crash
+// mid-send re-queues with backoff instead of sticking forever; the
+// reclaimed rows become due after their backoff, not this tick.
 func (s *LifecycleService) ResumeQueuedRatings(ctx context.Context, tenantID string) {
 	nowMs := time.Now().UnixMilli()
+	if err := s.st.ReclaimStaleSendingRatings(ctx, tenantID, nowMs); err != nil {
+		log.Printf("[close-rating] reclaim stale sending ratings failed: %v", err)
+	}
 	ids, err := s.st.ListQueuedRatingEvents(ctx, tenantID, nowMs)
 	if err != nil {
 		log.Printf("[close-rating] list queued ratings failed: %v", err)
