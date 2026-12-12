@@ -797,3 +797,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **LICENCE/L-14 DONE (PR #33, merge e745f93, CI Go 2m49s Frontend 14s)**
 - Carve-out line, pins 2be6627 unified + drift CI, LICENSE archive both. Next D27 repair.
+
+**INSTINCT D26 RETEST PASSED 4/4 (2026-12-12 10:45 EET, main a193207) — D26 CLOSED**
+- Minor docs queued after D27 repair: LICENSE-GOWA-LITE evaluation clause source-inspection only vs NOTICE/readme official-binary exception. Unify exact scope source+vendored, --check.
