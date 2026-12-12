@@ -99,19 +99,32 @@ func HashSessionToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// dummyPasswordHash is a precomputed bcrypt hash (DefaultCost, the
+// cost every user password is hashed at) of a random throwaway
+// password. AuthenticateUser compares against it when there is no
+// real hash to check, so unknown/inactive usernames cost the same
+// bcrypt work as a wrong password for a real user (audit L-06:
+// username timing oracle). The compare result is always discarded.
+const dummyPasswordHash = "$2a$10$coCWdzaafD.Rr3oC1wRtCOXalf6oAFGijrlaHgwL3CQivkbTX1P7a"
+
+// bcryptCompare is a seam so tests can assert which hash a login
+// attempt was compared against without measuring wall-clock timing.
+var bcryptCompare = bcrypt.CompareHashAndPassword
+
 // AuthenticateUser checks a username/password pair with bcrypt (spec
 // D6). The lookup is case-insensitive (UNIQUE COLLATE NOCASE) and the
 // tenant comes from the returned row — login resolves the user before
-// any tenant is known (coordinator ruling, PR2 fix round 1).
+// any tenant is known (coordinator ruling, PR2 fix round 1). Every
+// failure path runs exactly one bcrypt compare (real or dummy hash)
+// so response timing does not reveal whether the username exists or
+// is active (audit L-06).
 func (s *Store) AuthenticateUser(ctx context.Context, username, password string) (*User, error) {
 	user, err := s.GetUserByUsername(ctx, username)
-	if err != nil {
+	if err != nil || !user.IsActive {
+		_ = bcryptCompare([]byte(dummyPasswordHash), []byte(password))
 		return nil, ErrInvalidCredentials
 	}
-	if !user.IsActive {
-		return nil, ErrInvalidCredentials
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+	if err := bcryptCompare([]byte(user.PasswordHash), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 	return user, nil

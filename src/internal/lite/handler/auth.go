@@ -2,6 +2,8 @@ package handler
 
 import (
 	"errors"
+	"math"
+	"strconv"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -69,7 +71,19 @@ func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
 // TENANT_EXPIRED and ValidationError → 400; the auth-only cases live
 // here so tenancy.go stays free of auth imports.
 func writeAuthError(c fiber.Ctx, err error) error {
+	var rateErr *service.RateLimitError
 	switch {
+	case errors.As(err, &rateErr):
+		// Audit L-06: same {code, message} envelope as every other
+		// auth error, plus Retry-After (whole seconds, at least 1).
+		retryAfter := int(math.Ceil(rateErr.RetryAfter.Seconds()))
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		c.Set("Retry-After", strconv.Itoa(retryAfter))
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+			"code": "RATE_LIMITED", "message": "too many attempts, please try again later",
+		})
 	case errors.Is(err, store.ErrInvalidCredentials):
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 			"code": "INVALID_CREDENTIALS", "message": "invalid username or password",
@@ -108,7 +122,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 				"code": "VALIDATION_ERROR", "message": "username and password are required",
 			})
 		}
-		token, su, err := svc.Login(c.Context(), req.Username, req.Password)
+		token, su, err := svc.Login(c.Context(), req.Username, req.Password, c.IP())
 		if err != nil {
 			return writeAuthError(c, err)
 		}
@@ -183,7 +197,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
-		token, su, err := svc.Setup(c.Context(), req.Passcode, req.Username, req.Password, req.DisplayName)
+		token, su, err := svc.Setup(c.Context(), req.Passcode, req.Username, req.Password, req.DisplayName, c.IP())
 		if err != nil {
 			return writeAuthError(c, err)
 		}
