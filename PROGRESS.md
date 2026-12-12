@@ -896,3 +896,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Backup DB pre-created O_EXCL 0600 before VACUUM INTO (no world-readable window, planted symlink refused); dir/key/temp verified already safe (L-26). Reviewer GO.
 - Instinct PR #49 settlement evaluation PASSED on 880fdb4 — L-06 CLOSED in tested scope.
 - Next: L-11 hub session revocation, then L-12, L-13, L-17, L-18, L-25, L-27.
+
+**L-11 DONE (PR #51, 2026-12-12 ~18:55 EET; CI green after cmd test signature fix b4323bf)**
+- WS SessionCheck revalidation every 30s; logout/deactivate/password/role/device/tenant-expiry close socket (~30s nominal). Reviewer GO. Residual: role permission-set edit/delete doesn't revoke (pre-existing, broadcast tenant-only).
+- Next: L-12 admin order AST test, L-13, L-17, L-18, L-25, L-27.
