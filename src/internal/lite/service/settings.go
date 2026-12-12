@@ -21,7 +21,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/url"
 	"os"
 	"strings"
@@ -175,8 +174,10 @@ func (s *SettingsService) gowaConfig(ctx context.Context, tenantID string) (url,
 		username = strings.TrimSpace(username)
 		password = os.Getenv("GOWA_PASSWORD")
 		if hasPasswordKey && storedPassword != "" {
+			// Loud, never an empty password (L-04): a missing/rotated
+			// key must surface, not silently drop the credential.
 			if plain, decErr := decryptSecret(storedPassword, s.gateways.keyPath); decErr != nil {
-				log.Printf("[lite-settings] failed to decrypt gowa_password setting: %v", decErr)
+				return "", "", "", false, decErr
 			} else {
 				password = plain
 			}
@@ -253,21 +254,30 @@ func (s *SettingsService) UpdateGowaSettings(ctx context.Context, in GowaSetting
 		if err != nil {
 			return nil, err
 		}
+		// Validate the credential side before writing anything
+		// (L-04): a kept password that no longer decrypts (rotated
+		// GOWA_SETTINGS_SECRET, lost key file) or a new password
+		// that cannot be encrypted must fail the whole update, not
+		// leave the URL/username half-saved.
+		passwordEnc, err := s.validatedPasswordEnc(ctx, in, row.PasswordEnc)
+		if err != nil {
+			return nil, err
+		}
 		row.URL = strings.TrimRight(url, "/")
 		row.Username = username
-		if in.ClearPassword {
-			row.PasswordEnc = ""
-		} else if in.Password != nil {
-			enc, err := encryptSecret(*in.Password, s.gateways.keyPath)
-			if err != nil {
-				return nil, err
-			}
-			row.PasswordEnc = enc
-		}
+		row.PasswordEnc = passwordEnc
 		if err := s.st.UpdateGatewayConnection(ctx, row); err != nil {
 			return nil, err
 		}
 		return s.GetGowaSettings(ctx)
+	}
+	storedPassword, _, err := s.st.GetSetting(ctx, tenantID, "gowa_password")
+	if err != nil {
+		return nil, err
+	}
+	passwordEnc, err := s.validatedPasswordEnc(ctx, in, storedPassword)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.st.SetSetting(ctx, tenantID, "gowa_url", strings.TrimRight(url, "/")); err != nil {
 		return nil, err
@@ -275,20 +285,30 @@ func (s *SettingsService) UpdateGowaSettings(ctx context.Context, in GowaSetting
 	if err := s.st.SetSetting(ctx, tenantID, "gowa_username", username); err != nil {
 		return nil, err
 	}
-	if in.ClearPassword {
-		if err := s.st.SetSetting(ctx, tenantID, "gowa_password", ""); err != nil {
-			return nil, err
-		}
-	} else if in.Password != nil {
-		enc, err := encryptSecret(*in.Password, s.gateways.keyPath)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.st.SetSetting(ctx, tenantID, "gowa_password", enc); err != nil {
+	if in.ClearPassword || in.Password != nil {
+		if err := s.st.SetSetting(ctx, tenantID, "gowa_password", passwordEnc); err != nil {
 			return nil, err
 		}
 	}
 	return s.GetGowaSettings(ctx)
+}
+
+// validatedPasswordEnc resolves the password_enc value an update
+// will store, proving it usable before any write happens: clearing
+// stores "", a new password is encrypted now (failing here, not
+// after the URL/username writes), and a kept password must still
+// decrypt under the current key material.
+func (s *SettingsService) validatedPasswordEnc(ctx context.Context, in GowaSettingsInput, storedEnc string) (string, error) {
+	if in.ClearPassword {
+		return "", nil
+	}
+	if in.Password != nil {
+		return encryptSecret(*in.Password, s.gateways.keyPath, s.gateways.secretsExist(ctx))
+	}
+	if _, err := decryptSecret(storedEnc, s.gateways.keyPath); err != nil {
+		return "", err
+	}
+	return storedEnc, nil
 }
 
 // TestGowaSettings probes a candidate GOWA config (Lite

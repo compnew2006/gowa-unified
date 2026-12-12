@@ -16,15 +16,35 @@
 // the backup is integrity-checked after. The backup lands in
 // <dbDir>/backups as <base>.<label>-<stamp>.bak.db (label
 // 'periodic' for the 6-hourly backup, 'pre-migration' before a
-// migration) with mode 0600. Retention (Lite pruneBackups):
-// periodic 7 days, pre-migration 30 days (age = file mtime);
-// files that do not match the backup naming pattern, and unknown
-// labels, are never touched.
+// migration) with mode 0600 in a 0700 directory (L-26). Retention
+// (Lite pruneBackups): periodic 7 days, pre-migration 30 days (age
+// = file mtime); files that do not match the backup naming pattern,
+// and unknown labels, are never touched.
 //
-// A VACUUM INTO backup leaves with journal_mode='delete', not WAL
-// (Lite's restore note): the server re-enforces WAL at boot, so
-// restoring is stop the server, replace gowa-lite.db (+ delete any
-// stale -wal/-shm) with the backup file, start the server.
+// Settings key (L-04): stored gateway secrets are encrypted with
+// <dbPath>.key (or GOWA_SETTINGS_SECRET), so a DB-only backup is not
+// restorable. After a successful VACUUM the key file is copied
+// beside the backup as <backup>.bak.db.key (same stamp, 0600,
+// atomic temp+rename) and PruneBackups always deletes a key with
+// its database — never an orphan key or DB. When
+// GOWA_SETTINGS_SECRET is set no key is copied (the env secret is
+// never written into a backup): such a backup restores only with
+// the same GOWA_SETTINGS_SECRET. A missing/corrupt key file while
+// enc:v1: rows exist fails the backup loudly instead of writing an
+// unrestorable one. The decision is validated against the VACUUM
+// snapshot itself, not the live DB before it: a secret (and its key)
+// created while the backup runs is judged by what actually landed
+// in the snapshot, and a snapshot with no enc:v1: rows needs no key
+// sibling even if a key appeared after the snapshot was taken.
+//
+// Restoring: stop the server, replace gowa-lite.db (+ delete any
+// stale -wal/-shm) with the .bak.db file, restore its sibling
+// .bak.db.key as gowa-lite.db.key (mode 0600) — or set the original
+// GOWA_SETTINGS_SECRET — then start the server. Without the key the
+// server refuses to boot rather than regenerate one and orphan the
+// stored secrets. A VACUUM INTO backup leaves with
+// journal_mode='delete', not WAL (Lite's restore note); the server
+// re-enforces WAL at boot.
 package jobs
 
 import (
@@ -32,6 +52,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -67,13 +88,15 @@ const (
 	backupBusyTimeoutMs     = 5000
 )
 
-// backupFileRe is Lite's BACKUP_FILE_RE:
-// <base>.<label>-<stamp>.bak.db, stamp = ISO instant with :/. as -.
-var backupFileRe = regexp.MustCompile(`^(.+)\.([^.]+(?:-[^.]+)*)-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.bak\.db$`)
+// backupFileRe is Lite's BACKUP_FILE_RE, extended (L-04) with the
+// optional .key sibling: <base>.<label>-<stamp>.bak.db[.key], stamp
+// = ISO instant with :/. as -. Group 4 is ".key" for a key file.
+var backupFileRe = regexp.MustCompile(`^(.+)\.([^.]+(?:-[^.]+)*)-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.bak\.db(\.key)?$`)
 
 // BackupResult is one backup (Lite BackupResult).
 type BackupResult struct {
 	Path      string
+	KeyPath   string // sibling .bak.db.key copy; "" when no key file applies (env secret or virgin DB)
 	SHA256    string
 	RowCounts map[string]int
 	Integrity string // always "ok" — anything else is an error
@@ -113,9 +136,19 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 	for _, opt := range opts {
 		opt(&o)
 	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	// L-26: backups hold the same hashes/secrets as the DB — 0700
+	// directory (tightened when it already exists), 0600 files. A
+	// symlinked backup directory is never chmodded through the link
+	// (its target may be shared); the files inside are still 0600.
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return BackupResult{}, fmt.Errorf("lite backup: create backup directory %s: %w", destDir, err)
 	}
+	if info, err := os.Lstat(destDir); err == nil && info.IsDir() {
+		if err := os.Chmod(destDir, 0o700); err != nil {
+			return BackupResult{}, fmt.Errorf("lite backup: chmod backup directory %s: %w", destDir, err)
+		}
+	}
+	tightenBackupPerms(dbPath, destDir)
 	stamp := strings.ReplaceAll(o.now().UTC().Format("2006-01-02T15-04-05.000Z"), ".", "-")
 	base := filepath.Base(dbPath)
 	backupPath := filepath.Join(destDir, base+"."+stamp+".bak.db")
@@ -148,9 +181,25 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 	if err := checkIntegrityConn(conn); err != nil {
 		return BackupResult{}, err
 	}
+	// L-04 fail-fast: a backup that could not decrypt its stored
+	// secrets must fail loudly, never land on disk claiming to be
+	// restorable. This pre-check only fails early; the binding
+	// decision is re-made against the snapshot below, because a
+	// secret/key created (or removed) while the VACUUM runs changes
+	// what the snapshot needs.
+	preKeyBytes, err := backupKeyPlan(conn, dbPath)
+	if err != nil {
+		return BackupResult{}, err
+	}
+	if backupTestHook != nil {
+		backupTestHook("after-key-plan")
+	}
 	if _, err := conn.ExecContext(context.Background(), "VACUUM INTO ?", backupPath); err != nil {
 		_ = os.Remove(backupPath)
 		return BackupResult{}, fmt.Errorf("lite backup: VACUUM INTO %s: %w", backupPath, err)
+	}
+	if backupTestHook != nil {
+		backupTestHook("after-vacuum")
 	}
 	if err := os.Chmod(backupPath, 0o600); err != nil {
 		_ = os.Remove(backupPath)
@@ -161,12 +210,243 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 		_ = os.Remove(backupPath)
 		return BackupResult{}, err
 	}
-	counts, err := rowCounts(backupPath)
+	counts, snapshotHasEnc, err := snapshotInfo(backupPath)
 	if err != nil {
 		_ = os.Remove(backupPath)
 		return BackupResult{}, err
 	}
-	return BackupResult{Path: backupPath, SHA256: sha, RowCounts: counts, Integrity: "ok"}, nil
+	// L-04 post-VACUUM validation against the snapshot itself: read
+	// the live key material now and judge it by the snapshot's
+	// enc:v1: rows. Missing/corrupt key over snapshot secrets (or an
+	// env secret that vanished mid-backup) deletes the backup and
+	// fails loudly; a snapshot without secrets needs no key sibling
+	// even if a key was created after the snapshot.
+	keyBytes, err := snapshotKeyPlan(snapshotHasEnc, dbPath)
+	if err != nil {
+		_ = os.Remove(backupPath)
+		_ = os.Remove(backupPath + ".key")
+		return BackupResult{}, err
+	}
+	if !snapshotHasEnc && preKeyBytes == nil {
+		// No secrets in the snapshot and no key existed when the
+		// backup started: a key created during/after the VACUUM
+		// belongs to secrets this snapshot does not hold, so no
+		// sibling is written for it.
+		keyBytes = nil
+	}
+	result := BackupResult{Path: backupPath, SHA256: sha, RowCounts: counts, Integrity: "ok"}
+	if keyBytes != nil {
+		keyPath, err := writeBackupKey(destDir, backupPath+".key", keyBytes)
+		if err != nil {
+			_ = os.Remove(backupPath)
+			_ = os.Remove(backupPath + ".key")
+			return BackupResult{}, err
+		}
+		result.KeyPath = keyPath
+	}
+	return result, nil
+}
+
+// backupTestHook, when set by tests, runs at named points inside
+// BackupDatabase ("after-key-plan", "after-vacuum") so the
+// secret/key-appears-mid-backup races are deterministic. Nil in
+// production.
+var backupTestHook func(stage string)
+
+// tightenBackupPerms best-effort chmods the source DB/-wal/-shm and
+// any existing backup files (DB and .key siblings) to 0600 (L-26).
+// Only regular files are chmodded: a symlink's target is never
+// tightened through the link. Failures are logged, not fatal: the
+// new backup itself is written 0600 in a 0700 directory regardless.
+func tightenBackupPerms(dbPath, destDir string) {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() {
+			if err := os.Chmod(p, 0o600); err != nil {
+				log.Printf("[lite-backup] chmod %s: %v", p, err)
+			}
+		}
+	}
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if backupFileRe.MatchString(entry.Name()) && entry.Type().IsRegular() {
+			if err := os.Chmod(filepath.Join(destDir, entry.Name()), 0o600); err != nil {
+				log.Printf("[lite-backup] chmod %s: %v", entry.Name(), err)
+			}
+		}
+	}
+}
+
+// backupKeyPlan is the pre-VACUUM fail-fast half of L-04: it returns
+// the settings-key bytes the live DB currently implies, or nil when
+// no key copy applies:
+//   - GOWA_SETTINGS_SECRET set: nil — the env secret is never written
+//     into a backup; restore needs the same env secret.
+//   - key file present and valid: its bytes.
+//   - key file absent and no enc:v1: rows: nil (virgin DB).
+//   - key file absent/corrupt while enc:v1: rows exist (or corrupt
+//     at all): error naming the key path — no unrestorable backup.
+//
+// snapshotKeyPlan re-decides after the VACUUM against the snapshot
+// itself; the caller keeps these bytes only to tell a pre-existing
+// key apart from one created mid-backup.
+func backupKeyPlan(conn *sql.Conn, dbPath string) ([]byte, error) {
+	if strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")) != "" {
+		return nil, nil
+	}
+	raw, found, err := readLiveKeyFile(dbPath)
+	if err != nil || found {
+		return raw, err
+	}
+	exist, err := connHasEncryptedSecrets(conn)
+	if err != nil {
+		return nil, err
+	}
+	if exist {
+		return nil, missingKeyError(dbPath)
+	}
+	return nil, nil
+}
+
+// snapshotKeyPlan is the binding post-VACUUM half of L-04: given
+// whether the snapshot itself holds enc:v1: rows, it reads the live
+// key material at this point and returns the bytes to copy beside
+// the backup, or nil when no key sibling applies:
+//   - GOWA_SETTINGS_SECRET set now: nil (never written into a
+//     backup; restore needs the same env secret). An env secret that
+//     was present for the pre-check but is gone now, with snapshot
+//     secrets and no key file, is the missing-key error below.
+//   - key file present and valid: its bytes (copied even when the
+//     snapshot has no secrets yet, as before).
+//   - key file absent and snapshot has no enc:v1: rows: nil — no
+//     sibling needed, even if a key is created a moment later.
+//   - key file absent/corrupt while the snapshot holds enc:v1: rows
+//     (or corrupt at all): error naming the key path; the caller
+//     deletes the backup rather than keep an unrestorable one.
+func snapshotKeyPlan(snapshotHasEnc bool, dbPath string) ([]byte, error) {
+	if strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")) != "" {
+		return nil, nil
+	}
+	raw, found, err := readLiveKeyFile(dbPath)
+	if err != nil || found {
+		return raw, err
+	}
+	if snapshotHasEnc {
+		return nil, missingKeyError(dbPath)
+	}
+	return nil, nil
+}
+
+// readLiveKeyFile reads and validates <dbPath>.key. found=false
+// means it genuinely does not exist; a corrupt file (or a dangling
+// symlink at the path) is an error naming the key path.
+func readLiveKeyFile(dbPath string) (raw []byte, found bool, err error) {
+	keyPath := dbPath + ".key"
+	raw, err = os.ReadFile(keyPath)
+	if err == nil {
+		if buf, derr := hex.DecodeString(strings.TrimSpace(string(raw))); derr != nil || len(buf) != 32 {
+			return nil, false, fmt.Errorf("lite backup: settings key file %s is corrupt (want 64 hex chars); "+
+				"refusing to write a backup whose stored gateway secrets could not be decrypted", keyPath)
+		}
+		return raw, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("lite backup: read settings key file %s: %w", keyPath, err)
+	}
+	if _, lerr := os.Lstat(keyPath); lerr == nil {
+		return nil, false, fmt.Errorf("lite backup: settings key file %s is a dangling symlink "+
+			"(its target does not exist); refusing to write a backup whose stored gateway "+
+			"secrets could not be decrypted", keyPath)
+	}
+	return nil, false, nil
+}
+
+func missingKeyError(dbPath string) error {
+	return fmt.Errorf("lite backup: settings key file %s is missing but the database holds "+
+		"encrypted gateway secrets (enc:v1:); refusing to write a backup that could not "+
+		"decrypt them — restore the .key file or set GOWA_SETTINGS_SECRET to the original secret", dbPath+".key")
+}
+
+// connHasEncryptedSecrets mirrors store.HasEncryptedSecrets on the
+// backup connection (the encrypted locations are
+// gowa_connections.password_enc, gowa_connections.webhook_secret_enc
+// and settings.value for key 'gowa_password'; tables may not exist
+// on a pre-migration database).
+func connHasEncryptedSecrets(conn *sql.Conn) (bool, error) {
+	rows, err := conn.QueryContext(context.Background(),
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gowa_connections', 'settings')")
+	if err != nil {
+		return false, fmt.Errorf("lite backup: check encrypted secrets: %w", err)
+	}
+	tables := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("lite backup: check encrypted secrets: %w", err)
+		}
+		tables[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, fmt.Errorf("lite backup: check encrypted secrets: %w", err)
+	}
+	_ = rows.Close()
+	queries := []string{}
+	if tables["gowa_connections"] {
+		queries = append(queries,
+			"SELECT EXISTS(SELECT 1 FROM gowa_connections WHERE substr(password_enc, 1, 7) = 'enc:v1:' OR substr(webhook_secret_enc, 1, 7) = 'enc:v1:')")
+	}
+	if tables["settings"] {
+		queries = append(queries,
+			"SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'gowa_password' AND substr(value, 1, 7) = 'enc:v1:')")
+	}
+	for _, q := range queries {
+		var found bool
+		if err := conn.QueryRowContext(context.Background(), q).Scan(&found); err != nil {
+			return false, fmt.Errorf("lite backup: check encrypted secrets: %w", err)
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// writeBackupKey atomically writes the key copy (temp file in the
+// backup directory + rename, mode 0600) so a crash never leaves a
+// partial key beside a complete backup.
+func writeBackupKey(destDir, keyPath string, keyBytes []byte) (string, error) {
+	tmp, err := os.CreateTemp(destDir, ".key-tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("lite backup: create key copy %s: %w", keyPath, err)
+	}
+	tmpPath := tmp.Name()
+	fail := func(err error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("lite backup: write key copy %s: %w", keyPath, err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(keyBytes); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("lite backup: write key copy %s: %w", keyPath, err)
+	}
+	if err := os.Rename(tmpPath, keyPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("lite backup: rename key copy %s: %w", keyPath, err)
+	}
+	return keyPath, nil
 }
 
 // checkpoint runs PRAGMA wal_checkpoint(TRUNCATE) and throws when
@@ -198,49 +478,61 @@ func checkIntegrityConn(conn *sql.Conn) error {
 // rowCounts opens the backup read-only, integrity-checks it, and
 // counts every user table (Lite countRows, run on the backup).
 func rowCounts(backupPath string) (map[string]int, error) {
+	counts, _, err := snapshotInfo(backupPath)
+	return counts, err
+}
+
+// snapshotInfo is rowCounts plus whether the snapshot itself holds
+// enc:v1: rows (L-04 post-VACUUM validation reads the snapshot, not
+// the live DB).
+func snapshotInfo(backupPath string) (map[string]int, bool, error) {
 	db, err := sql.Open(sqlite.DriverName, sqlite.FormatChatStorageURI("file:"+backupPath+"?mode=ro", false, false))
 	if err != nil {
-		return nil, fmt.Errorf("lite backup: open backup %s: %w", backupPath, err)
+		return nil, false, fmt.Errorf("lite backup: open backup %s: %w", backupPath, err)
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(context.Background())
 	if err != nil {
-		return nil, fmt.Errorf("lite backup: connect backup %s: %w", backupPath, err)
+		return nil, false, fmt.Errorf("lite backup: connect backup %s: %w", backupPath, err)
 	}
 	defer func() { _ = conn.Close() }()
 	if err := checkIntegrityConn(conn); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	rows, err := conn.QueryContext(context.Background(),
 		"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	if err != nil {
-		return nil, fmt.Errorf("lite backup: list tables: %w", err)
+		return nil, false, fmt.Errorf("lite backup: list tables: %w", err)
 	}
 	var tables []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			_ = rows.Close()
-			return nil, err
+			return nil, false, err
 		}
 		tables = append(tables, name)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, err
+		return nil, false, err
 	}
 	_ = rows.Close()
+	hasEnc, err := connHasEncryptedSecrets(conn)
+	if err != nil {
+		return nil, false, err
+	}
 	counts := map[string]int{}
 	for _, table := range tables {
 		var n int
 		q := fmt.Sprintf("SELECT COUNT(*) FROM %q", table)
 		if err := conn.QueryRowContext(context.Background(), q).Scan(&n); err != nil {
-			return nil, fmt.Errorf("lite backup: count %s: %w", table, err)
+			return nil, false, fmt.Errorf("lite backup: count %s: %w", table, err)
 		}
 		counts[table] = n
 	}
-	return counts, nil
+	return counts, hasEnc, nil
 }
 
 func sha256File(filePath string) (string, error) {
@@ -290,18 +582,50 @@ func VerifyBackup(backupPath string, expectedRowCounts map[string]int) bool {
 // (Lite pruneBackups): periodic 7 days, pre-migration 30 days, age
 // = file mtime. Files that do not match the backup naming pattern
 // are never touched, and an unknown label is kept, never deleted.
-// It returns what was deleted and how many files were kept.
+// A .bak.db.key sibling (L-04) is deleted exactly with its database,
+// whatever the key's own age; an orphan key whose database is gone
+// is pruned by the same label retention. Crash leftovers of the
+// atomic key copy (.key-tmp-*, holding key material) age out on the
+// periodic retention. It returns what was deleted and how many
+// files were kept.
 func PruneBackups(destDir string, now time.Time) (deleted []string, kept int) {
 	deleted = []string{}
 	entries, err := os.ReadDir(destDir)
 	if err != nil {
 		return deleted, 0
 	}
+	present := map[string]bool{}
+	for _, entry := range entries {
+		present[entry.Name()] = true
+	}
+	gone := map[string]bool{}
+	remove := func(name string) bool {
+		if err := os.Remove(filepath.Join(destDir, name)); err != nil {
+			return false
+		}
+		gone[name] = true
+		deleted = append(deleted, name)
+		return true
+	}
 	nowMs := now.UnixMilli()
 	for _, entry := range entries {
 		name := entry.Name()
+		if gone[name] {
+			continue // key already deleted with its database
+		}
 		match := backupFileRe.FindStringSubmatch(name)
 		if match == nil {
+			// .key-tmp-* is writeBackupKey's atomic-copy temp: a
+			// crash leftover holds key material, so it ages out on
+			// the periodic retention instead of living forever.
+			if strings.HasPrefix(name, ".key-tmp-") {
+				if info, err := entry.Info(); err == nil &&
+					nowMs-info.ModTime().UnixMilli() > PeriodicBackupRetention.Milliseconds() {
+					if remove(name) {
+						continue
+					}
+				}
+			}
 			kept++
 			continue
 		}
@@ -316,17 +640,27 @@ func PruneBackups(destDir string, now time.Time) (deleted []string, kept int) {
 			kept++
 			continue
 		}
+		isKey := match[4] == ".key"
+		if isKey && present[strings.TrimSuffix(name, ".key")] {
+			kept++ // paired with a surviving database; pruned with it
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			kept++
 			continue
 		}
 		if nowMs-info.ModTime().UnixMilli() > retention.Milliseconds() {
-			if err := os.Remove(filepath.Join(destDir, name)); err != nil {
+			if !remove(name) {
 				kept++
 				continue
 			}
-			deleted = append(deleted, name)
+			// The key sibling goes with its database, exactly.
+			if !isKey && present[name+".key"] && !gone[name+".key"] {
+				if !remove(name + ".key") {
+					kept++
+				}
+			}
 		} else {
 			kept++
 		}

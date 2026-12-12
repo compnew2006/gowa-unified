@@ -199,7 +199,7 @@ container environment, e.g. Docker `env_file`):
 | `LITE_DEDUP_DIR` | media storage dir | Directory the media dedup job scans. |
 | `LITE_DEDUP_DRY_RUN` | `false` | `true` makes the dedup job report instead of change. |
 | `GOWA_URL` / `GOWA_USERNAME` / `GOWA_PASSWORD` | (empty) | Default external GOWA gateway connection (the embedded connection needs none). |
-| `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting the stored gateway password. |
+| `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting stored gateway credentials. When set it is never copied into backups — restoring needs the same secret; changing it breaks stored credentials loudly, it does not re-encrypt them. |
 | `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network gateway URLs (loopback excepted); set `false` to allow. |
 | `GOWA_URL_ALLOWLIST` | (empty) | Comma-separated literal IPs to admit as gateway URLs. |
 
@@ -219,7 +219,22 @@ control the dashboard at `/gowa`). The full documented list is in the
 - The Lite backup job (PR15) writes integrity-checked backups to
   `<db dir>/backups/` at boot, then every 6 hours, and before migrations, and
   prunes old files. SQLite runs in WAL mode; use the backup files, not a raw
-  copy of a live database.
+  copy of a live database. The DB directory and `backups/` are mode 0700 and
+  the DB, its `-wal`/`-shm` sidecars and backup files are 0600. The
+  tightening applies to whatever directory holds the DB — by default the
+  shared `storages/` (which also holds GOWA's `whatsapp.db`) — so do not
+  point `LITE_DB_PATH` into a directory other users or services need to
+  traverse (the home directory, filesystem root and shared temp dir are
+  never tightened). On Windows these modes are not enforced (Go's chmod
+  does not set ACLs); restrict the directory with NTFS ACLs instead.
+- Stored gateway credentials are encrypted with `<db path>.key` (or
+  `GOWA_SETTINGS_SECRET`). Each backup carries its key beside it as
+  `<backup>.bak.db.key`, pruned together with its database. To restore:
+  stop the server, replace `gowa-lite.db` with the `.bak.db` file (delete
+  any stale `-wal`/`-shm`), restore the sibling `.bak.db.key` as
+  `gowa-lite.db.key` (0600) — or set the original `GOWA_SETTINGS_SECRET` —
+  then start. Without the key the server refuses to boot rather than
+  generate a replacement and orphan the stored credentials.
 
 ## Development and CI
 
