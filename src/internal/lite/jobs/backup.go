@@ -16,7 +16,8 @@
 // the backup is integrity-checked after. The backup lands in
 // <dbDir>/backups as <base>.<label>-<stamp>.bak.db (label
 // 'periodic' for the 6-hourly backup, 'pre-migration' before a
-// migration) with mode 0600 in a 0700 directory (L-26). Retention
+// migration) pre-created mode 0600 (L-10: never chmod-after-create)
+// in a 0700 directory (L-26). Retention
 // (Lite pruneBackups): periodic 7 days, pre-migration 30 days (age
 // = file mtime); files that do not match the backup naming pattern,
 // and unknown labels, are never touched.
@@ -205,6 +206,26 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 	}
 	if backupTestHook != nil {
 		backupTestHook("after-key-plan")
+	}
+	// L-10: pre-create the backup file 0600 so it is never
+	// world/group-readable between VACUUM INTO creating it (SQLite
+	// default 0644 & ~umask) and the chmod below — the window the
+	// 0700 directory hides except when destDir is a symlink to a
+	// shared directory (never tightened through the link, L-26) or
+	// the process dies mid-backup. VACUUM INTO overwrites the empty
+	// file in place, preserving its mode. O_EXCL also refuses a
+	// planted symlink at the backup path instead of writing the
+	// snapshot through the link.
+	pre, err := os.OpenFile(backupPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return BackupResult{}, fmt.Errorf("lite backup: backup already exists: %s", backupPath)
+		}
+		return BackupResult{}, fmt.Errorf("lite backup: create backup file %s: %w", backupPath, err)
+	}
+	if err := pre.Close(); err != nil {
+		_ = os.Remove(backupPath)
+		return BackupResult{}, fmt.Errorf("lite backup: create backup file %s: %w", backupPath, err)
 	}
 	if _, err := conn.ExecContext(context.Background(), "VACUUM INTO ?", backupPath); err != nil {
 		_ = os.Remove(backupPath)
