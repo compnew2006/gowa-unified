@@ -32,16 +32,16 @@ func TestLoginSuccessAndFailure(t *testing.T) {
 	ctx := context.Background()
 	_, admin := mustTenantAdmin(t, st, "Login Co", "login-admin", nil)
 
-	token, user, err := auth.Login(ctx, "login-admin", "password123")
+	token, user, err := auth.Login(ctx, "login-admin", "password123", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, token)
 	require.Equal(t, admin.ID, user.User.ID)
 	require.NotNil(t, user.TenantID)
 	require.False(t, user.IsSuperAdmin)
 
-	_, _, err = auth.Login(ctx, "login-admin", "wrong-password")
+	_, _, err = auth.Login(ctx, "login-admin", "wrong-password", "")
 	require.ErrorIs(t, err, store.ErrInvalidCredentials)
-	_, _, err = auth.Login(ctx, "no-such-user", "password123")
+	_, _, err = auth.Login(ctx, "no-such-user", "password123", "")
 	require.ErrorIs(t, err, store.ErrInvalidCredentials)
 
 	// The resolved session carries the tenant: /api/auth/me works off it.
@@ -56,7 +56,7 @@ func TestExpiredTenantLoginBlocked(t *testing.T) {
 	past := time.Now().Add(-time.Hour)
 	mustTenantAdmin(t, st, "Expired Co", "expired-admin", &past)
 
-	_, _, err := auth.Login(ctx, "expired-admin", "password123")
+	_, _, err := auth.Login(ctx, "expired-admin", "password123", "")
 	require.ErrorIs(t, err, service.ErrTenantExpired)
 	var expErr *service.TenantExpiredError
 	require.ErrorAs(t, err, &expErr)
@@ -70,7 +70,7 @@ func TestSuperAdminLoginIsPlatformScoped(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
 
-	token, user, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root Admin")
+	token, user, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root Admin", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, token)
 	require.Nil(t, user.TenantID)
@@ -78,7 +78,7 @@ func TestSuperAdminLoginIsPlatformScoped(t *testing.T) {
 	require.Equal(t, "super_admin", user.User.Role)
 
 	// A second login with the created credentials is still platform-scoped.
-	token2, user2, err := auth.Login(ctx, "root", "password123")
+	token2, user2, err := auth.Login(ctx, "root", "password123", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, token2)
 	require.Nil(t, user2.TenantID)
@@ -90,16 +90,16 @@ func TestPasscodeBootstrapOnlyOnce(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
 
-	_, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root")
+	_, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root", "")
 	require.NoError(t, err)
 
 	// Second bootstrap is refused — the passcode is a first-admin
 	// credential only (spec D6, Lite Task 1.4/S7).
-	_, _, err = auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2")
+	_, _, err = auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2", "")
 	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
 
 	// A wrong passcode never bootstraps.
-	_, _, err = auth.Setup(ctx, "wrong-passcode", "root3", "password123", "Root 3")
+	_, _, err = auth.Setup(ctx, "wrong-passcode", "root3", "password123", "Root 3", "")
 	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
 }
 
@@ -108,7 +108,7 @@ func TestSetupRefusesWrongPasscode(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
 
-	_, _, err := auth.Setup(ctx, "not-the-passcode", "root", "password123", "Root")
+	_, _, err := auth.Setup(ctx, "not-the-passcode", "root", "password123", "Root", "")
 	require.ErrorIs(t, err, service.ErrInvalidPasscode)
 }
 
@@ -119,12 +119,12 @@ func TestSetupWithoutEnvPasscodeNeedsVirginDB(t *testing.T) {
 
 	// No env passcode and no users at all: first-admin setup is allowed
 	// (Lite setupFirstAdmin without ADMIN_PASSCODE).
-	_, _, err := auth.Setup(ctx, "", "root", "password123", "Root")
+	_, _, err := auth.Setup(ctx, "", "root", "password123", "Root", "")
 	require.NoError(t, err)
 
 	// Once users exist, setup without a passcode is refused.
 	mustTenantAdmin(t, st, "Setup Co", "setup-admin", nil)
-	_, _, err = auth.Setup(ctx, "", "root2", "password123", "Root 2")
+	_, _, err = auth.Setup(ctx, "", "root2", "password123", "Root 2", "")
 	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
 }
 
@@ -135,9 +135,9 @@ func TestPasscodeIsNeverALoginPassword(t *testing.T) {
 
 	// Boot guard (Lite S7): once an admin exists the passcode is dead —
 	// it must not log anyone in, even as the super-admin's password.
-	_, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root")
+	_, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root", "")
 	require.NoError(t, err)
-	_, _, err = auth.Login(ctx, "root", "bootstrap-passcode")
+	_, _, err = auth.Login(ctx, "root", "bootstrap-passcode", "")
 	require.ErrorIs(t, err, store.ErrInvalidCredentials)
 }
 
@@ -146,9 +146,9 @@ func TestLogoutAndLogoutEverywhere(t *testing.T) {
 	ctx := context.Background()
 	_, admin := mustTenantAdmin(t, st, "Logout Co", "logout-admin", nil)
 
-	token1, _, err := auth.Login(ctx, "logout-admin", "password123")
+	token1, _, err := auth.Login(ctx, "logout-admin", "password123", "")
 	require.NoError(t, err)
-	token2, _, err := auth.Login(ctx, "logout-admin", "password123")
+	token2, _, err := auth.Login(ctx, "logout-admin", "password123", "")
 	require.NoError(t, err)
 
 	require.NoError(t, auth.Logout(ctx, token1))
@@ -163,7 +163,7 @@ func TestLogoutAndLogoutEverywhere(t *testing.T) {
 	_, err = auth.Me(ctx, token2)
 	require.NoError(t, err)
 
-	token3, _, err := auth.Login(ctx, "logout-admin", "password123")
+	token3, _, err := auth.Login(ctx, "logout-admin", "password123", "")
 	require.NoError(t, err)
 	revoked, err = auth.LogoutEverywhere(ctx, admin.ID, token2)
 	require.NoError(t, err)
@@ -211,7 +211,7 @@ func TestAuthStatus(t *testing.T) {
 	t.Run("super-admin exists", func(t *testing.T) {
 		_, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
-		token, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root")
+		token, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root", "")
 		require.NoError(t, err)
 		initialized, setupAvailable, passcodeRequired, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
@@ -244,7 +244,7 @@ func TestAuthStatus(t *testing.T) {
 		require.Nil(t, user)
 
 		// The tenant admin can still log in and resolves.
-		token, _, err := auth.Login(ctx, "status-admin", "password123")
+		token, _, err := auth.Login(ctx, "status-admin", "password123", "")
 		require.NoError(t, err)
 		initialized, setupAvailable, passcodeRequired, user, err = auth.AuthStatus(ctx, token)
 		require.NoError(t, err)
@@ -296,7 +296,7 @@ func TestWsTicketIssueAndConsume(t *testing.T) {
 	st, auth := openAuthService(t)
 	ctx := context.Background()
 	_, admin := mustTenantAdmin(t, st, "Ticket Co", "ticket-admin", nil)
-	token, _, err := auth.Login(ctx, "ticket-admin", "password123")
+	token, _, err := auth.Login(ctx, "ticket-admin", "password123", "")
 	require.NoError(t, err)
 
 	ticket, err := auth.IssueWsTicket(ctx, admin.ID, token)
@@ -311,7 +311,7 @@ func TestWsTicketIssueAndConsume(t *testing.T) {
 	require.False(t, ok)
 
 	// A ticket for a revoked session does not consume.
-	token2, _, err := auth.Login(ctx, "ticket-admin", "password123")
+	token2, _, err := auth.Login(ctx, "ticket-admin", "password123", "")
 	require.NoError(t, err)
 	ticket2, err := auth.IssueWsTicket(ctx, admin.ID, token2)
 	require.NoError(t, err)
@@ -327,11 +327,11 @@ func TestSetupReopensWhenNoActiveSuperAdmin(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
 
-	_, first, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root Admin")
+	_, first, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root Admin", "")
 	require.NoError(t, err)
 
 	// While an active super-admin exists, Setup refuses.
-	_, _, err = auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2")
+	_, _, err = auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2", "")
 	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
 
 	// Deactivate the sole super-admin out-of-band (the app-level
@@ -340,7 +340,7 @@ func TestSetupReopensWhenNoActiveSuperAdmin(t *testing.T) {
 	st := auth.Store()
 	_, err = st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", first.User.ID)
 	require.NoError(t, err)
-	_, second, err := auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2")
+	_, second, err := auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2", "")
 	require.NoError(t, err)
 	require.NotEqual(t, first.User.ID, second.User.ID)
 	require.True(t, second.IsSuperAdmin)

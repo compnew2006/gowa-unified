@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"net/url"
@@ -49,6 +50,13 @@ type wsTicket struct {
 type AuthService struct {
 	store   *store.Store
 	tenants *TenantService
+	limiter *attemptLimiter
+	// Attempt caps per window (audit L-06, ratelimit.go). Fields, not
+	// consts, so tests can shrink them instead of paying full-cost
+	// bcrypt compares for every attempt up to the production cap.
+	loginUserLimit int
+	loginIPLimit   int
+	setupLimit     int
 
 	ticketsMu sync.Mutex
 	tickets   map[string]wsTicket
@@ -57,7 +65,14 @@ type AuthService struct {
 // NewAuthService builds an AuthService over a Lite store. tenants is the
 // PR2 TenantService (tenant expiry validation + super-admin bootstrap).
 func NewAuthService(s *store.Store, tenants *TenantService) *AuthService {
-	return &AuthService{store: s, tenants: tenants, tickets: make(map[string]wsTicket)}
+	return &AuthService{
+		store: s, tenants: tenants,
+		limiter:        newAttemptLimiter(defaultLoginWindow),
+		loginUserLimit: defaultLoginUserLimit,
+		loginIPLimit:   defaultLoginIPLimit,
+		setupLimit:     defaultSetupLimit,
+		tickets:        make(map[string]wsTicket),
+	}
 }
 
 // Store returns the underlying Lite store (used by tests to force a
@@ -72,10 +87,29 @@ func (a *AuthService) Store() *store.Store { return a.store }
 // login is platform-scoped (tenant_id NULL, spec D13). The raw passcode
 // is never a login password — only bcrypt-hashed user passwords open a
 // session (Lite Task 1.4/S7).
-func (a *AuthService) Login(ctx context.Context, username, password string) (string, *store.SessionUser, error) {
+//
+// Attempts are rate-limited (audit L-06, see ratelimit.go): per
+// username and per client IP, *RateLimitError past the cap — checked
+// before the bcrypt compare, identically for unknown usernames.
+// clientIP may be "" (no IP key then; the username key still caps).
+// A correct password clears the username counter and refunds the IP
+// reservation, even if the tenant then blocks the session.
+func (a *AuthService) Login(ctx context.Context, username, password, clientIP string) (string, *store.SessionUser, error) {
+	userKey := loginUserKey(username)
+	keys := []limitKey{{key: userKey, limit: a.loginUserLimit}}
+	if clientIP != "" {
+		keys = append(keys, limitKey{key: loginIPKey(clientIP), limit: a.loginIPLimit})
+	}
+	if err := a.limiter.reserve(keys); err != nil {
+		return "", nil, err
+	}
 	user, err := a.store.AuthenticateUser(ctx, username, password)
 	if err != nil {
 		return "", nil, err
+	}
+	a.limiter.reset(userKey)
+	if clientIP != "" {
+		a.limiter.refund(loginIPKey(clientIP))
 	}
 	if err := a.tenants.ValidateUserSession(ctx, user.ID); err != nil {
 		return "", nil, err
@@ -175,7 +209,13 @@ func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initiali
 //   - ADMIN_PASSCODE is set: the passcode must match it.
 //   - ADMIN_PASSCODE is unset: setup is allowed only on a virgin
 //     database (no users at all), i.e. Lite's first-admin setup.
-func (a *AuthService) Setup(ctx context.Context, passcode, username, password, displayName string) (string, *store.SessionUser, error) {
+//
+// Passcode guesses are rate-limited like login (audit L-06): a
+// global + per-IP cap, *RateLimitError past it. Only wrong passcodes
+// consume the budget — a correct passcode refunds its reservation
+// whatever happens later. The virgin-database mode has no secret to
+// guess, so it is not limited.
+func (a *AuthService) Setup(ctx context.Context, passcode, username, password, displayName, clientIP string) (string, *store.SessionUser, error) {
 	if n, err := a.store.CountSuperAdmins(ctx); err != nil {
 		return "", nil, err
 	} else if n > 0 {
@@ -183,8 +223,18 @@ func (a *AuthService) Setup(ctx context.Context, passcode, username, password, d
 	}
 	envPasscode := os.Getenv("ADMIN_PASSCODE")
 	if envPasscode != "" {
-		if passcode != envPasscode {
+		keys := []limitKey{{key: setupGlobalKey, limit: a.setupLimit}}
+		if clientIP != "" {
+			keys = append(keys, limitKey{key: setupIPKey(clientIP), limit: a.setupLimit})
+		}
+		if err := a.limiter.reserve(keys); err != nil {
+			return "", nil, err
+		}
+		if subtle.ConstantTimeCompare([]byte(passcode), []byte(envPasscode)) != 1 {
 			return "", nil, ErrInvalidPasscode
+		}
+		for _, k := range keys {
+			a.limiter.refund(k.key)
 		}
 	} else {
 		if n, err := a.store.CountUsers(ctx); err != nil {

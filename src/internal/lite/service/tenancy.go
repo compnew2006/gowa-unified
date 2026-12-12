@@ -9,6 +9,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
@@ -400,12 +401,15 @@ func (s *TenantService) ValidateUserSession(ctx context.Context, userID int64) e
 // from the ADMIN_PASSCODE bootstrap passcode. It works only while NO
 // admin exists (spec D6/D13/R-T1); the HTTP setup route lands in PR3.
 // The passcode is compared against the ADMIN_PASSCODE environment value.
+// NOTE (audit L-06): no HTTP route calls this — AuthService.Setup is
+// the live bootstrap and carries the rate limit. If this ever gains a
+// caller, it needs the same attempt cap.
 func (s *TenantService) BootstrapSuperAdmin(ctx context.Context, passcode, username, password string) (*store.User, error) {
 	expected := os.Getenv("ADMIN_PASSCODE")
 	if expected == "" {
 		return nil, fmt.Errorf("lite service: ADMIN_PASSCODE is not set; cannot bootstrap a super-admin")
 	}
-	if passcode != expected {
+	if subtle.ConstantTimeCompare([]byte(passcode), []byte(expected)) != 1 {
 		return nil, ErrInvalidPasscode
 	}
 	if strings.TrimSpace(username) == "" || password == "" {
