@@ -136,6 +136,10 @@ jobs:
               formats:
                 - zip
               name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}"
+              files:
+                - readme.md
+                - NOTICE.md
+                - LICENCE.txt
 
           checksum:
             name_template: "checksums.txt"
@@ -210,6 +214,10 @@ jobs:
               formats:
                 - zip
               name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+              files:
+                - readme.md
+                - NOTICE.md
+                - LICENCE.txt
 
           checksum:
             name_template: "checksums-macos.txt"
