@@ -872,3 +872,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-06 DONE (PR #46, 2026-12-12 ~17:20 EET; CI green) — Phase 2 started**
 - Dummy bcrypt on unknown/inactive (exactly one compare per failure path, no timing oracle); in-memory limiter: login per-username 10/15m, per-IP 30 failed/15m (success refunds), setup passcode 5/15m global+per-IP constant-time; 429 RATE_LIMITED + Retry-After; atomic reservation, success clears counter. Reviewer GO. Minors recorded: prune O(n) under mutex ≥4096 keys (throttle later), lockout-DoS comment overclaims under sustained attack, handler rate-limit test slow under -race.
 - Next: L-07 writeError generic 500.
+
+**INSTINCT EVALUATIONS (2026-12-12 17:15 EET): L-16 CLOSED; L-09 REOPENED item 2**
+- L-16 (PR #44) PASSED, no blocker — CLOSED. Full-suite red only known TestScheduleInboxRoutes flake.
+- L-09 (PR #45) 3/4: item 2 FAILED — inode-reuse concurrent-write case: dedup overwrote new content with old bytes 5/5 on synthetic files. No production data-loss evidence, but L-09 OPEN, Phase 1 verification incomplete until dedup guarantees never to replace concurrently-changed content with stale bytes. (Reviewer had noted in-place mutation TOCTOU as non-blocking; Instinct proved it.) Fix as own PR next (after in-flight L-07, before rest of Phase 2): verify in code, guard re-stat/hash or link-then-verify so concurrently-changed file is never replaced. Retest to Instinct on merge via loop.
