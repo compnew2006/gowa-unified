@@ -778,3 +778,6 @@ Queue: after PR26 + D26 repair + licence docs PR, Phase 0 jumps ahead of PR27/Fi
 **AUDITOR FOLLOW-UP 3 (2026-12-12 09:41 EET)**
 - HANDOFF D35 stale pre-release entry corrected to post-release (v0.0.1 published 01:56:18Z, tag a4f5ab7, AppVersion v0.0.1, carve-out stands).
 - L-27 [conditional] Phase 2: .env.example APP_TRUSTED_PROXIES=0.0.0.0/0 + X-Forwarded-Host trust can spoof CSRF origin guards behind proxy forwarding client header; running instance safe unset. Fix template empty/commented warning + readme proxy note. Acceptance fresh template trusts none.
+
+**L-21 RECORDING CORRECTION (auditor 2026-12-12 09:43 EET, adopted verbatim in HANDOFF)**
+- Empty AppBasePath is deployment constraint from Lite-layer defect, NOT permanent design/D30 decision. L-21 fix touches rest.go:242, pending D30 exception + owner decision. Supersedes earlier framing. Blocker plans approved: fall-through -> 2a -> 2b (L-26 prerequisite) -> restore drill.
