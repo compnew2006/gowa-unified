@@ -950,3 +950,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-33 DONE (PR #61, 2026-12-12 ~21:55 EET; CI green) — Instinct test owed**
 - Role permission-set change revokes holder sessions in same tx; reviewer GO.
 - Next: PR27 D28 users table + roles screen, then Final verify.
+
+**PR27 D28 DONE (PR #62, 2026-12-12 ~22:20 EET; CI green; Lite pin b20154e) — Instinct test owed**
+- Named user actions, delete-with-username, system-role label + copy-to-custom, unsaved-leave warning; reviewer GO; screenshots 390/1280.
+- Core queue complete. Next: Final verify + converge + archive. Release gated on Final + Instinct no blockers + owner confirmation.
