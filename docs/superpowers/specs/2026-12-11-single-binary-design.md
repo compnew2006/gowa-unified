@@ -746,6 +746,33 @@ on every material claim in the plan and in review findings.
   (R-B6) Ponytail-full; one PR; gates green; CI green; merge when
   green. No live deploy. Migration: none expected — verify; if one is
   needed, take the next number and record why.
+  (R-B7) Repeat delete is NOT a defect (coordinator adjudication
+  2026-12-12 ~02:30 EET, on Instinct's PR18 evaluation of merged
+  `8fcd94b`, WhatsApp B811804C9D45240F48): deleting the same device a
+  second time returns 404 `NOT_FOUND` — expected, not a failure.
+  Mechanism [مؤكد]: after the first delete `UnmapDevice` +
+  `DeleteConnectionDevice` remove the mapping, so the second call
+  resolves nothing (`resolveEmbedded` → `store.ErrNotFound`;
+  `resolveRemote` → not found) and `writeError` maps it to 404
+  (`handler/tenancy.go:42-45`); the prune hook sits after successful
+  resolution in all three `DeleteDevice` paths
+  (`service/devices.go:1125,1138,1162`), so it never runs on the
+  second call — but there is nothing left to clean: the first delete
+  already ran the tenant-wide prune. Convention [مؤكد]: the project's
+  other deletes behave the same — `CannedService.Delete`
+  (`service/canned.go:167-169`), `RoleService.DeleteRole`
+  (`service/rbac.go:399-401`) and `UserService.DeleteUser`
+  (`service/users.go:245-...`) all return `store.ErrNotFound` (→404)
+  for an already-deleted row; making `DeleteDevice` alone return
+  success would make it the inconsistent one, and changing all
+  deletes is a project-wide decision, not a D32 fix. D32 never
+  required idempotent delete (the "idempotent" in the PR18
+  implementer report is the prune, not `DeleteDevice`). Corrected
+  acceptance wording: the FIRST delete succeeds without error and
+  cleans the cache; a repeat delete of the same (already-deleted)
+  device returns 404 `NOT_FOUND` — expected. No fix PR; no
+  renumbering. Queue unchanged: PR19 (D34) in flight, then PR20
+  (D35 release prep).
 - **D33 — Misc Statuses & Channels section shows English
   `super-admin only` to the tenant admin (Instinct local test
   2026-12-12 00:55 EET; PR21, parent rulings R-M1–R-M5).** The defect:
