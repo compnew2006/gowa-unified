@@ -417,6 +417,75 @@ WHERE excluded.timestamp_ms > message_reaction_changes.timestamp_ms
 	return n == 1, nil
 }
 
+// StoredReactionChange is the persisted state of one actor's reaction
+// on a message: the newest change RecordReactionChange accepted for
+// that actor. An empty Emoji is a removal.
+type StoredReactionChange struct {
+	Emoji             string
+	SenderJID         string
+	SenderDisplayName string
+	IsFromMe          bool
+	TimestampMs       int64
+}
+
+// GetReactionChange returns the persisted change for one actor, or
+// ErrNotFound when none is recorded (never recorded, or cleaned up).
+func (s *Store) GetReactionChange(ctx context.Context, tenantID, connectionID, deviceID, chatJID, messageID, actor string) (*StoredReactionChange, error) {
+	var c StoredReactionChange
+	var displayName sql.NullString
+	var isFromMe int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT emoji, sender_jid, sender_display_name, is_from_me, timestamp_ms
+FROM message_reaction_changes
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND message_id = ? AND actor = ?`,
+		tenantID, connectionID, deviceID, chatJID, messageID, actor).Scan(
+		&c.Emoji, &c.SenderJID, &displayName, &isFromMe, &c.TimestampMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.SenderDisplayName = displayName.String
+	c.IsFromMe = isFromMe != 0
+	return &c, nil
+}
+
+// MergeCachedReactions folds one change into a cached message's
+// reactions_json in a single transaction: merge receives the row's
+// current snapshot and returns its replacement. The read and the
+// write cannot interleave with another store write (the transaction
+// holds the store's single connection), and no other column is
+// touched — unlike a full-row upsert of a snapshot read earlier,
+// which writes stale content/timestamp back over a concurrent edit
+// and cannot clear the last reaction ("[]" is a no-op there).
+// Returns false when the message was never cached.
+func (s *Store) MergeCachedReactions(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id string, merge func(snapshot string) (string, error)) (bool, error) {
+	found := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		existing, err := s.getCachedMessageTx(ctx, tx, tenantID, connectionID, deviceID, chatJID, id)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		merged, err := merge(existing.ReactionsJSON)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE cached_messages SET reactions_json = ?, updated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
+			merged, unix(time.Now().UTC()), tenantID, connectionID, deviceID, chatJID, id); err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	return found, err
+}
+
 // CachedChatRef identifies one chat for batched unread/preview queries.
 type CachedChatRef struct {
 	ConnectionID string

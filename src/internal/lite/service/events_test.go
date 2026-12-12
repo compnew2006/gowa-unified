@@ -771,3 +771,162 @@ func TestEventIngestStopReturnsUnderContinuousProducer(t *testing.T) {
 	require.Equal(t, accepted.Load(), int64(len(env.framesFor(env.tenantA.ID))),
 		"accepted events must all be ingested before Stop returns")
 }
+
+// TestIngestWebhookErrorClassification pins the L-29 classification
+// at the service seam: permanent drops return nil (route answers
+// 200/204), malformed envelopes wrap ErrWebhookMalformed (400), and
+// transient store failures propagate as plain errors (503, sender
+// redelivers) instead of being masked as unknown-device drops.
+func TestIngestWebhookErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	msgEnv := func(deviceID string) service.GowaWebhookEnvelope {
+		return service.GowaWebhookEnvelope{
+			Event: "message", DeviceID: deviceID,
+			Payload: map[string]any{
+				"id": "wh-cls", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+				"timestamp":  time.Now().UTC().Format(time.RFC3339),
+				"is_from_me": false, "body": "classified",
+			},
+		}
+	}
+
+	// Permanent: unknown device, no connection scope → nil drop.
+	env := newIngestEnv(t)
+	require.NoError(t, env.ingest.IngestWebhook(ctx, "", msgEnv("0000000000@s.whatsapp.net")))
+	require.Empty(t, env.framesFor(env.tenantA.ID))
+
+	// Malformed: message payload without an id, and envelope
+	// without a device id → ErrWebhookMalformed.
+	noID := msgEnv(inboxDevA)
+	delete(noID.Payload, "id")
+	err := env.ingest.IngestWebhook(ctx, "", noID)
+	require.ErrorIs(t, err, service.ErrWebhookMalformed)
+	err = env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{Event: "message"})
+	require.ErrorIs(t, err, service.ErrWebhookMalformed)
+
+	// Transient: device-tenant lookup failure inside Ingest must
+	// propagate, not drop as "unknown device". Dropping the table
+	// makes the lookup fail with a store error, not ErrNotFound.
+	envLookup := newIngestEnv(t)
+	_, err = envLookup.st.ExecForTest(ctx, "DROP TABLE tenant_devices")
+	require.NoError(t, err)
+	err = envLookup.ingest.IngestWebhook(ctx, "", msgEnv(inboxDevA))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrWebhookMalformed)
+
+	// Transient: connection-tenant lookup failure in the
+	// cross-tenant guard must propagate, not drop as cross-tenant.
+	envConn := newIngestEnv(t)
+	gateways := service.NewGatewayService(envConn.st)
+	connA, err := gateways.CreateConnection(envConn.ctxA, service.GatewayConnectionInput{
+		Name: "Acme Remote", URL: "http://127.0.0.1:9/", WebhookSecret: "acme-secret", Enabled: false,
+	})
+	require.NoError(t, err)
+	_, err = envConn.st.ExecForTest(ctx, "DROP TABLE gowa_connections")
+	require.NoError(t, err)
+	err = envConn.ingest.IngestWebhook(ctx, connA.ID, msgEnv(inboxDevA))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, service.ErrWebhookMalformed)
+	require.Empty(t, envConn.framesFor(envConn.tenantA.ID))
+}
+
+// reactionEvt is one inbound reaction from the same actor, for the
+// B1 redelivery tests below.
+func reactionEvt(messageID, emoji string, ts time.Time) service.IngestEvent {
+	return service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_REACTION", ChatJID: inboxChatA1,
+		Reaction: &service.ReactionChange{
+			ChatJID: inboxChatA1, MessageID: messageID, ActorJID: "999@s.whatsapp.net",
+			Emoji: emoji, IsFromMe: false, Timestamp: ts,
+		},
+	}
+}
+
+// failReactionMerge installs an aborting trigger on cached_messages
+// UPDATEs so the reactions_json merge fails after the change row has
+// persisted (the L-29 partial-failure shape); the returned func
+// clears the fault.
+func failReactionMerge(t *testing.T, env *ingestEnv) func() {
+	t.Helper()
+	ctx := context.Background()
+	_, err := env.st.ExecForTest(ctx, `CREATE TRIGGER lite_test_reaction_merge_fault
+		BEFORE UPDATE ON cached_messages
+		BEGIN SELECT RAISE(ABORT, 'injected merge failure'); END`)
+	require.NoError(t, err)
+	return func() {
+		_, err := env.st.ExecForTest(ctx, "DROP TRIGGER lite_test_reaction_merge_fault")
+		require.NoError(t, err)
+	}
+}
+
+// TestReactionMergeFailureRedeliveryCompletesMerge is B1 test (a):
+// the first delivery persists the change row but the cached merge
+// fails, so Ingest errors (the webhook route answers 503); the
+// redelivery sees the change as unchanged yet must still complete
+// the merge into reactions_json.
+func TestReactionMergeFailureRedeliveryCompletesMerge(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	require.NoError(t, env.ingest.Ingest(ctx, service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "r1", "react to me", false),
+	}))
+
+	ts := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	clearFault := failReactionMerge(t, env)
+	require.Error(t, env.ingest.Ingest(ctx, reactionEvt("r1", "👍", ts)))
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "r1")
+	require.NoError(t, err)
+	require.NotContains(t, got.ReactionsJSON, "👍")
+
+	// Fault clears: redelivery of the same event completes the merge.
+	clearFault()
+	require.NoError(t, env.ingest.Ingest(ctx, reactionEvt("r1", "👍", ts)))
+	got, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "r1")
+	require.NoError(t, err)
+	require.Contains(t, got.ReactionsJSON, "👍")
+
+	// A reaction on a message that was never cached is not an error:
+	// the change row alone is enough.
+	require.NoError(t, env.ingest.Ingest(ctx, reactionEvt("never-cached", "👍", ts)))
+}
+
+// TestStaleReactionRedeliveryDoesNotRegress is B1 test (b), the exact
+// reviewer sequence: 👍 at ts1 fails its merge (503), ❤️ at ts2
+// merges fine, then the redelivered ts1 must not regress
+// reactions_json (or the broadcast) back to 👍.
+func TestStaleReactionRedeliveryDoesNotRegress(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	require.NoError(t, env.ingest.Ingest(ctx, service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "r2", "react to me", false),
+	}))
+
+	ts1 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	ts2 := ts1.Add(time.Minute)
+
+	clearFault := failReactionMerge(t, env)
+	require.Error(t, env.ingest.Ingest(ctx, reactionEvt("r2", "👍", ts1)))
+	clearFault()
+
+	require.NoError(t, env.ingest.Ingest(ctx, reactionEvt("r2", "❤️", ts2)))
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "r2")
+	require.NoError(t, err)
+	require.Contains(t, got.ReactionsJSON, "❤️")
+
+	// The stale ts1 redelivery: acknowledged, but the display stays ❤️.
+	require.NoError(t, env.ingest.Ingest(ctx, reactionEvt("r2", "👍", ts1)))
+	got, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "r2")
+	require.NoError(t, err)
+	require.Contains(t, got.ReactionsJSON, "❤️")
+	require.NotContains(t, got.ReactionsJSON, "👍")
+
+	frames := env.framesFor(env.tenantA.ID)
+	last := frames[len(frames)-1]
+	require.Equal(t, "MESSAGE_REACTION", last.Code)
+	result, ok := last.Result.(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "❤️", result["emoji"],
+		"stale redelivery must broadcast the persisted emoji, not its own payload")
+}
