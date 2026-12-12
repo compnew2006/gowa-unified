@@ -942,3 +942,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **L-31 DONE (PR #59, 2026-12-12 ~21:35 EET; CI green) — Instinct test owed**
 - Per-recipient WS content filtering, fail-closed, reviewer GO. Residuals: L-33 role-permission edit doesn't delete holders' sessions (SupervisorView stale on open socket; fix delete sessions on permission change, before Final); device allow-list not applied on WS (view_all restricted user gets other-device content; group frames to users without chats:read); CloseReason/CachedTitle in redacted lifecycle assignment (consistent with HTTP).
 - Next: L-18 caveat fix, L-33, PR27, Final verify.
+
+**L-18 CAVEATS FIXED (PR #60, 2026-12-12 ~21:45 EET; CI green) — Instinct retest owed**
+- Per-SHA main concurrency, coverage artifact upload, non-failing summary.
+- Next: L-33 role-edit session revocation, PR27, Final verify.
