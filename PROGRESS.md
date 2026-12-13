@@ -1110,3 +1110,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **README wording notes PR #91 DONE (2026-12-13; CI green; reviewer GO; merge 4ad37da) — Instinct PR #90 recheck 3 notes, all valid**
 - "Setup Passcode" literal UI label; auto-claim qualified (chats:assign + per-user account restriction if any covers account) in both spots; landing/signup "ships with the next release" softened (built/merged, not in v0.0.2, no guaranteed date/contents) in all mentions incl. stale status bullet. Docs only, English-only kept.
 - Instinct test: static recheck list in PR #91 body.
+
+**Chats-list audit PR 1/8 (P0-1 lifecycle) PR #92 DONE (2026-12-13; CI green; merge 5f2c382) — Instinct test owed**
+- Owner approved full chats-list audit fix list 2026-12-13. UnifiedChat now carries `lifecycle` (ChatAssignmentSummary, omitempty) populated in enrichEmbeddedChat/enrichRemoteChat from already-batched assignments — zero extra queries; no-row chats omit it (UI pending default). Assigned-open/closed rows no longer read pending.
+- Tests: inbox_lifecycle_test.go (open/closed + exact JSON shape + no-row omission + cross-tenant no-leak); tabs test pins embedded+remote. Instinct 7-item list in PR #92 body.
