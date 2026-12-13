@@ -713,6 +713,14 @@ func decodeGowaEnvelope(status int, data []byte, out any) error {
 		return gatewayError(httpStatusForUpstream(status), firstNonEmpty(env.Code, "GOWA_HTTP_ERROR"),
 			firstNonEmpty(env.Message, fmt.Sprintf("gowa server answered with status %d", status)))
 	}
+	if env.Code != "SUCCESS" {
+		// S7: a 2xx carrying an error envelope ({code:"ERROR",
+		// results:null}) is a failure, not an empty success — the
+		// probe used to report ok:true with zero devices for it.
+		// GOWA's success envelope code is always SUCCESS.
+		return gatewayError(502, env.Code,
+			firstNonEmpty(env.Message, "gowa server returned an error"))
+	}
 	if out != nil && len(env.Results) > 0 {
 		if err := json.Unmarshal(env.Results, out); err != nil {
 			return gatewayError(502, "NOT_GOWA_SERVER", "gowa server response could not be decoded")

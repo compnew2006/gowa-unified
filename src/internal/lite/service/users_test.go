@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -266,6 +267,14 @@ func TestUserServiceDeviceAccessGrants(t *testing.T) {
 	users := service.NewUserService(st, service.NewTenantService(st))
 	roles := service.NewRoleService(st)
 
+	// The granted devices belong to the tenant (S7 grant validation):
+	// dev-2 is a mapped embedded slot, dev-1 a cached connection device.
+	require.NoError(t, st.MapDevice(ctx, "dev-2", tenant.ID, ""))
+	require.NoError(t, st.UpsertConnectionDevice(ctx, store.ConnectionDevice{
+		TenantID: tenant.ID, ConnectionID: "conn-1", DeviceID: "dev-1",
+		GatewayDeviceID: "dev-1", LastSeenAt: time.Now().UTC(),
+	}))
+
 	// Admin grants scoped device ids; they are stored and listed back.
 	created, err := users.CreateUser(tctx, adminSU, service.UserCreateInput{
 		Username: "dev-agent", DisplayName: "Dev", Password: "password123",
@@ -329,6 +338,12 @@ func TestUserServiceDeviceGrantEmptyAndClear(t *testing.T) {
 		Username: "free-created", DisplayName: "Free", Password: "password123",
 	})
 	require.NoError(t, err)
+
+	// conn-1::dev-1 is one of the tenant's own devices (S7).
+	require.NoError(t, st.UpsertConnectionDevice(ctx, store.ConnectionDevice{
+		TenantID: tenant.ID, ConnectionID: "conn-1", DeviceID: "dev-1",
+		GatewayDeviceID: "dev-1", LastSeenAt: time.Now().UTC(),
+	}))
 
 	// Restricted granter (holds conn-1::dev-1 only) granting nothing:
 	// 403 — granting nothing would mint an unrestricted user (Lite

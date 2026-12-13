@@ -25,6 +25,15 @@ var ErrUsernameTaken = errors.New("lite store: username already taken")
 // are indistinguishable to the caller.
 var ErrDeviceIDTaken = errors.New("lite store: device id already taken")
 
+// ErrPlanNameTaken is returned when a plan name is already used
+// (plans.name is UNIQUE COLLATE NOCASE; → 409 PLAN_NAME_TAKEN).
+var ErrPlanNameTaken = errors.New("lite store: plan name already taken")
+
+// ErrPlanInUse is returned when a plan still assigned to tenants is
+// deleted (→ 409 PLAN_IN_USE). Unassigning tenants silently would
+// leave them planless and every quota check failing.
+var ErrPlanInUse = errors.New("lite store: plan is assigned to tenants")
+
 // isUniqueViolation reports whether err is a SQLite UNIQUE constraint
 // failure.
 func isUniqueViolation(err error) bool {
@@ -198,6 +207,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
 		unix(p.CreatedAt), unix(p.UpdatedAt))
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrPlanNameTaken
+		}
 		return nil, fmt.Errorf("lite store: create plan: %w", err)
 	}
 	return p, nil
@@ -239,6 +251,9 @@ UPDATE plans SET name = ?, max_devices = ?, max_users = ?, storage_quota_bytes =
 		p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
 		unix(p.UpdatedAt), p.ID)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrPlanNameTaken
+		}
 		return fmt.Errorf("lite store: update plan: %w", err)
 	}
 	return expectOneRow(res, "plan")
@@ -254,7 +269,7 @@ func (s *Store) DeletePlan(ctx context.Context, id string) error {
 		return err
 	}
 	if n > 0 {
-		return fmt.Errorf("lite store: cannot delete plan %s: still assigned to %d tenant(s)", id, n)
+		return fmt.Errorf("%w: plan %s still assigned to %d tenant(s)", ErrPlanInUse, id, n)
 	}
 	res, err := s.db.ExecContext(ctx, "DELETE FROM plans WHERE id = ?", id)
 	if err != nil {
@@ -310,6 +325,11 @@ VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 			admin.TenantID, admin.Username, admin.DisplayName, admin.Role, admin.Role,
 			admin.PasswordHash, boolInt(admin.IsActive), unix(now))
 		if err != nil {
+			if isUniqueViolation(err) {
+				// Duplicate admin username: the transaction rolls
+				// back, so no partial tenant is left behind.
+				return ErrUsernameTaken
+			}
 			return fmt.Errorf("lite store: create tenant admin: %w", err)
 		}
 		id, err := res.LastInsertId()
@@ -504,6 +524,9 @@ INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_ac
 VALUES (NULL, ?, ?, 'super_admin', ?, ?, ?)`,
 			u.Username, u.DisplayName, u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
 		if err != nil {
+			if isUniqueViolation(err) {
+				return ErrUsernameTaken
+			}
 			return fmt.Errorf("lite store: create super-admin: %w", err)
 		}
 		id, err := res.LastInsertId()

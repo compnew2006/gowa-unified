@@ -120,7 +120,7 @@ func (s *UserService) CreateUser(ctx context.Context, caller *store.SessionUser,
 	// device-restricted granter granting nothing would mint an
 	// unrestricted user, so Lite 403s that case
 	// (auth-users-handlers.ts:168-173).
-	pairs, err := checkDeviceGrant(caller, input.AllowedDeviceIDs)
+	pairs, err := s.checkDeviceGrant(ctx, tenantID, caller, input.AllowedDeviceIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func (s *UserService) UpdateUser(ctx context.Context, caller *store.SessionUser,
 	// refused grant leaves no partial update behind.
 	var pairs []store.DeviceAccessPair
 	if input.AllowedDeviceIDs != nil {
-		pairs, err = checkDeviceGrant(caller, *input.AllowedDeviceIDs)
+		pairs, err = s.checkDeviceGrant(ctx, tenantID, caller, *input.AllowedDeviceIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -449,9 +449,14 @@ func (s *UserService) targetPermissions(ctx context.Context, target *store.User)
 }
 
 // checkDeviceGrant validates a device grant against the caller's
-// permissions (no DB write — the caller writes the returned pairs
-// after its own row is written). An admin-equivalent caller (all 31
-// keys) may grant any ids, bare included. Otherwise (Lite
+// permissions and the tenant's own devices (no DB write — the
+// caller writes the returned pairs after its own row is written).
+// Every granted pair must belong to the tenant (S7): a cross-tenant
+// or nonexistent id is a ValidationError (400) for every caller,
+// admin-equivalent included — a stored stale grant would silently
+// become live access if that id were later created inside the
+// tenant. An admin-equivalent caller (all 31 keys) may otherwise
+// grant any of the tenant's ids, bare included. Otherwise (Lite
 // assertUserDeviceAccess / nonAdminDeviceGrantError,
 // auth-users-handlers.ts:51-71, 140-173, 274-296):
 //   - granting nothing is refused ONLY when the granter itself is
@@ -465,36 +470,47 @@ func (s *UserService) targetPermissions(ctx context.Context, target *store.User)
 //
 // All failures are ErrForbidden — the grant is a permission check,
 // not a privilege-escalation check.
-func checkDeviceGrant(caller *store.SessionUser, ids []string) ([]store.DeviceAccessPair, error) {
+func (s *UserService) checkDeviceGrant(ctx context.Context, tenantID string, caller *store.SessionUser, ids []string) ([]store.DeviceAccessPair, error) {
 	if caller == nil {
 		return nil, ErrForbidden
 	}
 	pairs := store.NormalizeDeviceAccessEntries(ids)
-	if holdsAllPermissions(caller.Permissions) {
-		return pairs, nil
-	}
-	if len(pairs) == 0 {
-		if len(caller.AllowedDeviceIDs) > 0 {
+	if !holdsAllPermissions(caller.Permissions) {
+		if len(pairs) == 0 {
+			if len(caller.AllowedDeviceIDs) > 0 {
+				return nil, ErrForbidden
+			}
+			return pairs, nil
+		}
+		if !HasPermission(caller, "accounts:assign") {
 			return nil, ErrForbidden
 		}
-		return pairs, nil
-	}
-	if !HasPermission(caller, "accounts:assign") {
-		return nil, ErrForbidden
-	}
-	for _, p := range pairs {
-		if p.ConnectionID == "" {
-			return nil, ErrForbidden
-		}
-		held := false
-		for _, heldKey := range caller.AllowedDevicePairs {
-			if heldKey == p.ScopedKey() {
-				held = true
-				break
+		for _, p := range pairs {
+			if p.ConnectionID == "" {
+				return nil, ErrForbidden
+			}
+			held := false
+			for _, heldKey := range caller.AllowedDevicePairs {
+				if heldKey == p.ScopedKey() {
+					held = true
+					break
+				}
+			}
+			if !held {
+				return nil, ErrForbidden
 			}
 		}
-		if !held {
-			return nil, ErrForbidden
+	}
+	// Ownership (S7): every pair must be one of the tenant's own
+	// devices. The message names only the caller-supplied id and
+	// does not distinguish cross-tenant from nonexistent.
+	for _, p := range pairs {
+		owned, err := s.st.TenantOwnsDeviceGrant(ctx, tenantID, p)
+		if err != nil {
+			return nil, err
+		}
+		if !owned {
+			return nil, &ValidationError{Msg: "allowed_device_ids contains a device that does not belong to your tenant: " + p.ScopedKey()}
 		}
 	}
 	return pairs, nil
