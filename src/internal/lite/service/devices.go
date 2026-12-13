@@ -799,7 +799,7 @@ func (s *DeviceService) ResolveDevice(ctx context.Context, id, connectionID stri
 // A down remote connection contributes a connection error, never a
 // failed list.
 func (s *DeviceService) ListDevices(ctx context.Context) ([]DeviceInfo, []ConnectionError, error) {
-	embedded, _, err := s.listEmbeddedDevices(ctx)
+	embedded, liveIDs, err := s.listEmbeddedDevices(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -807,13 +807,89 @@ func (s *DeviceService) ListDevices(ctx context.Context) ([]DeviceInfo, []Connec
 	if err != nil {
 		return nil, nil, err
 	}
-	out := make([]DeviceInfo, 0, len(embedded)+len(remote))
+	for _, d := range remote {
+		liveIDs[d.ID] = true
+		if d.JID != "" {
+			liveIDs[d.JID] = true
+		}
+	}
+	orphans, err := s.orphanDevices(ctx, liveIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make([]DeviceInfo, 0, len(embedded)+len(remote)+len(orphans))
 	out = append(out, embedded...)
 	out = append(out, remote...)
+	out = append(out, orphans...)
 	if connErrs == nil {
 		connErrs = []ConnectionError{}
 	}
 	return out, connErrs, nil
+}
+
+// orphanDevices returns the caller's device mappings with no live
+// device behind them: not in the embedded manager and not known on any
+// remote connection. This is the restore dead-end — the Lite DB (with
+// tenant_devices) restored without the embedded GOWA store, or that
+// store lost/reset on its own. Such a mapping still consumes
+// max_devices quota, so it must stay visible (disconnected/cached, the
+// assignable-accounts shape) and deletable (DeleteDevice drops just the
+// mapping, freeing quota and the id for recreation) instead of being
+// invisible and undeletable forever. A mapping with a
+// connection_devices cache row is known-remote, never an orphan: the
+// paired device may still exist on its gateway.
+func (s *DeviceService) orphanDevices(ctx context.Context, liveIDs map[string]bool) ([]DeviceInfo, error) {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var mappings []store.DeviceMapping
+	if isSuper {
+		mappings, err = s.store.ListAllDeviceMappings(ctx)
+	} else {
+		mappings, err = s.store.ListDevicesByTenant(ctx, tenantID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DeviceInfo, 0)
+	for _, m := range mappings {
+		if liveIDs[m.DeviceID] {
+			continue
+		}
+		if _, err := s.orphanOwner(ctx, m.DeviceID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue // known on a remote connection
+			}
+			return nil, err
+		}
+		out = append(out, DeviceInfo{
+			ID: m.DeviceID, Alias: m.Alias,
+			ResolvedName: firstNonEmpty(m.Alias, m.DeviceID),
+			State:        "disconnected", CreatedAt: m.CreatedAt,
+			ConnectionID: EmbeddedConnectionID, ConnectionName: EmbeddedConnectionName,
+			Source: "cached", ConnectionStatus: "connected",
+		})
+	}
+	return out, nil
+}
+
+// orphanOwner returns the tenant owning device id when the mapping is
+// an orphan (no connection_devices cache row — not known on any remote
+// connection), or ErrNotFound when unmapped or known-remote. Callers
+// must already know the embedded manager has no such slot
+// (resolveEmbedded failed) before treating the mapping as orphaned.
+func (s *DeviceService) orphanOwner(ctx context.Context, id string) (string, error) {
+	owner, err := s.store.GetDeviceTenant(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.store.FindDeviceConnection(ctx, owner, id); err == nil {
+		return "", store.ErrNotFound
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return "", err
+	}
+	return owner, nil
 }
 
 // listRemoteDeviceInfos is the remote half of ListDevices: one
@@ -1260,7 +1336,25 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 	}
 	rt, err := s.resolveRemote(ctx, id, "")
 	if err != nil {
-		return err
+		if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		// No embedded slot and no remote device: an orphan mapping
+		// (restore without the embedded GOWA store) is deleted by
+		// dropping just the mapping — freeing the quota slot and the
+		// id. Cross-tenant and known-remote mappings stay 404.
+		owner, err := s.orphanOwner(ctx, id)
+		if err != nil {
+			return err
+		}
+		if owner != tenantID {
+			return store.ErrNotFound
+		}
+		if err := s.store.UnmapDevice(ctx, id); err != nil {
+			return err
+		}
+		s.pruneRemovedDeviceCache(ctx, tenantID)
+		return nil
 	}
 	if err := rt.client.DeleteDevice(ctx, rt.remoteID); err != nil {
 		return err
