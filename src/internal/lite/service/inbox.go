@@ -153,12 +153,23 @@ func lifecycleSummary(a *store.ChatAssignment) *ChatAssignmentSummary {
 	if a == nil {
 		return nil
 	}
-	return &ChatAssignmentSummary{
-		Status: a.Status, AssignedUserID: a.AssignedUserID,
-		AssignedUserName: a.AssignedUserName, ClosedByID: a.ClosedByID,
-		ClosedByName: a.ClosedByName, ClosedAt: a.ClosedAt,
-		CloseReason: a.CloseReason,
+	// Normalize to the tab predicates' reading (PR #92 review P2):
+	// open-but-unassigned is pending, assignee fields show only on
+	// open rows, closed fields only on closed rows — stale fields
+	// from an earlier state never reach the row.
+	status := a.Status
+	if status == "open" && a.AssignedUserID == nil {
+		status = "pending"
 	}
+	sum := &ChatAssignmentSummary{Status: status}
+	if status == "open" {
+		sum.AssignedUserID, sum.AssignedUserName = a.AssignedUserID, a.AssignedUserName
+	}
+	if status == "closed" {
+		sum.ClosedByID, sum.ClosedByName = a.ClosedByID, a.ClosedByName
+		sum.ClosedAt, sum.CloseReason = a.ClosedAt, a.CloseReason
+	}
+	return sum
 }
 
 // ChatsPagination is the page window of the unified chat list
@@ -173,8 +184,17 @@ type ChatsPagination struct {
 
 // UnifiedChatsResult is the unified list page.
 type UnifiedChatsResult struct {
-	Data             []UnifiedChat     `json:"data"`
-	Total            int               `json:"total"`
+	Data  []UnifiedChat `json:"data"`
+	Total int           `json:"total"`
+	// TotalUnread is the nav-badge sum (Lite chats.ts total_unread,
+	// read by use-paginated-chats/app-shell from the default
+	// unfiltered query): unread summed over every collected chat
+	// matching the query, before pagination — never just the page,
+	// or the badge would shrink to the first page's unread and the
+	// UI's read-decrement would drive it negative-clamped wrong.
+	// The per-device collection cap (fetchLimit) bounds it like the
+	// list itself; tab/search/list filters scope it to that query.
+	TotalUnread      int               `json:"total_unread"`
 	Pagination       ChatsPagination   `json:"pagination"`
 	TabCounts        map[string]int    `json:"tab_counts,omitempty"`
 	MutedKeys        []string          `json:"muted_keys,omitempty"`
@@ -349,8 +369,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		return nil, err
 	}
 	var userID int64
+	var userCreated time.Time
 	if user != nil && user.User != nil {
 		userID = user.User.ID
+		userCreated = user.User.CreatedAt
 	}
 	limit := clampChatLimit(q.Limit)
 	offset := q.Offset
@@ -584,6 +606,41 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 				}
 			}
 			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
+			// Snippet/unread fallback (chats-list audit P0-2): a chat
+			// whose history lives only in the GOWA store (first
+			// link/import, relay downtime) has no cached preview and
+			// read as blank + 0 unread however many messages it
+			// holds. Fill preview + unread from the read-only
+			// chatRepo for exactly those rows; the snippet still
+			// passes snippetVisible in enrichEmbeddedChat, and a
+			// manual-unread cache count is never lowered. Remote
+			// chats keep the cache path (their store is the
+			// gateway's, reached only via its message endpoints).
+			for _, row := range rows {
+				key := store.CachedChatKey(store.CachedChatRef{ConnectionID: dev.ConnectionID, DeviceID: dev.StorageID, ChatJID: row.JID})
+				if _, ok := previews[key]; ok {
+					continue
+				}
+				// Unread boundary mirrors GetUnreadCounts: after
+				// the user's last read of this chat, else from
+				// user creation (imported history older than the
+				// account is not unread; a missing user counts
+				// all, as the cache path does). A manual-unread
+				// row carries last_read_at = epoch, so it falls
+				// through to user creation.
+				boundary := userCreated
+				if rs, ok := e.reads[row.JID]; ok && rs.LastReadAt.Unix() > 0 {
+					boundary = rs.LastReadAt
+				}
+				if p, n, found := s.embeddedStoreFallback(dev, row.JID, boundary); found || n > unread[key] {
+					if found {
+						previews[key] = p
+					}
+					if n > unread[key] {
+						unread[key] = n
+					}
+				}
+			}
 			for _, row := range rows {
 				chats = append(chats, listedChat{
 					chat:       s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible),
@@ -672,6 +729,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	// phantom-total half of the PR #80 defect.
 	tabCounts["all"] = dmTotal
 	total := matchingTotal
+	totalUnread := 0
+	for _, lc := range chats {
+		totalUnread += lc.chat.UnreadCount
+	}
 	if offset > 0 {
 		if offset >= n {
 			filtered = nil
@@ -711,8 +772,9 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		})
 	}
 	return &UnifiedChatsResult{
-		Data:  filtered,
-		Total: total,
+		Data:        filtered,
+		Total:       total,
+		TotalUnread: totalUnread,
 		Pagination: ChatsPagination{
 			Limit: limit, Offset: offset, Total: total,
 			HasMore: offset+len(filtered) < total, NextOffset: offset + limit,
@@ -738,7 +800,50 @@ func (s *InboxService) cachedEnrichment(ctx context.Context, tenantID string, us
 	}
 	unread, _ := s.st.GetUnreadCounts(ctx, tenantID, userID, refs)
 	previews, _ := s.st.GetLastMessagePreviews(ctx, tenantID, refs)
+	if unread == nil {
+		unread = map[string]int{}
+	}
+	if previews == nil {
+		previews = map[string]store.LastMessagePreview{}
+	}
 	return unread, previews
+}
+
+// embeddedStoreFallback reads one embedded chat's last-message
+// preview and unread count from the GOWA store through the existing
+// read-only chatRepo interface (D30: no GOWA files touched). The
+// interface has no batched last-message/unread query — GetMessages
+// and GetFilteredMessageCount are per-chat — so this is a bounded
+// N+1: only collected rows (fetchLimit cap per device) whose cache
+// preview is absent pay the two calls, and the preview scan stops
+// at the newest 20 messages (latest with text or media, mirroring
+// GetLastMessagePreviews; a chat whose newest 20 are all empty
+// system rows keeps no preview). Unread counts incoming messages
+// at/after boundary. Either call failing degrades that half to
+// absent/0 rather than failing the list, like cachedEnrichment.
+func (s *InboxService) embeddedStoreFallback(dev ScopedDevice, chatJID string, boundary time.Time) (store.LastMessagePreview, int, bool) {
+	var preview store.LastMessagePreview
+	found := false
+	if msgs, err := s.chatRepo.GetMessages(&domainChatStorage.MessageFilter{
+		DeviceID: dev.StorageID, ChatJID: chatJID, Limit: 20,
+	}); err == nil {
+		for _, m := range msgs {
+			if m.Content != "" || m.MediaType != "" {
+				preview = store.LastMessagePreview{Text: m.Content, MediaType: m.MediaType}
+				found = true
+				break
+			}
+		}
+	}
+	incoming := false
+	count, err := s.chatRepo.GetFilteredMessageCount(&domainChatStorage.MessageFilter{
+		DeviceID: dev.StorageID, ChatJID: chatJID,
+		IsFromMe: &incoming, StartTime: &boundary,
+	})
+	if err != nil {
+		count = 0
+	}
+	return preview, int(count), found
 }
 
 func chatJIDs(rows []*domainChatStorage.Chat) []string {
