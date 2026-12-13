@@ -990,3 +990,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **S4 CACHE DONE (PR #68, 2026-12-13 ~01:40 EET; CI green)** — system cache row saved. Me-card label = lifecycle payload/current-user logic, UI pin PR later. Next S5 payload drops + S6 bare grant.
 
 **S5+S6 DONE (PR #69, 2026-12-13 ~02:00 EET; CI green)** — payload fields, bare grant. Next S7 A-batch.
+
+**S7 DONE (PR #70, 2026-12-13 ~02:25 EET; CI green)** — 409s, grant ownership, probe envelope. Next S8 missing routes + S9 batch.
