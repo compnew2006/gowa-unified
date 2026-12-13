@@ -20,7 +20,7 @@ the original GOWA dashboard at `/gowa`.
 
 ## Project status
 
-As of 2026-12-12 (main @ `cee6f90`, Lite UI pin `5a1d334`), the core queue
+As of 2026-12-12 (main @ `cee6f90`, Lite UI pin `b20154e`), the core queue
 PR0-PR27 is complete and merged. The live ledger is [HANDOFF.md](./HANDOFF.md)
 (Arabic) and the full history is [PROGRESS.md](./PROGRESS.md).
 
