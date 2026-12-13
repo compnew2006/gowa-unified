@@ -484,3 +484,5 @@ Upstream v10 merged (#64). Scenario testing A/B/C round1 564/602, fixes S1–S9 
 4. Real-number test approved with a test number the owner will provide. Do not link any real number meanwhile.
 
 **Restore-orphan DONE (PR #72, merge 58e7e7e, CI green, reviewer GO):** orphan mapping visible disconnected/cached in GET /api/devices, DELETE drops mapping only (quota+id freed, recreate same id); known-remote never orphan-cleaned; cross-tenant 404. Instinct test owed (see PROGRESS.md).
+
+**v0.0.2 PUBLISHED 2026-12-13 ~07:23 EET** (owner order 07:10, do not wait for adopt/forward): PR #73, tag v0.0.2, https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2 — 8 zips + 2 checksum files; LICENSE-GOWA-LITE inside archive verified; downloaded linux_amd64 checksum OK, smoke / + /health 200. Gateway-adopt PR #74 open (next release), forward-into-pending pin pending.

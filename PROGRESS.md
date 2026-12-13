@@ -1011,3 +1011,10 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Orphan mapping (no embedded slot, no connection_devices cache row) now visible in GET /api/devices (disconnected/cached, Embedded) and deletable via DELETE /devices/:id dropping only the mapping → quota+id freed, recreate/re-pair same id. Known-remote (cache row) never orphan-cleaned. Cross-tenant list-invisible + delete/status 404.
 - Instinct test owed: restore Lite DB without whatsapp.db → slot visible disconnected, devices_used counts it, DELETE frees quota, recreate same id 201; cross-tenant cannot see/delete; known-remote mapping not deletable as orphan.
 - Next: gateway-adopt PR, then forward-into-pending pin, then Instinct evaluations, then v0.0.2 release prep.
+
+**RELEASE v0.0.2 PUBLISHED (2026-12-13 ~07:23 EET; owner order 07:10 «اصدر ٠.٠.٢ علي جيت هاب» — do not wait for adopt/forward)**
+- Release prep PR #73 merged (9a76000, CI green), AppVersion=v0.0.2, tag v0.0.2 on main. LICENSE-GOWA-LITE verified in both archive configs AND inside downloaded linux_amd64 zip.
+- Published 2026-12-13T05:23:20Z: https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2 — 8 zips (darwin amd64/arm64, windows amd64/386, linux amd64/arm64/armv7/386) + checksums.txt + checksums-macos.txt.
+- Verified: linux_amd64 checksum OK; smoke boot of downloaded artifact (APP_HOST=127.0.0.1): / 200, /health 200 OK. Default bind refuses unauthenticated non-loopback (by design).
+- Includes: upstream v10, S1–S9 fixes, orphan PR #72. NOT included: gateway-adopt (PR #74 open, awaiting review/merge+Instinct) and forward-into-pending pin — ship in next release.
+- Instinct test owed: download v0.0.2, verify version/assets/checksums, boot, orphan recovery on release build.
