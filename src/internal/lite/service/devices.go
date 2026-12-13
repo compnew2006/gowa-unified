@@ -51,7 +51,11 @@ const EmbeddedConnectionName = "Embedded"
 
 // DeviceInfo is one device row (Lite's RegistryDevice contract).
 type DeviceInfo struct {
-	ID               string    `json:"id"`
+	ID string `json:"id"`
+	// GatewayDeviceID is the id the remote gateway lists the device
+	// under (remote only; "" for embedded) — what adoption takes and
+	// the X-Device-Id header carries. ID stays the canonical id.
+	GatewayDeviceID  string    `json:"gateway_device_id,omitempty"`
 	PhoneNumber      string    `json:"phone_number,omitempty"`
 	DisplayName      string    `json:"display_name,omitempty"`
 	Alias            string    `json:"alias,omitempty"`
@@ -919,26 +923,11 @@ func (s *DeviceService) listRemoteDeviceInfos(ctx context.Context) ([]DeviceInfo
 	out := make([]DeviceInfo, 0)
 	for _, rc := range remote {
 		for _, d := range rc.devices {
-			id := remoteCanonical(d)
-			alias := aliases[id]
+			alias := aliases[remoteCanonical(d)]
 			if alias == "" {
 				alias = aliases[d.ID]
 			}
-			resolved := alias
-			if resolved == "" {
-				resolved = d.DisplayName
-			}
-			if resolved == "" {
-				resolved = id
-			}
-			createdAt, _ := time.Parse(time.RFC3339, d.CreatedAt)
-			out = append(out, DeviceInfo{
-				ID: id, PhoneNumber: d.PhoneNumber, DisplayName: d.DisplayName,
-				Alias: alias, ResolvedName: resolved, State: d.State,
-				JID: d.JID, CreatedAt: createdAt,
-				ConnectionID: rc.conn.ID, ConnectionName: rc.conn.Name,
-				Source: "live", ConnectionStatus: "connected",
-			})
+			out = append(out, remoteDeviceInfo(d, alias, rc.conn.ID, rc.conn.Name))
 		}
 	}
 	return out, connErrs, nil
@@ -1215,7 +1204,7 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 		State: created.State, LastSeenAt: time.Now().UTC(),
 	})
 	return &DeviceInfo{
-		ID: canonical, PhoneNumber: created.PhoneNumber, DisplayName: created.DisplayName,
+		ID: canonical, GatewayDeviceID: created.ID, PhoneNumber: created.PhoneNumber, DisplayName: created.DisplayName,
 		Alias: alias, ResolvedName: firstNonEmpty(alias, created.DisplayName, canonical),
 		State: created.State, JID: created.JID, CreatedAt: time.Now(),
 		ConnectionID: connectionID, ConnectionName: "",

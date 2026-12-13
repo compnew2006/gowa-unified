@@ -43,7 +43,8 @@ func requestConnectionID(c fiber.Ctx) string {
 
 func toDeviceResponse(d service.DeviceInfo) fiber.Map {
 	return fiber.Map{
-		"id": d.ID, "phone_number": d.PhoneNumber, "display_name": d.DisplayName,
+		"id": d.ID, "gateway_device_id": d.GatewayDeviceID,
+		"phone_number": d.PhoneNumber, "display_name": d.DisplayName,
 		"alias": d.Alias, "resolved_name": d.ResolvedName, "state": d.State,
 		"jid": d.JID, "created_at": formatTime(d.CreatedAt),
 		"connection_id": d.ConnectionID, "connection_name": d.ConnectionName,
@@ -102,6 +103,54 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		}
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{
 			"code": "SUCCESS", "message": "device added", "results": toDeviceResponse(*created),
+		})
+	})
+
+	// Adoption of a pre-existing external-gateway device: discovery
+	// lists the caller's own connections' unmapped live devices
+	// (?connection_id= scopes it), adopt maps one to the tenant.
+	// accounts:write for both — it is the tenant-admin migration flow,
+	// and discovery exposes unadopted numbers/JIDs. Registered before
+	// the /devices/:id routes so "unadopted"/"adopt" are never read
+	// as a device id here.
+	r.Get("/devices/unadopted", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
+		devices, connErrs, err := svc.ListUnadoptedDevices(c.Context(), requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		results := make([]fiber.Map, 0, len(devices))
+		for _, d := range devices {
+			results = append(results, toDeviceResponse(d))
+		}
+		if connErrs == nil {
+			connErrs = []service.ConnectionError{}
+		}
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "ok", "results": results,
+			"connection_errors": connErrs,
+		})
+	})
+
+	r.Post("/devices/adopt", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
+		var body struct {
+			DeviceID    string `json:"device_id"`
+			DisplayName string `json:"display_name"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		adopted, already, err := svc.AdoptDevice(c.Context(), requestConnectionID(c), body.DeviceID, body.DisplayName)
+		if err != nil {
+			return writeError(c, err)
+		}
+		status := fiber.StatusCreated
+		message := "device adopted"
+		if already {
+			status = fiber.StatusOK
+			message = "device already adopted"
+		}
+		return c.Status(status).JSON(fiber.Map{
+			"code": "SUCCESS", "message": message, "results": toDeviceResponse(*adopted),
 		})
 	})
 
