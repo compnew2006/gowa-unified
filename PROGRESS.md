@@ -1086,3 +1086,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Exclusion before cap both paths (walk to exhaustion), exact total/tab_counts, tie-break, 1001+ mixed regression.
 **Name decision PENDING owner** (Wasla collision warning; Waslora/Raddora/Jawably alternatives) — branding name-agnostic until answer.
 **Landing PR4 PR #86 OPEN** (Lite 545aabb) — reviewer+screenshots running.
+
+**Landing PR4 PR #86 DONE (2026-12-13; CI green; merge 3a87eb3) — landing feature complete PR1–PR4, Instinct test owed**
+- Branding provisional Wasla (name decision pending owner), one constant in Lite.
