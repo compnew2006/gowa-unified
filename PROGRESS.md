@@ -1080,3 +1080,9 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **Product name: Wasla (وصلة) — owner decision 2026-12-13 10:04 EET**
 - Repo renamed compnew2006/gowa-unified → compnew2006/wasla (redirects), description+homepage updated by parent. Historical entries keep old name. Binary/release assets: propose wasla-* next release, v0.0.2 assets unchanged. Branding applied in landing PR4 + README/UI title.
+
+**README claims fix PR #84 DONE (2026-12-13; merge 50622ae)** — 8 Instinct claims verified in code, wording aligned.
+**Groups pagination cap PR #85 DONE (2026-12-13; CI green; reviewer GO; merge 9bb283d) — Instinct retest owed criterion 9**
+- Exclusion before cap both paths (walk to exhaustion), exact total/tab_counts, tie-break, 1001+ mixed regression.
+**Name decision PENDING owner** (Wasla collision warning; Waslora/Raddora/Jawably alternatives) — branding name-agnostic until answer.
+**Landing PR4 PR #86 OPEN** (Lite 545aabb) — reviewer+screenshots running.
