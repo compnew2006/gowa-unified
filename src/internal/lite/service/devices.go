@@ -588,6 +588,28 @@ func (s *DeviceService) listRemoteConnectionDevices(ctx context.Context) ([]remo
 			continue
 		}
 		if !isSuper {
+			// Restore known JIDs the gateway dropped after logout
+			// (registryOnly slots list JID=""): without this the
+			// owner's own list filters the device out and the cache
+			// refresh erases the gateway-id→JID link adoption
+			// ownership relies on.
+			if existing, err := s.store.ListConnectionDevices(ctx, tenantID, conn.ID); err == nil {
+				known := map[string]string{}
+				for _, row := range existing {
+					if row.JID != "" && row.GatewayDeviceID != "" {
+						if owner, err := s.store.GetDeviceTenant(ctx, row.JID); err == nil && owner == tenantID {
+							known[row.GatewayDeviceID] = row.JID
+						}
+					}
+				}
+				for i := range devices {
+					if devices[i].JID == "" {
+						if jid, ok := known[devices[i].ID]; ok {
+							devices[i].JID = jid
+						}
+					}
+				}
+			}
 			kept := make([]GowaDevice, 0, len(devices))
 			for _, d := range devices {
 				visible, err := s.deviceVisibleTo(ctx, tenantID, remoteCanonical(d), d.ID, d.JID)
@@ -682,12 +704,34 @@ func (s *DeviceService) listEmbeddedDevices(ctx context.Context) ([]DeviceInfo, 
 // longer lists is pruned). Best-effort — errors are ignored so a cache
 // write can never fail a list call.
 func (s *DeviceService) refreshConnectionDevices(ctx context.Context, tenantID string, conn *store.GatewayConnection, devices []GowaDevice) {
+	// Preserve the known JID link: after logout the gateway lists
+	// the slot with JID="" (registryOnly), and a replace-all refresh
+	// would erase the gateway-id→JID cache row adoption ownership
+	// relies on, letting another tenant claim the slot. If the
+	// existing cache row for this gateway id carries a JID that is
+	// still mapped to this tenant, keep device_id/JID from it.
+	knownJID := map[string]string{}
+	if existing, err := s.store.ListConnectionDevices(ctx, tenantID, conn.ID); err == nil {
+		for _, row := range existing {
+			if row.JID != "" && row.GatewayDeviceID != "" {
+				if owner, err := s.store.GetDeviceTenant(ctx, row.JID); err == nil && owner == tenantID {
+					knownJID[row.GatewayDeviceID] = row.JID
+				}
+			}
+		}
+	}
 	rows := make([]store.ConnectionDevice, 0, len(devices))
 	now := time.Now().UTC()
 	for _, d := range devices {
+		deviceID, jid := remoteCanonical(d), d.JID
+		if jid == "" {
+			if known, ok := knownJID[d.ID]; ok {
+				deviceID, jid = known, known
+			}
+		}
 		rows = append(rows, store.ConnectionDevice{
 			TenantID: tenantID, ConnectionID: conn.ID,
-			DeviceID: remoteCanonical(d), GatewayDeviceID: d.ID, JID: d.JID,
+			DeviceID: deviceID, GatewayDeviceID: d.ID, JID: jid,
 			DisplayName: d.DisplayName, PhoneNumber: d.PhoneNumber, State: d.State,
 			LastSeenAt: now,
 		})

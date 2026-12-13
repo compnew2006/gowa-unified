@@ -576,6 +576,30 @@ ORDER BY updated_at DESC LIMIT 1`,
 	return d, err
 }
 
+// FindCachedDevicesByGateway returns every cached device row (across
+// tenants and connections) whose gateway slot id matches
+// gatewayDeviceID, or whose JID matches jid when jid is non-empty.
+// Adoption ownership checks use it to resolve a live device whose JID
+// has gone missing (logout/unpaired) back to the mapping recorded
+// under that JID while it was paired. Empty keys never match: a
+// missing JID must not match every unpaired cache row.
+func (s *Store) FindCachedDevicesByGateway(ctx context.Context, gatewayDeviceID, jid string) ([]ConnectionDevice, error) {
+	if gatewayDeviceID == "" && jid == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT tenant_id, connection_id, device_id, gateway_device_id, jid, display_name, phone_number, state, last_seen_at, created_at, updated_at
+FROM connection_devices
+WHERE (gateway_device_id = ? AND ? <> '') OR (jid = ? AND ? <> '')
+ORDER BY device_id`,
+		gatewayDeviceID, gatewayDeviceID, jid, jid)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanConnectionDevices(rows)
+}
+
 // CountConnectionDevices counts the cached devices of one
 // tenant+connection — the R8 gate input.
 func (s *Store) CountConnectionDevices(ctx context.Context, tenantID, connectionID string) (int, error) {
