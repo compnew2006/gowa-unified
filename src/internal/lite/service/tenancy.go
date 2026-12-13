@@ -34,6 +34,9 @@ var (
 	// The wrapped *TenantExpiredError carries the tenant and expiry and
 	// renders the TENANT_EXPIRED code + renewal notice.
 	ErrTenantExpired = errors.New("lite service: tenant expired")
+	// ErrTrialDisabled is returned by SnapshotTrialPlan when the
+	// owner has not enabled free trials (landing spec D-L4).
+	ErrTrialDisabled = errors.New("lite service: trial signup is disabled")
 	// ErrNoPlan is returned by quota checks when a tenant has no plan
 	// assigned: without a plan there is no limit to check against, so
 	// quota-controlled creation is refused until the super-admin assigns
@@ -442,12 +445,38 @@ func NewPlanService(s *store.Store) *PlanService { return &PlanService{store: s}
 // CreatePlan creates a plan (ID generated when empty). Limits must not be
 // negative; a zero limit means UNLIMITED for that resource (coordinator
 // ruling, fix round 1, Finding 2).
-func (s *PlanService) CreatePlan(ctx context.Context, p *store.Plan) (*store.Plan, error) {
+// validatePlan checks a plan payload (limits + landing display
+// fields, spec D-L3) and normalizes the price fields in place:
+// period trimmed/lowercased, currency trimmed/uppercased.
+func validatePlan(p *store.Plan) error {
 	if strings.TrimSpace(p.Name) == "" {
-		return nil, &ValidationError{Msg: "plan name is required"}
+		return &ValidationError{Msg: "plan name is required"}
 	}
 	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DiskQuotaBytes < 0 || p.DurationDays < 0 {
-		return nil, &ValidationError{Msg: "plan limits must not be negative"}
+		return &ValidationError{Msg: "plan limits must not be negative"}
+	}
+	if p.PriceAmount < 0 {
+		return &ValidationError{Msg: "price_amount must not be negative"}
+	}
+	if p.SortOrder < 0 {
+		return &ValidationError{Msg: "sort_order must not be negative"}
+	}
+	p.PricePeriod = strings.ToLower(strings.TrimSpace(p.PricePeriod))
+	switch p.PricePeriod {
+	case "", "month", "year", "once":
+	default:
+		return &ValidationError{Msg: "price_period must be month, year, once, or empty"}
+	}
+	p.PriceCurrency = strings.ToUpper(strings.TrimSpace(p.PriceCurrency))
+	if len([]rune(p.PriceCurrency)) > 16 {
+		return &ValidationError{Msg: "price_currency is too long (max 16 characters)"}
+	}
+	return nil
+}
+
+func (s *PlanService) CreatePlan(ctx context.Context, p *store.Plan) (*store.Plan, error) {
+	if err := validatePlan(p); err != nil {
+		return nil, err
 	}
 	return s.store.CreatePlan(ctx, p)
 }
@@ -464,11 +493,8 @@ func (s *PlanService) ListPlans(ctx context.Context) ([]*store.Plan, error) {
 
 // UpdatePlan rewrites a plan's limits (matched by ID).
 func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) (*store.Plan, error) {
-	if strings.TrimSpace(p.Name) == "" {
-		return nil, &ValidationError{Msg: "plan name is required"}
-	}
-	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DiskQuotaBytes < 0 || p.DurationDays < 0 {
-		return nil, &ValidationError{Msg: "plan limits must not be negative"}
+	if err := validatePlan(p); err != nil {
+		return nil, err
 	}
 	existing, err := s.store.GetPlan(ctx, id)
 	if err != nil {
@@ -480,6 +506,16 @@ func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) 
 	existing.StorageQuotaBytes = p.StorageQuotaBytes
 	existing.DiskQuotaBytes = p.DiskQuotaBytes
 	existing.DurationDays = p.DurationDays
+	existing.NameAR = p.NameAR
+	existing.NameEN = p.NameEN
+	existing.FeaturesAR = p.FeaturesAR
+	existing.FeaturesEN = p.FeaturesEN
+	existing.PriceAmount = p.PriceAmount
+	existing.PriceCurrency = p.PriceCurrency
+	existing.PricePeriod = p.PricePeriod
+	existing.VisibleOnLanding = p.VisibleOnLanding
+	existing.SortOrder = p.SortOrder
+	existing.IsTrial = p.IsTrial
 	if err := s.store.UpdatePlan(ctx, existing); err != nil {
 		return nil, err
 	}
@@ -490,4 +526,47 @@ func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) 
 // references it.
 func (s *PlanService) DeletePlan(ctx context.Context, id string) error {
 	return s.store.DeletePlan(ctx, id)
+}
+
+// GetTrialSettings returns the platform trial settings (spec D-L4).
+// Super-admin only — enforced by the /api/admin route guard; there
+// is no tenant-scoped path to these values.
+func (s *PlanService) GetTrialSettings(ctx context.Context) (*store.TrialSettings, error) {
+	return s.store.GetTrialSettings(ctx)
+}
+
+// UpdateTrialSettings validates and saves the platform trial
+// settings. Changes affect NEW trials only (existing trial tenants
+// keep their snapshot plan — see store.CreateTrialPlanSnapshot).
+// Quota 0 = unlimited, the existing plan convention; an enabled
+// trial must have a positive duration.
+func (s *PlanService) UpdateTrialSettings(ctx context.Context, ts *store.TrialSettings) (*store.TrialSettings, error) {
+	if ts.DurationDays < 0 || ts.MaxDevices < 0 || ts.MaxUsers < 0 ||
+		ts.StorageQuotaBytes < 0 || ts.DiskQuotaBytes < 0 {
+		return nil, &ValidationError{Msg: "trial settings must not be negative"}
+	}
+	if ts.Enabled && ts.DurationDays == 0 {
+		return nil, &ValidationError{Msg: "duration_days must be at least 1 when trial is enabled"}
+	}
+	if err := s.store.UpdateTrialSettings(ctx, ts); err != nil {
+		return nil, err
+	}
+	return ts, nil
+}
+
+// SnapshotTrialPlan materializes the current trial terms as a new
+// per-signup snapshot plan row (spec D-L8; mechanism documented on
+// store.CreateTrialPlanSnapshot). Landing PR2's signup flow assigns
+// the returned plan to the new trial tenant with expiry
+// now+DurationDays. Refuses with ErrTrialDisabled while the owner
+// has trials turned off, so a disabled trial can never materialize.
+func (s *PlanService) SnapshotTrialPlan(ctx context.Context) (*store.Plan, error) {
+	ts, err := s.store.GetTrialSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ts.Enabled {
+		return nil, ErrTrialDisabled
+	}
+	return s.store.CreateTrialPlanSnapshot(ctx, ts)
 }

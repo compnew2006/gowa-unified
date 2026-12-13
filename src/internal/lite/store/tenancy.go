@@ -55,8 +55,27 @@ type Plan struct {
 	// outbound-sent-media meaning — the two are never merged.
 	DiskQuotaBytes int64
 	DurationDays   int
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	// Landing display fields (migration 016, spec D-L3). Name above
+	// stays the internal/admin name; the landing page shows NameAR or
+	// NameEN (whichever is filled) + FeaturesAR/FeaturesEN.
+	NameAR     string
+	NameEN     string
+	FeaturesAR string
+	FeaturesEN string
+	// PriceAmount is INTEGER MINOR units (halalas/cents: 14900 =
+	// 149.00) — money never floats. PriceCurrency is a short display
+	// code (SAR/EGP/USD); PricePeriod is '' (unset) | month | year |
+	// once. Display only: no payment collection (spec D-L7).
+	PriceAmount      int64
+	PriceCurrency    string
+	PricePeriod      string
+	VisibleOnLanding bool
+	SortOrder        int
+	// IsTrial marks a per-signup trial snapshot plan (spec D-L8, see
+	// CreateTrialPlanSnapshot) or a plan the super-admin flagged.
+	IsTrial   bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // Tenant is one row of tenants: a customer organisation with a plan and
@@ -134,16 +153,29 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// planColumns is the one SELECT column list for plans, in scanPlan
+// order — every plan read uses it so a new column lands in one place.
+const planColumns = `id, name, max_devices, max_users, storage_quota_bytes,
+  disk_quota_bytes, duration_days, name_ar, name_en, features_ar, features_en,
+  price_amount, price_currency, price_period, visible_on_landing, sort_order,
+  is_trial, created_at, updated_at`
+
 func scanPlan(row rowScanner) (*Plan, error) {
 	var p Plan
+	var visible, isTrial int
 	var created, updated int64
 	if err := row.Scan(&p.ID, &p.Name, &p.MaxDevices, &p.MaxUsers,
-		&p.StorageQuotaBytes, &p.DiskQuotaBytes, &p.DurationDays, &created, &updated); err != nil {
+		&p.StorageQuotaBytes, &p.DiskQuotaBytes, &p.DurationDays,
+		&p.NameAR, &p.NameEN, &p.FeaturesAR, &p.FeaturesEN,
+		&p.PriceAmount, &p.PriceCurrency, &p.PricePeriod,
+		&visible, &p.SortOrder, &isTrial, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	p.VisibleOnLanding = visible != 0
+	p.IsTrial = isTrial != 0
 	p.CreatedAt = fromUnix(created)
 	p.UpdatedAt = fromUnix(updated)
 	return &p, nil
@@ -202,9 +234,13 @@ func (s *Store) CreatePlan(ctx context.Context, p *Plan) (*Plan, error) {
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days,
+  name_ar, name_en, features_ar, features_en, price_amount, price_currency, price_period,
+  visible_on_landing, sort_order, is_trial, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
+		p.NameAR, p.NameEN, p.FeaturesAR, p.FeaturesEN, p.PriceAmount, p.PriceCurrency, p.PricePeriod,
+		boolInt(p.VisibleOnLanding), p.SortOrder, boolInt(p.IsTrial),
 		unix(p.CreatedAt), unix(p.UpdatedAt))
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -217,16 +253,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 
 // GetPlan returns one plan by ID, or ErrNotFound.
 func (s *Store) GetPlan(ctx context.Context, id string) (*Plan, error) {
-	return scanPlan(s.db.QueryRowContext(ctx, `
-SELECT id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days, created_at, updated_at
-FROM plans WHERE id = ?`, id))
+	return scanPlan(s.db.QueryRowContext(ctx,
+		"SELECT "+planColumns+" FROM plans WHERE id = ?", id))
 }
 
 // ListPlans returns all plans ordered by name.
 func (s *Store) ListPlans(ctx context.Context) ([]*Plan, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days, created_at, updated_at
-FROM plans ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+planColumns+" FROM plans ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
@@ -247,8 +281,13 @@ func (s *Store) UpdatePlan(ctx context.Context, p *Plan) error {
 	p.UpdatedAt = time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
 UPDATE plans SET name = ?, max_devices = ?, max_users = ?, storage_quota_bytes = ?,
-  disk_quota_bytes = ?, duration_days = ?, updated_at = ? WHERE id = ?`,
+  disk_quota_bytes = ?, duration_days = ?, name_ar = ?, name_en = ?,
+  features_ar = ?, features_en = ?, price_amount = ?, price_currency = ?,
+  price_period = ?, visible_on_landing = ?, sort_order = ?, is_trial = ?,
+  updated_at = ? WHERE id = ?`,
 		p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
+		p.NameAR, p.NameEN, p.FeaturesAR, p.FeaturesEN, p.PriceAmount, p.PriceCurrency, p.PricePeriod,
+		boolInt(p.VisibleOnLanding), p.SortOrder, boolInt(p.IsTrial),
 		unix(p.UpdatedAt), p.ID)
 	if err != nil {
 		if isUniqueViolation(err) {

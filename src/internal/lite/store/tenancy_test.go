@@ -39,7 +39,7 @@ func TestMigrationsApplyOnce(t *testing.T) {
 
 	version, err := second.SchemaVersion(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 15, version)
+	require.Equal(t, 16, version)
 }
 
 func TestOpenLiteDBRejectsCorruptFile(t *testing.T) {

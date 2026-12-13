@@ -14,29 +14,54 @@ import (
 // unauthenticated. A request with no session gets 401; a tenant user
 // gets 403; only the platform super-admin reaches these handlers.
 
+// planRequest is the super-admin plan create/update payload: limits
+// plus the landing display fields (migration 016, spec D-L3).
+// price_amount is integer minor units (14900 = 149.00).
+type planRequest struct {
+	Name              string `json:"name"`
+	MaxDevices        int    `json:"max_devices"`
+	MaxUsers          int    `json:"max_users"`
+	StorageQuotaBytes int64  `json:"storage_quota_bytes"`
+	DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
+	DurationDays      int    `json:"duration_days"`
+	NameAR            string `json:"name_ar"`
+	NameEN            string `json:"name_en"`
+	FeaturesAR        string `json:"features_ar"`
+	FeaturesEN        string `json:"features_en"`
+	PriceAmount       int64  `json:"price_amount"`
+	PriceCurrency     string `json:"price_currency"`
+	PricePeriod       string `json:"price_period"`
+	VisibleOnLanding  bool   `json:"visible_on_landing"`
+	SortOrder         int    `json:"sort_order"`
+	IsTrial           bool   `json:"is_trial"`
+}
+
+func (req *planRequest) toPlan() *store.Plan {
+	return &store.Plan{
+		Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
+		StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes,
+		DurationDays: req.DurationDays,
+		NameAR:       req.NameAR, NameEN: req.NameEN,
+		FeaturesAR: req.FeaturesAR, FeaturesEN: req.FeaturesEN,
+		PriceAmount: req.PriceAmount, PriceCurrency: req.PriceCurrency,
+		PricePeriod: req.PricePeriod, VisibleOnLanding: req.VisibleOnLanding,
+		SortOrder: req.SortOrder, IsTrial: req.IsTrial,
+	}
+}
+
 // RegisterAdminRoutes mounts the super-admin routes on the Lite /api
-// group (r): tenant CRUD, plan CRUD, plan assignment and expiry — all
-// under /api/admin/*.
+// group (r): tenant CRUD, plan CRUD, trial settings, plan assignment
+// and expiry — all under /api/admin/*.
 func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *service.PlanService) {
 	admin := r.Group("/admin")
 
 	// --- Plans ---
 	admin.Post("/plans", func(c fiber.Ctx) error {
-		var req struct {
-			Name              string `json:"name"`
-			MaxDevices        int    `json:"max_devices"`
-			MaxUsers          int    `json:"max_users"`
-			StorageQuotaBytes int64  `json:"storage_quota_bytes"`
-			DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
-			DurationDays      int    `json:"duration_days"`
-		}
+		var req planRequest
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
-		created, err := plans.CreatePlan(c.Context(), &store.Plan{
-			Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
-			StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes, DurationDays: req.DurationDays,
-		})
+		created, err := plans.CreatePlan(c.Context(), req.toPlan())
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -61,21 +86,11 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		return c.JSON(toPlanResponse(p))
 	})
 	admin.Put("/plans/:id", func(c fiber.Ctx) error {
-		var req struct {
-			Name              string `json:"name"`
-			MaxDevices        int    `json:"max_devices"`
-			MaxUsers          int    `json:"max_users"`
-			StorageQuotaBytes int64  `json:"storage_quota_bytes"`
-			DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
-			DurationDays      int    `json:"duration_days"`
-		}
+		var req planRequest
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
-		updated, err := plans.UpdatePlan(c.Context(), c.Params("id"), &store.Plan{
-			Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
-			StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes, DurationDays: req.DurationDays,
-		})
+		updated, err := plans.UpdatePlan(c.Context(), c.Params("id"), req.toPlan())
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -86,6 +101,41 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			return writeError(c, err)
 		}
 		return c.SendStatus(fiber.StatusNoContent)
+	})
+
+	// --- Trial settings (platform, spec D-L4) ---
+	// Super-admin only via this group's guard: a tenant admin gets
+	// 403, no session 401 (existing /api/admin semantics). Changes
+	// affect new trials only — existing trial tenants keep their
+	// snapshot plan row (spec D-L8).
+	admin.Get("/trial-settings", func(c fiber.Ctx) error {
+		ts, err := plans.GetTrialSettings(c.Context())
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(toTrialSettingsResponse(ts))
+	})
+	admin.Put("/trial-settings", func(c fiber.Ctx) error {
+		var req struct {
+			Enabled           bool  `json:"enabled"`
+			DurationDays      int   `json:"duration_days"`
+			MaxDevices        int   `json:"max_devices"`
+			MaxUsers          int   `json:"max_users"`
+			StorageQuotaBytes int64 `json:"storage_quota_bytes"`
+			DiskQuotaBytes    int64 `json:"disk_quota_bytes"`
+		}
+		if err := decodeJSON(c, &req); err != nil {
+			return err
+		}
+		updated, err := plans.UpdateTrialSettings(c.Context(), &store.TrialSettings{
+			Enabled: req.Enabled, DurationDays: req.DurationDays,
+			MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
+			StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes,
+		})
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(toTrialSettingsResponse(updated))
 	})
 
 	// --- Tenants ---
