@@ -1,12 +1,12 @@
 <div align="center">
 
-# gowa-unified
+# Wasla
 
 ### One WhatsApp team inbox.
 
 #### One WhatsApp number. Your whole team answering — without the chaos.
 
-**gowa-unified is one team inbox for WhatsApp: one-to-one customer
+**Wasla is one team inbox for WhatsApp: one-to-one customer
 chats can be claimed or assigned to a teammate and tracked until
 they're closed — from your own server, in Arabic or English.
 Assignment is manual by default policy — no inbound auto-routing;
@@ -14,11 +14,6 @@ replying to a pending chat can auto-claim it for the sender
 (`unassigned_reply_policy=auto_claim`, the default) — and the queue
 helps your team answer; it cannot guarantee that every customer
 gets a reply, or gets one on time.**
-
-رقم واتساب واحد للشركة، وكل الفريق بيرد من مكان واحد — كل محادثة
-ممكن يبقى ليها مسؤول بالتعيين أو الاستلام اليدوي، وتتتابع لحد ما
-تتقفل، من غير ما الشاتات تضيع بين الموبايلات. التعيين يدوي،
-والنظام بيساعد الفريق يرد لكنه مش بيضمن الرد ولا وقته.
 
 [![Release](https://img.shields.io/github/v/release/compnew2006/wasla?label=release&color=25D366)](https://github.com/compnew2006/wasla/releases/tag/v0.0.2)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
@@ -32,7 +27,7 @@ gets a reply, or gets one on time.**
 
 ⭐ **If your team shares one WhatsApp number, give it a star — it genuinely helps.**
 
-<img src="./docs/assets/inbox-dark-ar.png" alt="gowa-unified team inbox — Arabic RTL, dark theme, synthetic demo data" width="100%">
+<img src="./docs/assets/inbox-dark-ar.png" alt="Wasla team inbox — Arabic RTL, dark theme, synthetic demo data" width="100%">
 
 <sub>The team inbox (Arabic RTL, dark). Screenshot uses synthetic demo data only —
 invented names and numbers, no real chats.</sub>
@@ -60,7 +55,7 @@ WhatsApp itself was built for one person. Your business isn't one person.
 
 ## The solution: one team inbox for WhatsApp
 
-**gowa-unified turns your WhatsApp number into a shared team inbox.**
+**Wasla turns your WhatsApp number into a shared team inbox.**
 One-to-one customer chats land in one place, where a teammate can claim
 them or a manager can assign them, and they stay tracked — pending, in
 progress, or closed. Group chats are handled separately and are kept
@@ -163,7 +158,7 @@ there is no inbound auto-routing and no reply-time guarantee
 
 ## Built to run as a service — or just for your own team
 
-gowa-unified is **multi-tenant from day one**, so the same installation
+Wasla is **multi-tenant from day one**, so the same installation
 that serves your team today can serve your customers tomorrow:
 
 - 🏢 **Isolated tenants** — each tenant has its own users, numbers, chats,
@@ -188,7 +183,7 @@ that serves your team today can serve your customers tomorrow:
 ## Self-hosted. One binary. Your data stays yours.
 
 No stack to stitch together, no cloud account, no per-seat SaaS bill
-decided by someone else. gowa-unified ships as **a single executable** for
+decided by someone else. Wasla ships as **a single executable** for
 Windows, macOS, and Linux: download, unzip, run it bound to loopback
 (`rest --host 127.0.0.1`, see [Quick start](#quick-start)), open
 `http://localhost:3000`. Your chats, users, and backups live in SQLite
@@ -329,7 +324,7 @@ that refusal instead of serving. For a server deployment, set
 **3. Open [http://localhost:3000](http://localhost:3000)** and do the
 first-run setup:
 
-1. If you set `ADMIN_PASSCODE`, enter the setup passcode («رمز الإعداد»).
+1. If you set `ADMIN_PASSCODE`, enter the setup passcode.
 2. Create the first **super-admin** (platform owner — it manages plans and
    tenants, and by design cannot open tenant inboxes).
 3. As super-admin, create a **plan**, then a **tenant** with its first
@@ -395,7 +390,7 @@ example values in `.env.example` are public.
   overwrite any client-supplied copies of both headers. Never `0.0.0.0/0`
   or `::/0` unless the proxy strips the client headers.
 - Set `ADMIN_PASSCODE` to gate the first-run bootstrap with a passcode;
-  the setup screen shows the «رمز الإعداد» field when a passcode is
+  the setup screen shows the "setup passcode" field when a passcode is
   required.
 - `./whatsapp --help` lists all flags.
 
@@ -403,7 +398,7 @@ example values in `.env.example` are public.
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│                     gowa-unified (one Go binary)             │
+│                          Wasla (one Go binary)               │
 │                                                              │
 │  /            Gowa-Lite inbox UI (embedded, go:embed)        │
 │  /api         Lite JSON API   (/api/admin = super-admin)     │
@@ -742,7 +737,7 @@ production-grade integration.
 
 <div align="center">
 
-**gowa-unified** — one WhatsApp team inbox: one number, your whole team answering.
+**Wasla** — one WhatsApp team inbox: one number, your whole team answering.
 
 ⭐ [Star the repo](https://github.com/compnew2006/wasla) ·
 [Download v0.0.2](https://github.com/compnew2006/wasla/releases/tag/v0.0.2) ·

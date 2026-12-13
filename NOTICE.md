@@ -1,4 +1,4 @@
-# NOTICE — Licensing of gowa-unified
+# NOTICE — Licensing of Wasla
 
 This repository combines two projects under **two different licenses**.
 GitHub labels this repository "MIT" because of the GOWA license file

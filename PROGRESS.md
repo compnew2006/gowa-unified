@@ -1103,3 +1103,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Instinct test: 8-item list in PR #89 body.
 
 **Landing partials (Instinct PR #86) BLOCKED 2026-12-13** — all 4 verified real in code (pricing disk+duration display, trial disk display, native validation bubble, overpromising copy); implementer stopped by execution-risk flag on Gowa-Lite-landing-ui checkout; awaiting explicit owner approval to build/edit/push there.
+
+**README Wasla name + English-only fix (2026-12-13)**
+- Product name Wasla throughout readme.md (title, hero, screenshot alt, solution, multi-tenant, one-binary, architecture diagram, footer); Arabic hero paragraph deleted and setup-passcode label translated — zero Arabic codepoints in readme.md. No claim changes; technical facts kept (gowa-lite.db, Gowa-Lite source/licence, env vars, paths, /gowa). NOTICE.md title updated to Wasla (licence facts unchanged); HANDOFF.md current-name note added at top, historical entries untouched.
