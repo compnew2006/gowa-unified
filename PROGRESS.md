@@ -1055,3 +1055,16 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Fix: cache-resolved JID (connection_devices gateway-id→JID) consulted in discovery/adopt ownership; owner ListDevices restores known JID before visibility filter + cache refresh preserves link (reviewer NO-GO P1: replace-all refresh erased claim — fixed + regression test owner-list-after-logout). Alias-preservation error propagated.
 - Instinct test owed: (1) A adopts paired, logout (JID=""), A lists devices, B same gateway discovery hides it + adopt 409 generic no leak; (2) owner re-adopt already=true, one mapping, quota unchanged, alias kept; (3) no slot mapping created; (4) paired adopt/discovery regression.
 - Queue: groups-in-inbox PR #80 (owner defect), landing PR2 #78 review, README redesign docs PR, landing PR3/PR4.
+
+**Groups-in-inbox PR #80 DONE (2026-12-13; CI green; reviewer GO; merge a86673a) — Instinct test owed**
+- Owner defect root cause [مؤكد]: ListChats merged embedded+remote with no chat-type filter; groups pending forever (lifecycle rejects @g.us), inflated tab_counts. Original Lite isExcludedFromUnifiedChats (group/newsletter/status) dropped in port; 2 tests pinned bug.
+- Fix read-time filter both sources (owner DB heals, legacy assignment cannot pull back), excluded subtracted from total/tab_counts.all (fetch-window caveat), ingest caches group messages for #/groups, no assignment row.
+- Instinct test owed: 9-item list in PR #80 body (no groups in chats/counts drop by group count, groups screen+unread intact, new group msg, DM flow, search, remote gateway, newsletter/status, cross-tenant, pagination total).
+
+**Landing PR2 public API PR #78 DONE (2026-12-13; reviewer GO; merge 9bc4f00, owner-ordered) — Instinct test owed**
+- GET /api/public/plans, /api/public/trial, POST /api/public/signup (migration 017), rate-limited, atomic snapshot+tenant+admin, trial expiry. Exact Instinct list in PR #78 body.
+
+**README redesign PR #81 DONE (2026-12-13; merge f4ccd22, owner-ordered)**
+- Hero/badges/feature table/quick start/FAQ + synthetic-data inbox screenshot. Note: landing line says in-progress; PR2 now merged — update next docs touch (landing UI still pending).
+- Owner merged branches cleanup: only main remains, 0 open PRs at f4ccd22.
+- Next: landing PR3 admin UI (plan display + trial settings), PR4 landing+signup UI.
