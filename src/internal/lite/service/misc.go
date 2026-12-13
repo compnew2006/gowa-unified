@@ -54,10 +54,13 @@ type LiteCallUsecase interface {
 	ListCallLogs(ctx context.Context, req domainCall.ListCallLogsRequest) (domainCall.ListCallLogsResponse, error)
 }
 
-// LiteNewsletterLister is the GOWA user usecase surface this service
-// needs for the followed-channel list (domainUser subset).
-type LiteNewsletterLister interface {
+// LiteUserUsecase is the GOWA user usecase surface this service
+// needs: the followed-channel list and the account privacy settings
+// (domainUser subset; svc.User in cmd/rest.go satisfies both, so no
+// wiring change is needed for the privacy route).
+type LiteUserUsecase interface {
 	MyListNewsletter(ctx context.Context, req pagination.Request) (domainUser.MyListNewsletterResponse, error)
+	MyPrivacySetting(ctx context.Context) (domainUser.MyPrivacySettingResponse, error)
 }
 
 // MiscService serves Lite misc (statuses/channels/calls) for one
@@ -67,7 +70,7 @@ type MiscService struct {
 	devices     *DeviceService
 	newsletters LiteNewsletterUsecase
 	calls       LiteCallUsecase
-	lister      LiteNewsletterLister
+	lister      LiteUserUsecase
 	chatRepo    domainChatStorage.IChatStorageRepository
 	deviceCtx   EmbeddedDeviceContext
 }
@@ -78,7 +81,7 @@ type MiscService struct {
 // the whatsapp infrastructure import. Any nil capability answers
 // ErrUnavailable on the embedded path (the remote path needs only the
 // gateway client).
-func NewMiscService(st *store.Store, devices *DeviceService, newsletters LiteNewsletterUsecase, calls LiteCallUsecase, lister LiteNewsletterLister, chatRepo domainChatStorage.IChatStorageRepository, deviceCtx EmbeddedDeviceContext) *MiscService {
+func NewMiscService(st *store.Store, devices *DeviceService, newsletters LiteNewsletterUsecase, calls LiteCallUsecase, lister LiteUserUsecase, chatRepo domainChatStorage.IChatStorageRepository, deviceCtx EmbeddedDeviceContext) *MiscService {
 	return &MiscService{
 		st: st, devices: devices, newsletters: newsletters, calls: calls,
 		lister: lister, chatRepo: chatRepo, deviceCtx: deviceCtx,
@@ -120,6 +123,38 @@ func (s *MiscService) ListNewsletters(ctx context.Context, deviceID, connectionI
 		return nil, err
 	}
 	return nonNilMetadata(resp.Data), nil
+}
+
+// AccountPrivacy returns one device's WhatsApp privacy settings
+// (Lite getAccountPrivacy → GOWA GET /user/my/privacy; the response
+// fields group_add/last_seen/status/profile/read_receipts are the
+// UI's PrivacyResponse). This route was never implemented in Go, so
+// it fell through to the admin group and the privacy card rendered
+// its raw 404 {"message":"not found"}.
+func (s *MiscService) AccountPrivacy(ctx context.Context, deviceID, connectionID string) (*domainUser.MyPrivacySettingResponse, error) {
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := s.lister.MyPrivacySetting(devCtx)
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
+	}
+	var resp domainUser.MyPrivacySettingResponse
+	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/my/privacy", nil, nil, &resp, target.GatewayID); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func nonNilMetadata(in []domainNewsletter.Metadata) []domainNewsletter.Metadata {

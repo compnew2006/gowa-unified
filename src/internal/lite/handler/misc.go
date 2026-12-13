@@ -19,10 +19,23 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	statusRead := service.RequirePermission("misc", "status.read")
 	channels := service.RequirePermission("misc", "channels.manage")
 	callsReject := service.RequirePermission("misc", "calls.reject")
+	accountsRead := service.RequirePermission("accounts", "read")
 
 	r.Get("/misc/statuses", statusRead, func(c fiber.Ctx) error {
 		res, err := svc.ListStatuses(c.Context(), service.SessionUserFromLocals(c),
 			splitComma(c.Query("deviceIds")))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	// Account privacy (Lite account.ts): accounts:read, not misc:*.
+	// Registered here because MiscService already holds svc.User —
+	// zero GOWA-owned file changes.
+	r.Get("/devices/:deviceId/user/privacy", accountsRead, func(c fiber.Ctx) error {
+		res, err := svc.AccountPrivacy(c.Context(),
+			decodedParam(c, "deviceId"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
