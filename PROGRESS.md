@@ -1096,4 +1096,10 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Flag: neighboring per-user account-restriction claims may need Instinct follow-up pass.
 - Instinct test: recheck the two rewritten passages against code.
 
+**Claim account-grant PR #89 DONE (2026-12-13; CI green; reviewer GO after P2 fix; merge 2c716ce) — Instinct PR #88 residual, code fix REAL**
+- Self-claim bypassed per-user account grant on 3 paths (ClaimChat, ReopenChat assign-to-self, send-policy auto-claim/reopen_and_claim); AssignChat already enforced. Now grant-gated via deviceGrantAllows: ClaimChat 403 FORBIDDEN; reopen/auto-claim degrade to pending (send still policy-governed). Empty allow-list unrestricted; no supervisor bypass over explicit restriction.
+- README restriction claims (features, FAQ, multi-branch row) now name enforcing ops: assignment eligibility, self/auto/reopen claim, groups, analytics — explicitly not chat-list filtering.
+- Tests: claim_grant_test.go (3 paths restricted/granted/unrestricted + cross-tenant 404).
+- Instinct test: 8-item list in PR #89 body.
+
 **Landing partials (Instinct PR #86) BLOCKED 2026-12-13** — all 4 verified real in code (pricing disk+duration display, trial disk display, native validation bubble, overpromising copy); implementer stopped by execution-risk flag on Gowa-Lite-landing-ui checkout; awaiting explicit owner approval to build/edit/push there.
