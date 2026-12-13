@@ -1089,3 +1089,11 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **Landing PR4 PR #86 DONE (2026-12-13; CI green; merge 3a87eb3) — landing feature complete PR1–PR4, Instinct test owed**
 - Branding provisional Wasla (name decision pending owner), one constant in Lite.
+
+**README caveats fix3 PR #88 DONE (2026-12-13; CI green; merge 7aee0bb) — Instinct PR #87 caveats**
+- chats:assign condition stated (claim/assign/release + auto-claim require it; closed/other-open assign needs supervisor view).
+- FAQ snippet truth: chat list tenant-scoped, NOT filtered per-user by account; protection is snippet redaction only.
+- Flag: neighboring per-user account-restriction claims may need Instinct follow-up pass.
+- Instinct test: recheck the two rewritten passages against code.
+
+**Landing partials (Instinct PR #86) BLOCKED 2026-12-13** — all 4 verified real in code (pricing disk+duration display, trial disk display, native validation bubble, overpromising copy); implementer stopped by execution-risk flag on Gowa-Lite-landing-ui checkout; awaiting explicit owner approval to build/edit/push there.
