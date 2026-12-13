@@ -544,6 +544,12 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 	}
 	api := apiGroup.Group("/api")
 	litehandler.RegisterAuthRoutes(api, auth)
+	// Public landing routes (landing PR2, spec D-L5): plans, trial
+	// terms, and trial signup — NO auth. Registered on api BEFORE
+	// the shared authed group and the admin group (which stays
+	// last), for the same Fiber middleware-leak reason as the
+	// webhook routes below (L-12/L-28).
+	litehandler.RegisterPublicRoutes(api, liteservice.NewPublicService(st))
 	// Inbox (PR5) + send + webhooks + live WS (PR6): the services are
 	// built before the shared authed group exists because the public
 	// webhook routes must register on the parent BEFORE that group

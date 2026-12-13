@@ -34,9 +34,13 @@ var (
 	// The wrapped *TenantExpiredError carries the tenant and expiry and
 	// renders the TENANT_EXPIRED code + renewal notice.
 	ErrTenantExpired = errors.New("lite service: tenant expired")
-	// ErrTrialDisabled is returned by SnapshotTrialPlan when the
-	// owner has not enabled free trials (landing spec D-L4).
-	ErrTrialDisabled = errors.New("lite service: trial signup is disabled")
+	// ErrTrialDisabled is returned when the owner has not enabled
+	// free trials (landing spec D-L4). It aliases the store sentinel
+	// so the atomic signup path (store.CreateTrialSignup, which
+	// re-checks inside its transaction) and the service checks raise
+	// the exact same error; the handler maps it to 403
+	// TRIAL_DISABLED.
+	ErrTrialDisabled = store.ErrTrialDisabled
 	// ErrNoPlan is returned by quota checks when a tenant has no plan
 	// assigned: without a plan there is no limit to check against, so
 	// quota-controlled creation is refused until the super-admin assigns
@@ -547,6 +551,9 @@ func (s *PlanService) UpdateTrialSettings(ctx context.Context, ts *store.TrialSe
 	}
 	if ts.Enabled && ts.DurationDays == 0 {
 		return nil, &ValidationError{Msg: "duration_days must be at least 1 when trial is enabled"}
+	}
+	if ts.DurationDays > store.MaxTrialDurationDays {
+		return nil, &ValidationError{Msg: "duration_days must not exceed 3650"}
 	}
 	if err := s.store.UpdateTrialSettings(ctx, ts); err != nil {
 		return nil, err

@@ -50,6 +50,15 @@ const (
 	defaultLoginIPLimit   = 30
 	defaultSetupLimit     = 5
 	defaultLoginWindow    = 15 * time.Minute
+	// Public signup caps (landing PR2, spec D-L6): account creation
+	// is far rarer than login, so the window is an hour and the caps
+	// are tight — 5 signups/hour from one IP (a branch NAT sharing
+	// one IP still fits a small team onboarding), 60/hour globally
+	// (bounds trial-tenant spam even under IP rotation; a launch
+	// burst past that waits out at most the window remainder).
+	defaultSignupIPLimit     = 5
+	defaultSignupGlobalLimit = 60
+	defaultSignupWindow      = time.Hour
 )
 
 // RateLimitError is returned when a credential-checking endpoint
@@ -196,3 +205,7 @@ func loginIPKey(ip string) string { return "login:ip:" + ip }
 func setupIPKey(ip string) string { return "setup:ip:" + ip }
 
 const setupGlobalKey = "setup:global"
+
+func signupIPKey(ip string) string { return "signup:ip:" + ip }
+
+const signupGlobalKey = "signup:global"

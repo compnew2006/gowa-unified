@@ -103,7 +103,14 @@ type User struct {
 	RoleID       *int64
 	PasswordHash string
 	IsActive     bool
-	CreatedAt    time.Time
+	// Email is the optional contact email collected at public signup
+	// (migration 017, spec D-L6); "" when none was given. It is not a
+	// login identifier and is not unique. EmailVerified stays false:
+	// PR2 stores the email unverified and no verification flow exists
+	// yet (optional/default-off, no guaranteed SMTP).
+	Email         string
+	EmailVerified bool
+	CreatedAt     time.Time
 }
 
 // DeviceMapping is one row of tenant_devices: a GOWA device storage ID
@@ -199,14 +206,21 @@ func scanTenant(row rowScanner) (*Tenant, error) {
 	return &t, nil
 }
 
+// userColumns is the one SELECT column list for users, in scanUser
+// order — every user read uses it so a new column lands in one place.
+const userColumns = `id, tenant_id, username, display_name, role, role_id,
+  password_hash, is_active, email, email_verified, created_at`
+
 func scanUser(row rowScanner) (*User, error) {
 	var u User
 	var tenantID sql.NullString
 	var roleID sql.NullInt64
+	var email sql.NullString
 	var created int64
-	var active int
+	var active, emailVerified int
 	if err := row.Scan(&u.ID, &tenantID, &u.Username, &u.DisplayName,
-		&u.Role, &roleID, &u.PasswordHash, &active, &created); err != nil {
+		&u.Role, &roleID, &u.PasswordHash, &active, &email, &emailVerified,
+		&created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -219,6 +233,8 @@ func scanUser(row rowScanner) (*User, error) {
 		u.RoleID = &roleID.Int64
 	}
 	u.IsActive = active != 0
+	u.Email = email.String
+	u.EmailVerified = emailVerified != 0
 	u.CreatedAt = fromUnix(created)
 	return &u, nil
 }
@@ -227,13 +243,22 @@ func scanUser(row rowScanner) (*User, error) {
 
 // CreatePlan inserts a plan, generating its ID and timestamps when empty.
 func (s *Store) CreatePlan(ctx context.Context, p *Plan) (*Plan, error) {
+	if err := insertPlan(ctx, s.db, p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// insertPlan inserts one plan row on ex (DB or transaction),
+// generating its ID and timestamps when empty.
+func insertPlan(ctx context.Context, ex execer, p *Plan) error {
 	if p.ID == "" {
 		p.ID = newID("plan")
 	}
 	now := time.Now().UTC()
 	p.CreatedAt = now
 	p.UpdatedAt = now
-	_, err := s.db.ExecContext(ctx, `
+	_, err := ex.ExecContext(ctx, `
 INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days,
   name_ar, name_en, features_ar, features_en, price_amount, price_currency, price_period,
   visible_on_landing, sort_order, is_trial, created_at, updated_at)
@@ -244,11 +269,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		unix(p.CreatedAt), unix(p.UpdatedAt))
 	if err != nil {
 		if isUniqueViolation(err) {
-			return nil, ErrPlanNameTaken
+			return ErrPlanNameTaken
 		}
-		return nil, fmt.Errorf("lite store: create plan: %w", err)
+		return fmt.Errorf("lite store: create plan: %w", err)
 	}
-	return p, nil
+	return nil
 }
 
 // GetPlan returns one plan by ID, or ErrNotFound.
@@ -261,6 +286,33 @@ func (s *Store) GetPlan(ctx context.Context, id string) (*Plan, error) {
 func (s *Store) ListPlans(ctx context.Context) ([]*Plan, error) {
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT "+planColumns+" FROM plans ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*Plan
+	for rows.Next() {
+		p, err := scanPlan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListLandingPlans returns the plans the public landing page may
+// show (landing PR2, spec D-L5): visible_on_landing only, ordered by
+// sort_order (name breaks ties). Trial snapshot rows (is_trial) are
+// ALWAYS excluded, even if visible_on_landing was flipped on one —
+// a snapshot is one tenant's frozen trial terms, not a public offer,
+// and listing it would leak that a trial tenant exists on those
+// terms. No tenant data is read here at all.
+func (s *Store) ListLandingPlans(ctx context.Context) ([]*Plan, error) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+planColumns+` FROM plans
+WHERE visible_on_landing = 1 AND is_trial = 0
+ORDER BY sort_order, name COLLATE NOCASE`)
 	if err != nil {
 		return nil, err
 	}
@@ -343,50 +395,60 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 // transaction: the two rows appear together or not at all.
 func (s *Store) CreateTenantWithAdmin(ctx context.Context, t *Tenant, admin *User) (*Tenant, *User, error) {
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if t.ID == "" {
-			t.ID = newID("tnt")
-		}
-		now := time.Now().UTC()
-		t.CreatedAt = now
-		t.UpdatedAt = now
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO tenants (id, name, plan_id, expires_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			t.ID, t.Name, toNullString(t.PlanID), toUnixPtr(t.ExpiresAt),
-			unix(t.CreatedAt), unix(t.UpdatedAt)); err != nil {
-			return fmt.Errorf("lite store: create tenant: %w", err)
-		}
-		admin.TenantID = &t.ID
-		admin.CreatedAt = now
-		res, err := tx.ExecContext(ctx, `
-INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
-VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
-			admin.TenantID, admin.Username, admin.DisplayName, admin.Role, admin.Role,
-			admin.PasswordHash, boolInt(admin.IsActive), unix(now))
-		if err != nil {
-			if isUniqueViolation(err) {
-				// Duplicate admin username: the transaction rolls
-				// back, so no partial tenant is left behind.
-				return ErrUsernameTaken
-			}
-			return fmt.Errorf("lite store: create tenant admin: %w", err)
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return err
-		}
-		admin.ID = id
-		var roleID int64
-		if err := tx.QueryRowContext(ctx,
-			"SELECT id FROM roles WHERE slug = ?", admin.Role).Scan(&roleID); err == nil {
-			admin.RoleID = &roleID
-		}
-		return nil
+		return insertTenantWithAdminTx(ctx, tx, t, admin)
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	return t, admin, nil
+}
+
+// insertTenantWithAdminTx inserts the tenant and its first admin on
+// tx. The admin's TenantID is forced to the new tenant (never nil,
+// so this path can never mint a super-admin — the DB CHECK backs
+// that), and a duplicate username fails the whole transaction, so
+// no partial tenant (or, in signup, snapshot plan) is left behind.
+// admin.Email is stored as given with email_verified = 0 (PR2:
+// collected unverified); "" stores NULL.
+func insertTenantWithAdminTx(ctx context.Context, tx *sql.Tx, t *Tenant, admin *User) error {
+	if t.ID == "" {
+		t.ID = newID("tnt")
+	}
+	now := time.Now().UTC()
+	t.CreatedAt = now
+	t.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO tenants (id, name, plan_id, expires_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Name, toNullString(t.PlanID), toUnixPtr(t.ExpiresAt),
+		unix(t.CreatedAt), unix(t.UpdatedAt)); err != nil {
+		return fmt.Errorf("lite store: create tenant: %w", err)
+	}
+	admin.TenantID = &t.ID
+	admin.CreatedAt = now
+	admin.EmailVerified = false
+	res, err := tx.ExecContext(ctx, `
+INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, email, email_verified, created_at)
+VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?, 0, ?)`,
+		admin.TenantID, admin.Username, admin.DisplayName, admin.Role, admin.Role,
+		admin.PasswordHash, boolInt(admin.IsActive), toNullString(admin.Email), unix(now))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrUsernameTaken
+		}
+		return fmt.Errorf("lite store: create tenant admin: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	admin.ID = id
+	var roleID int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT id FROM roles WHERE slug = ?", admin.Role).Scan(&roleID); err == nil {
+		admin.RoleID = &roleID
+	}
+	return nil
 }
 
 // GetTenant returns one tenant by ID, or ErrNotFound.
@@ -644,18 +706,14 @@ func (s *Store) assertNotLastActiveSuperAdmin(ctx context.Context, id int64) err
 // unscoped lookup used by session resolution (PR3): the row itself
 // carries its tenant_id, which is how the tenant is resolved.
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
-FROM users WHERE id = ?`, id))
+	return scanUser(s.db.QueryRowContext(ctx, "SELECT "+userColumns+" FROM users WHERE id = ?", id))
 }
 
 // GetUserByUsername returns a user by username (case-insensitive, Lite
 // semantics), or ErrNotFound. Unscoped by necessity: login looks the user
 // up before any tenant is known; the tenant comes from the returned row.
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
-FROM users WHERE username = ? COLLATE NOCASE`, username))
+	return scanUser(s.db.QueryRowContext(ctx, "SELECT "+userColumns+" FROM users WHERE username = ? COLLATE NOCASE", username))
 }
 
 // GetUserByIDScoped is THE tenant-scoped user getter (spec D16): it
@@ -663,16 +721,12 @@ FROM users WHERE username = ? COLLATE NOCASE`, username))
 // ErrNotFound otherwise — a tenant A caller asking for a tenant B user
 // gets the same answer as for a missing user (→ 404).
 func (s *Store) GetUserByIDScoped(ctx context.Context, tenantID string, id int64) (*User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
-FROM users WHERE id = ? AND tenant_id = ?`, id, tenantID))
+	return scanUser(s.db.QueryRowContext(ctx, "SELECT "+userColumns+" FROM users WHERE id = ? AND tenant_id = ?", id, tenantID))
 }
 
 // ListUsersByTenant returns the users of one tenant only.
 func (s *Store) ListUsersByTenant(ctx context.Context, tenantID string) ([]*User, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at
-FROM users WHERE tenant_id = ? ORDER BY username`, tenantID)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+userColumns+" FROM users WHERE tenant_id = ? ORDER BY username", tenantID)
 	if err != nil {
 		return nil, err
 	}
