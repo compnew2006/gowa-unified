@@ -9,7 +9,9 @@
 **gowa-unified is one team inbox for WhatsApp: one-to-one customer
 chats can be claimed or assigned to a teammate and tracked until
 they're closed — from your own server, in Arabic or English.
-Assignment is manual (there is no auto-assignment), and the queue
+Assignment is manual by default policy — no inbound auto-routing;
+replying to a pending chat can auto-claim it for the sender
+(`unassigned_reply_policy=auto_claim`, the default) — and the queue
 helps your team answer; it cannot guarantee that every customer
 gets a reply, or gets one on time.**
 
@@ -70,7 +72,8 @@ already know.
 No new app for your customers. No phone passed around the office — and
 a pending queue that shows, instead of hides, the chats still waiting
 for someone to pick them up. Picking them up is still up to your team:
-there is no auto-assignment and no reply-time guarantee.
+there is no inbound auto-routing and no reply-time guarantee
+(replying to a pending chat auto-claims it by default policy).
 
 ## How it works
 
@@ -78,8 +81,10 @@ there is no auto-assignment and no reply-time guarantee.
    your customers already message. Add more numbers or branches the same
    way; they all land in the same inbox.
 2. **Assign chats** — new one-to-one conversations wait in a pending
-   queue. Teammates claim chats, or a manager assigns them (manual
-   only; nothing is auto-assigned). Everyone can see who owns what,
+   queue. Teammates claim chats, a manager assigns them, or replying
+   to a pending chat auto-claims it for the sender (default
+   `auto_claim` policy; configurable). There is no inbound
+   auto-routing. Everyone can see who owns what,
    which makes duplicate or forgotten replies far less likely — not
    impossible.
 3. **Answer, track, close** — reply from the inbox (always from the right
@@ -95,8 +100,9 @@ there is no auto-assignment and no reply-time guarantee.
   conversation is tied to its account, so replies always leave from the
   right number.
 - 🙋 **Assignment & lifecycle** — Pending / Mine / Open / Closed tabs,
-  claim, assign, close, reopen. A one-to-one chat either has an owner
-  or is visibly waiting in the pending queue for one.
+  claim, assign, close, reopen. An open one-to-one chat either has an
+  owner or is visibly waiting in the pending queue for one; a closed
+  chat can be unowned until reopened (reopen can claim it).
 - 🕘 **Business hours & away replies** — set working-hour windows per
   number, with a delayed away reply outside them, so customers who write
   at midnight can get an automatic away message.
@@ -209,7 +215,7 @@ wrote to. You can also restrict each teammate to specific accounts.
 Only if you let them. Roles and custom permissions decide who sees and
 does what, and message snippets are hidden from agents **without**
 `chats:view_all` (supervisor view) for chats that aren't assigned to
-them. Supervisors and tenant admins see all snippets.
+them. Supervisors and tenant admins see all snippets on accounts they can access; an ordinary agent sees the full snippet only for their own open assigned chats.
 
 **How do we know a customer was actually answered — and happy?**
 Chats move through Pending → Open → Closed and can carry a named owner,
@@ -413,8 +419,10 @@ example values in `.env.example` are public.
   queries are tenant-scoped; cross-tenant access returns 404 (not
   403). Platform-level tables are the exception by design — `plans`,
   `tenants` themselves, the singleton `platform_trial_settings`, and
-  the global `roles`/`role_permissions` have no `tenant_id` and are
-  managed by the platform super-admin, not scoped to any tenant.
+  `roles.tenant_id` is nullable: NULL only for the seeded shared
+  roles; custom roles are tenant-owned and managed by that tenant's
+  users (not the platform super-admin exclusively), and
+  `role_permissions` follow their role.
 - Authentication: session login; first-run bootstrap creates the
   super-admin, gated by `ADMIN_PASSCODE` when set.
   `GET /api/auth/status` reports `initialized` and `setup_available`
@@ -468,12 +476,14 @@ Verified against the repository and GitHub on 2026-12-13:
   and `.../newsletters/directory`, `misc:channels.manage`). The
   remaining gap is narrower: channel follow/unfollow, channel
   info/messages, and live-updates subroutes are not registered in the
-  Lite API and answer 404.
-- Inbox tab filtering and tab counts are computed over the newest
-  1,000 chats per device (the chat-storage fetch cap). On a device
-  with more than that, older chats can fall outside a tab list/count
-  even though the overall total stays exact; group, channel, and
-  status rows are excluded from the inbox entirely (see above).
+  Lite API and answer 404 to authenticated callers (unauthenticated
+  requests get 401 first).
+- Group, channel, and status rows are excluded from the inbox
+  entirely, and the exclusion is applied while paging each source to
+  exhaustion (embedded pages of 1,000, remote gateway pages of 100),
+  so excluded rows cannot crowd older one-to-one chats out of a page;
+  totals and tab counts are computed from the one-to-one chats
+  actually seen, never from a gateway-reported total.
 - `APP_BASE_PATH` must stay empty in any deployment that includes the Lite
   UI (see [Configuration](#configuration); L-21). This is a Lite-layer
   defect, not a design choice: the embedded UI is built for the absolute
