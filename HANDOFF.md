@@ -501,3 +501,6 @@ Upstream v10 merged (#64). Scenario testing A/B/C round1 564/602, fixes S1–S9 
 
 ## 17. Landing four fixes (2026-12-14)
 - **DONE (Lite PR #18 merge 977022f, pin bb2d646; wasla PR #113 merge 90ce125, CI green, reviewer GO):** pricing cards show disk + plan-duration lines, trial limits show disk, signup short-password validation localized AR/EN (no native bubble), landing copy softened to code truth (no guaranteed assignment/timely reply, auto-claim qualified). UI-only — public API already returned `disk_quota_bytes`/`duration_days`. Instinct retest owed (8-item list in PR #113 body). Details in PROGRESS.md.
+
+## 18. Landing copy criterion-4 fix (2026-12-14)
+- **DONE (Lite PR #19 merge 5c46853, pin 5c46853; wasla PR #115 merge 8867c95, CI green):** neutral step title «استلم وعيّن الشاتات» / "Claim and assign chats" + conditional away-reply copy AR/EN (Instinct PR #113 criterion 4 partial fix). Instinct retest owed (5-item list in PR #115 body). Details in PROGRESS.md.
