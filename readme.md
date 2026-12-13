@@ -20,7 +20,7 @@ the original GOWA dashboard at `/gowa`.
 
 ## Project status
 
-As of 2026-12-12 (main @ `cee6f90`, Lite UI pin `b20154e`), the core queue
+As of 2026-12-12 (main @ `cee6f90`, Lite UI pin `5a1d334`), the core queue
 PR0-PR27 is complete and merged. The live ledger is [HANDOFF.md](./HANDOFF.md)
 (Arabic) and the full history is [PROGRESS.md](./PROGRESS.md).
 
@@ -189,7 +189,7 @@ where noted:
   `/api/admin`; tenant routes reject it by design (R20).
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with `go:embed`,
   built from the Gowa-Lite commit pinned in `scripts/rebuild-lite-ui.sh`
-  (currently `b20154e`). Edit the Gowa-Lite source and re-vendor with the script;
+  (currently `5a1d334`). Edit the Gowa-Lite source and re-vendor with the script;
   never patch the built assets.
 - `AppVersion` is `v0.0.1` (PR20). Release v0.0.1 is published on GitHub
   with binaries for macOS, Windows, and Linux.
