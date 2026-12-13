@@ -307,6 +307,10 @@ INSERT INTO roles (slug, name, description, is_system, is_default, created_at, u
 VALUES (?, ?, ?, 0, ?, ?, ?, ?)`,
 			slug, name, description, boolInt(isDefault), unix(now), unix(now), tenantID)
 		if err != nil {
+			if isUniqueViolation(err) {
+				// Name/slug race past the pre-check above.
+				return ErrRoleNameTaken
+			}
 			return fmt.Errorf("lite store: create role: %w", err)
 		}
 		id, err := res.LastInsertId()
@@ -383,6 +387,9 @@ func (s *Store) UpdateRole(ctx context.Context, tenantID string, id int64, patch
 		if _, err := tx.ExecContext(ctx, `
 UPDATE roles SET name = ?, description = ?, is_default = ?, updated_at = ? WHERE id = ?`,
 			nextName, nextDesc, boolInt(nextDefault), unix(time.Now().UTC()), id); err != nil {
+			if isUniqueViolation(err) {
+				return ErrRoleNameTaken
+			}
 			return fmt.Errorf("lite store: update role: %w", err)
 		}
 		if patch.Permissions != nil {
@@ -614,6 +621,46 @@ func NormalizeDeviceAccessEntries(ids []string) []DeviceAccessPair {
 		out = append(out, pair)
 	}
 	return out
+}
+
+// TenantOwnsDeviceGrant reports whether a device grant pair belongs
+// to the tenant (S7: grants are validated before they are stored, so
+// a cross-tenant or nonexistent id can never become live access if
+// that id is later created inside the tenant). A bare pair (empty
+// connection — the embedded form) matches the tenant's mapped
+// devices (tenant_devices) or any of its cached connection devices
+// (connection_devices, by canonical id, gateway id, or JID). A
+// scoped pair must match that connection's cached devices for the
+// tenant, or a mapped device paired with a gateway connection the
+// tenant owns (the cache may not have been refreshed yet).
+func (s *Store) TenantOwnsDeviceGrant(ctx context.Context, tenantID string, pair DeviceAccessPair) (bool, error) {
+	var n int
+	var err error
+	if pair.ConnectionID == "" {
+		err = s.db.QueryRowContext(ctx, `
+SELECT
+  (SELECT COUNT(*) FROM tenant_devices
+    WHERE tenant_id = ? AND device_id = ?)
++ (SELECT COUNT(*) FROM connection_devices
+    WHERE tenant_id = ? AND (device_id = ? OR gateway_device_id = ? OR jid = ?))`,
+			tenantID, pair.DeviceID,
+			tenantID, pair.DeviceID, pair.DeviceID, pair.DeviceID).Scan(&n)
+	} else {
+		err = s.db.QueryRowContext(ctx, `
+SELECT
+  (SELECT COUNT(*) FROM connection_devices
+    WHERE tenant_id = ? AND connection_id = ?
+      AND (device_id = ? OR gateway_device_id = ? OR jid = ?))
++ (SELECT COUNT(*) FROM tenant_devices td
+    JOIN gowa_connections gc ON gc.tenant_id = td.tenant_id AND gc.id = ?
+    WHERE td.tenant_id = ? AND td.device_id = ?)`,
+			tenantID, pair.ConnectionID, pair.DeviceID, pair.DeviceID, pair.DeviceID,
+			pair.ConnectionID, tenantID, pair.DeviceID).Scan(&n)
+	}
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // SetUserDeviceAccess replaces a user's device allow-list (tenant

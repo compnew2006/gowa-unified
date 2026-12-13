@@ -18,6 +18,11 @@ import (
 // one tenant, and a lookup under the wrong tenant answers ErrNotFound,
 // never another tenant's row.
 
+// ErrChatListNameTaken is returned when a user already has a chat
+// list with that name (UNIQUE(user_id, name) COLLATE NOCASE;
+// → 409 CHAT_LIST_NAME_TAKEN).
+var ErrChatListNameTaken = errors.New("lite store: chat list name already taken")
+
 // --- Chat lists ---
 
 // ChatList is one user chat list (Lite's ChatListSummary + owner).
@@ -40,6 +45,9 @@ INSERT INTO chat_lists (user_id, name, created_at, updated_at, tenant_id)
 VALUES (?, ?, ?, ?, ?)`,
 		userID, name, unix(now), unix(now), tenantID)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrChatListNameTaken
+		}
 		return nil, fmt.Errorf("lite store: create chat list: %w", err)
 	}
 	id, err := res.LastInsertId()

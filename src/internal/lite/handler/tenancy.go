@@ -13,6 +13,9 @@
 // service.ErrRoleNameTaken → 409 ROLE_NAME_TAKEN; service.ErrRoleInUse →
 // 409 ROLE_IN_USE; store.ErrUsernameTaken → 409 USERNAME_TAKEN;
 // store.ErrDeviceIDTaken → 409 DEVICE_ID_TAKEN (generic message);
+// store.ErrPlanInUse → 409 PLAN_IN_USE; store.ErrPlanNameTaken →
+// 409 PLAN_NAME_TAKEN; store.ErrChatListNameTaken →
+// 409 CHAT_LIST_NAME_TAKEN (S7 unique-conflict audit);
 // service.ErrSystemRoleProtected → 403 SYSTEM_ROLE_PROTECTED;
 // service.ErrPrivilegeEscalation → 403 PRIVILEGE_ESCALATION_FORBIDDEN;
 // service.ErrInvalidRole → 400 INVALID_ROLE;
@@ -116,6 +119,18 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.Is(err, store.ErrUsernameTaken):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "USERNAME_TAKEN", "message": store.ErrUsernameTaken.Error(),
+		})
+	case errors.Is(err, store.ErrPlanInUse):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "PLAN_IN_USE", "message": store.ErrPlanInUse.Error(),
+		})
+	case errors.Is(err, store.ErrPlanNameTaken):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "PLAN_NAME_TAKEN", "message": store.ErrPlanNameTaken.Error(),
+		})
+	case errors.Is(err, store.ErrChatListNameTaken):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "CHAT_LIST_NAME_TAKEN", "message": store.ErrChatListNameTaken.Error(),
 		})
 	case errors.Is(err, store.ErrDeviceIDTaken):
 		// Fixed generic message: identical same- and cross-tenant, no
