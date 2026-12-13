@@ -1,0 +1,130 @@
+package store_test
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"testing"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
+	"github.com/stretchr/testify/require"
+)
+
+// TestMigration016UpgradeOnExistingDB builds a pre-016 database shape
+// (migrations 1–15 recorded, plans in its migration-014 shape with a
+// live row), then opens it through OpenLiteDB: migration 016 must
+// apply, the existing plan must survive with display defaults
+// (hidden, no price), and trial settings must read as the seeded
+// defaults (disabled, 14 days, 1 device, 3 users, quotas 0 =
+// unlimited).
+func TestMigration016UpgradeOnExistingDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gowa-lite.db")
+	raw, err := sql.Open(sqlite.DriverName, "file:"+path)
+	require.NoError(t, err)
+	_, err = raw.Exec(`
+CREATE TABLE schema_migrations (
+  version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);
+CREATE TABLE plans (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  max_devices INTEGER NOT NULL DEFAULT 0 CHECK(max_devices >= 0),
+  max_users INTEGER NOT NULL DEFAULT 0 CHECK(max_users >= 0),
+  storage_quota_bytes INTEGER NOT NULL DEFAULT 0 CHECK(storage_quota_bytes >= 0),
+  duration_days INTEGER NOT NULL DEFAULT 0 CHECK(duration_days >= 0),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  disk_quota_bytes INTEGER NOT NULL DEFAULT 0 CHECK(disk_quota_bytes >= 0)
+);
+INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes,
+  duration_days, created_at, updated_at, disk_quota_bytes)
+VALUES ('plan_old', 'Legacy', 2, 5, 1073741824, 365, 1700000000, 1700000000, 0);`)
+	require.NoError(t, err)
+	for v := 1; v <= 15; v++ {
+		_, err = raw.Exec(
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'pre016', 1700000000)", v)
+		require.NoError(t, err)
+	}
+	require.NoError(t, raw.Close())
+
+	st, err := store.OpenLiteDB(path)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+
+	version, err := st.SchemaVersion(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 16, version)
+
+	plan, err := st.GetPlan(ctx, "plan_old")
+	require.NoError(t, err)
+	require.Equal(t, "Legacy", plan.Name)
+	require.Equal(t, 2, plan.MaxDevices)
+	require.Empty(t, plan.NameAR)
+	require.Empty(t, plan.NameEN)
+	require.Empty(t, plan.FeaturesAR)
+	require.Empty(t, plan.FeaturesEN)
+	require.Zero(t, plan.PriceAmount)
+	require.Empty(t, plan.PriceCurrency)
+	require.Empty(t, plan.PricePeriod)
+	require.False(t, plan.VisibleOnLanding)
+	require.Zero(t, plan.SortOrder)
+	require.False(t, plan.IsTrial)
+
+	ts, err := st.GetTrialSettings(ctx)
+	require.NoError(t, err)
+	require.False(t, ts.Enabled, "trial must default to disabled")
+	require.Equal(t, 14, ts.DurationDays)
+	require.Equal(t, 1, ts.MaxDevices)
+	require.Equal(t, 3, ts.MaxUsers)
+	require.Zero(t, ts.StorageQuotaBytes)
+	require.Zero(t, ts.DiskQuotaBytes)
+}
+
+// TestTrialSettingsUpdateAndSnapshotNonRetroactive pins spec
+// D-L4/D-L8: a snapshot plan freezes the terms at materialization;
+// later settings changes affect only future snapshots.
+func TestTrialSettingsUpdateAndSnapshotNonRetroactive(t *testing.T) {
+	st := openTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, st.UpdateTrialSettings(ctx, &store.TrialSettings{
+		Enabled: true, DurationDays: 14, MaxDevices: 1, MaxUsers: 3,
+		StorageQuotaBytes: 1 << 30, DiskQuotaBytes: 2 << 30,
+	}))
+	ts, err := st.GetTrialSettings(ctx)
+	require.NoError(t, err)
+	require.True(t, ts.Enabled)
+	require.Equal(t, 14, ts.DurationDays)
+
+	first, err := st.CreateTrialPlanSnapshot(ctx, ts)
+	require.NoError(t, err)
+	require.True(t, first.IsTrial)
+	require.False(t, first.VisibleOnLanding)
+	require.Equal(t, 1, first.MaxDevices)
+	require.Equal(t, 3, first.MaxUsers)
+	require.Equal(t, int64(1<<30), first.StorageQuotaBytes)
+	require.Equal(t, int64(2<<30), first.DiskQuotaBytes)
+	require.Equal(t, 14, first.DurationDays)
+
+	// Owner changes the offer: existing snapshot must not move.
+	require.NoError(t, st.UpdateTrialSettings(ctx, &store.TrialSettings{
+		Enabled: true, DurationDays: 30, MaxDevices: 5, MaxUsers: 10,
+	}))
+	again, err := st.GetPlan(ctx, first.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, again.MaxDevices, "settings change retroactively changed an existing trial plan")
+	require.Equal(t, 3, again.MaxUsers)
+	require.Equal(t, 14, again.DurationDays)
+	require.Equal(t, int64(1<<30), again.StorageQuotaBytes)
+
+	// A new snapshot picks up the new terms, with a distinct row/name.
+	ts2, err := st.GetTrialSettings(ctx)
+	require.NoError(t, err)
+	second, err := st.CreateTrialPlanSnapshot(ctx, ts2)
+	require.NoError(t, err)
+	require.NotEqual(t, first.ID, second.ID)
+	require.NotEqual(t, first.Name, second.Name)
+	require.Equal(t, 5, second.MaxDevices)
+	require.Equal(t, 30, second.DurationDays)
+}

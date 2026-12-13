@@ -1148,6 +1148,56 @@ CREATE INDEX IF NOT EXISTS idx_ingest_dropped_events_tenant_id
   ON ingest_dropped_events(tenant_id, id DESC);
 `,
 	},
+	{
+		version: 16,
+		name:    "016_landing_plans_trial",
+		sql: `
+-- Landing PR1 (spec D-L3/D-L4): plan display fields for the public
+-- pricing table + platform trial settings. Existing Name stays the
+-- internal/admin name; display falls back to whichever language is
+-- filled. price_amount is INTEGER MINOR units (halalas/cents:
+-- 14900 = 149.00) so money never floats; price_currency is a short
+-- display code (SAR/EGP/USD, service-capped); price_period '' means
+-- unset (internal/free plans), else month/year/once. Defaults keep
+-- every existing plan hidden from the landing page.
+ALTER TABLE plans ADD COLUMN name_ar TEXT NOT NULL DEFAULT '';
+ALTER TABLE plans ADD COLUMN name_en TEXT NOT NULL DEFAULT '';
+ALTER TABLE plans ADD COLUMN features_ar TEXT NOT NULL DEFAULT '';
+ALTER TABLE plans ADD COLUMN features_en TEXT NOT NULL DEFAULT '';
+ALTER TABLE plans ADD COLUMN price_amount INTEGER NOT NULL DEFAULT 0
+  CHECK(price_amount >= 0);
+ALTER TABLE plans ADD COLUMN price_currency TEXT NOT NULL DEFAULT '';
+ALTER TABLE plans ADD COLUMN price_period TEXT NOT NULL DEFAULT ''
+  CHECK(price_period IN ('', 'month', 'year', 'once'));
+ALTER TABLE plans ADD COLUMN visible_on_landing INTEGER NOT NULL DEFAULT 0
+  CHECK(visible_on_landing IN (0, 1));
+ALTER TABLE plans ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0
+  CHECK(sort_order >= 0);
+ALTER TABLE plans ADD COLUMN is_trial INTEGER NOT NULL DEFAULT 0
+  CHECK(is_trial IN (0, 1));
+
+-- Platform trial settings (spec D-L4): exactly one row (id = 1),
+-- super-admin only via /api/admin. Not the per-tenant settings KV
+-- (tenant_id NOT NULL FK tenants — a sentinel would need a fake
+-- tenant). Quota 0 = unlimited, the existing plan convention.
+-- Defaults: trial DISABLED until the owner configures it, 14 days,
+-- 1 device, 3 users, storage/disk unlimited (0).
+CREATE TABLE IF NOT EXISTS platform_trial_settings (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+  duration_days INTEGER NOT NULL DEFAULT 14 CHECK(duration_days >= 0),
+  max_devices INTEGER NOT NULL DEFAULT 1 CHECK(max_devices >= 0),
+  max_users INTEGER NOT NULL DEFAULT 3 CHECK(max_users >= 0),
+  storage_quota_bytes INTEGER NOT NULL DEFAULT 0
+    CHECK(storage_quota_bytes >= 0),
+  disk_quota_bytes INTEGER NOT NULL DEFAULT 0
+    CHECK(disk_quota_bytes >= 0),
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO platform_trial_settings (id, updated_at)
+VALUES (1, strftime('%s','now'));
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending

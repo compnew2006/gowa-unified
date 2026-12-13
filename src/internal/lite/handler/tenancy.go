@@ -284,15 +284,52 @@ type planResponse struct {
 	StorageQuotaBytes int64  `json:"storage_quota_bytes"`
 	DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
 	DurationDays      int    `json:"duration_days"`
-	CreatedAt         string `json:"created_at"`
-	UpdatedAt         string `json:"updated_at"`
+	// Landing display fields (migration 016, spec D-L3).
+	// PriceAmount is integer minor units (14900 = 149.00).
+	NameAR           string `json:"name_ar"`
+	NameEN           string `json:"name_en"`
+	FeaturesAR       string `json:"features_ar"`
+	FeaturesEN       string `json:"features_en"`
+	PriceAmount      int64  `json:"price_amount"`
+	PriceCurrency    string `json:"price_currency"`
+	PricePeriod      string `json:"price_period"`
+	VisibleOnLanding bool   `json:"visible_on_landing"`
+	SortOrder        int    `json:"sort_order"`
+	IsTrial          bool   `json:"is_trial"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 func toPlanResponse(p *store.Plan) planResponse {
 	return planResponse{
 		ID: p.ID, Name: p.Name, MaxDevices: p.MaxDevices, MaxUsers: p.MaxUsers,
 		StorageQuotaBytes: p.StorageQuotaBytes, DiskQuotaBytes: p.DiskQuotaBytes, DurationDays: p.DurationDays,
+		NameAR: p.NameAR, NameEN: p.NameEN, FeaturesAR: p.FeaturesAR, FeaturesEN: p.FeaturesEN,
+		PriceAmount: p.PriceAmount, PriceCurrency: p.PriceCurrency, PricePeriod: p.PricePeriod,
+		VisibleOnLanding: p.VisibleOnLanding, SortOrder: p.SortOrder, IsTrial: p.IsTrial,
 		CreatedAt: formatTime(p.CreatedAt), UpdatedAt: formatTime(p.UpdatedAt),
+	}
+}
+
+// trialSettingsResponse is the platform trial terms (spec D-L4),
+// super-admin only via /api/admin/trial-settings. Quota 0 =
+// unlimited, the existing plan convention.
+type trialSettingsResponse struct {
+	Enabled           bool   `json:"enabled"`
+	DurationDays      int    `json:"duration_days"`
+	MaxDevices        int    `json:"max_devices"`
+	MaxUsers          int    `json:"max_users"`
+	StorageQuotaBytes int64  `json:"storage_quota_bytes"`
+	DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+func toTrialSettingsResponse(ts *store.TrialSettings) trialSettingsResponse {
+	return trialSettingsResponse{
+		Enabled: ts.Enabled, DurationDays: ts.DurationDays,
+		MaxDevices: ts.MaxDevices, MaxUsers: ts.MaxUsers,
+		StorageQuotaBytes: ts.StorageQuotaBytes, DiskQuotaBytes: ts.DiskQuotaBytes,
+		UpdatedAt: formatTime(ts.UpdatedAt),
 	}
 }
 
