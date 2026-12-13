@@ -133,7 +133,11 @@ there is no inbound auto-routing and no reply-time guarantee
   you today.
 - 🔐 **Roles & permissions** — super-admin, tenant admin, manager, and
   agent roles, plus custom roles with a permission matrix and per-user
-  restriction to specific accounts. Agents **without** `chats:view_all`
+  restriction to specific accounts. That restriction is enforced for
+  assignment eligibility (who a chat can be assigned to, and the
+  assignable-agents list), self-claim/auto-claim/reopen-claim, the
+  groups list, and analytics scoping — it does **not** filter the
+  chat list itself (see the FAQ below). Agents **without** `chats:view_all`
   (supervisor view) don't even see message snippets for chats that
   aren't assigned to them; supervisors and tenant admins do.
 
@@ -154,7 +158,7 @@ there is no inbound auto-routing and no reply-time guarantee
 | 🎧 **A support or sales team** sharing one number | Chats can have a named owner; the pending queue is visible; duplicate and forgotten replies get much rarer. |
 | 🏥 **A clinic or practice** | Reception answers from one inbox instead of a personal phone; chats are assigned, noted, and rated after closing. |
 | 🛍️ **A shop or online seller** | Orders and questions stop getting buried; canned replies and scheduled messages handle the repetitive parts. |
-| 🏢 **A multi-branch business** | One number per branch, one inbox for all of them — with per-user access restricted to the branches they serve. |
+| 🏢 **A multi-branch business** | One number per branch, one inbox for all of them — with per-user assignment and claiming restricted to the branches they serve. |
 | 🤝 **An agency** running WhatsApp for clients | Each client is an isolated tenant with its own users, numbers, plan, and quota — see below. |
 
 ## Built to run as a service — or just for your own team
@@ -214,7 +218,11 @@ the shared inbox.
 **Can we use more than one number or branch?**
 Yes. Link several accounts and they share one inbox with a per-account
 filter; each reply automatically leaves from the number the customer
-wrote to. You can also restrict each teammate to specific accounts.
+wrote to. You can also restrict each teammate to specific accounts:
+the restriction governs who chats can be assigned to (and the
+assignable-agents list), self-claim/auto-claim/reopen-claim, the
+groups list, and analytics scoping. It does not filter the chat
+list itself — see the next question.
 
 **Can everyone see every chat?**
 The chat list itself is tenant-scoped, not filtered per teammate by

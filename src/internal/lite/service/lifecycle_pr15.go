@@ -237,7 +237,13 @@ func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, use
 		return err
 	}
 	supervisor := hasSupervisorView(user)
-	canAssign := HasPermission(user, "chats:assign")
+	// Auto-claim / reopen-claim honour the per-user account
+	// restriction like ClaimChat: a restricted sender is not
+	// claimed onto an account outside their allow-list (the chat
+	// stays/reopens to pending; the send itself is still governed
+	// by the policy below).
+	canAssign := HasPermission(user, "chats:assign") &&
+		deviceGrantAllows(user, connID, storageID)
 	canClose := HasPermission(user, "chats:close")
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()
