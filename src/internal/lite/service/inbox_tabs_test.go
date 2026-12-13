@@ -167,6 +167,23 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	require.Equal(t, map[string]int{"all": 9, "pending": 4, "me": 2, "open": 2, "closed": 1},
 		res.TabCounts, "agent1 counts")
 
+	// P0-1: lifecycle summary rides the list rows (embedded +
+	// remote); no-row chats omit it (UI pending default).
+	for _, c := range res.Data {
+		switch c.JID {
+		case inboxChatA1, remoteOpenMine:
+			require.NotNil(t, c.Lifecycle, c.JID)
+			require.Equal(t, "open", c.Lifecycle.Status, c.JID)
+			require.NotNil(t, c.Lifecycle.AssignedUserID, c.JID)
+			require.Equal(t, agent1.ID, *c.Lifecycle.AssignedUserID, c.JID)
+		case chatClosedByAgent:
+			require.NotNil(t, c.Lifecycle, c.JID)
+			require.Equal(t, "closed", c.Lifecycle.Status, c.JID)
+		case chatPendingNoRow, remotePending:
+			require.Nil(t, c.Lifecycle, c.JID)
+		}
+	}
+
 	res = list(agent1Sess, service.ChatListQuery{})
 	require.Len(t, res.Data, 9, "no tab = all")
 	require.Equal(t, 4, res.TabCounts["pending"], "counts correct on the default list too")

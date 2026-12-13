@@ -125,6 +125,40 @@ type UnifiedChat struct {
 	IsMuted      bool    `json:"is_muted"`
 	MutedUntilMs int64   `json:"muted_until_ms"`
 	ListIDs      []int64 `json:"list_ids"`
+	// Lifecycle is the chat's assignment summary (Lite
+	// ChatAssignmentSummary); omitted when the chat has no
+	// assignment row — the UI reads that as pending
+	// (chat.lifecycle?.status ?? 'pending').
+	Lifecycle *ChatAssignmentSummary `json:"lifecycle,omitempty"`
+}
+
+// ChatAssignmentSummary mirrors Lite's ChatAssignmentSummary
+// (src/api/contracts/chats.ts) exactly: the row lifecycle badge
+// reads status + assigned/closed-by names from it.
+type ChatAssignmentSummary struct {
+	Status           string     `json:"status"`
+	AssignedUserID   *int64     `json:"assigned_user_id"`
+	AssignedUserName *string    `json:"assigned_user_name"`
+	ClosedByID       *int64     `json:"closed_by_id"`
+	ClosedByName     *string    `json:"closed_by_name"`
+	ClosedAt         *time.Time `json:"closed_at"`
+	CloseReason      string     `json:"close_reason"`
+}
+
+// lifecycleSummary projects a loaded assignment row onto the list
+// contract; nil (no row) stays nil so the field is omitted and the
+// UI's pending default applies. Zero extra queries: assignments are
+// already batched in chatEnrichment for tabs/redaction.
+func lifecycleSummary(a *store.ChatAssignment) *ChatAssignmentSummary {
+	if a == nil {
+		return nil
+	}
+	return &ChatAssignmentSummary{
+		Status: a.Status, AssignedUserID: a.AssignedUserID,
+		AssignedUserName: a.AssignedUserName, ClosedByID: a.ClosedByID,
+		ClosedByName: a.ClosedByName, ClosedAt: a.ClosedAt,
+		CloseReason: a.CloseReason,
+	}
 }
 
 // ChatsPagination is the page window of the unified chat list
@@ -730,6 +764,7 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 		JID: row.JID, Name: row.Name, Archived: row.Archived,
 		LastMessageTime: row.LastMessageTime.UTC().Format(time.RFC3339),
 		ListIDs:         e.lists[row.JID],
+		Lifecycle:       lifecycleSummary(e.assignments[row.JID]),
 	}
 	if c.ListIDs == nil {
 		c.ListIDs = []int64{}
@@ -772,6 +807,7 @@ func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatIn
 		JID: info.JID, Name: info.Name, Archived: info.Archived,
 		LastMessageTime: info.LastMessageTime,
 		ListIDs:         e.lists[info.JID],
+		Lifecycle:       lifecycleSummary(e.assignments[info.JID]),
 	}
 	if c.ListIDs == nil {
 		c.ListIDs = []int64{}
