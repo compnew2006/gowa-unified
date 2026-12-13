@@ -241,6 +241,11 @@ func TestAdoptMissingJIDAfterLogoutOtherTenantBlocked(t *testing.T) {
 	require.NoError(t, err)
 
 	logoutMockDevice(mock)
+	// Owner's routine device list after logout must not erase the
+	// gateway-id→JID cache link the claim depends on.
+	listA, _, err := svc.ListDevices(ctxA)
+	require.NoError(t, err)
+	require.Len(t, listA, 1)
 	connB := mustRemoteConnection(t, st, ctxB, mock, "Remote B")
 
 	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, "")
