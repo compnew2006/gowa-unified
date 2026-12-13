@@ -125,7 +125,8 @@ type UnifiedChat struct {
 	Archived          bool   `json:"archived"`
 	// S5: pin/block state from chat_device_states (Lite UnifiedChat
 	// is_pinned/pinned_at_ms/is_blocked) — the UI's pin badge,
-	// pinned-first sort, blocked badge and pin/unpin menu state.
+	// blocked badge and pin/unpin menu state. Pinned-first ordering
+	// is this service's sort (below), not a UI re-sort.
 	IsPinned     bool    `json:"is_pinned"`
 	PinnedAtMs   int64   `json:"pinned_at_ms"`
 	IsBlocked    bool    `json:"is_blocked"`
@@ -427,6 +428,11 @@ func clampChatLimit(limit int) int {
 // applies, so the list never shows text the conversation view would
 // redact.
 //
+// Order (Instinct PR #97): pinned first (pinned_at_ms desc), then
+// parsed last-message instant desc, deterministic tie-break —
+// decided here before pagination, single-page and multi-page alike;
+// the UI preserves this order and never re-sorts.
+//
 // Search + chips (chats-list audit P1-6): search matches name or
 // phone digits in this scan (chatSearch — no GOWA SQL, D30);
 // unread_only/favourites_only are server filters intersecting
@@ -688,7 +694,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		// corrected by the drop count below). The cost is bounded
 		// by the matching set and paid only with the chip on —
 		// the same enrichment the capped list already runs.
-		if !q.UnreadOnly && *collected >= fetchLimit {
+		// Pinned chats are likewise exempt from the cap (pin state
+		// is batched before the scan): pinned-first is global, so
+		// a pinned chat older than the collected window must still
+		// lead the first page instead of surfacing only when the
+		// walk reaches it (Instinct PR #97).
+		if !q.UnreadOnly && *collected >= fetchLimit && !e.states[jid].IsPinned {
 			return false
 		}
 		*collected++
@@ -819,11 +830,19 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		}
 	}
 
-	// Newest first across devices, with a unique tie-break after
+	// Pinned first (most-recently-pinned first among pinned), then
+	// newest first across devices, with a unique tie-break after
 	// the timestamp (connection, device, JID — together unique per
 	// chat): equal-time chats must page in one deterministic order
 	// regardless of source/device iteration order, or size-N
 	// pagination can repeat or skip rows between pages.
+	// Pinned-first used to be a UI re-sort applied only when merging
+	// pages (Instinct PR #97): pinned chats sat below unpinned ones
+	// on a single page and rose only after «load more», and the UI's
+	// Date parsing diverged from this order (naive gateway times
+	// read as local, whitespace-padded nanoseconds unparseable).
+	// The order is decided here, before pagination; the UI preserves
+	// it exactly.
 	// Compare parsed instants, not strings (chats-list audit P1-5):
 	// embedded rows render RFC3339 UTC ("…T08:00:00Z") while a
 	// remote gateway renders its own local offset
@@ -835,6 +854,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	}
 	sort.SliceStable(chats, func(i, j int) bool {
 		a, b := chats[i].chat, chats[j].chat
+		if a.IsPinned != b.IsPinned {
+			return a.IsPinned
+		}
+		if a.IsPinned && a.PinnedAtMs != b.PinnedAtMs {
+			return a.PinnedAtMs > b.PinnedAtMs
+		}
 		if !chats[i].sortTime.Equal(chats[j].sortTime) {
 			return chats[i].sortTime.After(chats[j].sortTime)
 		}
