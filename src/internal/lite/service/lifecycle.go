@@ -305,11 +305,18 @@ func isLifecycleChat(chatJID string) bool {
 }
 
 // isExcludedFromUnifiedChats is Lite's isExcludedFromUnifiedChats
-// (shared/whatsapp-identity.ts:13): groups, newsletters and
-// status@broadcast never enter the #/chats inbox — groups live in
-// #/groups only. Same JID set as isLifecycleChat's complement.
+// (shared/whatsapp-identity.ts:13) extended with the system chats
+// (chats-list audit P0-3): groups, newsletters, status@broadcast,
+// Meta's official PSA chat (0@s.whatsapp.net, whatsmeow
+// types.PSAJID), every broadcast list (@broadcast,
+// types.BroadcastServer) and bot chats (@bot, types.BotServer —
+// Meta AI/Muse) never enter the #/chats inbox — groups live in
+// #/groups only, and system chats are not customers. The PSA
+// match is exact, so a normal number starting with 0 stays.
 func isExcludedFromUnifiedChats(chatJID string) bool {
-	return !isLifecycleChat(chatJID)
+	jid := strings.ToLower(strings.TrimSpace(chatJID))
+	return !isLifecycleChat(jid) || jid == "0@s.whatsapp.net" ||
+		strings.HasSuffix(jid, "@broadcast") || strings.HasSuffix(jid, "@bot")
 }
 
 // isIndividualChat is Lite's queueChatCloseRating JID check: a

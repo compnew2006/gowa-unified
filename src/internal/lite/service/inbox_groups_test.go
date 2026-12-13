@@ -444,3 +444,135 @@ func TestListChatsMixedExcludedSameTimestampPagination(t *testing.T) {
 	}
 	require.Equal(t, want, walked, "each DM exactly once, deterministic tie-break order")
 }
+
+// Chats-list audit P0-3 (2026-12-13): Meta's official PSA chat
+// (0@s.whatsapp.net, whatsmeow types.PSAJID), broadcast lists
+// (any @broadcast, types.BroadcastServer — status@broadcast was
+// already excluded) and bot chats (any @bot, types.BotServer —
+// Meta AI/Muse, types.NewMetaAIJID/MuseJID) entered #/chats as
+// pending customers, inflating total/tab_counts on embedded and
+// remote devices alike. They are system chats, not customers:
+// excluded at read time like groups, so existing rows heal with
+// no cleanup. A normal DM whose number merely starts with 0 is
+// unaffected (exact PSA match, not a prefix).
+func TestListChatsExcludesSystemChatsPSABroadcastBot(t *testing.T) {
+	env := newInboxEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	const (
+		psa         = "0@s.whatsapp.net"
+		broadcast   = "1700000000@broadcast"
+		bot         = "867051314767696@bot"
+		nearMissDM  = "0123456789@s.whatsapp.net"
+		remotePSA   = "0@s.whatsapp.net"
+		remoteBcast = "1700000001@broadcast"
+		remoteBot   = "1807055946647697@bot"
+		remoteDM    = "10000000009@s.whatsapp.net"
+		remoteDev   = "966500000002@s.whatsapp.net"
+	)
+	seed := func(deviceID, jid, name string) {
+		require.NoError(t, env.repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: deviceID, JID: jid, Name: name,
+			LastMessageTime: now, CreatedAt: now, UpdatedAt: now,
+		}))
+	}
+	seed(inboxDevA, psa, "Meta Official")
+	seed(inboxDevA, broadcast, "Broadcast List")
+	seed(inboxDevA, bot, "Meta AI")
+	seed(inboxDevA, nearMissDM, "Zero Prefix Customer")
+	// Same system rows on B's device for the cross-tenant check.
+	seed(inboxDevB, psa, "Meta Official")
+	seed(inboxDevB, broadcast, "Broadcast List")
+	seed(inboxDevB, bot, "Meta AI")
+	// Even a (legacy/direct-DB) assignment row on the PSA chat must
+	// not pull it into the inbox or the me/open counts.
+	_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+		&store.ChatAssignment{
+			ConnectionID: "", DeviceID: inboxDevA, ChatJID: psa,
+			Status: "open", AssignedUserID: &env.userA.ID,
+		},
+		&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
+	require.NoError(t, err)
+
+	// Remote gateway reporting the same system chats + one DM.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{
+			{"id": "remote-2", "phone_number": "966500000002", "state": "logged_in",
+				"jid": remoteDev, "created_at": "2026-12-11T00:00:00Z"},
+		}))
+	})
+	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})
+	})
+	mux.HandleFunc("/chats", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("search") != "" { // no remote hit for the search below
+			writeGowaEnvelope(w, map[string]any{
+				"data":       []map[string]any{},
+				"pagination": map[string]any{"limit": 100, "offset": 0, "total": 0},
+			})
+			return
+		}
+		writeGowaEnvelope(w, map[string]any{
+			"data": []map[string]any{
+				{"jid": remotePSA, "name": "Meta Official", "last_message_time": "2026-12-11T10:00:00Z", "archived": false},
+				{"jid": remoteBcast, "name": "Broadcast List", "last_message_time": "2026-12-11T10:00:00Z", "archived": false},
+				{"jid": remoteBot, "name": "Muse", "last_message_time": "2026-12-11T10:00:00Z", "archived": false},
+				{"jid": remoteDM, "name": "Remote DM", "last_message_time": "2026-12-11T09:00:00Z", "archived": false},
+			},
+			"pagination": map[string]any{"limit": 100, "offset": 0, "total": 4},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	_, err = env.gateways.CreateConnection(env.ctxA, service.GatewayConnectionInput{
+		Name: "Remote", URL: srv.URL, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.st.MapDevice(ctx, remoteDev, env.tenantA.ID, "Remote 2"))
+
+	jidsOf := func(res *service.UnifiedChatsResult) []string {
+		out := []string{}
+		for _, c := range res.Data {
+			out = append(out, c.JID)
+		}
+		return out
+	}
+	// A universe: embedded DMs A1+A2+near-miss, remote DM. System
+	// chats nowhere, in any tab, counted nowhere.
+	for _, tab := range []string{"", "all", "pending", "me", "open", "closed"} {
+		res, err := env.svc.ListChats(env.ctxA, env.sessionA(),
+			service.ChatListQuery{Limit: 100, Tab: tab})
+		require.NoError(t, err)
+		for _, excluded := range []string{psa, broadcast, bot, remoteBcast, remoteBot} {
+			require.NotContains(t, jidsOf(res), excluded, "tab=%q", tab)
+		}
+		require.Equal(t,
+			map[string]int{"all": 4, "pending": 4, "me": 0, "open": 0, "closed": 0},
+			res.TabCounts, "tab=%q counts exclude system chats everywhere", tab)
+	}
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100})
+	require.NoError(t, err)
+	require.ElementsMatch(t,
+		[]string{inboxChatA1, inboxChatA2, nearMissDM, remoteDM}, jidsOf(res),
+		"normal DMs embedded+remote still listed")
+	require.Equal(t, 4, res.Total)
+	require.Equal(t, 4, res.Pagination.Total)
+	// Search must not resurrect a system chat either.
+	res, err = env.svc.ListChats(env.ctxA, env.sessionA(),
+		service.ChatListQuery{Limit: 100, Search: "Meta"})
+	require.NoError(t, err)
+	require.Empty(t, res.Data)
+	require.Equal(t, 0, res.TabCounts["all"])
+
+	// Cross-tenant: B sees only its DM; its system chats are
+	// excluded too and A's never leak into B's counts.
+	resB, err := env.svc.ListChats(env.ctxB, env.sessionB(), service.ChatListQuery{Limit: 100})
+	require.NoError(t, err)
+	require.Equal(t, []string{inboxChatB1}, jidsOf(resB))
+	require.Equal(t, 1, resB.Total)
+	require.Equal(t,
+		map[string]int{"all": 1, "pending": 1, "me": 0, "open": 0, "closed": 0},
+		resB.TabCounts)
+}

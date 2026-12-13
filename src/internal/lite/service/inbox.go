@@ -343,7 +343,8 @@ func clampChatLimit(limit int) int {
 // (search/has_media applied, tab/assigned/list not), with all = the
 // true DM total across devices.
 //
-// Groups/newsletters/status never enter the inbox (Lite
+// Groups/newsletters/status and system chats (PSA, broadcast
+// lists, bots) never enter the inbox (Lite
 // isExcludedFromUnifiedChats, unified-chats-fetch.ts:131): they are
 // dropped at read time, so rows already in the chat storage / a
 // remote gateway heal without cleanup. A group can never hold an
