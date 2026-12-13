@@ -133,7 +133,11 @@ there is no inbound auto-routing and no reply-time guarantee
   you today.
 - 🔐 **Roles & permissions** — super-admin, tenant admin, manager, and
   agent roles, plus custom roles with a permission matrix and per-user
-  restriction to specific accounts. Agents **without** `chats:view_all`
+  restriction to specific accounts. That restriction is enforced for
+  assignment eligibility (who a chat can be assigned to, and the
+  assignable-agents list), self-claim/auto-claim/reopen-claim, the
+  groups list, and analytics scoping — it does **not** filter the
+  chat list itself (see the FAQ below). Agents **without** `chats:view_all`
   (supervisor view) don't even see message snippets for chats that
   aren't assigned to them; supervisors and tenant admins do.
 
@@ -214,7 +218,11 @@ the shared inbox.
 **Can we use more than one number or branch?**
 Yes. Link several accounts and they share one inbox with a per-account
 filter; each reply automatically leaves from the number the customer
-wrote to. You can also restrict each teammate to specific accounts.
+wrote to. You can also restrict each teammate to specific accounts:
+the restriction governs who chats can be assigned to (and the
+assignable-agents list), self-claim/auto-claim/reopen-claim, the
+groups list, and analytics scoping. It does not filter the chat
+list itself — see the next question.
 
 **Can everyone see every chat?**
 The chat list itself is tenant-scoped, not filtered per teammate by

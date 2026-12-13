@@ -523,6 +523,14 @@ func (s *LifecycleService) ClaimChat(ctx context.Context, user *store.SessionUse
 	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
 		return nil, err
 	}
+	// The per-user account restriction binds self-claim too, not
+	// just assignment: a restricted agent may only claim chats on
+	// accounts granted to them (empty allow-list = unrestricted,
+	// no supervisor bypass over an explicit restriction — same
+	// rule as assertTargetCanUseDevice).
+	if !deviceGrantAllows(user, connID, storageID) {
+		return nil, ErrForbidden
+	}
 	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
 	if err != nil {
 		return nil, err
@@ -879,7 +887,10 @@ func (s *LifecycleService) ReopenChat(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	now := time.Now().UTC()
-	shouldClaim := opts.AssignToSelf && HasPermission(user, "chats:assign")
+	// Assign-to-self honours the account restriction like ClaimChat:
+	// a restricted agent reopens to pending instead of claiming.
+	shouldClaim := opts.AssignToSelf && HasPermission(user, "chats:assign") &&
+		deviceGrantAllows(user, connID, storageID)
 	assignment := &store.ChatAssignment{
 		ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
 		Status:         "pending",
