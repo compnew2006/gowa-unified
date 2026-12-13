@@ -215,3 +215,97 @@ func TestAdoptSuperAdminRejected(t *testing.T) {
 	_, _, err = svc.ListUnadoptedDevices(superCtx, "")
 	require.ErrorAs(t, err, &valErr)
 }
+
+// logoutMockDevice flips the fake gateway to the post-logout listing:
+// the same slot, but GOWA reports no JID for an unpaired slot
+// (device_instance.go Identity), so canonical falls back to the slot id.
+func logoutMockDevice(mock *mockGowaServer) {
+	mock.devices = []map[string]any{
+		{"id": "remote-1", "state": "logged_out", "created_at": "2026-12-11T00:00:00Z"},
+	}
+}
+
+func TestAdoptMissingJIDAfterLogoutOtherTenantBlocked(t *testing.T) {
+	// Cross-tenant leak test (mandatory): A adopts the device while
+	// paired (mapped under its JID); after logout the gateway lists
+	// the slot with JID="". B, with its own connection to the same
+	// gateway, must neither discover it nor adopt it under the slot
+	// id — the cache-resolved JID mapping still claims it.
+	mock := newMockGowaServer(t)
+	st := openTestStore(t)
+	ctxA, tenantA := testTenantCtx(t, st, 0)
+	ctxB, tenantB := testTenantCtx(t, st, 0)
+	svc := testDeviceService(t, st, newFakeDeviceUsecase())
+	connA := mustRemoteConnection(t, st, ctxA, mock, "Remote A")
+	_, _, err := svc.AdoptDevice(ctxA, connA, "remote-1", "Sales line")
+	require.NoError(t, err)
+
+	logoutMockDevice(mock)
+	connB := mustRemoteConnection(t, st, ctxB, mock, "Remote B")
+
+	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, "")
+	require.NoError(t, err)
+	require.Empty(t, unadopted, "a JID-mapped device listed without its JID must not surface in another tenant's discovery")
+
+	_, _, err = svc.AdoptDevice(ctxB, connB, "remote-1", "")
+	require.ErrorIs(t, err, store.ErrDeviceIDTaken)
+	require.NotContains(t, err.Error(), tenantA.ID)
+	require.NotContains(t, err.Error(), "Sales line")
+	require.NotContains(t, err.Error(), adoptJID)
+
+	// Mapping untouched: still A's under the JID, no slot mapping,
+	// and B holds nothing.
+	owner, err := st.GetDeviceTenant(context.Background(), adoptJID)
+	require.NoError(t, err)
+	require.Equal(t, tenantA.ID, owner)
+	_, err = st.GetDeviceTenant(context.Background(), "remote-1")
+	require.ErrorIs(t, err, store.ErrNotFound, "no competing slot mapping may be created")
+	n, err := st.CountDevicesByTenant(context.Background(), tenantB.ID)
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	listB, _, err := svc.ListDevices(ctxB)
+	require.NoError(t, err)
+	require.Empty(t, listB)
+}
+
+func TestAdoptMissingJIDOwnerReAdoptIsIdempotent(t *testing.T) {
+	// Owner re-adopt in the JID-absent state returns the existing
+	// JID-mapped device: already=true, one mapping, quota unchanged
+	// (max_devices=1 proves no second charge), alias preserved.
+	mock := newMockGowaServer(t)
+	st := openTestStore(t)
+	ctx, tenant := testTenantCtx(t, st, 1)
+	svc := testDeviceService(t, st, newFakeDeviceUsecase())
+	connID := mustRemoteConnection(t, st, ctx, mock, "Remote")
+
+	_, already, err := svc.AdoptDevice(ctx, connID, "remote-1", "Sales line")
+	require.NoError(t, err)
+	require.False(t, already)
+
+	logoutMockDevice(mock)
+
+	// Own discovery hides it too (already adopted).
+	unadopted, _, err := svc.ListUnadoptedDevices(ctx, connID)
+	require.NoError(t, err)
+	require.Empty(t, unadopted)
+
+	again, already, err := svc.AdoptDevice(ctx, connID, "remote-1", "")
+	require.NoError(t, err)
+	require.True(t, already)
+	require.Equal(t, adoptJID, again.ID, "existing JID mapping is returned, not a new slot device")
+	require.Equal(t, adoptJID, again.JID)
+	require.Equal(t, "remote-1", again.GatewayDeviceID)
+	require.Equal(t, "Sales line", again.Alias)
+
+	n, err := st.CountDevicesByTenant(context.Background(), tenant.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "exactly one mapping")
+	_, err = st.GetDeviceTenant(context.Background(), "remote-1")
+	require.ErrorIs(t, err, store.ErrNotFound, "no second mapping under the slot id")
+	cached, err := st.ListConnectionDevices(context.Background(), tenant.ID, connID)
+	require.NoError(t, err)
+	require.Len(t, cached, 1)
+	require.Equal(t, adoptJID, cached[0].DeviceID)
+	require.Equal(t, adoptJID, cached[0].JID, "cache JID link preserved")
+	require.Equal(t, "remote-1", cached[0].GatewayDeviceID)
+}

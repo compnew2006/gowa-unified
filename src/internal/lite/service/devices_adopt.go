@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,6 +33,9 @@ import (
 // another tenant → the generic 409 DEVICE_ID_TAKEN (no owner leak, the
 // same refusal as CreateDevice); re-adopting an own device returns it
 // as-is (already=true) with no duplicate mapping and no quota charge.
+// Ownership also resolves through the connection_devices cache, so a
+// device adopted while paired stays claimed after logout drops its
+// JID from the live list (see deviceOwners).
 // The embedded connection cannot be adopted from: its unmapped devices
 // are the platform's, not a tenant's to claim.
 
@@ -50,20 +54,76 @@ func remoteDeviceInfo(d GowaDevice, alias, connectionID, connectionName string) 
 	}
 }
 
-// deviceOwners returns the tenant owning each mapped id among ids
-// (canonical, gateway id, JID — a device may be mapped under any of
-// them), keyed by id. Unmapped ids are absent.
-func (s *DeviceService) deviceOwners(ctx context.Context, ids ...string) (map[string]string, error) {
+// deviceOwners returns the tenant owning a live device, keyed by each
+// mapped id it is known under (canonical, gateway id, JID — a device
+// may be mapped under any of them). Unmapped devices return empty.
+//
+// The connection_devices cache is consulted as well as the live ids:
+// GOWA reports JID="" for unpaired/registry-only slots, so a device
+// adopted while paired (mapped under its JID) can reappear after
+// logout with only its gateway slot id — canonical falls back to the
+// slot, the direct lookup misses the JID mapping, and another tenant
+// with its own connection to that gateway could adopt the slot,
+// creating competing mappings. Cache rows matching the gateway slot
+// id (and the JID when present) whose device_id/JID carries a
+// tenant_devices mapping therefore count as owners too; the mapping,
+// not the cache row's tenant, is authoritative, and a cache row whose
+// ids are unmapped (deleted device) blocks nobody.
+//
+// Tradeoff: the slot-id cache match is global, not scoped to one
+// gateway, so the same slot id on a different gateway may
+// false-block adoption. That fails closed and is consistent with the
+// existing global device-id uniqueness model (tenant_devices is keyed
+// by device id alone; MapDevice collisions are global too).
+func (s *DeviceService) deviceOwners(ctx context.Context, d GowaDevice) (map[string]string, error) {
 	owners := map[string]string{}
-	for _, id := range dedupeKeys(ids...) {
+	lookup := func(id string) error {
 		owner, err := s.store.GetDeviceTenant(ctx, id)
 		if err == nil {
 			owners[id] = owner
 		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		return nil
+	}
+	for _, id := range dedupeKeys(remoteCanonical(d), d.ID, d.JID) {
+		if err := lookup(id); err != nil {
 			return nil, err
 		}
 	}
+	cached, err := s.store.FindCachedDevicesByGateway(ctx, d.ID, d.JID)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range cached {
+		for _, id := range dedupeKeys(row.DeviceID, row.JID) {
+			if _, seen := owners[id]; seen {
+				continue
+			}
+			if err := lookup(id); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return owners, nil
+}
+
+// sortedOwnerIDs returns the mapped ids of an owners map in a stable
+// order (JID-shaped ids first — the paired identity wins over a slot
+// alias when a degraded re-adopt must pick the existing mapping).
+func sortedOwnerIDs(owners map[string]string) []string {
+	ids := make([]string, 0, len(owners))
+	for id := range owners {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		iJID, jJID := strings.Contains(ids[i], "@"), strings.Contains(ids[j], "@")
+		if iJID != jJID {
+			return iJID
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
 }
 
 // ListUnadoptedDevices lists the live devices on the caller's own
@@ -124,7 +184,7 @@ func (s *DeviceService) ListUnadoptedDevices(ctx context.Context, connectionID s
 			continue
 		}
 		for _, d := range devices {
-			owners, err := s.deviceOwners(ctx, remoteCanonical(d), d.ID, d.JID)
+			owners, err := s.deviceOwners(ctx, d)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -187,7 +247,7 @@ func (s *DeviceService) AdoptDevice(ctx context.Context, connectionID, deviceID,
 		return nil, false, store.ErrNotFound
 	}
 	canonical := remoteCanonical(*found)
-	owners, err := s.deviceOwners(ctx, canonical, found.ID, found.JID)
+	owners, err := s.deviceOwners(ctx, *found)
 	if err != nil {
 		return nil, false, err
 	}
@@ -205,14 +265,60 @@ func (s *DeviceService) AdoptDevice(ctx context.Context, connectionID, deviceID,
 			return nil, false, err
 		}
 	}
+	suppliedAlias := alias != ""
 	if alias == "" && already {
-		// Preserve the existing alias (canonical row first).
-		if mappings, err := s.store.ListDevicesByTenant(ctx, tenantID); err == nil {
-			byID := map[string]string{}
-			for _, m := range mappings {
-				byID[m.DeviceID] = m.Alias
+		// Preserve the existing alias (canonical row first, then any
+		// cache-resolved mapped id — the JID row when the live JID is
+		// missing).
+		mappings, err := s.store.ListDevicesByTenant(ctx, tenantID)
+		if err != nil {
+			return nil, false, err
+		}
+		byID := map[string]string{}
+		for _, m := range mappings {
+			byID[m.DeviceID] = m.Alias
+		}
+		alias = firstNonEmpty(byID[canonical], byID[found.ID], byID[found.JID])
+		for _, id := range sortedOwnerIDs(owners) {
+			if alias != "" {
+				break
 			}
-			alias = firstNonEmpty(byID[canonical], byID[found.ID], byID[found.JID])
+			alias = byID[id]
+		}
+	}
+	if already && found.JID == "" {
+		if _, direct := owners[canonical]; !direct {
+			// Degraded re-adopt: the gateway no longer reports the
+			// JID (logout/unpaired), so canonical fell back to the
+			// slot id, but the device is already the tenant's under
+			// its JID (resolved via the connection cache). Return
+			// the existing device as-is — never migrate the JID
+			// mapping down to the slot, never create a second
+			// mapping under the slot, and never charge quota again.
+			// A supplied alias still updates the existing row.
+			existingID := sortedOwnerIDs(owners)[0]
+			if suppliedAlias {
+				if err := s.store.MapDevice(ctx, existingID, tenantID, alias); err != nil {
+					return nil, false, err
+				}
+			}
+			jid := ""
+			if strings.Contains(existingID, "@") {
+				jid = existingID
+			}
+			// Refresh the cache under the existing id, preserving
+			// the JID link the live list no longer reports.
+			_ = s.store.UpsertConnectionDevice(ctx, store.ConnectionDevice{
+				TenantID: tenantID, ConnectionID: connectionID,
+				DeviceID: existingID, GatewayDeviceID: found.ID, JID: jid,
+				DisplayName: found.DisplayName, PhoneNumber: found.PhoneNumber,
+				State: found.State, LastSeenAt: time.Now().UTC(),
+			})
+			info := remoteDeviceInfo(*found, alias, connectionID, conn.Name)
+			info.ID = existingID
+			info.JID = jid
+			info.ResolvedName = firstNonEmpty(alias, found.DisplayName, existingID)
+			return &info, true, nil
 		}
 	}
 	// Map under the canonical id, migrating any own row keyed by the
