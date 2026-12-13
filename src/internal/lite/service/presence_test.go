@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
 	"github.com/stretchr/testify/require"
 )
@@ -23,10 +24,12 @@ func TestPresenceChecker(t *testing.T) {
 	ctx := context.Background()
 	check := service.NewPresenceChecker(env.devices, env.svc)
 
+	// Tenant admins connect with SupervisorView set by the resolver
+	// (hasSupervisorView); model that here (S9 presence content gate).
 	userA := &ws.WsUser{ID: env.userA.ID, Username: "inbox-admin-a", DisplayName: "Acme Admin",
-		TenantID: &env.tenantA.ID, IsActive: true}
+		TenantID: &env.tenantA.ID, IsActive: true, SupervisorView: true}
 	userB := &ws.WsUser{ID: env.userB.ID, Username: "inbox-admin-b", DisplayName: "Beta Admin",
-		TenantID: &env.tenantB.ID, IsActive: true}
+		TenantID: &env.tenantB.ID, IsActive: true, SupervisorView: true}
 	superAdmin := &ws.WsUser{ID: 999, Username: "root", DisplayName: "Root",
 		TenantID: nil, IsSuperAdmin: true, IsActive: true}
 
@@ -84,9 +87,9 @@ func TestPresenceCheckerRemote(t *testing.T) {
 
 	check := service.NewPresenceChecker(env.devices, env.svc)
 	userA := &ws.WsUser{ID: env.userA.ID, Username: "inbox-admin-a", DisplayName: "Acme Admin",
-		TenantID: &env.tenantA.ID, IsActive: true}
+		TenantID: &env.tenantA.ID, IsActive: true, SupervisorView: true}
 	userB := &ws.WsUser{ID: env.userB.ID, Username: "inbox-admin-b", DisplayName: "Beta Admin",
-		TenantID: &env.tenantB.ID, IsActive: true}
+		TenantID: &env.tenantB.ID, IsActive: true, SupervisorView: true}
 
 	// Remote device + chat the gateway knows: allowed.
 	require.True(t, check(context.Background(), userA, conn.ID, "966500000001@s.whatsapp.net", "7777777777@s.whatsapp.net"))
@@ -94,4 +97,52 @@ func TestPresenceCheckerRemote(t *testing.T) {
 	require.False(t, check(context.Background(), userA, conn.ID, "966500000001@s.whatsapp.net", "8888888888@s.whatsapp.net"))
 	// Cross-tenant on the remote device: denied before any gateway call.
 	require.False(t, check(context.Background(), userB, conn.ID, "966500000001@s.whatsapp.net", "7777777777@s.whatsapp.net"))
+}
+
+// S9: presence is gated like chat content — a plain agent may only
+// announce/view presence on a lifecycle chat assigned open to them;
+// assigned-other, pending and closed deny (the viewer-names leak).
+// Supervisors keep the existence-only rule.
+func TestPresenceCheckerAgentContentGate(t *testing.T) {
+	env := newInboxEnv(t)
+	ctx := context.Background()
+	check := service.NewPresenceChecker(env.devices, env.svc)
+
+	mkAgent := func(username string) *ws.WsUser {
+		u, err := env.st.CreateUser(ctx, &store.User{
+			TenantID: &env.tenantA.ID, Username: username, DisplayName: username,
+			Role: "agent", PasswordHash: "x", IsActive: true,
+		})
+		require.NoError(t, err)
+		return &ws.WsUser{ID: u.ID, Username: username, DisplayName: username,
+			TenantID: &env.tenantA.ID, IsActive: true}
+	}
+	agent1 := mkAgent("presence-agent-1")
+	agent2 := mkAgent("presence-agent-2")
+
+	assign := func(chatJID, status string, assignee *int64) {
+		_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+			&store.ChatAssignment{
+				ConnectionID: "", DeviceID: inboxDevA, ChatJID: chatJID,
+				Status: status, AssignedUserID: assignee,
+			},
+			&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
+		require.NoError(t, err)
+	}
+	assign(inboxChatA1, "open", &agent1.ID)
+
+	// Assignee: allowed. Assigned-other: denied (S9 leak).
+	require.True(t, check(ctx, agent1, "", inboxDevA, inboxChatA1))
+	require.False(t, check(ctx, agent2, "", inboxDevA, inboxChatA1))
+	// Pending (no assignment row): denied for a plain agent.
+	require.False(t, check(ctx, agent1, "", inboxDevA, inboxChatA2))
+	// Supervisor on the assigned-other/pending chats: allowed.
+	supervisor := &ws.WsUser{ID: agent2.ID, Username: "presence-agent-2",
+		TenantID: &env.tenantA.ID, IsActive: true, SupervisorView: true}
+	require.True(t, check(ctx, supervisor, "", inboxDevA, inboxChatA1))
+	require.True(t, check(ctx, supervisor, "", inboxDevA, inboxChatA2))
+
+	// Closed: even the former assignee is denied.
+	assign(inboxChatA1, "closed", nil)
+	require.False(t, check(ctx, agent1, "", inboxDevA, inboxChatA1))
 }

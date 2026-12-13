@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
 )
 
@@ -16,6 +18,15 @@ import (
 // call (VerifyRemoteChat, R15) for remote ones. Every failure denies
 // (fail-closed); the platform super-admin owns no tenant's devices and
 // is denied outright.
+//
+// S9: presence is also gated like chat content (contentAccessDecision,
+// the L-31 predicate). CHAT_VIEWING both announces the viewer to the
+// room and returns the room's viewer names, so an agent must not join
+// presence for a lifecycle chat whose content is redacted from them
+// (pending, assigned to someone else, or closed). Supervisors
+// (SupervisorView, resolved at connect) and non-lifecycle chats
+// (groups/channels/status) keep the existence-only rule, exactly like
+// content access.
 func NewPresenceChecker(devices *DeviceService, inbox *InboxService) ws.PresenceChecker {
 	return func(ctx context.Context, user *ws.WsUser, connectionID, deviceID, chatJID string) bool {
 		if user == nil || user.IsSuperAdmin || user.TenantID == nil ||
@@ -33,8 +44,27 @@ func NewPresenceChecker(devices *DeviceService, inbox *InboxService) ws.Presence
 			return false
 		}
 		if target.Embedded {
-			return inbox.VerifyEmbeddedChat(tctx, target.StorageID, chatJID) == nil
+			if inbox.VerifyEmbeddedChat(tctx, target.StorageID, chatJID) != nil {
+				return false
+			}
+		} else if inbox.VerifyRemoteChat(tctx, target, chatJID) != nil {
+			return false
 		}
-		return inbox.VerifyRemoteChat(tctx, target, chatJID) == nil
+		if !isLifecycleChat(chatJID) || user.SupervisorView {
+			return true
+		}
+		// Same SessionUser reconstruction as the L-31 content filter:
+		// the id for the assignee check; SupervisorView already
+		// returned above, so no permission equivalent is needed.
+		su := &store.SessionUser{User: &store.User{ID: user.ID}}
+		assignment, err := inbox.st.GetChatAssignment(tctx,
+			*user.TenantID, target.ConnectionID, target.StorageID, chatJID)
+		if errors.Is(err, store.ErrNotFound) {
+			assignment = store.DefaultChatAssignment(target.StorageID, chatJID)
+		} else if err != nil {
+			return false // fail closed, like every presence check
+		}
+		allowed, _ := contentAccessDecision(su, false, *user.TenantID, chatJID, assignment)
+		return allowed
 	}
 }

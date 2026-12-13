@@ -694,40 +694,37 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 		ingest.HandleWhatsmeowEvent(deviceID, evt)
 	})
 
+	// Misc (S8): statuses, newsletter list/directory, call reject +
+	// calls list — the routes that used to fall into the admin group
+	// and answer 403 "super-admin only". Mounted on the shared authed
+	// group, BEFORE the admin group (which stays last).
+	misc := liteservice.NewMiscService(st, devices, svc.Newsletter, svc.Call, svc.User, svc.repo, liteEmbeddedDeviceContext)
+	litehandler.RegisterMiscRoutes(authed, misc)
+
 	litehandler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 	return hub, nil
 }
 
-// startLiteDedupJob starts the media dedup job for the single tenant
-// in the store, or returns nil (logging why) when the job must stay
-// off. The job is bound to one tenant and one directory, and GOWA's
-// media directory is one shared tree with no per-tenant split — so
-// the job starts only while the store holds exactly one tenant.
-// With zero or two-plus tenants it stays off (and the timer ticks
-// re-check, so a second tenant created at runtime pauses the job
-// instead of letting it index that tenant's files under the first
-// tenant). The directory defaults to GOWA's media directory
-// (config.PathMedia, relative to the process working directory, like
-// every other GOWA runtime path); LITE_DEDUP_DIR overrides it, and
-// LITE_DEDUP_DRY_RUN=true makes the job report would-link/would-free
-// without linking anything.
+// startLiteDedupJob starts the media dedup job over one directory.
+// GOWA's media directory is one shared tree with no per-tenant split,
+// so the job sweeps only while the store holds exactly one tenant —
+// but it always starts (S9): the dynamic job re-resolves the sole
+// tenant on every tick, so a fresh install that creates its first
+// tenant after boot gets dedup without a restart, and a second tenant
+// created at runtime pauses it instead of letting it index that
+// tenant's files under the first tenant. The directory defaults to
+// GOWA's media directory (config.PathMedia, relative to the process
+// working directory, like every other GOWA runtime path);
+// LITE_DEDUP_DIR overrides it, and LITE_DEDUP_DRY_RUN=true makes the
+// job report would-link/would-free without linking anything.
 func startLiteDedupJob(st *litestore.Store) func() {
 	dir := strings.TrimSpace(os.Getenv("LITE_DEDUP_DIR"))
 	if dir == "" {
 		dir = config.PathMedia
 	}
 	dryRun := os.Getenv("LITE_DEDUP_DRY_RUN") == "true"
-	tenants, err := st.ListTenants(context.Background())
-	if err != nil {
-		logrus.Warnf("media dedup disabled: cannot list tenants: %v", err)
-		return nil
-	}
-	if len(tenants) != 1 {
-		logrus.Warnf("media dedup disabled: dedup runs only with exactly one tenant (found %d)", len(tenants))
-		return nil
-	}
-	job := litejobs.NewDedupJob(st, tenants[0].ID, dir, litejobs.WithDedupDryRun(dryRun))
-	logrus.Infof("media dedup enabled for tenant %s over %s (dry-run=%v)", tenants[0].ID, dir, dryRun)
+	job := litejobs.NewDynamicDedupJob(st, dir, litejobs.WithDedupDryRun(dryRun))
+	logrus.Infof("media dedup enabled over %s (dry-run=%v; sweeps while exactly one tenant exists)", dir, dryRun)
 	return job.Start(context.Background())
 }
 

@@ -183,6 +183,12 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "SEND_ALREADY_IN_PROGRESS", "message": err.Error(),
 		})
+	case errors.Is(err, service.ErrUnavailable):
+		// S8/D33: a capability with no backend in this build says so
+		// explicitly (501), never a misleading 403 "super-admin only".
+		return c.Status(fiber.StatusNotImplemented).JSON(fiber.Map{
+			"code": "NOT_AVAILABLE", "message": "غير متاح في الإصدار ده",
+		})
 	case errors.Is(err, service.ErrIdempotencyConflict):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),

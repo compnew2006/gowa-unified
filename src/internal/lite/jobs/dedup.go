@@ -19,9 +19,10 @@ package jobs
 // each other's files, by construction (see TestDedupCrossTenant).
 // GOWA's media directory is one shared tree with no per-tenant
 // split (no writer embeds a device or tenant in a media path — see
-// the report), so the production wiring starts the job only while
-// the store holds exactly one tenant, and every timer tick
-// re-validates that precondition before sweeping: a second tenant
+// the report), so the production wiring starts a dynamic job
+// (NewDynamicDedupJob, S9) and every timer tick re-validates the
+// sole-tenant precondition before sweeping: zero tenants at boot
+// re-arms when the first tenant is created, and a second tenant
 // created at runtime pauses the job instead of letting it index
 // that tenant's files under the first tenant. Per-tenant media
 // roots are deferred (see the report); the job already supports one
@@ -77,8 +78,12 @@ type DedupSweepResult struct {
 
 // DedupJob is one tenant's dedup sweeper over one directory.
 type DedupJob struct {
-	st           *store.Store
+	st *store.Store
+	// tenantID is the bound tenant (NewDedupJob) or, for a dynamic
+	// job, the sole tenant adopted on the last tick ("" until one
+	// exists). Guarded by mu: ticks adopt, sweeps capture.
 	tenantID     string
+	dynamic      bool
 	dir          string
 	dryRun       bool
 	interval     time.Duration
@@ -131,6 +136,20 @@ func NewDedupJob(st *store.Store, tenantID, dir string, opts ...DedupOption) *De
 	for _, opt := range opts {
 		opt(j)
 	}
+	return j
+}
+
+// NewDynamicDedupJob builds a sweeper that is not bound to a tenant
+// at construction (S9): every tick re-resolves the store's sole
+// tenant and adopts it, so a job started at boot with zero tenants
+// re-arms itself when the first tenant is created instead of staying
+// disabled until restart. With two-plus tenants it skips, exactly
+// like a bound job. If the sole tenant is later replaced, the next
+// tick adopts the replacement (the same outcome a restart would
+// produce).
+func NewDynamicDedupJob(st *store.Store, dir string, opts ...DedupOption) *DedupJob {
+	j := NewDedupJob(st, "", dir, opts...)
+	j.dynamic = true
 	return j
 }
 
@@ -209,14 +228,29 @@ func (j *DedupJob) tick(ctx context.Context) {
 // the store must hold exactly one tenant and it must be this job's
 // tenant. Otherwise the sweep is skipped (logged): a second tenant
 // created at runtime must never have its files indexed under the
-// first tenant.
+// first tenant. A dynamic job (S9) adopts the sole tenant instead of
+// requiring a pre-bound one, so zero tenants at boot no longer
+// disables dedup until restart.
 func (j *DedupJob) soleTenant(ctx context.Context) bool {
 	tenants, err := j.st.ListTenants(ctx)
 	if err != nil {
 		log.Printf("[media-dedup] tenant check failed: %v", err)
 		return false
 	}
-	if len(tenants) != 1 || tenants[0].ID != j.tenantID {
+	if len(tenants) != 1 {
+		log.Printf("[media-dedup] skipping sweep: dedup runs only with exactly one tenant (found %d)", len(tenants))
+		return false
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.dynamic {
+		if j.tenantID != tenants[0].ID {
+			log.Printf("[media-dedup] adopting sole tenant %s", tenants[0].ID)
+			j.tenantID = tenants[0].ID
+		}
+		return true
+	}
+	if tenants[0].ID != j.tenantID {
 		log.Printf("[media-dedup] skipping sweep: dedup runs only with exactly one tenant (found %d)", len(tenants))
 		return false
 	}
@@ -234,13 +268,19 @@ func (j *DedupJob) Sweep(ctx context.Context) DedupSweepResult {
 		return DedupSweepResult{}
 	}
 	j.running = true
+	tenantID := j.tenantID
 	j.mu.Unlock()
 	defer func() {
 		j.mu.Lock()
 		j.running = false
 		j.mu.Unlock()
 	}()
-	return j.sweep(ctx)
+	if tenantID == "" {
+		// Dynamic job before its first adopting tick: nothing to
+		// index under yet — never sweep under an empty tenant.
+		return DedupSweepResult{}
+	}
+	return j.sweep(ctx, tenantID)
 }
 
 type indexedFile struct {
@@ -249,7 +289,7 @@ type indexedFile struct {
 	sizeBytes int64
 }
 
-func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
+func (j *DedupJob) sweep(ctx context.Context, tenantID string) DedupSweepResult {
 	nowMs := time.Now().UnixMilli()
 	result := DedupSweepResult{}
 	indexed := []indexedFile{}
@@ -297,7 +337,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 			result.SkippedRecent++
 			continue
 		}
-		existing, err := j.st.FindDedupFileByPath(ctx, j.tenantID, filePath)
+		existing, err := j.st.FindDedupFileByPath(ctx, tenantID, filePath)
 		if err != nil && err != store.ErrNotFound {
 			result.Errors++
 			log.Printf("[media-dedup] %s: %v", filePath, err)
@@ -314,7 +354,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 			continue
 		}
 		result.Hashed++
-		siblings, err := j.st.FindDedupFilesByHash(ctx, j.tenantID, sha256sum)
+		siblings, err := j.st.FindDedupFilesByHash(ctx, tenantID, sha256sum)
 		if err != nil {
 			result.Errors++
 			log.Printf("[media-dedup] %s: %v", filePath, err)
@@ -328,7 +368,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 				break
 			}
 		}
-		if err := j.st.UpsertDedupFile(ctx, j.tenantID, store.DedupFile{
+		if err := j.st.UpsertDedupFile(ctx, tenantID, store.DedupFile{
 			Path: filePath, SHA256: sha256sum, SizeBytes: stat.Size(),
 			MtimeMs: stat.ModTime().UnixMilli(), IsCanonical: wasCanonical || !hasCanonical,
 		}); err != nil {
@@ -342,7 +382,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 	// Pass 2 — prune: drop every row whose file no longer exists,
 	// whether or not its hash appeared in this walk. When the pruned
 	// row was canonical, promote the oldest surviving copy.
-	allRows, err := j.st.FindAllDedupFiles(ctx, j.tenantID)
+	allRows, err := j.st.FindAllDedupFiles(ctx, tenantID)
 	if err != nil {
 		result.Errors++
 		log.Printf("[media-dedup] prune: cannot list indexed files: %v", err)
@@ -364,7 +404,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 				survivors = append(survivors, row)
 				continue
 			}
-			if err := j.st.DeleteDedupFileByPath(ctx, j.tenantID, row.Path); err != nil {
+			if err := j.st.DeleteDedupFileByPath(ctx, tenantID, row.Path); err != nil {
 				result.Errors++
 				log.Printf("[media-dedup] prune %s: %v", sha256sum, err)
 				continue
@@ -376,7 +416,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 		if prunedCanonical && len(survivors) > 0 {
 			oldest := oldestFirst(survivors)
 			if !oldest.IsCanonical {
-				if err := j.st.SetDedupCanonical(ctx, j.tenantID, oldest.Path, true); err != nil {
+				if err := j.st.SetDedupCanonical(ctx, tenantID, oldest.Path, true); err != nil {
 					result.Errors++
 					log.Printf("[media-dedup] prune %s: %v", sha256sum, err)
 				}
@@ -393,7 +433,7 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 		groups[file.sha256] = append(groups[file.sha256], file)
 	}
 	for sha256sum, group := range groups {
-		canonical, err := j.ensureCanonicalForHash(ctx, sha256sum)
+		canonical, err := j.ensureCanonicalForHash(ctx, tenantID, sha256sum)
 		if err != nil {
 			result.Errors++
 			log.Printf("[media-dedup] link group %s: %v", sha256sum, err)
@@ -464,8 +504,8 @@ func (j *DedupJob) sweep(ctx context.Context) DedupSweepResult {
 // to the new hash and the old hash's surviving copy is left
 // non-canonical — without this the invariant breaks until another
 // copy of the old hash arrives.
-func (j *DedupJob) ensureCanonicalForHash(ctx context.Context, sha256sum string) (*store.DedupFile, error) {
-	rows, err := j.st.FindDedupFilesByHash(ctx, j.tenantID, sha256sum)
+func (j *DedupJob) ensureCanonicalForHash(ctx context.Context, tenantID, sha256sum string) (*store.DedupFile, error) {
+	rows, err := j.st.FindDedupFilesByHash(ctx, tenantID, sha256sum)
 	if err != nil {
 		return nil, err
 	}
@@ -481,14 +521,14 @@ func (j *DedupJob) ensureCanonicalForHash(ctx context.Context, sha256sum string)
 	}
 	if canonical == nil {
 		canonical = oldestFirst(rows)
-		if err := j.st.SetDedupCanonical(ctx, j.tenantID, canonical.Path, true); err != nil {
+		if err := j.st.SetDedupCanonical(ctx, tenantID, canonical.Path, true); err != nil {
 			return nil, err
 		}
 		canonical.IsCanonical = true
 	}
 	for _, row := range rows {
 		if row.Path != canonical.Path && row.IsCanonical {
-			if err := j.st.SetDedupCanonical(ctx, j.tenantID, row.Path, false); err != nil {
+			if err := j.st.SetDedupCanonical(ctx, tenantID, row.Path, false); err != nil {
 				return nil, err
 			}
 		}

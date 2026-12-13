@@ -83,6 +83,10 @@ func (handlerFakeMessenger) RevokeMessage(_ context.Context, _ domainMessage.Rev
 	return domainMessage.GenericResponse{MessageID: "r1", Status: "ok"}, nil
 }
 
+func (handlerFakeMessenger) UpdateMessage(_ context.Context, req domainMessage.UpdateMessageRequest) (domainMessage.GenericResponse, error) {
+	return domainMessage.GenericResponse{MessageID: req.MessageID, Status: "ok"}, nil
+}
+
 type handlerFakeChatter struct{}
 
 func (handlerFakeChatter) RequestChatHistory(_ context.Context, req domainChat.RequestChatHistoryRequest) (domainChat.RequestChatHistoryResponse, error) {

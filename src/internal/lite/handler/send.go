@@ -106,6 +106,24 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
+	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/edit", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
+		var body struct {
+			Message string `json:"message"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		res, err := svc.EditMessage(c.Context(), service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
+			decodedParam(c, "messageId"), body.Message)
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status,
+		}})
+	})
+
 	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/forward", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {

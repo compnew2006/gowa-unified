@@ -1589,7 +1589,22 @@ func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID s
 		}
 		if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/avatar",
 			map[string]string{"phone": jid}, nil, &resp, target.GatewayID); err != nil {
-			return "", nil, false, err
+			// S9: a remote no-avatar answers 404 on the gateway;
+			// that is a miss (cached below, route answers 204),
+			// never an error to the UI — same rule as the embedded
+			// path. Any other remote failure is also "no avatar"
+			// for this call, just not cached as a miss.
+			var gwErr *GatewayError
+			if errors.As(err, &gwErr) && gwErr.Status == http.StatusNotFound {
+				err = ErrAvatarNotSet
+			}
+			if errors.Is(err, ErrAvatarNotSet) {
+				_ = s.st.UpsertCachedAvatar(ctx, tenantID, &store.CachedAvatar{
+					ConnectionID: target.ConnectionID, DeviceID: target.StorageID, JID: jid,
+					Status: "none", UpdatedAt: now,
+				})
+			}
+			return "", nil, false, nil
 		}
 		avatarURL = resp.URL
 		if avatarURL == "" {
