@@ -1032,3 +1032,8 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **LANDING + SIGNUP + TRIAL + PRICING — owner order 2026-12-13 07:53 EET, queued**
 - Spec: docs/superpowers/specs/2026-12-13-landing-signup-trial-design.md (GitHub-first research recorded; AR+EN, dark+light, HTML/CSS-drawn inbox mockup, NO images; trial terms owner-configurable, new trials only; plans display fields AR+EN; no payment collection; email verification optional default off).
 - PR sequence: 1 plans display fields + trial settings backend; 2 public plans/trial/signup API + rate limit; 3 admin UI; 4 landing+signup UI.
+
+**FORWARD-INTO-PENDING PIN DONE (PR #75, 2026-12-13; CI green; test-only)**
+- Owner decision 2026-12-13 «مسموح» verified in code: already allowed (default auto_claim succeeds + auto-claims target; allow_without_claim succeeds pending; tenant-configured require_claim still 409 CLAIM_REQUIRED). Pinned by TestForwardIntoPendingChatAllowed. No production change.
+- Instinct test owed: forward into pending chat → succeeds, open assigned to sender (default); allow_without_claim stays pending; require_claim tenant 409.
+- Next: landing PR1 (plans display fields + trial settings backend) in progress.
