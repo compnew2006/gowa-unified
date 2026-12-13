@@ -39,6 +39,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			UnreadOnly: c.Query("unread_only") == "true" || c.Query("unread_only") == "1",
 			FavouritesOnly: c.Query("favourites_only") == "true" || c.Query("favourites_only") == "1" ||
 				c.Query("favorites_only") == "true" || c.Query("favorites_only") == "1",
+			Archived: c.Query("archived"),
 		}
 		// Full session user: snippet redaction needs the
 		// supervisor/view-all half of the content-access rule.

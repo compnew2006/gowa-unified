@@ -105,6 +105,15 @@ type ChatListQuery struct {
 	// rule list_id/assigned_to already had).
 	UnreadOnly     bool // unread_only=true: unread_count > 0 after enrichment (incl. the GOWA-store fallback)
 	FavouritesOnly bool // favourites_only=true: the caller's is_favourite pref
+	// Archived is the archived scope (chats-list audit P2-7):
+	// "exclude" = plain inbox, "only" = archived folder,
+	// ""/"include" = every chat (legacy callers: forward picker,
+	// nav badge; the UI also sends include under search/chips so
+	// an archived match surfaces with its row marker). Decision:
+	// exclude server-side rather than show archived in the plain
+	// inbox — archiving keeps the inbox clear, and total/tab
+	// counts then match the visible rows.
+	Archived string
 }
 
 // UnifiedChat is one chat in the unified list.
@@ -204,7 +213,14 @@ type UnifiedChatsResult struct {
 	// UI's read-decrement would drive it negative-clamped wrong.
 	// The per-device collection cap (fetchLimit) bounds it like the
 	// list itself; tab/search/list filters scope it to that query.
-	TotalUnread      int               `json:"total_unread"`
+	TotalUnread int `json:"total_unread"`
+	// ArchivedCount is the archived-folder badge: effectively
+	// archived DMs matching search/has_media + tab/assigned/list/
+	// favourites, counted during the walk over every DM (never
+	// just the loaded pages). unread_only is not applied (unread
+	// is known only after enrichment; the folder entry is hidden
+	// under that chip anyway).
+	ArchivedCount    int               `json:"archived_count"`
 	Pagination       ChatsPagination   `json:"pagination"`
 	TabCounts        map[string]int    `json:"tab_counts,omitempty"`
 	MutedKeys        []string          `json:"muted_keys,omitempty"`
@@ -518,6 +534,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		}
 		assignedID = id
 	}
+	archivedMode := strings.ToLower(strings.TrimSpace(q.Archived))
+	switch archivedMode {
+	case "", "include", "exclude", "only":
+	default:
+		return nil, &ValidationError{Msg: "invalid archived: " + q.Archived + " (allowed: exclude, only, include)"}
+	}
 	supervisor := isSuper || hasSupervisorView(user)
 	search := newChatSearch(q.Search)
 
@@ -646,13 +668,43 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	tabCounts := map[string]int{"all": 0, "pending": 0, "me": 0, "open": 0, "closed": 0}
 	dmTotal := 0
 	matchingTotal := 0
+	archivedCount := 0
 	// considerDM counts one DM (already known not excluded) and
 	// reports whether the caller should collect it for enrichment:
 	// it must match tab/assigned/list and fit the per-device
 	// collection cap (collected is that device's running count).
-	considerDM := func(collected *int, jid string, e *chatEnrichment) bool {
-		dmTotal++
+	// archived is the effective state (Lite override wins over the
+	// source row — see effectiveArchived).
+	considerDM := func(collected *int, jid string, e *chatEnrichment, archived bool) bool {
 		a := e.assignments[jid]
+		matches := inTab(a) && matchesAssigned(a)
+		if matches && q.ListID != 0 {
+			found := false
+			for _, id := range e.lists[jid] {
+				if id == q.ListID {
+					found = true
+					break
+				}
+			}
+			matches = found
+		}
+		// Favourite is known before the scan (the caller's prefs
+		// are batched per device), so the chip filters here, ahead
+		// of the collection cap, and total stays exact.
+		if matches && q.FavouritesOnly && !e.prefs[jid].IsFavourite {
+			matches = false
+		}
+		if archived && matches {
+			archivedCount++
+		}
+		// Archived scope (P2-7): out-of-scope rows leave data,
+		// total and tab_counts together, so the badges never
+		// promise rows the inbox/folder cannot show.
+		if (archivedMode == "exclude" && archived) ||
+			(archivedMode == "only" && !archived) {
+			return false
+		}
+		dmTotal++
 		if isPending(a) {
 			tabCounts["pending"]++
 		}
@@ -665,25 +717,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		if isClosed(a) {
 			tabCounts["closed"]++
 		}
-		if !inTab(a) || !matchesAssigned(a) {
-			return false
-		}
-		if q.ListID != 0 {
-			found := false
-			for _, id := range e.lists[jid] {
-				if id == q.ListID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false
-			}
-		}
-		// Favourite is known before the scan (the caller's prefs
-		// are batched per device), so the chip filters here, ahead
-		// of the collection cap, and total stays exact.
-		if q.FavouritesOnly && !e.prefs[jid].IsFavourite {
+		if !matches {
 			return false
 		}
 		matchingTotal++
@@ -740,7 +774,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 					if isExcludedFromUnifiedChats(row.JID) || !search.matches(row.Name, row.JID) {
 						continue
 					}
-					if considerDM(&collected, row.JID, e) {
+					if considerDM(&collected, row.JID, e, effectiveArchived(e, row.JID, row.Archived)) {
 						rows = append(rows, row)
 					}
 				}
@@ -806,16 +840,16 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		for k, v := range tabCounts {
 			savedCounts[k] = v
 		}
-		savedDMTotal, savedMatchingTotal := dmTotal, matchingTotal
+		savedDMTotal, savedMatchingTotal, savedArchivedCount := dmTotal, matchingTotal, archivedCount
 		collected := 0
 		infos, err := fetchRemoteChats(ctx, dev, q, func(info domainChat.ChatInfo) bool {
 			if isExcludedFromUnifiedChats(info.JID) || !search.matches(info.Name, info.JID) {
 				return false
 			}
-			return considerDM(&collected, info.JID, e)
+			return considerDM(&collected, info.JID, e, effectiveArchived(e, info.JID, info.Archived))
 		})
 		if err != nil {
-			tabCounts, dmTotal, matchingTotal = savedCounts, savedDMTotal, savedMatchingTotal
+			tabCounts, dmTotal, matchingTotal, archivedCount = savedCounts, savedDMTotal, savedMatchingTotal, savedArchivedCount
 			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
 			continue
 		}
@@ -952,9 +986,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		})
 	}
 	return &UnifiedChatsResult{
-		Data:        filtered,
-		Total:       total,
-		TotalUnread: totalUnread,
+		Data:          filtered,
+		Total:         total,
+		TotalUnread:   totalUnread,
+		ArchivedCount: archivedCount,
 		Pagination: ChatsPagination{
 			Limit: limit, Offset: offset, Total: total,
 			HasMore: offset+len(filtered) < total, NextOffset: offset + limit,
@@ -1042,11 +1077,24 @@ func remoteChatJIDs(infos []domainChat.ChatInfo) []string {
 	return out
 }
 
+// effectiveArchived is a chat's archived state as the list must
+// read it: the Lite override when one was set (SetArchive writes
+// it even when the WhatsApp sync fails offline — the local write
+// still applies), else the source row's flag. The override used
+// to be ignored here, so an offline-archived chat stayed in the
+// inbox unmarked and an offline-unarchived one stayed hidden.
+func effectiveArchived(e *chatEnrichment, jid string, source bool) bool {
+	if st, ok := e.states[jid]; ok && st.ArchivedOverride != nil {
+		return *st.ArchivedOverride
+	}
+	return source
+}
+
 func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice, row *domainChatStorage.Chat, e *chatEnrichment, unread map[string]int, previews map[string]store.LastMessagePreview, snippetVisible func(string) bool) UnifiedChat {
 	c := UnifiedChat{
 		DeviceID: dev.StorageID, DeviceDisplayName: dev.DisplayName, DeviceState: dev.State,
 		ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
-		JID: row.JID, Name: row.Name, Archived: row.Archived,
+		JID: row.JID, Name: row.Name, Archived: effectiveArchived(e, row.JID, row.Archived),
 		LastMessageTime: row.LastMessageTime.UTC().Format(time.RFC3339),
 		ListIDs:         e.lists[row.JID],
 		Lifecycle:       lifecycleSummary(e.assignments[row.JID]),
@@ -1089,7 +1137,7 @@ func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatIn
 	c := UnifiedChat{
 		DeviceID: dev.StorageID, DeviceDisplayName: dev.DisplayName, DeviceState: dev.State,
 		ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName,
-		JID: info.JID, Name: info.Name, Archived: info.Archived,
+		JID: info.JID, Name: info.Name, Archived: effectiveArchived(e, info.JID, info.Archived),
 		LastMessageTime: info.LastMessageTime,
 		ListIDs:         e.lists[info.JID],
 		Lifecycle:       lifecycleSummary(e.assignments[info.JID]),
