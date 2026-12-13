@@ -68,7 +68,9 @@ No new app for your customers. No phone passed around the office — and
 a pending queue that shows, instead of hides, the chats still waiting
 for someone to pick them up. Picking them up is still up to your team:
 there is no inbound auto-routing and no reply-time guarantee
-(replying to a pending chat auto-claims it by default policy).
+(replying to a pending chat auto-claims it by default policy only
+when the sender has `chats:assign` and their per-user account
+restriction, if any, covers that account).
 
 ## How it works
 
@@ -80,7 +82,8 @@ there is no inbound auto-routing and no reply-time guarantee
    `chats:assign` permission (the seeded agent, manager, and
    tenant-admin roles all hold it; a custom role without it cannot),
    and replying to a pending chat auto-claims it for the sender only
-   when the sender holds that permission (default `auto_claim`
+   when the sender holds that permission and their per-user account
+   restriction, if any, covers that account (default `auto_claim`
    policy; configurable). Assigning a chat that is closed or already
    open under someone else additionally requires supervisor view
    (`chats:view_all`, an all-permissions role, or the tenant-admin
@@ -172,7 +175,9 @@ that serves your team today can serve your customers tomorrow:
   settings, and the public plans/trial/signup API are merged
   (PR #76, PR #78, PR #83), and the public **landing + signup page**
   (Arabic/English, dark/light, pricing from the plans you configure)
-  ships with the next release. Until then, you evaluate by downloading
+  is built and merged, but is **not in v0.0.2**, with no guaranteed
+  date or contents for a future release until that release is
+  actually cut. Until then, you evaluate by downloading
   the release below — no hosted trial is live yet. Note the "public" API
   needs no Lite session, but it is still mounted behind the global Basic
   Auth middleware: on a deployment with `APP_BASIC_AUTH` set (required for
@@ -248,7 +253,9 @@ alternative for servers.
 **Is there a free trial?**
 You can download the official release and evaluate it today. The trial
 signup (plans/trial/signup API plus the public landing page) is built
-and ships with the next release; no hosted trial is live yet.
+and merged, but is not in v0.0.2, with no guaranteed date or contents
+for a future release until that release is actually cut; no hosted
+trial is live yet.
 Production or commercial use needs a written
 licence — see [Licence & credits](#licence--credits) at the bottom.
 
@@ -272,8 +279,10 @@ supported, production-grade integration.
 **[🚀 Quick start](#quick-start)** ·
 ⭐ **[Star the repo](https://github.com/compnew2006/wasla)**
 
-Trial signup is built — API and landing page — and ships with the next
-release. Star or watch the repo to catch it when it lands.
+Trial signup is built and merged — API and landing page — but is not
+in v0.0.2, with no guaranteed date or contents for a future release
+until that release is actually cut. Star or watch the repo to catch
+it when it lands.
 
 </div>
 
@@ -390,7 +399,7 @@ example values in `.env.example` are public.
   overwrite any client-supplied copies of both headers. Never `0.0.0.0/0`
   or `::/0` unless the proxy strips the client headers.
 - Set `ADMIN_PASSCODE` to gate the first-run bootstrap with a passcode;
-  the setup screen shows the "setup passcode" field when a passcode is
+  the setup screen shows the "Setup Passcode" field when a passcode is
   required.
 - `./whatsapp --help` lists all flags.
 
@@ -468,7 +477,9 @@ Verified against the repository and GitHub on 2026-12-13:
 - 🚧 **Landing page + trial signup: built, awaiting release** (plan display
   fields and trial settings merged in PR #76; the public
   plans/trial/signup API merged in PR #78; admin UI in PR #83; the
-  public landing + signup page lands with this change). The public
+  public landing + signup page is built and merged, but is not in
+  v0.0.2, with no guaranteed date or contents for a future release
+  until that release is actually cut). The public
   API routes need no Lite session, but they sit behind the global
   Basic Auth middleware when `APP_BASIC_AUTH` is set — as it must be
   on a non-loopback deployment without an authenticating proxy — so
