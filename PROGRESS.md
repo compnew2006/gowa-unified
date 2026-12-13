@@ -1120,3 +1120,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Chats-list audit PR 2/8 (P0-2 snippet/unread fallback + total_unread) PR #94 DONE (2026-12-13; CI green; merge 0dba7ab) — Instinct test owed**
 - Embedded cache-empty chats fill snippet/type/unread from read-only chatRepo (bounded, collected rows only, same snippetVisible gate, unread boundary last-read else user creation, cache wins, remote cache-only). total_unread = pre-pagination sum. PR92 P2 lifecycle normalization folded.
 - Tests inbox_snippet_fallback_test.go; Instinct 9-item list in PR #94 body. Queue: P0-3 PSA exclusion, then P1/P2 audit order.
+
+**Chats-list audit PR 3/8 (P0-3 PSA/broadcast exclusion) PR #95 DONE (2026-12-13; CI green; merge 17f5e7d) — Instinct test owed**
+- isExcludedFromUnifiedChats now also 0@s.whatsapp.net, @broadcast, @bot (whatsmeow-verified system chats); list+total+tab_counts both sources, read-time heal. Residual: IsBot phone form + LegacyPSA 0@c.us not excluded (outside audit set). Instinct 7-item list in PR body. Queue: P1 identity/bidi, dates/sort, filters/search, P2 scroll/markers, discoverability/contrast.
