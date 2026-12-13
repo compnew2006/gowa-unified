@@ -158,7 +158,7 @@ there is no inbound auto-routing and no reply-time guarantee
 | 🎧 **A support or sales team** sharing one number | Chats can have a named owner; the pending queue is visible; duplicate and forgotten replies get much rarer. |
 | 🏥 **A clinic or practice** | Reception answers from one inbox instead of a personal phone; chats are assigned, noted, and rated after closing. |
 | 🛍️ **A shop or online seller** | Orders and questions stop getting buried; canned replies and scheduled messages handle the repetitive parts. |
-| 🏢 **A multi-branch business** | One number per branch, one inbox for all of them — with per-user access restricted to the branches they serve. |
+| 🏢 **A multi-branch business** | One number per branch, one inbox for all of them — with per-user assignment and claiming restricted to the branches they serve. |
 | 🤝 **An agency** running WhatsApp for clients | Each client is an isolated tenant with its own users, numbers, plan, and quota — see below. |
 
 ## Built to run as a service — or just for your own team
