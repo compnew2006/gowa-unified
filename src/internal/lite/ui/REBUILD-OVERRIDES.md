@@ -19,3 +19,17 @@
 - HEAD: 5a1d334cfe6abb5f8b2cab8240f3b86469470e64
 - Reason: HEAD is 5a1d334cfe6abb5f8b2cab8240f3b86469470e64, expected pinned commit b20154e142b97842dea93e435b14d10f7e98aad9 (b20154e)
 - Built by: airm2 on Airs-MacBook-Air.local
+
+## 2026-12-13T06:56:41Z — FORCED rebuild
+
+- Lite dir: /Users/airm2/Downloads/gowa-unified-main/tmp/Gowa-Lite
+- HEAD: 5a1d334cfe6abb5f8b2cab8240f3b86469470e64
+- Reason: HEAD is 5a1d334cfe6abb5f8b2cab8240f3b86469470e64, expected pinned commit b20154e142b97842dea93e435b14d10f7e98aad9 (b20154e); tracked tree is dirty (staged and/or unstaged changes): src/components/layout/app-shell.tsx 
+- Built by: airm2 on Airs-MacBook-Air.local
+
+## 2026-12-13T06:59:25Z — FORCED rebuild
+
+- Lite dir: /Users/airm2/Downloads/gowa-unified-main/tmp/Gowa-Lite
+- HEAD: 5a1d334cfe6abb5f8b2cab8240f3b86469470e64
+- Reason: HEAD is 5a1d334cfe6abb5f8b2cab8240f3b86469470e64, expected pinned commit b20154e142b97842dea93e435b14d10f7e98aad9 (b20154e); tracked tree is dirty (staged and/or unstaged changes): src/components/layout/app-shell.tsx 
+- Built by: airm2 on Airs-MacBook-Air.local
