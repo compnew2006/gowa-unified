@@ -1106,3 +1106,7 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **README Wasla name + English-only fix (2026-12-13)**
 - Product name Wasla throughout readme.md (title, hero, screenshot alt, solution, multi-tenant, one-binary, architecture diagram, footer); Arabic hero paragraph deleted and setup-passcode label translated — zero Arabic codepoints in readme.md. No claim changes; technical facts kept (gowa-lite.db, Gowa-Lite source/licence, env vars, paths, /gowa). NOTICE.md title updated to Wasla (licence facts unchanged); HANDOFF.md current-name note added at top, historical entries untouched.
+
+**README wording notes PR #91 DONE (2026-12-13; CI green; reviewer GO; merge 4ad37da) — Instinct PR #90 recheck 3 notes, all valid**
+- "Setup Passcode" literal UI label; auto-claim qualified (chats:assign + per-user account restriction if any covers account) in both spots; landing/signup "ships with the next release" softened (built/merged, not in v0.0.2, no guaranteed date/contents) in all mentions incl. stale status bullet. Docs only, English-only kept.
+- Instinct test: static recheck list in PR #91 body.
