@@ -1068,3 +1068,9 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Hero/badges/feature table/quick start/FAQ + synthetic-data inbox screenshot. Note: landing line says in-progress; PR2 now merged — update next docs touch (landing UI still pending).
 - Owner merged branches cleanup: only main remains, 0 open PRs at f4ccd22.
 - Next: landing PR3 admin UI (plan display + trial settings), PR4 landing+signup UI.
+
+**README product positioning PR #82 DONE (2026-12-13; CI green; merge e928995)**
+- Owner correction: independent product solving team-WhatsApp pain, no wrapper/copy framing in hero/intro/features; pain→solution→how→benefits→who→SaaS/trial→one binary→FAQ→CTA. Licence & credits small at bottom (MIT ©2022 Aldino Kemal engine, UI proprietary); NOTICE unchanged.
+
+**Landing PR3 admin UI PR #83 OPEN (2026-12-13)**
+- Lite 7dfd4be pushed to Gowa-Lite main (plan display form, snapshot hiding+toggle, trial settings section, AR/EN; tsc clean, Lite suite 1161/1161). Implementer blocked by system risk flag on own push; coordinator finished pin bump+re-vendor+gates, PR #83 open, reviewer+screenshots running.
