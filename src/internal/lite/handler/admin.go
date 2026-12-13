@@ -158,22 +158,42 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		return c.JSON(toTrialSettingsResponse(ts))
 	})
 	admin.Put("/trial-settings", func(c fiber.Ctx) error {
+		// Pointer fields: a partial PUT preserves omitted values —
+		// full-replace would zero quotas to 0 = unlimited.
 		var req struct {
-			Enabled           bool  `json:"enabled"`
-			DurationDays      int   `json:"duration_days"`
-			MaxDevices        int   `json:"max_devices"`
-			MaxUsers          int   `json:"max_users"`
-			StorageQuotaBytes int64 `json:"storage_quota_bytes"`
-			DiskQuotaBytes    int64 `json:"disk_quota_bytes"`
+			Enabled           *bool  `json:"enabled"`
+			DurationDays      *int   `json:"duration_days"`
+			MaxDevices        *int   `json:"max_devices"`
+			MaxUsers          *int   `json:"max_users"`
+			StorageQuotaBytes *int64 `json:"storage_quota_bytes"`
+			DiskQuotaBytes    *int64 `json:"disk_quota_bytes"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
-		updated, err := plans.UpdateTrialSettings(c.Context(), &store.TrialSettings{
-			Enabled: req.Enabled, DurationDays: req.DurationDays,
-			MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
-			StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes,
-		})
+		ts, err := plans.GetTrialSettings(c.Context())
+		if err != nil {
+			return writeError(c, err)
+		}
+		if req.Enabled != nil {
+			ts.Enabled = *req.Enabled
+		}
+		if req.DurationDays != nil {
+			ts.DurationDays = *req.DurationDays
+		}
+		if req.MaxDevices != nil {
+			ts.MaxDevices = *req.MaxDevices
+		}
+		if req.MaxUsers != nil {
+			ts.MaxUsers = *req.MaxUsers
+		}
+		if req.StorageQuotaBytes != nil {
+			ts.StorageQuotaBytes = *req.StorageQuotaBytes
+		}
+		if req.DiskQuotaBytes != nil {
+			ts.DiskQuotaBytes = *req.DiskQuotaBytes
+		}
+		updated, err := plans.UpdateTrialSettings(c.Context(), ts)
 		if err != nil {
 			return writeError(c, err)
 		}

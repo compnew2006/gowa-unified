@@ -247,3 +247,19 @@ func TestAdminPlanPutOldClientPreservesDisplayFields(t *testing.T) {
 	require.Equal(t, float64(0), cleared["price_amount"])
 	require.Equal(t, false, cleared["visible_on_landing"])
 }
+
+// TestAdminTrialSettingsPartialPutPreservesQuotas: a partial PUT
+// must not zero omitted quotas (0 = unlimited trial).
+func TestAdminTrialSettingsPartialPutPreservesQuotas(t *testing.T) {
+	app := testApp(openTestStore(t))
+	token := setupSuperAdmin(t, app, "bootstrap-passcode")
+
+	status, resp := doJSONAs(t, app, "PUT", "/api/admin/trial-settings", map[string]any{
+		"enabled": true, "duration_days": 7,
+	}, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", resp)
+	require.Equal(t, true, resp["enabled"])
+	require.Equal(t, float64(7), resp["duration_days"])
+	require.Equal(t, float64(1), resp["max_devices"], "omitted quota preserved, not unlimited")
+	require.Equal(t, float64(3), resp["max_users"], "omitted quota preserved, not unlimited")
+}
