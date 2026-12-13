@@ -1114,3 +1114,9 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Chats-list audit PR 1/8 (P0-1 lifecycle) PR #92 DONE (2026-12-13; CI green; merge 5f2c382) — Instinct test owed**
 - Owner approved full chats-list audit fix list 2026-12-13. UnifiedChat now carries `lifecycle` (ChatAssignmentSummary, omitempty) populated in enrichEmbeddedChat/enrichRemoteChat from already-batched assignments — zero extra queries; no-row chats omit it (UI pending default). Assigned-open/closed rows no longer read pending.
 - Tests: inbox_lifecycle_test.go (open/closed + exact JSON shape + no-row omission + cross-tenant no-leak); tabs test pins embedded+remote. Instinct 7-item list in PR #92 body.
+
+**Chats-list audit PR 1/8 (P0-1 lifecycle) PR #92 DONE (2026-12-13; CI green; reviewer GO; merge 5f2c382) — Instinct test owed**
+- UnifiedChat gains lifecycle summary from loaded assignments; no-row pending omitted. Cross-tenant test. 7-item Instinct list in PR body.
+**Chats-list audit PR 2/8 (P0-2 snippet/unread fallback + total_unread) PR #94 DONE (2026-12-13; CI green; merge 0dba7ab) — Instinct test owed**
+- Embedded cache-empty chats fill snippet/type/unread from read-only chatRepo (bounded, collected rows only, same snippetVisible gate, unread boundary last-read else user creation, cache wins, remote cache-only). total_unread = pre-pagination sum. PR92 P2 lifecycle normalization folded.
+- Tests inbox_snippet_fallback_test.go; Instinct 9-item list in PR #94 body. Queue: P0-3 PSA exclusion, then P1/P2 audit order.
