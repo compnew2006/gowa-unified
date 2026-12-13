@@ -300,6 +300,25 @@ type chatEnrichment struct {
 type listedChat struct {
 	chat       UnifiedChat
 	assignment *store.ChatAssignment
+	// sortTime is chat.LastMessageTime parsed for ordering (zero
+	// when unparseable); filled just before the merged sort.
+	sortTime time.Time
+}
+
+// parseChatTime parses a chat's last_message_time for ordering.
+// Embedded rows are RFC3339 UTC; a remote gateway renders RFC3339
+// in its own local offset, and older gateways may send a naive
+// "2006-01-02 15:04:05" (read as UTC — only its order against
+// other rows matters). Anything else is the zero time: sorts last.
+func parseChatTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse("2006-01-02 15:04:05", raw); err == nil {
+		return t
+	}
+	return time.Time{}
 }
 
 func clampChatLimit(limit int) int {
@@ -688,10 +707,19 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	// chat): equal-time chats must page in one deterministic order
 	// regardless of source/device iteration order, or size-N
 	// pagination can repeat or skip rows between pages.
+	// Compare parsed instants, not strings (chats-list audit P1-5):
+	// embedded rows render RFC3339 UTC ("…T08:00:00Z") while a
+	// remote gateway renders its own local offset
+	// ("…T10:00:00+03:00" = 07:00Z), so string order put the
+	// older remote chat first. Unparseable/empty times parse to
+	// the zero time and sort last, tie-break still deciding.
+	for i := range chats {
+		chats[i].sortTime = parseChatTime(chats[i].chat.LastMessageTime)
+	}
 	sort.SliceStable(chats, func(i, j int) bool {
 		a, b := chats[i].chat, chats[j].chat
-		if a.LastMessageTime != b.LastMessageTime {
-			return a.LastMessageTime > b.LastMessageTime
+		if !chats[i].sortTime.Equal(chats[j].sortTime) {
+			return chats[i].sortTime.After(chats[j].sortTime)
 		}
 		if a.ConnectionID != b.ConnectionID {
 			return a.ConnectionID < b.ConnectionID
