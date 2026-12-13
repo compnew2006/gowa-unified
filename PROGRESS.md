@@ -1074,3 +1074,9 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **Landing PR3 admin UI PR #83 OPEN (2026-12-13)**
 - Lite 7dfd4be pushed to Gowa-Lite main (plan display form, snapshot hiding+toggle, trial settings section, AR/EN; tsc clean, Lite suite 1161/1161). Implementer blocked by system risk flag on own push; coordinator finished pin bump+re-vendor+gates, PR #83 open, reviewer+screenshots running.
+
+**Landing PR3 admin UI PR #83 DONE (2026-12-13; CI green; reviewer GO + screenshots 390/1280 AR/EN dark/light)**
+- Lite 7dfd4be pin; plan display form, snapshot hiding, trial settings. Instinct list in PR body.
+
+**Product name: Wasla (وصلة) — owner decision 2026-12-13 10:04 EET**
+- Repo renamed compnew2006/gowa-unified → compnew2006/wasla (redirects), description+homepage updated by parent. Historical entries keep old name. Binary/release assets: propose wasla-* next release, v0.0.2 assets unchanged. Branding applied in landing PR4 + README/UI title.
