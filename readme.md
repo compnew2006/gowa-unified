@@ -2,7 +2,9 @@
 
 # gowa-unified
 
-### One WhatsApp number. Your whole team answering — without the chaos.
+### One WhatsApp team inbox.
+
+#### One WhatsApp number. Your whole team answering — without the chaos.
 
 **gowa-unified is one team inbox for WhatsApp: one-to-one customer
 chats can be claimed or assigned to a teammate and tracked until
@@ -16,11 +18,11 @@ gets a reply, or gets one on time.**
 تتقفل، من غير ما الشاتات تضيع بين الموبايلات. التعيين يدوي،
 والنظام بيساعد الفريق يرد لكنه مش بيضمن الرد ولا وقته.
 
-[![Release](https://img.shields.io/github/v/release/compnew2006/gowa-unified?label=release&color=25D366)](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)
+[![Release](https://img.shields.io/github/v/release/compnew2006/wasla?label=release&color=25D366)](https://github.com/compnew2006/wasla/releases/tag/v0.0.2)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#download)
 [![Arabic RTL](https://img.shields.io/badge/interface-Arabic%20RTL%20%2B%20English-25D366)](#features)
-[![Stars](https://img.shields.io/github/stars/compnew2006/gowa-unified?style=social)](https://github.com/compnew2006/gowa-unified/stargazers)
+[![Stars](https://img.shields.io/github/stars/compnew2006/wasla?style=social)](https://github.com/compnew2006/wasla/stargazers)
 
 **[⬇ Download & evaluate](#download) · [✨ Features](#features) ·
 [👥 Who it's for](#who-its-for) · [🚀 Quick start](#quick-start) ·
@@ -156,13 +158,14 @@ that serves your team today can serve your customers tomorrow:
   media storage, with plan expiry that locks a tenant out while keeping
   its data. The platform owner assigns plans manually; there is no
   built-in billing.
-- 🚧 **Trial signup: in progress, honestly** — plan display fields, trial
-  settings, and the public plans/trial/signup **API are merged**
-  (PR #76, PR #78); the public **landing page UI is still being built**.
-  Until it lands, you evaluate by downloading the release below — no
-  hosted trial is live yet. Note the "public" API needs no Lite
-  session, but it is still mounted behind the global Basic Auth
-  middleware: on a deployment with `APP_BASIC_AUTH` set (required for
+- 🚧 **Trial signup: built, not yet released** — plan display fields, trial
+  settings, and the public plans/trial/signup API are merged
+  (PR #76, PR #78, PR #83), and the public **landing + signup page**
+  (Arabic/English, dark/light, pricing from the plans you configure)
+  ships with the next release. Until then, you evaluate by downloading
+  the release below — no hosted trial is live yet. Note the "public" API
+  needs no Lite session, but it is still mounted behind the global Basic
+  Auth middleware: on a deployment with `APP_BASIC_AUTH` set (required for
   any non-loopback bind without an authenticating proxy), anonymous
   visitors cannot reach it until that gate is reworked for the landing
   launch.
@@ -224,9 +227,10 @@ No. The release binary is self-contained. Docker Compose is offered as an
 alternative for servers.
 
 **Is there a free trial?**
-You can download the official release and evaluate it today. A hosted
-trial signup is being built: the plans/trial/signup API is merged, the
-landing UI is in progress. Production or commercial use needs a written
+You can download the official release and evaluate it today. The trial
+signup (plans/trial/signup API plus the public landing page) is built
+and ships with the next release; no hosted trial is live yet.
+Production or commercial use needs a written
 licence — see [Licence & credits](#licence--credits) at the bottom.
 
 **Will my WhatsApp number get banned?**
@@ -247,10 +251,10 @@ supported, production-grade integration.
 
 **[⬇ Download v0.0.2 and evaluate it](#download)** ·
 **[🚀 Quick start](#quick-start)** ·
-⭐ **[Star the repo](https://github.com/compnew2006/gowa-unified)**
+⭐ **[Star the repo](https://github.com/compnew2006/wasla)**
 
-Trial signup is on its way — the API is merged, the landing UI is in
-progress. Star or watch the repo to catch it when it lands.
+Trial signup is built — API and landing page — and ships with the next
+release. Star or watch the repo to catch it when it lands.
 
 </div>
 
@@ -263,7 +267,7 @@ behind the product above.
 
 ## Download
 
-Latest release: **[v0.0.2](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)**
+Latest release: **[v0.0.2](https://github.com/compnew2006/wasla/releases/tag/v0.0.2)**
 — 8 platform zips (Windows, macOS, Linux × amd64/arm64 and more) plus
 checksum files. Downloading and running the official release binaries is
 permitted **for evaluation** (see [Licence & credits](#licence--credits)).
@@ -271,12 +275,12 @@ permitted **for evaluation** (see [Licence & credits](#licence--credits)).
 ## Quick start
 
 **1. Download and unzip** the zip for your OS from the
-[v0.0.2 release](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)
+[v0.0.2 release](https://github.com/compnew2006/wasla/releases/tag/v0.0.2)
 (Linux amd64 shown):
 
 ```bash
-curl -LO https://github.com/compnew2006/gowa-unified/releases/download/v0.0.2/whatsapp_0.0.2_linux_amd64.zip
-curl -LO https://github.com/compnew2006/gowa-unified/releases/download/v0.0.2/checksums.txt
+curl -LO https://github.com/compnew2006/wasla/releases/download/v0.0.2/whatsapp_0.0.2_linux_amd64.zip
+curl -LO https://github.com/compnew2006/wasla/releases/download/v0.0.2/checksums.txt
 sha256sum --check --ignore-missing checksums.txt
 unzip whatsapp_0.0.2_linux_amd64.zip
 ```
@@ -329,8 +333,8 @@ Requires Go 1.26+. FFmpeg and libwebp tools are used for media processing
 needed when rebuilding the vendored Lite UI from its source.
 
 ```bash
-git clone https://github.com/compnew2006/gowa-unified.git
-cd gowa-unified/src
+git clone https://github.com/compnew2006/wasla.git
+cd wasla/src
 go build -o whatsapp .
 ./whatsapp rest --host 127.0.0.1
 ```
@@ -340,8 +344,8 @@ go build -o whatsapp .
 Same licence note as above: the image embeds the proprietary UI.
 
 ```bash
-git clone https://github.com/compnew2006/gowa-unified.git
-cd gowa-unified
+git clone https://github.com/compnew2006/wasla.git
+cd wasla
 cp src/.env.example src/.env   # MUST edit: replace the example APP_BASIC_AUTH values
 docker compose up -d --build
 ```
@@ -418,7 +422,7 @@ example values in `.env.example` are public.
   reject it by design.
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with
   `go:embed`, built from the Gowa-Lite commit pinned in
-  `scripts/rebuild-lite-ui.sh` (currently `7dfd4be`). Edit the Gowa-Lite
+  `scripts/rebuild-lite-ui.sh` (currently `545aabb`). Edit the Gowa-Lite
   source and re-vendor with the script; never patch the built assets.
 - `AppVersion` is `v0.0.2`.
 
@@ -426,7 +430,7 @@ example values in `.env.example` are public.
 
 Verified against the repository and GitHub on 2026-12-13:
 
-- ✅ **[v0.0.2](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)
+- ✅ **[v0.0.2](https://github.com/compnew2006/wasla/releases/tag/v0.0.2)
   is published** (8 platform zips + 2 checksum files; the UI licence file
   is inside the release archives).
 - ✅ **Upstream GOWA v10 is merged** (PR #64) — see the
@@ -440,9 +444,10 @@ Verified against the repository and GitHub on 2026-12-13:
   the forward-into-pending policy pin (PR #75) are merged. Adoption is
   **not in v0.0.2**; it is planned for the next release, with no
   guaranteed date or contents until that release is actually cut.
-- 🚧 **Landing page + trial signup: in progress** (plan display fields and
-  trial settings merged in PR #76; the public plans/trial/signup API is
-  merged in PR #78; the landing UI is still being built). The public
+- 🚧 **Landing page + trial signup: built, awaiting release** (plan display
+  fields and trial settings merged in PR #76; the public
+  plans/trial/signup API merged in PR #78; admin UI in PR #83; the
+  public landing + signup page lands with this change). The public
   API routes need no Lite session, but they sit behind the global
   Basic Auth middleware when `APP_BASIC_AUTH` is set — as it must be
   on a non-loopback deployment without an authenticating proxy — so
@@ -709,10 +714,10 @@ production-grade integration.
 
 <div align="center">
 
-**gowa-unified** — one WhatsApp number, your whole team answering.
+**gowa-unified** — one WhatsApp team inbox: one number, your whole team answering.
 
-⭐ [Star the repo](https://github.com/compnew2006/gowa-unified) ·
-[Download v0.0.2](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2) ·
+⭐ [Star the repo](https://github.com/compnew2006/wasla) ·
+[Download v0.0.2](https://github.com/compnew2006/wasla/releases/tag/v0.0.2) ·
 [HANDOFF](./HANDOFF.md)
 
 </div>
