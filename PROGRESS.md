@@ -992,3 +992,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **S5+S6 DONE (PR #69, 2026-12-13 ~02:00 EET; CI green)** — payload fields, bare grant. Next S7 A-batch.
 
 **S7 DONE (PR #70, 2026-12-13 ~02:25 EET; CI green)** — 409s, grant ownership, probe envelope. Next S8 missing routes + S9 batch.
+
+**S8+S9 DONE (PR #71, 2026-12-13 ~02:55 EET; CI green)** — misc routes, unknown 404, presence/avatar/dedup. Deferred design: restore orphan, gateway adopt (owner intent). Next: scenario retest round 2.
