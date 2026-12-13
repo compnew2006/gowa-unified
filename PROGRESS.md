@@ -994,3 +994,9 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **S7 DONE (PR #70, 2026-12-13 ~02:25 EET; CI green)** — 409s, grant ownership, probe envelope. Next S8 missing routes + S9 batch.
 
 **S8+S9 DONE (PR #71, 2026-12-13 ~02:55 EET; CI green)** — misc routes, unknown 404, presence/avatar/dedup. Deferred design: restore orphan, gateway adopt (owner intent). Next: scenario retest round 2.
+
+**OVERNIGHT SUMMARY (2026-12-13 ~03:00 EET)**
+- Upstream v10 merged PR #64. Scenario round1 564/602 → fixes S1-S9 PRs #65-#71 → round2 593/602.
+- Remaining FAILs: orphan restore + gateway adopt (deferred, owner intent), B stub limits (edit/newsletters/calls endpoints in stub), forward-into-pending policy confirmation, C stale expectation.
+- Untested: real pairing/QR/send-receive real number (ordered out), embedded whatsmeow live, disk-quota inbound synthetic trigger, UI journeys beyond screenshots, 6h backup prune, rate-limit reset timing.
+- Release gate: Instinct final no-blocker + owner production-ready confirmation. No release/deploy done.

@@ -473,3 +473,6 @@
   - **FAIL upstream:** متأخر 5 commits، كسر v10 (`aa68582`)، 6 تعارضات دمج منها `rest.go` واختبار ترتيب routes المحذوف. دمج D31 = PR حقيقي بعد التوثيق.
   - **فجوات سياسة محتاجة تأكيد قصد:** reaction/forward/schedule/إرسال GOWA المباشر بيتخطوا سياسة الصندوق؛ enforcer بـ nil بيفتح (fail-open).
   - **بوابة الإصدار لسه مقفولة:** إعادات اختبار Instinct (PR27/L-31/L-33/ملاحظات L-18/snippet) من غير معوقات + تأكيد المالك للجاهزية للإنتاج. مفيش إصدار قبل كده.
+
+## 13. Overnight scenario round (2026-12-13)
+Upstream v10 merged (#64). Scenario testing A/B/C round1 564/602, fixes S1–S9 (#65–#71), round2 593/602. Reports ~/workspace/.scenarios-{a,b,c}/. Open: restore-orphan + gateway-adopt designs (owner intent), forward-into-pending policy confirm, Me-card lifecycle label (UI). Release gated on Instinct final + owner confirmation.
