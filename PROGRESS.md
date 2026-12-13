@@ -1037,3 +1037,11 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Owner decision 2026-12-13 «مسموح» verified in code: already allowed (default auto_claim succeeds + auto-claims target; allow_without_claim succeeds pending; tenant-configured require_claim still 409 CLAIM_REQUIRED). Pinned by TestForwardIntoPendingChatAllowed. No production change.
 - Instinct test owed: forward into pending chat → succeeds, open assigned to sender (default); allow_without_claim stays pending; require_claim tenant 409.
 - Next: landing PR1 (plans display fields + trial settings backend) in progress.
+
+**LANDING PR1 DONE (PR #76, 2026-12-13; CI green after known encryption-key flake rerun; reviewer NO-GO M1 fixed in-branch)**
+- Migration 016: plan display fields (name/features AR+EN, price minor units, currency, period, visible_on_landing, sort_order, is_trial) + platform_trial_settings single-row (defaults enabled=false, 14d, 1 device, 3 users, storage/disk 0=unlimited).
+- Trial snapshot mechanism: per-signup plan row, settings changes affect new trials only.
+- M1 fix: plan PUT + trial-settings PUT pointer-merge — absent fields preserve stored values (old admin UI cannot wipe display fields; partial trial PUT cannot zero quotas to unlimited). Preservation tests added.
+- Residuals for PR2/PR3: display length caps/incoherent combos, upper bounds (duration etc.), ErrTrialDisabled writeError mapping in signup, snapshot rows in admin list (filter is_trial), snapshot+tenant+admin atomicity, expiry from snapshot DurationDays.
+- Instinct test owed: 8-item list in PR #76 body (fresh defaults, upgrade from schema15, display CRUD+normalization, validation 400s, trial PUT, tenant 403/anon 401, tenancy own-plan only, regression) + old-UI PUT preserves display fields + partial trial PUT preserves quotas.
+- Next: missing-JID adopt fix PR, then landing PR2 public API.
