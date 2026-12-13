@@ -1045,3 +1045,13 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Residuals for PR2/PR3: display length caps/incoherent combos, upper bounds (duration etc.), ErrTrialDisabled writeError mapping in signup, snapshot rows in admin list (filter is_trial), snapshot+tenant+admin atomicity, expiry from snapshot DurationDays.
 - Instinct test owed: 8-item list in PR #76 body (fresh defaults, upgrade from schema15, display CRUD+normalization, validation 400s, trial PUT, tenant 403/anon 401, tenancy own-plan only, regression) + old-UI PUT preserves display fields + partial trial PUT preserves quotas.
 - Next: missing-JID adopt fix PR, then landing PR2 public API.
+
+**Owner UI pushes + pin bump PR #79 DONE (2026-12-13 ~09:15 EET; CI green; merge b81a369)**
+- Owner pushed accf149 (date picker re-vendor) + 1dbb45f (sign-out re-vendor) from his Mac via forced rebuild; pin stayed b20154e → Frontend CI red on main + all PRs.
+- Fix PR #79: pin bumped to Lite 3226c39 (all spots: rebuild script, lite-ci ref, NOTICE, inventory, readme, embed.go) + clean re-vendor verified byte-identical to owner's dist. Frontend green again.
+
+**Missing-JID adopt fix PR #77 DONE (2026-12-13 ~09:20 EET; CI green; merge 1e469b5) — Instinct test owed**
+- Root cause [مؤكد]: device adopted while paired maps under JID; after logout gateway lists slot JID="" (registryOnly, device_instance.go Identity) → ownership check {canonical,slot,JID} missed JID mapping → other tenant could discover/adopt slot, competing mappings.
+- Fix: cache-resolved JID (connection_devices gateway-id→JID) consulted in discovery/adopt ownership; owner ListDevices restores known JID before visibility filter + cache refresh preserves link (reviewer NO-GO P1: replace-all refresh erased claim — fixed + regression test owner-list-after-logout). Alias-preservation error propagated.
+- Instinct test owed: (1) A adopts paired, logout (JID=""), A lists devices, B same gateway discovery hides it + adopt 409 generic no leak; (2) owner re-adopt already=true, one mapping, quota unchanged, alias kept; (3) no slot mapping created; (4) paired adopt/discovery regression.
+- Queue: groups-in-inbox PR #80 (owner defect), landing PR2 #78 review, README redesign docs PR, landing PR3/PR4.
