@@ -257,3 +257,52 @@ func TestRatingPromptCachesMessage(t *testing.T) {
 	require.NotContains(t, logBuf.String(), "FOREIGN KEY")
 	require.NotContains(t, logBuf.String(), "cache sent message")
 }
+
+// TestForwardIntoPendingChatAllowed pins the owner decision
+// 2026-12-13 («مسموح»): forwarding INTO a still-pending (unassigned)
+// chat is allowed. Under the default auto_claim policy the forward
+// succeeds and auto-claims the target for the sender; under
+// allow_without_claim it succeeds leaving the target pending. A
+// tenant that explicitly configured require_claim still blocks —
+// that is the tenant's own inbox policy, unchanged by the decision.
+func TestForwardIntoPendingChatAllowed(t *testing.T) {
+	env := newSendEnv(t)
+	lifecycle := wireRealPolicy(t, env)
+	agent := lifeAgent(t, env.st, env.tenantA.ID, "fw-pending-agent")
+	_, err := lifecycle.ClaimChat(env.ctxA, agent, inboxDevA, inboxChatA1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+
+	setPolicy := func(unassigned string) {
+		require.NoError(t, env.st.SetSetting(env.ctxA, env.tenantA.ID, "inbox_policy",
+			`{"unassigned_reply_policy":"`+unassigned+`","closed_reply_policy":"block"}`))
+	}
+
+	// Default policy (auto_claim): forward into pending target works
+	// and the target becomes open, assigned to the sender.
+	const pendingAuto = "7777777777@s.whatsapp.net"
+	_, err = env.svc.ForwardMessage(env.ctxA, agent.User.ID, inboxDevA, inboxChatA1, "", "m1",
+		inboxDevA, pendingAuto, "", "", "", "", "key-fw-pending-auto")
+	require.NoError(t, err, "forward into pending chat must be allowed (owner decision 2026-12-13)")
+	a, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, pendingAuto)
+	require.NoError(t, err)
+	require.Equal(t, "open", a.Status)
+	require.NotNil(t, a.AssignedUserID)
+	require.Equal(t, agent.User.ID, *a.AssignedUserID)
+
+	// allow_without_claim: forward works, target stays pending.
+	setPolicy("allow_without_claim")
+	const pendingAllow = "8888888888@s.whatsapp.net"
+	_, err = env.svc.ForwardMessage(env.ctxA, agent.User.ID, inboxDevA, inboxChatA1, "", "m1",
+		inboxDevA, pendingAllow, "", "", "", "", "key-fw-pending-allow")
+	require.NoError(t, err)
+
+	// Tenant-configured require_claim still blocks (own policy).
+	setPolicy("require_claim")
+	const pendingRequire = "9999999999@s.whatsapp.net"
+	_, err = env.svc.ForwardMessage(env.ctxA, agent.User.ID, inboxDevA, inboxChatA1, "", "m1",
+		inboxDevA, pendingRequire, "", "", "", "", "key-fw-pending-require")
+	requirePolicyError(t, err, "CLAIM_REQUIRED", 409)
+
+	_, _, fwd := env.sender.calls()
+	require.Equal(t, 2, fwd, "only the two allowed forwards reach the gateway")
+}
