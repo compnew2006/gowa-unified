@@ -189,7 +189,7 @@ where noted:
   `/api/admin`; tenant routes reject it by design (R20).
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with `go:embed`,
   built from the Gowa-Lite commit pinned in `scripts/rebuild-lite-ui.sh`
-  (currently `5a1d334`). Edit the Gowa-Lite source and re-vendor with the script;
+  (currently `3226c39`). Edit the Gowa-Lite source and re-vendor with the script;
   never patch the built assets.
 - `AppVersion` is `v0.0.1` (PR20). Release v0.0.1 is published on GitHub
   with binaries for macOS, Windows, and Linux.
