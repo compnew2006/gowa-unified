@@ -603,6 +603,13 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			return nil
 		}
 		msg := *evt.Message
+		// Group/newsletter/status messages are cached like DMs on
+		// purpose: the #/groups screen's unread counts and message
+		// view read cached_messages (ListCachedGroupChatRefs).
+		// Ingest creates no assignment/lifecycle row for any chat
+		// (pending = no row), and ListChats drops non-DM JIDs at
+		// read time, so a group message never surfaces in #/chats
+		// or its tab_counts.
 		// The cached row is keyed by the event's connection (M4): a
 		// webhook message lands under the connection that verified
 		// its signature, so enrichment/lookup keys built from the

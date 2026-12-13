@@ -701,8 +701,8 @@ func TestInboxAvatarDisconnectedPanicIsNoAvatar(t *testing.T) {
 // Snippet privacy (owner decision 2026-12-12 «اخفي المقتطف عن غير
 // المسندة ليه»): the chat list serves last_message_text only when
 // the messages endpoint would serve content to that caller —
-// supervisor/view-all, or open + assigned to the caller (plus
-// non-lifecycle JIDs, exactly like the messages endpoint).
+// supervisor/view-all, or open + assigned to the caller. Groups
+// never enter the list at all (isExcludedFromUnifiedChats).
 // Unassigned, assigned-to-other and closed chats keep
 // name/JID/time/type/unread with an empty snippet.
 func TestListChatsSnippetRedaction(t *testing.T) {
@@ -775,14 +775,15 @@ func TestListChatsSnippetRedaction(t *testing.T) {
 		return out
 	}
 
-	// Plain agent: only own open chat (+ non-lifecycle group, same
-	// as the messages endpoint) shows text.
+	// Plain agent: only own open chat shows text; the group is not
+	// in the inbox list at all.
 	got := snippets(session(agent1, "chats:read"))
 	require.Equal(t, "secret-mine", got[inboxChatA1].LastMessageText)
 	require.Empty(t, got[inboxChatA2].LastMessageText, "assigned to other")
 	require.Empty(t, got[chatClosed].LastMessageText, "closed")
 	require.Empty(t, got[chatUnassigned].LastMessageText, "unassigned/pending")
-	require.Equal(t, "group hello", got[chatGroup].LastMessageText, "non-lifecycle, as messages endpoint")
+	_, groupListed := got[chatGroup]
+	require.False(t, groupListed, "group excluded from inbox list")
 	// Redaction removes only the text: identity/type/time/unread stay.
 	other := got[inboxChatA2]
 	require.Equal(t, "Bob", other.Name)

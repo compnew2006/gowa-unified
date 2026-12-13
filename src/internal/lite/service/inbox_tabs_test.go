@@ -131,10 +131,12 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	assign(conn.ID, remoteDevice, remoteOpenMine, "open", &agent1.ID, nil)
 	// remotePending: no assignment row.
 
-	// Universe: 8 embedded (A1, A2 + 6 seeded) + 2 remote = 10.
-	// pending = PendingNoRow, PendingRow, OpenUnassigned, Group,
-	// RemotePending (5). open-assigned = A1, A2, RemoteMine (3).
-	pendingSet := []string{chatPendingNoRow, chatPendingRow, chatOpenUnassign, chatGroup, remotePending}
+	// Universe: 8 embedded (A1, A2 + 6 seeded) + 2 remote = 10 rows,
+	// minus the seeded group, which never enters the inbox
+	// (isExcludedFromUnifiedChats) = 9.
+	// pending = PendingNoRow, PendingRow, OpenUnassigned,
+	// RemotePending (4). open-assigned = A1, A2, RemoteMine (3).
+	pendingSet := []string{chatPendingNoRow, chatPendingRow, chatOpenUnassign, remotePending}
 
 	jids := func(res *service.UnifiedChatsResult) []string {
 		out := make([]string, 0, len(res.Data))
@@ -160,19 +162,19 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 
 	// --- Agent1: me/open are own-only, closed is own-closed-only. ---
 	res := list(agent1Sess, service.ChatListQuery{Tab: "all"})
-	require.Len(t, res.Data, 10, "tab=all lists the whole scoped universe")
-	require.Equal(t, 10, res.Total)
-	require.Equal(t, map[string]int{"all": 10, "pending": 5, "me": 2, "open": 2, "closed": 1},
+	require.Len(t, res.Data, 9, "tab=all lists the whole scoped universe")
+	require.Equal(t, 9, res.Total)
+	require.Equal(t, map[string]int{"all": 9, "pending": 4, "me": 2, "open": 2, "closed": 1},
 		res.TabCounts, "agent1 counts")
 
 	res = list(agent1Sess, service.ChatListQuery{})
-	require.Len(t, res.Data, 10, "no tab = all")
-	require.Equal(t, 5, res.TabCounts["pending"], "counts correct on the default list too")
+	require.Len(t, res.Data, 9, "no tab = all")
+	require.Equal(t, 4, res.TabCounts["pending"], "counts correct on the default list too")
 
 	res = list(agent1Sess, service.ChatListQuery{Tab: "pending"})
-	require.Equal(t, sorted(pendingSet...), jids(res), "pending excludes claimed/closed")
-	require.Equal(t, 5, res.Total)
-	require.Equal(t, 5, res.Pagination.Total)
+	require.Equal(t, sorted(pendingSet...), jids(res), "pending excludes claimed/closed/group")
+	require.Equal(t, 4, res.Total)
+	require.Equal(t, 4, res.Pagination.Total)
 
 	res = list(agent1Sess, service.ChatListQuery{Tab: "me"})
 	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "me = own open, embedded+remote")
@@ -189,7 +191,7 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	require.Equal(t, []string{inboxChatA2}, jids(res))
 	res = list(agent2Sess, service.ChatListQuery{Tab: "closed"})
 	require.Equal(t, []string{chatClosedByOther}, jids(res))
-	require.Equal(t, map[string]int{"all": 10, "pending": 5, "me": 1, "open": 1, "closed": 1},
+	require.Equal(t, map[string]int{"all": 9, "pending": 4, "me": 1, "open": 1, "closed": 1},
 		res.TabCounts, "agent2 counts")
 
 	// --- Supervisors (admin role and chats:view_all): open/closed = all. ---
@@ -200,7 +202,7 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 		require.Equal(t, sorted(chatClosedByAgent, chatClosedByOther), jids(res), name+" closed")
 		res = list(sess, service.ChatListQuery{Tab: "me"})
 		require.Empty(t, res.Data, name+" me: supervisor claimed nothing")
-		require.Equal(t, map[string]int{"all": 10, "pending": 5, "me": 0, "open": 3, "closed": 2},
+		require.Equal(t, map[string]int{"all": 9, "pending": 4, "me": 0, "open": 3, "closed": 2},
 			res.TabCounts, name+" counts")
 		res = list(sess, service.ChatListQuery{Tab: "pending"})
 		require.Equal(t, sorted(pendingSet...), jids(res), name+" pending")
@@ -215,7 +217,7 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	res = list(adminSess, service.ChatListQuery{AssignedTo: "unassigned"})
 	require.Equal(t, sorted(pendingSet...), jids(res), "assigned_to=unassigned = pending set, no closed")
 	res = list(adminSess, service.ChatListQuery{AssignedTo: "all"})
-	require.Len(t, res.Data, 10, "assigned_to=all = no filter")
+	require.Len(t, res.Data, 9, "assigned_to=all = no filter")
 	res = list(agent1Sess, service.ChatListQuery{AssignedTo: "me"})
 	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "assigned_to=me")
 	// UI shapes: tab=me sends assignedTo=me; supervisor open tab sends
@@ -238,7 +240,7 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 		res = list(agent1Sess, service.ChatListQuery{Tab: tab, AssignedTo: fmt.Sprint(agent2.ID)})
 		require.Empty(t, res.Data, "agent1 tab=%q assigned_to=<agent2> must be empty", tab)
 		require.Equal(t, 0, res.Total, "agent1 tab=%q assigned_to=<agent2> total", tab)
-		require.Equal(t, map[string]int{"all": 10, "pending": 5, "me": 2, "open": 2, "closed": 1},
+		require.Equal(t, map[string]int{"all": 9, "pending": 4, "me": 2, "open": 2, "closed": 1},
 			res.TabCounts, "counts unchanged by the blocked filter, tab=%q", tab)
 	}
 	res = list(agent2Sess, service.ChatListQuery{AssignedTo: fmt.Sprint(agent1.ID)})
@@ -258,11 +260,12 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	require.Equal(t, sorted(inboxChatA1, remoteOpenMine), jids(res), "agent tab=open assigned_to=<own id>")
 
 	// --- Pagination inside a tab: total is the tab's, not the page's. ---
-	res = list(agent1Sess, service.ChatListQuery{Tab: "pending", Limit: 2, Offset: 4})
+	res = list(agent1Sess, service.ChatListQuery{Tab: "pending", Limit: 2, Offset: 3})
 	require.Len(t, res.Data, 1)
-	require.Equal(t, 5, res.Total)
+	require.Equal(t, 4, res.Total)
 	require.False(t, res.Pagination.HasMore)
 	res = list(agent1Sess, service.ChatListQuery{Tab: "pending", Limit: 2, Offset: 0})
+	require.Equal(t, 4, res.Total)
 	require.Len(t, res.Data, 2)
 	require.True(t, res.Pagination.HasMore)
 
@@ -303,6 +306,6 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{inboxChatB1}, jids(resB))
 	res = list(adminSess, service.ChatListQuery{Tab: "all"})
-	require.Equal(t, 10, res.TabCounts["all"], "A counts unchanged by B's assignment")
+	require.Equal(t, 9, res.TabCounts["all"], "A counts unchanged by B's assignment")
 	require.Equal(t, 3, res.TabCounts["open"])
 }
