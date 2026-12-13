@@ -40,6 +40,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
@@ -96,6 +97,14 @@ type ChatListQuery struct {
 	AssignedTo string // all | me | unassigned | <user id> ("" = all)
 	ListID     int64
 	HasMedia   bool // has_media=true: only chats containing media
+	// UnreadOnly/FavouritesOnly are the toolbar chips (chats-list
+	// audit P1-6): server-side like the tabs, so results and total
+	// cover every chat, not just the loaded pages the old client
+	// filter saw. They intersect tab/assigned/list for data+total;
+	// tab_counts stay scoped by search/has_media only (the same
+	// rule list_id/assigned_to already had).
+	UnreadOnly     bool // unread_only=true: unread_count > 0 after enrichment (incl. the GOWA-store fallback)
+	FavouritesOnly bool // favourites_only=true: the caller's is_favourite pref
 }
 
 // UnifiedChat is one chat in the unified list.
@@ -321,6 +330,83 @@ func parseChatTime(raw string) time.Time {
 	return time.Time{}
 }
 
+// chatSearch is the list search predicate (chats-list audit P1-6):
+// the placeholder promises "search by name or number", but the old
+// path passed q.Search to GOWA's name-LIKE (embedded) / the gateway
+// (remote), so a number-only match never reached Lite. Matching now
+// happens in the Lite scan itself — no GOWA SQL touch (D30): a
+// phone-like query (digits and +()-. spacing only, Arabic-Indic
+// digits normalized) matches the phone digits of a personal JID
+// (@s.whatsapp.net/@c.us) by substring, with a leading 00 or trunk
+// 0 stripped as a second variant; an @lid JID is a linked identity,
+// never a phone, so its digits never match. Any other query is the
+// old name substring, case-insensitive. Message-text search stays
+// deferred (audit §7). A phone-like query under 3 digits matches
+// only a name containing it (with a letter, so a digit pushname or
+// a stored LID-as-name cannot leak in as a number match).
+type chatSearch struct {
+	lower     string // normalized query, lowercased
+	digits    string // query digits ("" unless phone-like)
+	phoneLike bool
+}
+
+func newChatSearch(raw string) chatSearch {
+	q := strings.TrimSpace(strings.Map(arabicDigitToASCII, raw))
+	s := chatSearch{lower: strings.ToLower(q)}
+	if q != "" && strings.IndexFunc(q, func(r rune) bool {
+		return !(r >= '0' && r <= '9') && !strings.ContainsRune("+().- ", r)
+	}) == -1 {
+		s.phoneLike = true
+		s.digits = digitsOf(q)
+	}
+	return s
+}
+
+func (s chatSearch) matches(name, jid string) bool {
+	if s.lower == "" {
+		return true
+	}
+	if s.phoneLike && len(s.digits) >= 3 {
+		if phone := phoneDigitsFromJID(jid); phone != "" {
+			for _, variant := range []string{s.digits,
+				strings.TrimPrefix(s.digits, "00"),
+				strings.TrimLeft(s.digits, "0")} {
+				if len(variant) >= 3 && strings.Contains(phone, variant) {
+					return true
+				}
+			}
+		}
+	}
+	// Name substring (the pre-P1-6 behaviour). For a phone-like
+	// query the name must carry a letter: a pure-digit name is a
+	// pushname/LID leak, not a name match (see chatSearch).
+	if s.phoneLike && strings.IndexFunc(name, unicode.IsLetter) == -1 {
+		return false
+	}
+	return strings.Contains(
+		strings.ToLower(strings.Map(arabicDigitToASCII, name)), s.lower)
+}
+
+// phoneDigitsFromJID returns the phone digits of a personal JID
+// (@s.whatsapp.net/@c.us, device suffix stripped), or "" for any
+// other JID — @lid above all: a linked identity is not a number.
+func phoneDigitsFromJID(jid string) string {
+	jid = strings.ToLower(strings.TrimSpace(jid))
+	for _, suffix := range []string{"@s.whatsapp.net", "@c.us"} {
+		if strings.HasSuffix(jid, suffix) {
+			local := strings.TrimSuffix(jid, suffix)
+			if i := strings.IndexByte(local, ':'); i >= 0 {
+				local = local[:i]
+			}
+			if local != "" && digitsOf(local) == local {
+				return local
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 func clampChatLimit(limit int) int {
 	if limit <= 0 {
 		return 100
@@ -340,6 +426,14 @@ func clampChatLimit(limit int) int {
 // contentAccessDecision — the same predicate the messages endpoint
 // applies, so the list never shows text the conversation view would
 // redact.
+//
+// Search + chips (chats-list audit P1-6): search matches name or
+// phone digits in this scan (chatSearch — no GOWA SQL, D30);
+// unread_only/favourites_only are server filters intersecting
+// tab/assigned/list for data and total. tab_counts keep their
+// established scope — search/has_media applied, tab/assigned/list
+// not — and the chips join list/assigned on the not-applied side,
+// so a tab badge never promises the chip-filtered total.
 //
 // Lifecycle tabs (S1, Lite unified-chats-tabs.ts semantics over the
 // merged list; a chat with no assignment row is pending):
@@ -419,6 +513,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		assignedID = id
 	}
 	supervisor := isSuper || hasSupervisorView(user)
+	search := newChatSearch(q.Search)
 
 	// D27 repair + S1: tab/assignee/list filtering and tab_counts are
 	// in-memory over the merged set, so walk the full DM set on every
@@ -579,8 +674,21 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 				return false
 			}
 		}
+		// Favourite is known before the scan (the caller's prefs
+		// are batched per device), so the chip filters here, ahead
+		// of the collection cap, and total stays exact.
+		if q.FavouritesOnly && !e.prefs[jid].IsFavourite {
+			return false
+		}
 		matchingTotal++
-		if *collected >= fetchLimit {
+		// Unread is only known after enrichment (cache counts +
+		// the embedded GOWA-store fallback), so unread_only
+		// collects every otherwise-matching DM past the cap and
+		// drops the read ones after enrichment (matchingTotal is
+		// corrected by the drop count below). The cost is bounded
+		// by the matching set and paid only with the chip on —
+		// the same enrichment the capped list already runs.
+		if !q.UnreadOnly && *collected >= fetchLimit {
 			return false
 		}
 		*collected++
@@ -588,6 +696,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	}
 
 	var chats []listedChat
+	unreadDropped := 0 // matching DMs enrichment proved read (unread_only)
 	for _, dev := range scoped {
 		e := enrichFor(dev)
 		// Snippet visibility per chat on this device: the messages
@@ -605,15 +714,19 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 			collected := 0
 			var rows []*domainChatStorage.Chat
 			for pageOffset := 0; ; {
+				// No SearchName: GOWA's name-LIKE cannot match a
+				// phone number and its SQL is GOWA-owned (D30), so
+				// search matches in this scan (chatSearch). The
+				// walk already visits every row for tab_counts.
 				page, err := s.chatRepo.GetChats(&domainChatStorage.ChatFilter{
 					DeviceID: dev.StorageID, Limit: 1000, Offset: pageOffset,
-					SearchName: q.Search, HasMedia: q.HasMedia,
+					HasMedia: q.HasMedia,
 				})
 				if err != nil {
 					return nil, err
 				}
 				for _, row := range page {
-					if isExcludedFromUnifiedChats(row.JID) {
+					if isExcludedFromUnifiedChats(row.JID) || !search.matches(row.Name, row.JID) {
 						continue
 					}
 					if considerDM(&collected, row.JID, e) {
@@ -662,10 +775,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 				}
 			}
 			for _, row := range rows {
-				chats = append(chats, listedChat{
-					chat:       s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible),
-					assignment: e.assignments[row.JID],
-				})
+				c := s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible)
+				if q.UnreadOnly && c.UnreadCount == 0 {
+					unreadDropped++
+					continue
+				}
+				chats = append(chats, listedChat{chat: c, assignment: e.assignments[row.JID]})
 			}
 			continue
 		}
@@ -683,7 +798,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		savedDMTotal, savedMatchingTotal := dmTotal, matchingTotal
 		collected := 0
 		infos, err := fetchRemoteChats(ctx, dev, q, func(info domainChat.ChatInfo) bool {
-			if isExcludedFromUnifiedChats(info.JID) {
+			if isExcludedFromUnifiedChats(info.JID) || !search.matches(info.Name, info.JID) {
 				return false
 			}
 			return considerDM(&collected, info.JID, e)
@@ -695,10 +810,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		}
 		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(infos))
 		for _, info := range infos {
-			chats = append(chats, listedChat{
-				chat:       s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible),
-				assignment: e.assignments[info.JID],
-			})
+			c := s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible)
+			if q.UnreadOnly && c.UnreadCount == 0 {
+				unreadDropped++
+				continue
+			}
+			chats = append(chats, listedChat{chat: c, assignment: e.assignments[info.JID]})
 		}
 	}
 
@@ -747,6 +864,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 				continue
 			}
 		}
+		if q.UnreadOnly && lc.chat.UnreadCount == 0 {
+			continue
+		}
+		if q.FavouritesOnly && !lc.chat.IsFavourite {
+			continue
+		}
 		filtered = append(filtered, lc.chat)
 	}
 	n := len(filtered)
@@ -757,7 +880,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	// counted, so no subtraction from a raw source total — the
 	// phantom-total half of the PR #80 defect.
 	tabCounts["all"] = dmTotal
-	total := matchingTotal
+	// matchingTotal counted every otherwise-matching DM during the
+	// walk; unread_only's read drops (known only after enrichment)
+	// come back out so total is the chip-filtered truth.
+	total := matchingTotal - unreadDropped
 	totalUnread := 0
 	for _, lc := range chats {
 		totalUnread += lc.chat.UnreadCount
@@ -1153,9 +1279,9 @@ func fetchRemoteChats(ctx context.Context, dev ScopedDevice, q ChatListQuery, ke
 			"limit":  "100",
 			"offset": fmt.Sprint(seen),
 		}
-		if strings.TrimSpace(q.Search) != "" {
-			query["search"] = strings.TrimSpace(q.Search)
-		}
+		// No search param: the gateway's name search cannot match
+		// a phone number, so the caller matches name/phone in the
+		// Lite scan over the full walk (chatSearch, audit P1-6).
 		if q.HasMedia {
 			query["has_media"] = "true"
 		}
