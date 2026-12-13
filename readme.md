@@ -4,12 +4,17 @@
 
 ### One WhatsApp number. Your whole team answering — without the chaos.
 
-**gowa-unified is one team inbox for WhatsApp: every customer chat
-assigned to someone, tracked until it's closed, and answered on time —
-from your own server, in Arabic or English.**
+**gowa-unified is one team inbox for WhatsApp: one-to-one customer
+chats can be claimed or assigned to a teammate and tracked until
+they're closed — from your own server, in Arabic or English.
+Assignment is manual (there is no auto-assignment), and the queue
+helps your team answer; it cannot guarantee that every customer
+gets a reply, or gets one on time.**
 
-رقم واتساب واحد للشركة، وكل الفريق بيرد من مكان واحد — كل محادثة ليها
-مسؤول، وكل عميل بيوصله رد في وقته، من غير ما الشاتات تضيع بين الموبايلات.
+رقم واتساب واحد للشركة، وكل الفريق بيرد من مكان واحد — كل محادثة
+ممكن يبقى ليها مسؤول بالتعيين أو الاستلام اليدوي، وتتتابع لحد ما
+تتقفل، من غير ما الشاتات تضيع بين الموبايلات. التعيين يدوي،
+والنظام بيساعد الفريق يرد لكنه مش بيضمن الرد ولا وقته.
 
 [![Release](https://img.shields.io/github/v/release/compnew2006/gowa-unified?label=release&color=25D366)](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
@@ -52,40 +57,47 @@ WhatsApp itself was built for one person. Your business isn't one person.
 ## The solution: one team inbox for WhatsApp
 
 **gowa-unified turns your WhatsApp number into a shared team inbox.**
-Every incoming chat lands in one place, gets assigned to a teammate, and
-stays tracked — pending, in progress, or closed — until the customer is
-answered. Managers see the whole queue; agents see their work; customers
-just keep messaging the number they already know.
+One-to-one customer chats land in one place, where a teammate can claim
+them or a manager can assign them, and they stay tracked — pending, in
+progress, or closed. Group chats are handled separately and are kept
+out of the customer queue (they cannot be assigned); channels and
+statuses likewise sit outside the inbox. Managers see the whole queue;
+agents see their work; customers just keep messaging the number they
+already know.
 
-No new app for your customers. No phone passed around the office. No chat
-left waiting because everyone assumed someone else had it.
+No new app for your customers. No phone passed around the office — and
+a pending queue that shows, instead of hides, the chats still waiting
+for someone to pick them up. Picking them up is still up to your team:
+there is no auto-assignment and no reply-time guarantee.
 
 ## How it works
 
 1. **Link your number** — scan a QR code once with the WhatsApp account
    your customers already message. Add more numbers or branches the same
    way; they all land in the same inbox.
-2. **Assign every chat** — new conversations wait in a pending queue.
-   Teammates claim chats, or a manager assigns them. Everyone can see who
-   owns what, so nobody duplicates a reply and nobody's chat is forgotten.
+2. **Assign chats** — new one-to-one conversations wait in a pending
+   queue. Teammates claim chats, or a manager assigns them (manual
+   only; nothing is auto-assigned). Everyone can see who owns what,
+   which makes duplicate or forgotten replies far less likely — not
+   impossible.
 3. **Answer, track, close** — reply from the inbox (always from the right
    number), leave internal notes, close the chat when it's resolved, and
    optionally ask the customer to rate the conversation 1–5.
 
 ## Features
 
-### Never lose a customer again
+### Stop losing customers in the queue
 
 - 📥 **One inbox for every number** — all your linked WhatsApp accounts in
   a single inbox with a per-account filter and live updates. Each
   conversation is tied to its account, so replies always leave from the
   right number.
 - 🙋 **Assignment & lifecycle** — Pending / Mine / Open / Closed tabs,
-  claim, assign, close, reopen. A chat always has an owner, or is visibly
-  waiting for one.
+  claim, assign, close, reopen. A one-to-one chat either has an owner
+  or is visibly waiting in the pending queue for one.
 - 🕘 **Business hours & away replies** — set working-hour windows per
   number, with a delayed away reply outside them, so customers who write
-  at midnight still hear back.
+  at midnight can get an automatic away message.
 
 ### Answer faster, with less typing
 
@@ -101,12 +113,16 @@ left waiting because everyone assumed someone else had it.
 - 📝 **Notes, history & ratings** — internal notes on chats (with edit
   history), per-user read tracking, and a post-close rating request on
   WhatsApp: the customer's first 1–5 reply within 48 hours is recorded.
-- 📊 **Analytics** — a dashboard over your team's messaging activity, so
-  "are we answering on time?" stops being a guess.
+- 📊 **Analytics** — a dashboard of daily counts: open and waiting
+  chats, closed today, messages received/sent today, and per-agent
+  assigned/closed. It does **not** measure first-response time or SLA
+  compliance, so "are we answering on time?" is not a number it gives
+  you today.
 - 🔐 **Roles & permissions** — super-admin, tenant admin, manager, and
   agent roles, plus custom roles with a permission matrix and per-user
-  restriction to specific accounts. Agents don't even see message
-  snippets for chats that aren't assigned to them.
+  restriction to specific accounts. Agents **without** `chats:view_all`
+  (supervisor view) don't even see message snippets for chats that
+  aren't assigned to them; supervisors and tenant admins do.
 
 ### Connect it to the rest of your work
 
@@ -122,7 +138,7 @@ left waiting because everyone assumed someone else had it.
 
 | You are… | What changes |
 | --- | --- |
-| 🎧 **A support or sales team** sharing one number | Every chat has an owner; the queue is visible; duplicate and forgotten replies end. |
+| 🎧 **A support or sales team** sharing one number | Chats can have a named owner; the pending queue is visible; duplicate and forgotten replies get much rarer. |
 | 🏥 **A clinic or practice** | Reception answers from one inbox instead of a personal phone; chats are assigned, noted, and rated after closing. |
 | 🛍️ **A shop or online seller** | Orders and questions stop getting buried; canned replies and scheduled messages handle the repetitive parts. |
 | 🏢 **A multi-branch business** | One number per branch, one inbox for all of them — with per-user access restricted to the branches they serve. |
@@ -144,16 +160,27 @@ that serves your team today can serve your customers tomorrow:
   settings, and the public plans/trial/signup **API are merged**
   (PR #76, PR #78); the public **landing page UI is still being built**.
   Until it lands, you evaluate by downloading the release below — no
-  hosted trial is live yet.
+  hosted trial is live yet. Note the "public" API needs no Lite
+  session, but it is still mounted behind the global Basic Auth
+  middleware: on a deployment with `APP_BASIC_AUTH` set (required for
+  any non-loopback bind without an authenticating proxy), anonymous
+  visitors cannot reach it until that gate is reworked for the landing
+  launch.
 
 ## Self-hosted. One binary. Your data stays yours.
 
 No stack to stitch together, no cloud account, no per-seat SaaS bill
 decided by someone else. gowa-unified ships as **a single executable** for
-Windows, macOS, and Linux: download, unzip, run, open
+Windows, macOS, and Linux: download, unzip, run it bound to loopback
+(`rest --host 127.0.0.1`, see [Quick start](#quick-start)), open
 `http://localhost:3000`. Your chats, users, and backups live in SQLite
-files **on your disk** — nothing is sent to a cloud service by this
-software.
+files **on your disk**, and there is no vendor cloud or telemetry
+endpoint in the software. That is not "nothing leaves the machine":
+messages travel through WhatsApp's own servers (that is how WhatsApp
+works), webhooks and the optional Chatwoot integration send data to
+the URLs **you** configure, an external gateway you connect receives
+what you route through it, and the `/gowa` dashboard asset is
+downloaded from GitHub by default (`APP_UI_AUTO_UPDATE`).
 
 > [!NOTE]
 > **Honest status:** v0.0.2 is published and downloadable for evaluation.
@@ -177,12 +204,14 @@ wrote to. You can also restrict each teammate to specific accounts.
 
 **Can everyone see every chat?**
 Only if you let them. Roles and custom permissions decide who sees and
-does what, and message snippets are hidden from agents for chats that
-aren't assigned to them.
+does what, and message snippets are hidden from agents **without**
+`chats:view_all` (supervisor view) for chats that aren't assigned to
+them. Supervisors and tenant admins see all snippets.
 
 **How do we know a customer was actually answered — and happy?**
-Chats move through Pending → Open → Closed with a named owner, internal
-notes keep the context, analytics show team activity, and after closing
+Chats move through Pending → Open → Closed and can carry a named owner,
+internal notes keep the context, analytics show daily team activity
+counts (not first-response time), and after closing
 you can ask the customer for a 1–5 rating on WhatsApp.
 
 **Where does our data live?**
@@ -256,11 +285,18 @@ The binary inside each zip is named `<os>-<arch>` (`linux-amd64`,
 `darwin-arm64`, `windows-amd64.exe`, …). macOS artifacts are verified
 against `checksums-macos.txt` instead of `checksums.txt`.
 
-**2. Run it:**
+**2. Run it bound to loopback for local evaluation:**
 
 ```bash
-./linux-amd64 rest
+./linux-amd64 rest --host 127.0.0.1
 ```
+
+The default bind is `0.0.0.0:3000`, and a boot guard refuses to start
+on a non-loopback bind with no `APP_BASIC_AUTH` (unless
+`APP_ALLOW_UNAUTHENTICATED=true` behind an authenticating reverse
+proxy) — so plain `./linux-amd64 rest` on a fresh machine exits with
+that refusal instead of serving. For a server deployment, set
+`APP_BASIC_AUTH` and see [Before you expose it](#before-you-expose-it).
 
 **3. Open [http://localhost:3000](http://localhost:3000)** and do the
 first-run setup:
@@ -277,7 +313,16 @@ That's it — the inbox at `/`, the Lite API under `/api`, the live
 WebSocket at `/ws`, the GOWA REST API, MCP at `/mcp`, and the original
 GOWA dashboard at `/gowa` are all served by that one process.
 
-### From source
+### From source — authorized users only
+
+> [!IMPORTANT]
+> Building from source or with Docker produces the combined binary,
+> which embeds the proprietary Lite UI. Those paths are for users
+> authorized under the UI licence (a written commercial licence, or
+> the project owner/contributors acting for the owner) — they are
+> **not** an open alternative to the release download. Everyone else:
+> evaluate with the official release binaries above. See
+> [Licence & credits](#licence--credits).
 
 Requires Go 1.26+. FFmpeg and libwebp tools are used for media processing
 (Debian/Ubuntu: `sudo apt install ffmpeg webp`). Node.js/npm are only
@@ -287,20 +332,25 @@ needed when rebuilding the vendored Lite UI from its source.
 git clone https://github.com/compnew2006/gowa-unified.git
 cd gowa-unified/src
 go build -o whatsapp .
-./whatsapp rest
+./whatsapp rest --host 127.0.0.1
 ```
 
-### With Docker
+### With Docker — authorized users only
+
+Same licence note as above: the image embeds the proprietary UI.
 
 ```bash
 git clone https://github.com/compnew2006/gowa-unified.git
 cd gowa-unified
-cp src/.env.example src/.env   # edit as needed
+cp src/.env.example src/.env   # MUST edit: replace the example APP_BASIC_AUTH values
 docker compose up -d --build
 ```
 
 The image builds the same unified binary from `src/` (the vendored Lite UI
 is compiled in) and persists `storages/` and `statics/` as volumes.
+Compose publishes port 3000 on all interfaces, so set real
+`APP_BASIC_AUTH` credentials in `src/.env` before starting it — the
+example values in `.env.example` are public.
 
 ### Before you expose it
 
@@ -355,8 +405,12 @@ is compiled in) and persists `storages/` and `statics/` as volumes.
   Postgres supported) and the Lite `gowa-lite.db` (SQLite, default
   `storages/gowa-lite.db`, override with `LITE_DB_PATH`). Lite never
   writes to `whatsapp.db`.
-- Tenancy: `tenant_id` on every Lite table, every query tenant-scoped,
-  cross-tenant access returns 404 (not 403).
+- Tenancy: tenant-owned Lite tables carry `tenant_id` and tenant
+  queries are tenant-scoped; cross-tenant access returns 404 (not
+  403). Platform-level tables are the exception by design — `plans`,
+  `tenants` themselves, the singleton `platform_trial_settings`, and
+  the global `roles`/`role_permissions` have no `tenant_id` and are
+  managed by the platform super-admin, not scoped to any tenant.
 - Authentication: session login; first-run bootstrap creates the
   super-admin, gated by `ADMIN_PASSCODE` when set.
   `GET /api/auth/status` reports `initialized` and `setup_available`
@@ -383,11 +437,16 @@ Verified against the repository and GitHub on 2026-12-13:
   remaining cases are documented limits, not hidden surprises.
 - ✅ Restore-orphan device recovery (PR #72), adopting a pre-existing
   device on an external gateway (PR #74, backend/API — no UI yet), and
-  the forward-into-pending policy pin (PR #75) are merged. Adopt ships in
-  the next release, not in v0.0.2.
+  the forward-into-pending policy pin (PR #75) are merged. Adoption is
+  **not in v0.0.2**; it is planned for the next release, with no
+  guaranteed date or contents until that release is actually cut.
 - 🚧 **Landing page + trial signup: in progress** (plan display fields and
   trial settings merged in PR #76; the public plans/trial/signup API is
-  merged in PR #78; the landing UI is still being built).
+  merged in PR #78; the landing UI is still being built). The public
+  API routes need no Lite session, but they sit behind the global
+  Basic Auth middleware when `APP_BASIC_AUTH` is set — as it must be
+  on a non-loopback deployment without an authenticating proxy — so
+  they are not anonymously reachable in that deployment shape today.
 - ⚠️ Honest limits: verification so far is GitHub CI plus local QA with
   synthetic data. Real WhatsApp protocol behavior (pairing, sync,
   send/receive) runs on the upstream GOWA/whatsmeow engine; end-to-end
@@ -398,8 +457,18 @@ Verified against the repository and GitHub on 2026-12-13:
 
 **Known limitations at this revision**
 
-- The Statuses and Channels tabs are not implemented in the Go backend;
-  they show a clear "not available in this version" notice.
+- Statuses and Channels **are** implemented in the Go backend:
+  `GET /api/misc/statuses` (status list, `misc:status.read`) and the
+  channel list + directory (`GET /api/devices/:deviceId/newsletters`
+  and `.../newsletters/directory`, `misc:channels.manage`). The
+  remaining gap is narrower: channel follow/unfollow, channel
+  info/messages, and live-updates subroutes are not registered in the
+  Lite API and answer 404.
+- Inbox tab filtering and tab counts are computed over the newest
+  1,000 chats per device (the chat-storage fetch cap). On a device
+  with more than that, older chats can fall outside a tab list/count
+  even though the overall total stays exact; group, channel, and
+  status rows are excluded from the inbox entirely (see above).
 - `APP_BASE_PATH` must stay empty in any deployment that includes the Lite
   UI (see [Configuration](#configuration); L-21). This is a Lite-layer
   defect, not a design choice: the embedded UI is built for the absolute
@@ -625,8 +694,12 @@ Full text and boundary: [NOTICE.md](./NOTICE.md). In short:
   written commercial licence from the copyright holder — contact
   [@compnew2006](https://github.com/compnew2006). Downloading and running
   the official GitHub release binaries is permitted for evaluation.
-  GitHub's "MIT" label comes from the gateway licence file alone and does
-  not cover the UI.
+  Cloning, building from source, or building the Docker image all
+  embed this proprietary UI, so those paths are for authorized users
+  only (written licence holders, or the owner/contributors acting for
+  the owner); the open clone/build instructions elsewhere in this
+  README grant no rights over the UI. GitHub's "MIT" label comes from
+  the gateway licence file alone and does not cover the UI.
 
 This project is unofficial and not affiliated with WhatsApp. Use the
 official WhatsApp Business Platform when you need a supported,
