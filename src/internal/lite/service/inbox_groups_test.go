@@ -2,8 +2,10 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -165,4 +167,280 @@ func TestIngestGroupMessageCachedButNotInInbox(t *testing.T) {
 	require.Equal(t,
 		map[string]int{"all": 2, "pending": 2, "me": 0, "open": 0, "closed": 0},
 		res.TabCounts)
+}
+
+// Instinct defect on PR #80: the exclusion filter ran AFTER the
+// 1000-row per-device fetch cap, so 1001 newer groups filled the
+// whole fetched window and the older DMs never entered the list —
+// page 1 (size 1) came back empty and total/tab_counts counted the
+// phantom window. The cap must apply to DMs, not raw rows: paging
+// walks past every excluded row until the DMs are collected or the
+// source is exhausted, and total/tab_counts count DMs only.
+func TestListChatsGroupsBeyondFetchCapDoNotHideDMs(t *testing.T) {
+	env := newInboxEnv(t)
+	now := time.Now().UTC()
+	// 1001 groups + a newsletter + status, all newer than the two
+	// seeded DMs (inboxChatA1/A2) on A's embedded device.
+	for i := 0; i < 1001; i++ {
+		ts := now.Add(time.Duration(i+1) * time.Minute)
+		require.NoError(t, env.repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: inboxDevA, JID: fmt.Sprintf("120363%09d@g.us", i),
+			Name:            fmt.Sprintf("Group %d", i),
+			LastMessageTime: ts, CreatedAt: ts, UpdatedAt: ts,
+		}))
+	}
+	for _, jid := range []string{"120363000000000888@newsletter", "status@broadcast"} {
+		ts := now.Add(2000 * time.Minute)
+		require.NoError(t, env.repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: inboxDevA, JID: jid, Name: "Excluded",
+			LastMessageTime: ts, CreatedAt: ts, UpdatedAt: ts,
+		}))
+	}
+
+	// Page 1, size 1: the newest DM, not an empty page.
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(),
+		service.ChatListQuery{Limit: 1, Offset: 0})
+	require.NoError(t, err)
+	require.Len(t, res.Data, 1)
+	require.Equal(t, inboxChatA1, res.Data[0].JID)
+	require.Equal(t, 2, res.Total)
+	require.Equal(t, 2, res.Pagination.Total)
+	require.True(t, res.Pagination.HasMore)
+	require.Equal(t,
+		map[string]int{"all": 2, "pending": 2, "me": 0, "open": 0, "closed": 0},
+		res.TabCounts)
+
+	// Pagination walks exactly the 2 DMs, then ends — no phantom page.
+	var walked []string
+	for offset := 0; ; offset++ {
+		page, err := env.svc.ListChats(env.ctxA, env.sessionA(),
+			service.ChatListQuery{Limit: 1, Offset: offset})
+		require.NoError(t, err)
+		require.Equal(t, 2, page.Total, "offset %d", offset)
+		require.Equal(t, 2, page.TabCounts["all"], "offset %d", offset)
+		require.Equal(t, 2, page.TabCounts["pending"], "offset %d", offset)
+		if len(page.Data) == 0 {
+			require.Equal(t, 2, offset, "first empty page is right after the last DM")
+			require.False(t, page.Pagination.HasMore)
+			break
+		}
+		require.Len(t, page.Data, 1)
+		walked = append(walked, page.Data[0].JID)
+		require.Less(t, offset, 5, "pagination must terminate")
+	}
+	require.Equal(t, []string{inboxChatA1, inboxChatA2}, walked)
+
+	// The pending tab (where groups used to pile up) pages the same.
+	res, err = env.svc.ListChats(env.ctxA, env.sessionA(),
+		service.ChatListQuery{Limit: 1, Offset: 1, Tab: "pending"})
+	require.NoError(t, err)
+	require.Len(t, res.Data, 1)
+	require.Equal(t, inboxChatA2, res.Data[0].JID)
+	require.Equal(t, 2, res.Total)
+	require.False(t, res.Pagination.HasMore)
+}
+
+// Same cap defect on the remote-gateway path: fetchRemoteChats
+// stopped after 1000 raw rows, so a gateway whose newest 1001 chats
+// are groups hid its older DMs and inflated the total.
+func TestListChatsRemoteGroupsBeyondFetchCapDoNotHideDMs(t *testing.T) {
+	env := newInboxEnv(t)
+	ctx := context.Background()
+	const remoteDev = "966500000002@s.whatsapp.net"
+	// Gateway universe, newest first: 1001 groups, then 2 DMs.
+	type row struct{ jid, name, ts string }
+	rows := make([]row, 0, 1003)
+	for i := 0; i < 1001; i++ {
+		rows = append(rows, row{fmt.Sprintf("120363%09d@g.us", i),
+			fmt.Sprintf("Group %d", i), "2026-12-11T10:00:00Z"})
+	}
+	rows = append(rows,
+		row{"10000000009@s.whatsapp.net", "Remote DM 1", "2026-12-11T09:00:00Z"},
+		row{"10000000010@s.whatsapp.net", "Remote DM 2", "2026-12-11T08:00:00Z"})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{
+			{"id": "remote-2", "phone_number": "966500000002", "state": "logged_in",
+				"jid": remoteDev, "created_at": "2026-12-11T00:00:00Z"},
+		}))
+	})
+	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})
+	})
+	mux.HandleFunc("/chats", func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if limit <= 0 {
+			limit = 100
+		}
+		page := []map[string]any{}
+		for i := offset; i < len(rows) && i < offset+limit; i++ {
+			page = append(page, map[string]any{
+				"jid": rows[i].jid, "name": rows[i].name,
+				"last_message_time": rows[i].ts, "archived": false,
+			})
+		}
+		// Deliberately bogus total: a gateway has no DM-filtered
+		// count (its total includes groups and may not reflect
+		// search/has_media), so ListChats must exhaust the cursor
+		// (short/empty page) and count DMs itself — never stop at,
+		// or report, a guessed total.
+		writeGowaEnvelope(w, map[string]any{
+			"data":       page,
+			"pagination": map[string]any{"limit": limit, "offset": offset, "total": 3},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	_, err := env.gateways.CreateConnection(env.ctxA, service.GatewayConnectionInput{
+		Name: "Remote", URL: srv.URL, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.st.MapDevice(ctx, remoteDev, env.tenantA.ID, "Remote 2"))
+
+	// Universe: 2 embedded DMs + 2 remote DMs; groups count nowhere.
+	res, err := env.svc.ListChats(env.ctxA, env.sessionA(), service.ChatListQuery{Limit: 100})
+	require.NoError(t, err)
+	require.Equal(t, 4, res.Total)
+	require.Equal(t,
+		map[string]int{"all": 4, "pending": 4, "me": 0, "open": 0, "closed": 0},
+		res.TabCounts)
+	var jids []string
+	for _, c := range res.Data {
+		jids = append(jids, c.JID)
+	}
+	require.ElementsMatch(t, []string{
+		inboxChatA1, inboxChatA2,
+		"10000000009@s.whatsapp.net", "10000000010@s.whatsapp.net",
+	}, jids)
+
+	// Size-1 pagination walks all 4 DMs and stops; no phantom page
+	// from the gateway's raw total (1003).
+	seen := map[string]bool{}
+	for offset := 0; ; offset++ {
+		page, err := env.svc.ListChats(env.ctxA, env.sessionA(),
+			service.ChatListQuery{Limit: 1, Offset: offset})
+		require.NoError(t, err)
+		require.Equal(t, 4, page.Total, "offset %d", offset)
+		if len(page.Data) == 0 {
+			require.Equal(t, 4, offset)
+			require.False(t, page.Pagination.HasMore)
+			break
+		}
+		require.False(t, seen[page.Data[0].JID], "duplicate DM at offset %d", offset)
+		seen[page.Data[0].JID] = true
+		require.Less(t, offset, 8, "pagination must terminate")
+	}
+	require.Len(t, seen, 4)
+}
+
+// Mixed 1001+ gate (Instinct weekly additions): groups, newsletters
+// and status interleaved with DMs at the SAME last-message time,
+// across embedded + remote. Pagination needs a unique tie-break
+// after the timestamp or equal-time rows can repeat/skip between
+// pages; the walk must return every DM exactly once, in a
+// deterministic (time desc, connection, device, JID) order, with
+// exact total/tab_counts and no phantom page.
+func TestListChatsMixedExcludedSameTimestampPagination(t *testing.T) {
+	env := newInboxEnv(t)
+	ctx := context.Background()
+	ts := time.Now().UTC().Truncate(time.Second)
+	seed := func(jid, name string) {
+		require.NoError(t, env.repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: inboxDevA, JID: jid, Name: name,
+			LastMessageTime: ts, CreatedAt: ts, UpdatedAt: ts,
+		}))
+	}
+	// 501 groups + 500 newsletters + status = 1002 excluded, same
+	// timestamp as the DMs. DM JIDs sort after them in the repo's
+	// (time desc, jid asc) order, so the DMs sit past the cap.
+	for i := 0; i < 501; i++ {
+		seed(fmt.Sprintf("120363%09d@g.us", i), fmt.Sprintf("Group %d", i))
+	}
+	for i := 0; i < 500; i++ {
+		seed(fmt.Sprintf("120364%09d@newsletter", i), fmt.Sprintf("News %d", i))
+	}
+	seed("status@broadcast", "Status")
+	embeddedDMs := []string{
+		"99900000001@s.whatsapp.net",
+		"99900000002@s.whatsapp.net",
+		"99900000003@s.whatsapp.net",
+	}
+	for _, jid := range embeddedDMs {
+		seed(jid, "DM "+jid)
+	}
+
+	// Remote gateway: groups + 2 DMs at the same timestamp, DMs
+	// returned in reverse JID order — the merged tie-break, not
+	// source order, must decide their page order.
+	const remoteDev = "966500000002@s.whatsapp.net"
+	remoteDMs := []string{"88800000001@s.whatsapp.net", "88800000002@s.whatsapp.net"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{
+			{"id": "remote-2", "phone_number": "966500000002", "state": "logged_in",
+				"jid": remoteDev, "created_at": "2026-12-11T00:00:00Z"},
+		}))
+	})
+	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})
+	})
+	mux.HandleFunc("/chats", func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if limit <= 0 {
+			limit = 100
+		}
+		type row struct{ jid, name string }
+		rows := []row{}
+		for i := 0; i < 10; i++ {
+			rows = append(rows, row{fmt.Sprintf("120365%09d@g.us", i), "Remote Group"})
+		}
+		rows = append(rows,
+			row{remoteDMs[1], "Remote DM 2"}, row{remoteDMs[0], "Remote DM 1"})
+		page := []map[string]any{}
+		for i := offset; i < len(rows) && i < offset+limit; i++ {
+			page = append(page, map[string]any{
+				"jid": rows[i].jid, "name": rows[i].name,
+				"last_message_time": ts.Format(time.RFC3339), "archived": false,
+			})
+		}
+		writeGowaEnvelope(w, map[string]any{
+			"data":       page,
+			"pagination": map[string]any{"limit": limit, "offset": offset, "total": len(rows)},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	_, err := env.gateways.CreateConnection(env.ctxA, service.GatewayConnectionInput{
+		Name: "Remote", URL: srv.URL, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.st.MapDevice(ctx, remoteDev, env.tenantA.ID, "Remote 2"))
+
+	// Expected walk: same-timestamp embedded DMs (JID asc), then
+	// same-timestamp remote DMs (JID asc, tie-break over source
+	// order), then the two older seeded DMs. Total 7, all pending.
+	want := append(append(append([]string{}, embeddedDMs...), remoteDMs...),
+		inboxChatA1, inboxChatA2)
+	var walked []string
+	for offset := 0; ; offset++ {
+		page, err := env.svc.ListChats(env.ctxA, env.sessionA(),
+			service.ChatListQuery{Limit: 1, Offset: offset})
+		require.NoError(t, err)
+		require.Equal(t, len(want), page.Total, "offset %d", offset)
+		require.Equal(t,
+			map[string]int{"all": len(want), "pending": len(want), "me": 0, "open": 0, "closed": 0},
+			page.TabCounts, "offset %d", offset)
+		if len(page.Data) == 0 {
+			require.Equal(t, len(want), offset, "first empty page right after last DM")
+			require.False(t, page.Pagination.HasMore)
+			break
+		}
+		require.Equal(t, offset < len(want)-1, page.Pagination.HasMore, "offset %d", offset)
+		walked = append(walked, page.Data[0].JID)
+		require.Less(t, offset, 12, "pagination must terminate")
+	}
+	require.Equal(t, want, walked, "each DM exactly once, deterministic tie-break order")
 }

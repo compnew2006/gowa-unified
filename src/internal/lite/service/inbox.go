@@ -285,22 +285,30 @@ func clampChatLimit(limit int) int {
 // set, all/"" is no filter. A non-supervisor may only name themself
 // by id — assigned_to=<other id> matches nothing, so the filter
 // cannot bypass the open tab's own-only rule (S1 review). tab_counts
-// apply the same predicates to the whole fetched universe
+// apply the same predicates to the whole DM universe
 // (search/has_media applied, tab/assigned/list not), with all = the
-// true total across devices. Filtering and
-// counts are bounded by the per-device fetch cap below (1000, the
-// chat-storage repo max): beyond it a tab list/count covers the
-// newest 1000 chats per device, while all/total stay exact.
+// true DM total across devices.
 //
 // Groups/newsletters/status never enter the inbox (Lite
 // isExcludedFromUnifiedChats, unified-chats-fetch.ts:131): they are
-// dropped at read time from the merged set, so rows already in the
-// chat storage / a remote gateway heal without cleanup, and the
-// excluded rows seen in the fetched window are subtracted from the
-// true total backing tab_counts.all (beyond the fetch cap that
-// subtraction covers only the fetched window, like the tab counts).
-// A group can never hold an assignment (lifecycle rejects @g.us),
-// so without this every group read as pending forever.
+// dropped at read time, so rows already in the chat storage / a
+// remote gateway heal without cleanup. A group can never hold an
+// assignment (lifecycle rejects @g.us), so without this every group
+// read as pending forever.
+//
+// The exclusion must run BEFORE the per-device fetch cap, not after
+// it (Instinct on PR #80: 1001 newer groups filled the whole
+// 1000-row window, the older DMs never entered the list, and
+// total/tab_counts counted the phantom window). The chat-storage
+// query that could exclude them in SQL is GOWA-owned and its
+// ChatFilter has no JID-suffix filter (D30: no touching GOWA), so
+// Lite pages through each source instead — embedded in repo-max
+// pages, remote in gateway-max pages — counting every DM for
+// total/tab_counts and collecting only the newest fetchLimit
+// filter-matching DMs per device for enrichment. The scan is
+// O(rows per device); devices under the cap pay exactly what they
+// paid before (one short page ends the walk), and only a device
+// past the cap pays extra pages — the case that was wrong before.
 func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q ChatListQuery) (*UnifiedChatsResult, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {
@@ -337,10 +345,11 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	supervisor := isSuper || hasSupervisorView(user)
 
 	// D27 repair + S1: tab/assignee/list filtering and tab_counts are
-	// in-memory over the merged set, so fetch the full set (capped at
-	// the repo max, 1000/device) on every list call — counts must be
-	// honest on the default all/pending tabs too, not just filtered
-	// ones. limit+offset still wins when paging deeper than the cap.
+	// in-memory over the merged set, so walk the full DM set on every
+	// list call — counts must be honest on the default all/pending
+	// tabs too, not just filtered ones. Collection (enrichment) is
+	// capped per device at fetchLimit matching DMs; limit+offset
+	// still wins when paging deeper than the cap.
 	fetchLimit := max(1000, limit+offset)
 	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
 	if err != nil {
@@ -392,65 +401,6 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		enrich[key] = e
 		return e
 	}
-
-	var chats []listedChat
-	remoteTotal := 0
-	excludedSeen := 0 // group/newsletter/status rows dropped below
-	for _, dev := range scoped {
-		e := enrichFor(dev)
-		// Snippet visibility per chat on this device: the messages
-		// endpoint's own predicate over the batched assignments
-		// (missing row = pending = redacted for a plain agent).
-		snippetVisible := func(chatJID string) bool {
-			allowed, _ := contentAccessDecision(user, isSuper, tenantID, chatJID, e.assignments[chatJID])
-			return allowed
-		}
-		if dev.Embedded {
-			rows, err := s.chatRepo.GetChats(&domainChatStorage.ChatFilter{
-				DeviceID: dev.StorageID, Limit: fetchLimit, SearchName: q.Search, HasMedia: q.HasMedia,
-			})
-			if err != nil {
-				return nil, err
-			}
-			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
-			for _, row := range rows {
-				if isExcludedFromUnifiedChats(row.JID) {
-					excludedSeen++
-					continue
-				}
-				chats = append(chats, listedChat{
-					chat:       s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible),
-					assignment: e.assignments[row.JID],
-				})
-			}
-			continue
-		}
-		if dev.Client == nil {
-			continue
-		}
-		infos, total, err := fetchRemoteChats(ctx, dev, fetchLimit, q)
-		if err != nil {
-			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
-			continue
-		}
-		remoteTotal += total
-		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(infos))
-		for _, info := range infos {
-			if isExcludedFromUnifiedChats(info.JID) {
-				excludedSeen++
-				continue
-			}
-			chats = append(chats, listedChat{
-				chat:       s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible),
-				assignment: e.assignments[info.JID],
-			})
-		}
-	}
-
-	// Newest first across devices.
-	sort.SliceStable(chats, func(i, j int) bool {
-		return chats[i].chat.LastMessageTime > chats[j].chat.LastMessageTime
-	})
 
 	// Lifecycle predicates over one chat's assignment row (nil =
 	// pending). Shared by the tab filter, the assigned_to filter and
@@ -510,23 +460,155 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		}
 	}
 
-	// tab_counts over the fetched universe (before tab/assigned/list
-	// filtering); all is replaced with the true total below.
+	// tab_counts/dmTotal/matchingTotal are counted during the
+	// per-device walk below, over every DM in the source (before
+	// tab/assigned/list filtering for tab_counts; matchingTotal
+	// after it) — never over just the collected window, so counts
+	// stay exact however many excluded rows or DMs sit past the
+	// collection cap. tab_counts.all is set from dmTotal below.
 	tabCounts := map[string]int{"all": 0, "pending": 0, "me": 0, "open": 0, "closed": 0}
-	for _, lc := range chats {
-		if isPending(lc.assignment) {
+	dmTotal := 0
+	matchingTotal := 0
+	// considerDM counts one DM (already known not excluded) and
+	// reports whether the caller should collect it for enrichment:
+	// it must match tab/assigned/list and fit the per-device
+	// collection cap (collected is that device's running count).
+	considerDM := func(collected *int, jid string, e *chatEnrichment) bool {
+		dmTotal++
+		a := e.assignments[jid]
+		if isPending(a) {
 			tabCounts["pending"]++
 		}
-		if isOpenAssignedTo(lc.assignment, userID) {
+		if isOpenAssignedTo(a, userID) {
 			tabCounts["me"]++
 		}
-		if isOpen(lc.assignment) {
+		if isOpen(a) {
 			tabCounts["open"]++
 		}
-		if isClosed(lc.assignment) {
+		if isClosed(a) {
 			tabCounts["closed"]++
 		}
+		if !inTab(a) || !matchesAssigned(a) {
+			return false
+		}
+		if q.ListID != 0 {
+			found := false
+			for _, id := range e.lists[jid] {
+				if id == q.ListID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		matchingTotal++
+		if *collected >= fetchLimit {
+			return false
+		}
+		*collected++
+		return true
 	}
+
+	var chats []listedChat
+	for _, dev := range scoped {
+		e := enrichFor(dev)
+		// Snippet visibility per chat on this device: the messages
+		// endpoint's own predicate over the batched assignments
+		// (missing row = pending = redacted for a plain agent).
+		snippetVisible := func(chatJID string) bool {
+			allowed, _ := contentAccessDecision(user, isSuper, tenantID, chatJID, e.assignments[chatJID])
+			return allowed
+		}
+		if dev.Embedded {
+			// Page through the repo (1000 = its per-query max)
+			// until exhaustion: excluded rows are skipped before
+			// the collection cap, so however many groups sit
+			// ahead of the DMs they cannot starve the list.
+			collected := 0
+			var rows []*domainChatStorage.Chat
+			for pageOffset := 0; ; {
+				page, err := s.chatRepo.GetChats(&domainChatStorage.ChatFilter{
+					DeviceID: dev.StorageID, Limit: 1000, Offset: pageOffset,
+					SearchName: q.Search, HasMedia: q.HasMedia,
+				})
+				if err != nil {
+					return nil, err
+				}
+				for _, row := range page {
+					if isExcludedFromUnifiedChats(row.JID) {
+						continue
+					}
+					if considerDM(&collected, row.JID, e) {
+						rows = append(rows, row)
+					}
+				}
+				pageOffset += len(page)
+				if len(page) < 1000 {
+					break
+				}
+			}
+			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
+			for _, row := range rows {
+				chats = append(chats, listedChat{
+					chat:       s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible),
+					assignment: e.assignments[row.JID],
+				})
+			}
+			continue
+		}
+		if dev.Client == nil {
+			continue
+		}
+		// A gateway that dies mid-walk contributes a connection
+		// error, never partial chats or counts: snapshot the
+		// counters considerDM is about to move and roll back on
+		// error.
+		savedCounts := make(map[string]int, len(tabCounts))
+		for k, v := range tabCounts {
+			savedCounts[k] = v
+		}
+		savedDMTotal, savedMatchingTotal := dmTotal, matchingTotal
+		collected := 0
+		infos, err := fetchRemoteChats(ctx, dev, q, func(info domainChat.ChatInfo) bool {
+			if isExcludedFromUnifiedChats(info.JID) {
+				return false
+			}
+			return considerDM(&collected, info.JID, e)
+		})
+		if err != nil {
+			tabCounts, dmTotal, matchingTotal = savedCounts, savedDMTotal, savedMatchingTotal
+			connErrs = append(connErrs, ConnectionError{ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Message: err.Error()})
+			continue
+		}
+		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(infos))
+		for _, info := range infos {
+			chats = append(chats, listedChat{
+				chat:       s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible),
+				assignment: e.assignments[info.JID],
+			})
+		}
+	}
+
+	// Newest first across devices, with a unique tie-break after
+	// the timestamp (connection, device, JID — together unique per
+	// chat): equal-time chats must page in one deterministic order
+	// regardless of source/device iteration order, or size-N
+	// pagination can repeat or skip rows between pages.
+	sort.SliceStable(chats, func(i, j int) bool {
+		a, b := chats[i].chat, chats[j].chat
+		if a.LastMessageTime != b.LastMessageTime {
+			return a.LastMessageTime > b.LastMessageTime
+		}
+		if a.ConnectionID != b.ConnectionID {
+			return a.ConnectionID < b.ConnectionID
+		}
+		if a.DeviceID != b.DeviceID {
+			return a.DeviceID < b.DeviceID
+		}
+		return a.JID < b.JID
+	})
 
 	var filtered []UnifiedChat
 	for _, lc := range chats {
@@ -549,32 +631,13 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	}
 	n := len(filtered)
 
-	// True total across devices: filtered count per embedded device
-	// + each gateway's reported total. It backs tab_counts.all and
-	// the unfiltered list's total (the fetched set is capped at
-	// 1000/device, so len(chats) undercounts beyond that).
-	trueTotal := remoteTotal
-	for _, dev := range scoped {
-		if !dev.Embedded {
-			continue
-		}
-		count, err := s.chatRepo.GetFilteredChatCount(&domainChatStorage.ChatFilter{
-			DeviceID: dev.StorageID, SearchName: q.Search, HasMedia: q.HasMedia,
-		})
-		if err != nil {
-			return nil, err
-		}
-		trueTotal += int(count)
-	}
-	// The embedded count and each gateway total include the
-	// group/newsletter/status rows dropped above; subtract the
-	// ones seen so all/total match the list the caller gets.
-	trueTotal = max(0, trueTotal-excludedSeen)
-	tabCounts["all"] = trueTotal
-	total := n
-	if (tab == "" || tab == "all") && (assigned == "" || assigned == "all") && q.ListID == 0 {
-		total = trueTotal
-	}
+	// Totals counted during the walk: all = every DM across
+	// devices, total = the DMs matching tab/assigned/list (the
+	// same number when unfiltered). Excluded rows were never
+	// counted, so no subtraction from a raw source total — the
+	// phantom-total half of the PR #80 defect.
+	tabCounts["all"] = dmTotal
+	total := matchingTotal
 	if offset > 0 {
 		if offset >= n {
 			filtered = nil
@@ -897,19 +960,28 @@ func (s *InboxService) requireEmbeddedChat(ctx context.Context, storageID, chatJ
 	return nil
 }
 
-// fetchRemoteChats pages a remote gateway's /chats list up to
-// fetchLimit rows. GOWA v10 caps limit at 100 (fetchLimit reaches
-// 1000 for in-memory filters), so one request per 100 rows; a short
-// page or reaching the reported total ends the walk. Works against
-// v9 gateways too, which accept the same limit/offset pair.
-func fetchRemoteChats(ctx context.Context, dev ScopedDevice, fetchLimit int, q ChatListQuery) ([]domainChat.ChatInfo, int, error) {
+// fetchRemoteChats pages a remote gateway's /chats list to
+// exhaustion, keeping only the rows keep() accepts (the caller's
+// exclusion + filter + collection cap, applied per row before any
+// cap — PR #80's defect was capping raw rows first). GOWA v10 caps
+// limit at 100, so one request per 100 rows. The gateway has no
+// DM-filtered count — its pagination total includes groups and
+// may not reflect search/has_media — so the total is never read:
+// the cursor is exhausted (a short or empty page ends the walk)
+// and the caller counts the DMs it actually saw; has_more/total
+// are never guessed from the gateway's number. Works against v9
+// gateways too, which accept the same limit/offset pair. A gateway
+// that ignores offset would repeat its first page forever (and
+// double-count it in keep): a repeated page head ends the walk
+// instead, before that page is counted.
+func fetchRemoteChats(ctx context.Context, dev ScopedDevice, q ChatListQuery, keep func(domainChat.ChatInfo) bool) ([]domainChat.ChatInfo, error) {
 	var infos []domainChat.ChatInfo
-	total := 0
-	for len(infos) < fetchLimit {
-		pageSize := min(100, fetchLimit-len(infos))
+	seen := 0
+	prevHead := ""
+	for {
 		query := map[string]string{
-			"limit":  fmt.Sprint(pageSize),
-			"offset": fmt.Sprint(len(infos)),
+			"limit":  "100",
+			"offset": fmt.Sprint(seen),
 		}
 		if strings.TrimSpace(q.Search) != "" {
 			query["search"] = strings.TrimSpace(q.Search)
@@ -919,20 +991,25 @@ func fetchRemoteChats(ctx context.Context, dev ScopedDevice, fetchLimit int, q C
 		}
 		var resp domainChat.ListChatsResponse
 		if err := dev.Client.FetchForDevice(ctx, http.MethodGet, "/chats", query, nil, &resp, dev.GatewayID); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-		if resp.Pagination.Total > 0 {
-			total = resp.Pagination.Total
+		if len(resp.Data) > 0 && resp.Data[0].JID == prevHead {
+			break
 		}
-		infos = append(infos, resp.Data...)
-		if len(resp.Data) < pageSize || (total > 0 && len(infos) >= total) {
+		if len(resp.Data) > 0 {
+			prevHead = resp.Data[0].JID
+		}
+		seen += len(resp.Data)
+		for _, info := range resp.Data {
+			if keep(info) {
+				infos = append(infos, info)
+			}
+		}
+		if len(resp.Data) < 100 {
 			break
 		}
 	}
-	if total == 0 {
-		total = len(infos)
-	}
-	return infos, total, nil
+	return infos, nil
 }
 
 func (s *InboxService) listEmbeddedMessages(ctx context.Context, storageID, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
