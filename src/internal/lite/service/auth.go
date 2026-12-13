@@ -490,12 +490,27 @@ func (a *AuthService) RequireAuth(c fiber.Ctx) error {
 
 // RequireSuperAdmin allows only the platform super-admin through (spec
 // D20/R-T8). It must run after RequireAuth: no session → 401, a tenant
-// user → 403 FORBIDDEN (the route exists; the caller is not platform).
+// user on an admin route → 403 FORBIDDEN (the route exists; the caller
+// is not platform).
+//
+// S8: the admin group is a Fiber "use" middleware on the whole /api
+// prefix, registered last, so it also runs for /api paths no Lite
+// route matched. Those are unknown routes, not admin routes: answer
+// 404 NOT_FOUND instead of masking a missing route as 403
+// "super-admin only" (which hid the unimplemented misc routes). A
+// matched admin route never reaches the 404 branch — only paths
+// outside /api/admin do, and no Lite route registers after the admin
+// group, so nothing legitimate is shadowed.
 func (a *AuthService) RequireSuperAdmin(c fiber.Ctx) error {
 	su, _ := c.Locals("lite_user").(*store.SessionUser)
 	if su == nil {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 			"code": "UNAUTHORIZED", "message": "authentication required",
+		})
+	}
+	if !isAdminAPIPath(c.Path()) {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"code": "NOT_FOUND", "message": "not found",
 		})
 	}
 	if !su.IsSuperAdmin {
@@ -504,6 +519,19 @@ func (a *AuthService) RequireSuperAdmin(c fiber.Ctx) error {
 		})
 	}
 	return c.Next()
+}
+
+// isAdminAPIPath reports whether path is under the Lite admin mount
+// (<base>/api/admin[/...]). The first "/api/" segment anchors the
+// check, so a device id literally named "api" under /api/devices/…
+// cannot fake an admin path.
+func isAdminAPIPath(path string) bool {
+	i := strings.Index(path, "/api/")
+	if i < 0 {
+		return path == "/api/admin" || strings.HasSuffix(path, "/api/admin")
+	}
+	rest := path[i+len("/api/"):]
+	return rest == "admin" || strings.HasPrefix(rest, "admin/")
 }
 
 // SessionUserFromLocals returns the session user RequireAuth stored on

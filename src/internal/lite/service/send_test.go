@@ -105,6 +105,8 @@ type fakeMessenger struct {
 	lastReaction domainMessage.ReactionRequest
 	revokeCalls  int
 	lastRevoke   domainMessage.RevokeRequest
+	updateCalls  int
+	lastUpdate   domainMessage.UpdateMessageRequest
 	err          error
 }
 
@@ -124,6 +126,17 @@ func (f *fakeMessenger) RevokeMessage(_ context.Context, req domainMessage.Revok
 	defer f.mu.Unlock()
 	f.revokeCalls++
 	f.lastRevoke = req
+	if f.err != nil {
+		return domainMessage.GenericResponse{}, f.err
+	}
+	return domainMessage.GenericResponse{Status: "ok"}, nil
+}
+
+func (f *fakeMessenger) UpdateMessage(_ context.Context, req domainMessage.UpdateMessageRequest) (domainMessage.GenericResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updateCalls++
+	f.lastUpdate = req
 	if f.err != nil {
 		return domainMessage.GenericResponse{}, f.err
 	}
@@ -486,4 +499,46 @@ func TestForwardAndHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 200, resp.RequestedCount)
 	require.Equal(t, 1, env.chatter.calls)
+}
+
+// S8 edit-send: own message edits (usecase call + cache update +
+// MESSAGE_EDITED broadcast); someone else's / uncached fails closed
+// with no usecase call; empty text is a validation error.
+func TestEditMessage(t *testing.T) {
+	env := newSendEnv(t)
+	adminSU := mustSessionUser(t, env.st, env.userA)
+
+	res, err := env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "before edit", "", "key-ed")
+	require.NoError(t, err)
+
+	_, err = env.svc.EditMessage(env.ctxA, adminSU, inboxDevA, inboxChatA1, "", res.MessageID, "after edit")
+	require.NoError(t, err)
+	require.Equal(t, 1, env.messenger.updateCalls)
+	require.Equal(t, res.MessageID, env.messenger.lastUpdate.MessageID)
+	require.Equal(t, "after edit", env.messenger.lastUpdate.Message)
+	require.Equal(t, inboxChatA1, env.messenger.lastUpdate.Phone)
+	got, err := env.st.GetCachedMessage(context.Background(), env.tenantA.ID, "", inboxDevA, inboxChatA1, res.MessageID)
+	require.NoError(t, err)
+	require.Equal(t, "after edit", got.Content)
+	require.True(t, got.IsEdited)
+	require.NotEmpty(t, got.EditedAt)
+
+	// Someone else's message: refused, no usecase call (no bypass).
+	_, err = env.st.RecordSentMessage(context.Background(), env.tenantA.ID, env.userA.ID, store.CachedMessage{
+		ConnectionID: "", DeviceID: inboxDevA, ChatJID: inboxChatA1, ID: "hm-other-edit",
+		SenderJID: "other@s.whatsapp.net", Content: "not mine",
+		Timestamp: "2026-12-11T10:00:00Z", TimestampMs: 1765440000000,
+		IsFromMe: false,
+	})
+	require.NoError(t, err)
+	_, err = env.svc.EditMessage(env.ctxA, adminSU, inboxDevA, inboxChatA1, "", "hm-other-edit", "hijack")
+	require.Error(t, err)
+	var vErr *service.ValidationError
+	require.ErrorAs(t, err, &vErr)
+	require.Equal(t, 1, env.messenger.updateCalls)
+
+	// Empty text: validation error before anything else.
+	_, err = env.svc.EditMessage(env.ctxA, adminSU, inboxDevA, inboxChatA1, "", res.MessageID, "  ")
+	require.ErrorAs(t, err, &vErr)
+	require.Equal(t, 1, env.messenger.updateCalls)
 }

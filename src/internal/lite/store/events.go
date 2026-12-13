@@ -430,6 +430,26 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND
 	return n == 1, nil
 }
 
+// MarkCachedMessageEdited applies an own-message edit to the cached
+// row (S8 edit-send): new content plus the edited marker, mirroring
+// what MESSAGE_EDITED ingest stores. Returns false when the message
+// was never cached (no-op).
+func (s *Store) MarkCachedMessageEdited(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id, content string, at time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE cached_messages
+SET content = ?, is_edited = 1, edited_at = ?, updated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
+		content, at.UTC().Format(time.RFC3339), unix(time.Now().UTC()), tenantID, connectionID, deviceID, chatJID, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // RecordReactionChange stores one reaction change (Lite
 // storeMessageReaction). Newer timestamps win; an equal timestamp with
 // a different emoji also wins; an empty emoji is a removal (the row is

@@ -70,6 +70,7 @@ type LiteSender interface {
 type LiteMessenger interface {
 	ReactMessage(ctx context.Context, req domainMessage.ReactionRequest) (domainMessage.GenericResponse, error)
 	RevokeMessage(ctx context.Context, req domainMessage.RevokeRequest) (domainMessage.GenericResponse, error)
+	UpdateMessage(ctx context.Context, req domainMessage.UpdateMessageRequest) (domainMessage.GenericResponse, error)
 }
 
 // LiteChatter is the GOWA chat usecase surface this service needs.
@@ -519,6 +520,67 @@ func (s *SendService) RevokeMessage(ctx context.Context, caller *store.SessionUs
 	return SendResult{MessageID: messageID, Status: "ok", IdempotencyKey: ""}, nil
 }
 
+// EditMessage edits an own sent message's text (S8: the edit-send
+// route was missing and masked as 403 "super-admin only"). WhatsApp
+// only edits own messages, so the ownership proof is the revoke one
+// with no permission bypass; the inbox send policy applies like
+// revoke/reaction. Embedded delegates to GOWA's UpdateMessage, remote
+// to the gateway's POST /message/:id/update. On success the cached
+// row takes the new content + edited marker and MESSAGE_EDITED is
+// broadcast (the L-31 filter redacts it per recipient like ingest).
+func (s *SendService) EditMessage(ctx context.Context, caller *store.SessionUser, deviceID, chatJID, connectionID, messageID, message string) (SendResult, error) {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return SendResult{}, &ValidationError{Msg: "message is required"}
+	}
+	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if caller == nil || caller.User == nil {
+		return SendResult{}, &ValidationError{Msg: "caller is required"}
+	}
+	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
+		return SendResult{}, err
+	}
+	if err := s.verifyOwnMessage(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID, "edited", "edit"); err != nil {
+		return SendResult{}, err
+	}
+	if target.Embedded {
+		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+		if err != nil {
+			return SendResult{}, err
+		}
+		if _, err := s.messenger.UpdateMessage(sendCtx, domainMessage.UpdateMessageRequest{
+			MessageID: messageID, Message: message, Phone: chatJID,
+		}); err != nil {
+			return SendResult{}, err
+		}
+	} else {
+		var out domainMessage.GenericResponse
+		if err := target.Client.FetchForDevice(ctx, http.MethodPost,
+			"/message/"+url.PathEscape(messageID)+"/update", nil,
+			map[string]any{"phone": chatJID, "message": message}, &out, target.GatewayID); err != nil {
+			return SendResult{}, err
+		}
+	}
+	now := time.Now().UTC()
+	_, _ = s.st.MarkCachedMessageEdited(ctx, tenantID, connectionID, deviceID, chatJID, messageID, message, now)
+	if s.hub != nil {
+		s.hub.Broadcast(tenantID, ws.WsEvent{
+			Code: "MESSAGE_EDITED", DeviceID: deviceID, ConnectionID: connectionID,
+			Result: map[string]any{
+				"chat_jid":   chatJID,
+				"message_id": messageID,
+				"content":    message,
+				"is_edited":  true,
+				"edited_at":  now.Format(time.RFC3339),
+			},
+		})
+	}
+	return SendResult{MessageID: messageID, Status: "ok", IdempotencyKey: ""}, nil
+}
+
 // ForwardMessage forwards a message by id to another chat on (possibly)
 // another device of the same tenant. A cached revoked source is
 // refused. Content-based forwarding (media re-upload) is not
@@ -640,10 +702,18 @@ func (s *SendService) RequestHistory(ctx context.Context, userID int64, deviceID
 // messages that predate the cache (live ingest + sends only populate
 // it). A message with no proof at all is refused.
 func (s *SendService) verifyRevokeOwnership(ctx context.Context, tenantID string, target *ResolvedDevice, connectionID, deviceID, chatJID, messageID string) error {
+	return s.verifyOwnMessage(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID, "revoked", "revoke")
+}
+
+// verifyOwnMessage is the fail-closed ownership proof shared by
+// revoke and edit (S8): the cached message must prove is_from_me, or
+// (embedded only) the chat-storage row must. A message that was never
+// cached on a remote device is refused without calling the gateway.
+func (s *SendService) verifyOwnMessage(ctx context.Context, tenantID string, target *ResolvedDevice, connectionID, deviceID, chatJID, messageID, pastTense, verb string) error {
 	cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID)
 	if err == nil {
 		if !cached.IsFromMe {
-			return &ValidationError{Msg: "only your own messages can be revoked"}
+			return &ValidationError{Msg: "only your own messages can be " + pastTense}
 		}
 		return nil
 	}
@@ -651,17 +721,17 @@ func (s *SendService) verifyRevokeOwnership(ctx context.Context, tenantID string
 		return err
 	}
 	if !target.Embedded {
-		return &ValidationError{Msg: "cannot revoke a message this device did not send"}
+		return &ValidationError{Msg: "cannot " + verb + " a message this device did not send"}
 	}
 	repoMsg, err := s.inbox.FindEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return &ValidationError{Msg: "cannot revoke a message this device did not send"}
+			return &ValidationError{Msg: "cannot " + verb + " a message this device did not send"}
 		}
 		return err
 	}
 	if !repoMsg.IsFromMe && repoMsg.Sender != target.StorageID {
-		return &ValidationError{Msg: "only your own messages can be revoked"}
+		return &ValidationError{Msg: "only your own messages can be " + pastTense}
 	}
 	return nil
 }

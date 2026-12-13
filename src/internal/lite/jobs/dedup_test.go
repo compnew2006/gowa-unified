@@ -378,3 +378,38 @@ func TestDedupSweepSkipsTempNames(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 2, "index holds only the real files")
 }
+
+// S9: a dynamic job started with zero tenants (fresh install) re-arms
+// when the first tenant is created after boot — no restart needed —
+// and pauses again when a second tenant appears.
+func TestDedupDynamicReArmsWhenTenantCreated(t *testing.T) {
+	st, _ := openDedupStore(t) // zero tenants at "boot"
+	ctx := context.Background()
+	dir := t.TempDir()
+	content := []byte("dynamic bytes")
+	a := writeMediaFile(t, dir, "a.bin", content, 2*time.Minute)
+	b := writeMediaFile(t, dir, "b.bin", content, 2*time.Minute)
+
+	job := jobs.NewDynamicDedupJob(st, dir,
+		jobs.WithDedupStartupDelay(5*time.Millisecond),
+		jobs.WithDedupInterval(20*time.Millisecond))
+	stop := job.Start(ctx)
+	defer stop()
+
+	// Zero tenants: ticks skip, nothing links.
+	time.Sleep(120 * time.Millisecond)
+	require.False(t, sameFile(t, a, b), "no tenant yet: must not sweep")
+
+	// First tenant created after boot: the job adopts it and sweeps.
+	_, err := st.CreateTenant(ctx, &store.Tenant{Name: "First"})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sameFile(t, a, b) },
+		2*time.Second, 10*time.Millisecond, "dynamic job must re-arm after tenant creation")
+
+	// Second tenant: pauses again (new duplicate stays unlinked).
+	_, err = st.CreateTenant(ctx, &store.Tenant{Name: "Second"})
+	require.NoError(t, err)
+	c := writeMediaFile(t, dir, "c.bin", content, 2*time.Minute)
+	time.Sleep(150 * time.Millisecond)
+	require.False(t, sameFile(t, a, c), "two tenants: dynamic job must pause")
+}

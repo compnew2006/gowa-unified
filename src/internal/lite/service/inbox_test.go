@@ -832,3 +832,45 @@ func TestListChatsSnippetRedaction(t *testing.T) {
 	require.False(t, msgs.ContentRedacted)
 	require.NotEmpty(t, msgs.Data)
 }
+
+// S9: a remote gateway's no-avatar 404 is a miss (found=false, route
+// answers 204, cached as "none"), never an error propagated to the UI.
+func TestInboxAvatarRemoteNoAvatarIs204(t *testing.T) {
+	env := newInboxEnv(t)
+	ctx := env.ctxA
+	avatarCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{
+			{"id": "remote-1", "phone_number": "966500000001", "state": "logged_in",
+				"jid": "966500000001@s.whatsapp.net", "created_at": "2026-12-11T00:00:00Z"},
+		}))
+	})
+	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})
+	})
+	mux.HandleFunc("/user/avatar", func(w http.ResponseWriter, r *http.Request) {
+		avatarCalls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"NOT_FOUND","message":"avatar not found"}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	conn, err := env.gateways.CreateConnection(ctx, service.GatewayConnectionInput{
+		Name: "Remote", URL: srv.URL, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
+
+	_, _, found, err := env.svc.Avatar(ctx, "966500000001@s.whatsapp.net", inboxChatA1, conn.ID, false)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Equal(t, 1, avatarCalls)
+
+	// The miss is cached (1h): a second call does not re-hit the gateway.
+	_, _, found, err = env.svc.Avatar(ctx, "966500000001@s.whatsapp.net", inboxChatA1, conn.ID, false)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Equal(t, 1, avatarCalls)
+}
