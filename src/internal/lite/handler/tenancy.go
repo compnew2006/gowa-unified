@@ -21,6 +21,8 @@
 // service.ErrInvalidRole → 400 INVALID_ROLE;
 // service.ErrCannotDeleteSelf → 400 CANNOT_DELETE_SELF;
 // service.ErrLastAdminProtected → 400 LAST_ADMIN_PROTECTED;
+// service.ErrTrialDisabled → 403 TRIAL_DISABLED (landing PR2);
+// *service.RateLimitError → 429 RATE_LIMITED + Retry-After.
 // store.ErrLastActiveSuperAdmin → 400 LAST_SUPER_ADMIN_PROTECTED.
 package handler
 
@@ -28,7 +30,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -52,7 +56,26 @@ func writeError(c fiber.Ctx, err error) error {
 	var gwErr *service.GatewayError
 	var invPermErr *service.InvalidPermissionError
 	var polErr *service.PolicyError
+	var rateErr *service.RateLimitError
 	switch {
+	case errors.As(err, &rateErr):
+		// Audit L-06 / landing D-L6: 429 + Retry-After (whole
+		// seconds, at least 1). Shared here so login, setup, and
+		// public signup all render the same shape.
+		retryAfter := int(math.Ceil(rateErr.RetryAfter.Seconds()))
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		c.Set("Retry-After", strconv.Itoa(retryAfter))
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+			"code": "RATE_LIMITED", "message": "too many attempts, please try again later",
+		})
+	case errors.Is(err, service.ErrTrialDisabled):
+		// Landing PR2: signup while the owner has trials off is a
+		// clear 403, never a 500.
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "TRIAL_DISABLED", "message": "free trial signup is currently disabled",
+		})
 	case errors.Is(err, store.ErrNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"code": "NOT_FOUND", "message": "not found",

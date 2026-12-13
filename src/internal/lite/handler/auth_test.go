@@ -19,8 +19,9 @@ import (
 )
 
 // testAuthApp mirrors the registerLiteAPI mount in src/cmd/rest.go: auth
-// routes public, tenancy behind RequireAuth, /api/admin behind
-// RequireAuth + RequireSuperAdmin.
+// routes public, public landing routes (landing PR2) next — before the
+// authed group, like production — tenancy behind RequireAuth,
+// /api/admin behind RequireAuth + RequireSuperAdmin.
 func testAuthApp(st *store.Store) *fiber.App {
 	tenants := service.NewTenantService(st)
 	plans := service.NewPlanService(st)
@@ -28,6 +29,7 @@ func testAuthApp(st *store.Store) *fiber.App {
 	app := fiber.New()
 	api := app.Group("/api")
 	handler.RegisterAuthRoutes(api, auth)
+	handler.RegisterPublicRoutes(api, service.NewPublicService(st))
 	handler.RegisterTenancyRoutes(api.Group("", auth.RequireAuth), tenants)
 	handler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
 	return app

@@ -13,11 +13,12 @@ import (
 
 // TestMigration016UpgradeOnExistingDB builds a pre-016 database shape
 // (migrations 1–15 recorded, plans in its migration-014 shape with a
-// live row), then opens it through OpenLiteDB: migration 016 must
-// apply, the existing plan must survive with display defaults
-// (hidden, no price), and trial settings must read as the seeded
-// defaults (disabled, 14 days, 1 device, 3 users, quotas 0 =
-// unlimited).
+// live row, users in its pre-017 shape with a live row), then opens
+// it through OpenLiteDB: migrations 016+017 must apply, the existing
+// plan must survive with display defaults (hidden, no price), trial
+// settings must read as the seeded defaults (disabled, 14 days, 1
+// device, 3 users, quotas 0 = unlimited), and the existing user must
+// survive with email "" / unverified (migration 017).
 func TestMigration016UpgradeOnExistingDB(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gowa-lite.db")
 	raw, err := sql.Open(sqlite.DriverName, "file:"+path)
@@ -38,7 +39,20 @@ CREATE TABLE plans (
 );
 INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes,
   duration_days, created_at, updated_at, disk_quota_bytes)
-VALUES ('plan_old', 'Legacy', 2, 5, 1073741824, 365, 1700000000, 1700000000, 0);`)
+VALUES ('plan_old', 'Legacy', 2, 5, 1073741824, 365, 1700000000, 1700000000, 0);
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL CHECK(role IN ('admin', 'agent', 'super_admin')),
+  password_hash TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  role_id INTEGER
+);
+INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
+VALUES (NULL, 'root', 'Root', 'super_admin', 'hash', 1, 1700000000);`)
 	require.NoError(t, err)
 	for v := 1; v <= 15; v++ {
 		_, err = raw.Exec(
@@ -54,7 +68,7 @@ VALUES ('plan_old', 'Legacy', 2, 5, 1073741824, 365, 1700000000, 1700000000, 0);
 
 	version, err := st.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 16, version)
+	require.Equal(t, 17, version)
 
 	plan, err := st.GetPlan(ctx, "plan_old")
 	require.NoError(t, err)
@@ -79,6 +93,12 @@ VALUES ('plan_old', 'Legacy', 2, 5, 1073741824, 365, 1700000000, 1700000000, 0);
 	require.Equal(t, 3, ts.MaxUsers)
 	require.Zero(t, ts.StorageQuotaBytes)
 	require.Zero(t, ts.DiskQuotaBytes)
+
+	// Migration 017: existing user survives, email empty/unverified.
+	root, err := st.GetUserByUsername(ctx, "root")
+	require.NoError(t, err)
+	require.Empty(t, root.Email)
+	require.False(t, root.EmailVerified)
 }
 
 // TestTrialSettingsUpdateAndSnapshotNonRetroactive pins spec

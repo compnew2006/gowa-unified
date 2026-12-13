@@ -1198,6 +1198,22 @@ INSERT OR IGNORE INTO platform_trial_settings (id, updated_at)
 VALUES (1, strftime('%s','now'));
 `,
 	},
+	{
+		version: 17,
+		name:    "017_user_email",
+		sql: `
+-- Landing PR2 (spec D-L5/D-L6): public signup may collect an email.
+-- users had no email column. Nullable (existing users and signups
+-- without an email store NULL); email_verified defaults 0 and no
+-- code path in PR2 sets it — verification is optional/default-off
+-- (no guaranteed SMTP), so a collected email is stored unverified
+-- and never blocks signup. Email is NOT a login identifier and is
+-- deliberately not unique.
+ALTER TABLE users ADD COLUMN email TEXT;
+ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0
+  CHECK(email_verified IN (0, 1));
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending
