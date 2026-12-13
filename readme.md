@@ -2,104 +2,242 @@
 
 # gowa-unified
 
-### One binary. Every WhatsApp number. One team inbox.
+### One WhatsApp number. Your whole team answering — without the chaos.
 
-**A multi-tenant WhatsApp gateway + Arabic-first unified team inbox,
-in a single Go binary — no separate frontend server, no Node runtime in production.**
+**gowa-unified is one team inbox for WhatsApp: every customer chat
+assigned to someone, tracked until it's closed, and answered on time —
+from your own server, in Arabic or English.**
 
-صندوق واتساب موحّد للفرق — حسابات متعددة، توزيع محادثات، صلاحيات، وخطط
-للمستأجرين، كل ده في ملف واحد يشتغل على جهازك أو سيرفرك.
+رقم واتساب واحد للشركة، وكل الفريق بيرد من مكان واحد — كل محادثة ليها
+مسؤول، وكل عميل بيوصله رد في وقته، من غير ما الشاتات تضيع بين الموبايلات.
 
 [![Release](https://img.shields.io/github/v/release/compnew2006/gowa-unified?label=release&color=25D366)](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#download)
-[![Licence](https://img.shields.io/badge/licence-MIT%20(gateway)%20%2B%20Proprietary%20(UI)-orange)](#licensing)
+[![Arabic RTL](https://img.shields.io/badge/interface-Arabic%20RTL%20%2B%20English-25D366)](#features)
 [![Stars](https://img.shields.io/github/stars/compnew2006/gowa-unified?style=social)](https://github.com/compnew2006/gowa-unified/stargazers)
 
-**[⬇ Download](#download) · [✨ Features](#features) · [🚀 Quick start](#quick-start) ·
-[📚 Docs](#documentation) · [🗂 HANDOFF](./HANDOFF.md)**
+**[⬇ Download & evaluate](#download) · [✨ Features](#features) ·
+[👥 Who it's for](#who-its-for) · [🚀 Quick start](#quick-start) ·
+[❓ FAQ](#faq)**
 
-⭐ **If this saves your team from juggling phones, give it a star — it genuinely helps.**
+⭐ **If your team shares one WhatsApp number, give it a star — it genuinely helps.**
 
-<img src="./docs/assets/inbox-dark-ar.png" alt="gowa-unified unified inbox — Arabic RTL, dark theme, synthetic demo data" width="100%">
+<img src="./docs/assets/inbox-dark-ar.png" alt="gowa-unified team inbox — Arabic RTL, dark theme, synthetic demo data" width="100%">
 
-<sub>The unified inbox (Arabic RTL, dark). Screenshot uses synthetic demo data only —
+<sub>The team inbox (Arabic RTL, dark). Screenshot uses synthetic demo data only —
 invented names and numbers, no real chats.</sub>
 
 </div>
 
 ---
 
-## Why one binary?
+## The problem: one number, everybody's phone, nobody's responsibility
 
-Running a WhatsApp team inbox usually means stitching together a gateway,
-a frontend, a backend, a database, and a process manager — then keeping
-all of them alive. gowa-unified collapses that into **one process**:
+Your customers message one WhatsApp number. Then what?
 
-- 🧩 **Gateway + inbox together** — the [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice)
-  WhatsApp engine (REST API, webhooks, MCP, Chatwoot) and the
-  [Gowa-Lite](https://github.com/compnew2006/Gowa-Lite) team-inbox UI ship
-  in the same executable. The UI is embedded with `go:embed`; there is
-  nothing else to deploy.
-- 🖥️ **Runs anywhere Go runs** — Windows, macOS, and Linux release zips.
-  Download, unzip, run, open `http://localhost:3000`.
-- 🏢 **Multi-tenant from day one** — plans, quotas, and expiry per tenant,
-  so one installation can serve several teams or customers with hard
-  isolation between them.
-- 🌍 **Arabic-first, English included** — full RTL Arabic interface with an
-  English LTR mode, dark and light themes.
-- 🔌 **Still a real API** — everything the gateway exposes (REST, webhooks,
-  MCP, Chatwoot) keeps working next to the inbox, for your own automation.
-- 💾 **Your data stays yours** — SQLite files on your disk, automatic
-  integrity-checked backups, no cloud account required.
+- 📱 The number lives on **one person's phone** — or worse, on everyone's
+  personal phones — so chats walk out the door with whoever holds it.
+- 🕳️ **Chats get lost.** A message arrives, nobody picks it up, and the
+  customer waits… then buys from someone else.
+- 👥 **Two people reply to the same customer** with two different answers,
+  because nobody can see who is already handling the chat.
+- ❓ There's **no assignment and no visibility**: who answered? Who is
+  supposed to answer? Is this conversation done or still open?
+- 🗂️ There's **no history and no ratings** — no notes on the customer, no
+  record of how the conversation went, no way to know if they left happy.
 
-> [!IMPORTANT]
-> **Licence split, up front:** the GOWA-derived gateway code is MIT, but
-> the Gowa-Lite user interface is **proprietary — evaluation only** without
-> a written commercial licence. Read [Licensing](#licensing) before you
-> plan a production or commercial deployment.
+WhatsApp itself was built for one person. Your business isn't one person.
+
+## The solution: one team inbox for WhatsApp
+
+**gowa-unified turns your WhatsApp number into a shared team inbox.**
+Every incoming chat lands in one place, gets assigned to a teammate, and
+stays tracked — pending, in progress, or closed — until the customer is
+answered. Managers see the whole queue; agents see their work; customers
+just keep messaging the number they already know.
+
+No new app for your customers. No phone passed around the office. No chat
+left waiting because everyone assumed someone else had it.
+
+## How it works
+
+1. **Link your number** — scan a QR code once with the WhatsApp account
+   your customers already message. Add more numbers or branches the same
+   way; they all land in the same inbox.
+2. **Assign every chat** — new conversations wait in a pending queue.
+   Teammates claim chats, or a manager assigns them. Everyone can see who
+   owns what, so nobody duplicates a reply and nobody's chat is forgotten.
+3. **Answer, track, close** — reply from the inbox (always from the right
+   number), leave internal notes, close the chat when it's resolved, and
+   optionally ask the customer to rate the conversation 1–5.
 
 ## Features
 
-| Capability | What you get |
+### Never lose a customer again
+
+- 📥 **One inbox for every number** — all your linked WhatsApp accounts in
+  a single inbox with a per-account filter and live updates. Each
+  conversation is tied to its account, so replies always leave from the
+  right number.
+- 🙋 **Assignment & lifecycle** — Pending / Mine / Open / Closed tabs,
+  claim, assign, close, reopen. A chat always has an owner, or is visibly
+  waiting for one.
+- 🕘 **Business hours & away replies** — set working-hour windows per
+  number, with a delayed away reply outside them, so customers who write
+  at midnight still hear back.
+
+### Answer faster, with less typing
+
+- ⚡ **Canned responses** — saved replies for the questions you answer
+  every day, dropped into any chat in a click.
+- ⏰ **Scheduled messages** — write it now, send it at the right time,
+  with ownership tracked per team.
+- 👥 **Groups, handled** — group management with a per-group unread badge,
+  kept out of your customer queue.
+
+### See what's happening — and prove it
+
+- 📝 **Notes, history & ratings** — internal notes on chats (with edit
+  history), per-user read tracking, and a post-close rating request on
+  WhatsApp: the customer's first 1–5 reply within 48 hours is recorded.
+- 📊 **Analytics** — a dashboard over your team's messaging activity, so
+  "are we answering on time?" stops being a guess.
+- 🔐 **Roles & permissions** — super-admin, tenant admin, manager, and
+  agent roles, plus custom roles with a permission matrix and per-user
+  restriction to specific accounts. Agents don't even see message
+  snippets for chats that aren't assigned to them.
+
+### Connect it to the rest of your work
+
+- 🔌 **REST API, webhooks & MCP** — automate sends, receive events in your
+  own systems, and let AI tools work with your inbox through the built-in
+  MCP server. A Chatwoot integration is included too.
+- 🌍 **Arabic-first, English included** — full RTL Arabic interface with an
+  English LTR mode, dark and light themes.
+- 💾 **Automatic backups** — integrity-checked backups at boot, every
+  6 hours, and before migrations, with pruning.
+
+## Who it's for
+
+| You are… | What changes |
 | --- | --- |
-| 📥 **Unified inbox** | Every linked WhatsApp account in one inbox, with a per-account filter and live updates over WebSocket. Each contact-on-account is its own conversation, so replies always leave from the right number. |
-| 🙋 **Assignment & lifecycle** | Pending / Mine / Open / Closed tabs, claim, assign, close, reopen. Message snippets are hidden from agents a chat isn't assigned to. Forwarding into a still-pending chat is allowed unless your tenant policy requires claiming first. |
-| 🔐 **RBAC & custom roles** | Super-admin, tenant admin, manager, and agent roles, plus custom roles with a permission matrix and per-user restriction to specific accounts. Role edits revoke live sessions. |
-| 🏢 **Multi-tenancy, plans, quotas, expiry** | `max_devices`, `max_users` (tenant admin counts), `storage_quota_bytes` (media sent from Lite), and `disk_quota_bytes` (inbound downloaded media); `0` = unlimited. Overflow is rejected with `409 QUOTA_EXCEEDED`; an over-quota inbound download is skipped while the message is still delivered. Expired tenants are locked out (`TENANT_EXPIRED`) with data kept. No billing — the super-admin assigns plans and expiry manually. Cross-tenant access returns 404, never 403. |
-| ⏰ **Scheduled messages** | Schedule sends for later, with ownership tracking per tenant. |
-| ⚡ **Canned responses** | Saved replies your team can drop into any chat. |
-| 🕘 **Business hours & away replies** | Per-device business-hour windows with a delayed away reply outside them. |
-| 📊 **Analytics** | A dashboard over your team's messaging activity. |
-| 👥 **Groups** | Group management with a per-group unread badge. |
-| 📝 **Notes & ratings** | Internal notes on chats (with edit history), per-user read tracking, and a post-close customer rating: a 1–5 request on WhatsApp, first numeric reply within 48 hours recorded. |
-| 🗜️ **Media dedup** | Per-tenant SHA-256 media deduplication job (with a dry-run mode). |
-| 💾 **Backups** | Automatic integrity-checked backups at boot, every 6 hours, and before migrations, with pruning. See [Data and backups](#data-and-backups). |
-| 📱 **Embedded + external gateways** | Pair numbers by QR on the built-in ("Embedded") gateway, or connect external GOWA gateways. Adopt a device that already exists on an external gateway, and recover an orphaned device slot after a restore. (Pairing codes are available via the GOWA REST/MCP API, not the Lite UI.) |
-| 🔌 **GOWA REST / webhooks / MCP / Chatwoot** | The full upstream gateway surface: HTTP REST API ([OpenAPI](./docs/openapi.yaml)), HMAC-signed webhooks (per-device and global), an MCP server at `/mcp` with optional OAuth 2.1, and the Chatwoot integration. The original GOWA dashboard lives at `/gowa`. |
-| 🌍 **Arabic RTL / English** | Arabic-first RTL interface, English LTR, dark and light themes. Device/account names are English-only, enforced server-side. |
-| 🚧 **Landing page + trial signup** | **In progress.** Plan display fields and trial settings are merged; the public plans/trial/signup API and landing UI are still being built. Not something you can use yet. |
+| 🎧 **A support or sales team** sharing one number | Every chat has an owner; the queue is visible; duplicate and forgotten replies end. |
+| 🏥 **A clinic or practice** | Reception answers from one inbox instead of a personal phone; chats are assigned, noted, and rated after closing. |
+| 🛍️ **A shop or online seller** | Orders and questions stop getting buried; canned replies and scheduled messages handle the repetitive parts. |
+| 🏢 **A multi-branch business** | One number per branch, one inbox for all of them — with per-user access restricted to the branches they serve. |
+| 🤝 **An agency** running WhatsApp for clients | Each client is an isolated tenant with its own users, numbers, plan, and quota — see below. |
 
-**Known limitations at this revision**
+## Built to run as a service — or just for your own team
 
-- The Statuses and Channels tabs are not implemented in the Go backend;
-  they show a clear "not available in this version" notice.
-- `APP_BASE_PATH` must stay empty in any deployment that includes the Lite
-  UI (see [Configuration](#configuration); L-21). This is a Lite-layer
-  defect, not a design choice: the embedded UI is built for the absolute
-  root, so any non-empty base path breaks Lite completely. The constraint
-  lifts once the UI becomes base-path aware.
-- `storage_quota_bytes` counts only media successfully sent from Lite and
-  never decrements; inbound media is capped separately by
-  `disk_quota_bytes`. A separate 20 MiB per-file cap applies to media sent
-  from Lite (`MaxMediaUploadBytes`).
+gowa-unified is **multi-tenant from day one**, so the same installation
+that serves your team today can serve your customers tomorrow:
+
+- 🏢 **Isolated tenants** — each tenant has its own users, numbers, chats,
+  and data. Cross-tenant access returns 404, never a peek at someone
+  else's inbox.
+- 🎛️ **Plans, quotas & expiry** — per-tenant limits on devices, users, and
+  media storage, with plan expiry that locks a tenant out while keeping
+  its data. The platform owner assigns plans manually; there is no
+  built-in billing.
+- 🚧 **Trial signup: in progress, honestly** — plan display fields, trial
+  settings, and the public plans/trial/signup **API are merged**
+  (PR #76, PR #78); the public **landing page UI is still being built**.
+  Until it lands, you evaluate by downloading the release below — no
+  hosted trial is live yet.
+
+## Self-hosted. One binary. Your data stays yours.
+
+No stack to stitch together, no cloud account, no per-seat SaaS bill
+decided by someone else. gowa-unified ships as **a single executable** for
+Windows, macOS, and Linux: download, unzip, run, open
+`http://localhost:3000`. Your chats, users, and backups live in SQLite
+files **on your disk** — nothing is sent to a cloud service by this
+software.
+
+> [!NOTE]
+> **Honest status:** v0.0.2 is published and downloadable for evaluation.
+> This is young software, verified by CI and synthetic-data QA; pairing a
+> real number end-to-end through the full inbox flow is still part of
+> final verification, and the project has not deployed it live. Evaluate
+> first, back up your data, and pin the version you tested. Details in
+> [Project status](#project-status).
+
+## FAQ
+
+**Do my customers need a new app or a new number?**
+No. They keep messaging your existing WhatsApp number exactly as before.
+Only your team's side changes: instead of one phone, everyone works from
+the shared inbox.
+
+**Can we use more than one number or branch?**
+Yes. Link several accounts and they share one inbox with a per-account
+filter; each reply automatically leaves from the number the customer
+wrote to. You can also restrict each teammate to specific accounts.
+
+**Can everyone see every chat?**
+Only if you let them. Roles and custom permissions decide who sees and
+does what, and message snippets are hidden from agents for chats that
+aren't assigned to them.
+
+**How do we know a customer was actually answered — and happy?**
+Chats move through Pending → Open → Closed with a named owner, internal
+notes keep the context, analytics show team activity, and after closing
+you can ask the customer for a 1–5 rating on WhatsApp.
+
+**Where does our data live?**
+On your machine: SQLite databases and media under `storages/`, backups in
+`<db dir>/backups/`. Messages travel through WhatsApp itself, and
+webhooks go only to URLs you configure.
+
+**Do I need Docker, Node, or a database server?**
+No. The release binary is self-contained. Docker Compose is offered as an
+alternative for servers.
+
+**Is there a free trial?**
+You can download the official release and evaluate it today. A hosted
+trial signup is being built: the plans/trial/signup API is merged, the
+landing UI is in progress. Production or commercial use needs a written
+licence — see [Licence & credits](#licence--credits) at the bottom.
+
+**Will my WhatsApp number get banned?**
+Honest answer: it's possible. This project is **unofficial and not
+affiliated with WhatsApp**; it uses the WhatsApp Web multi-device
+protocol, which WhatsApp does not support for third-party automation.
+Bulk, unsolicited, or spam-like messaging puts a number at real risk of
+restriction or ban, and no tool can promise otherwise. Use a dedicated
+number, message people who expect to hear from you, keep volumes human,
+and use the official WhatsApp Business Platform when you need a
+supported, production-grade integration.
+
+---
+
+<div align="center">
+
+### Stop passing the phone around.
+
+**[⬇ Download v0.0.2 and evaluate it](#download)** ·
+**[🚀 Quick start](#quick-start)** ·
+⭐ **[Star the repo](https://github.com/compnew2006/gowa-unified)**
+
+Trial signup is on its way — the API is merged, the landing UI is in
+progress. Star or watch the repo to catch it when it lands.
+
+</div>
+
+---
+
+# Technical reference
+
+Everything below is the install, configuration, and operations detail
+behind the product above.
 
 ## Download
 
 Latest release: **[v0.0.2](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2)**
 — 8 platform zips (Windows, macOS, Linux × amd64/arm64 and more) plus
 checksum files. Downloading and running the official release binaries is
-permitted **for evaluation** (see [Licensing](#licensing)).
+permitted **for evaluation** (see [Licence & credits](#licence--credits)).
 
 ## Quick start
 
@@ -230,18 +368,6 @@ is compiled in) and persists `storages/` and `statics/` as volumes.
   source and re-vendor with the script; never patch the built assets.
 - `AppVersion` is `v0.0.2`.
 
-This repository combines two projects:
-
-- **GOWA** ([aldinokemal/go-whatsapp-web-multidevice](https://github.com/aldinokemal/go-whatsapp-web-multidevice)),
-  a WhatsApp REST API gateway built in Go on
-  [whatsmeow](https://github.com/tulir/whatsmeow) (multi-device): the
-  WhatsApp engine, REST API, webhooks, MCP server, and Chatwoot
-  integration.
-- **Gowa-Lite** ([compnew2006/Gowa-Lite](https://github.com/compnew2006/Gowa-Lite)),
-  a unified-inbox web interface (React, Arabic RTL and English LTR). Only
-  the UI is taken from it; all backend code is new Go code in this
-  repository.
-
 ## Project status
 
 Verified against the repository and GitHub on 2026-12-13:
@@ -260,8 +386,8 @@ Verified against the repository and GitHub on 2026-12-13:
   the forward-into-pending policy pin (PR #75) are merged. Adopt ships in
   the next release, not in v0.0.2.
 - 🚧 **Landing page + trial signup: in progress** (plan display fields and
-  trial settings merged in PR #76; public signup API and landing UI
-  still in flight).
+  trial settings merged in PR #76; the public plans/trial/signup API is
+  merged in PR #78; the landing UI is still being built).
 - ⚠️ Honest limits: verification so far is GitHub CI plus local QA with
   synthetic data. Real WhatsApp protocol behavior (pairing, sync,
   send/receive) runs on the upstream GOWA/whatsmeow engine; end-to-end
@@ -269,6 +395,20 @@ Verified against the repository and GitHub on 2026-12-13:
   final verification. The unified binary has not been deployed live by
   the project (project rule: no live deploy without a separate explicit
   owner decision).
+
+**Known limitations at this revision**
+
+- The Statuses and Channels tabs are not implemented in the Go backend;
+  they show a clear "not available in this version" notice.
+- `APP_BASE_PATH` must stay empty in any deployment that includes the Lite
+  UI (see [Configuration](#configuration); L-21). This is a Lite-layer
+  defect, not a design choice: the embedded UI is built for the absolute
+  root, so any non-empty base path breaks Lite completely. The constraint
+  lifts once the UI becomes base-path aware.
+- `storage_quota_bytes` counts only media successfully sent from Lite and
+  never decrements; inbound media is capped separately by
+  `disk_quota_bytes`. A separate 20 MiB per-file cap applies to media sent
+  from Lite (`MaxMediaUploadBytes`).
 
 The live ledger is [HANDOFF.md](./HANDOFF.md) (Arabic) and the full build
 history is [PROGRESS.md](./PROGRESS.md).
@@ -405,62 +545,6 @@ where noted:
   (or a changed `GOWA_SETTINGS_SECRET`) lets Lite start; decrypting the
   stored credentials then fails explicitly.
 
-## FAQ
-
-**Is it free?**
-Downloading and running the official release binaries is free **for
-evaluation**. The gateway code is MIT-licensed. The inbox UI is not free
-for production or commercial use — see the next answer.
-
-**What's the licence split, in plain words?**
-Two licences in one repo (full text in [NOTICE.md](./NOTICE.md)):
-
-- **GOWA-derived code: MIT** ([LICENCE.txt](./LICENCE.txt),
-  Copyright © 2022 Aldino Kemal) — the gateway and the `src/` tree
-  outside the vendored UI.
-- **Gowa-Lite user interface (served at `/`): Proprietary**
-  (Copyright © 2026 Noiemany Mostafa Mohamed, all rights reserved) —
-  evaluation only; no production, commercial, distribution, or hosted
-  use without a separate written commercial licence from the copyright
-  holder. Full text:
-  [src/internal/lite/ui/LICENSE-GOWA-LITE](./src/internal/lite/ui/LICENSE-GOWA-LITE).
-
-The combined binary contains both parts, so don't distribute the binary
-or the vendored UI without that commercial licence. GitHub's "MIT" label
-comes from the GOWA licence file alone and does not cover the UI. For a
-commercial licence, contact the repository owner,
-[@compnew2006](https://github.com/compnew2006).
-
-**Can I run it in production?**
-Only with a written commercial licence for the UI (above) — and with your
-eyes open: this is young software (v0.0.2), verified by CI and synthetic
-QA, not yet battle-tested with a real number through the full Lite flow
-by the project itself. Evaluate first, back up your `storages/`, and pin
-the version you tested.
-
-**Will my WhatsApp number get banned?**
-Honest answer: it's possible. This project is **unofficial and not
-affiliated with WhatsApp**; it speaks the WhatsApp Web multi-device
-protocol via whatsmeow, which WhatsApp does not support for third-party
-automation. Numbers used for bulk, unsolicited, or spam-like messaging
-are at real risk of restriction or ban, and no tool can promise
-otherwise. Use a dedicated number, message people who expect to hear from
-you, keep volumes human, and use the official WhatsApp Business Platform
-when you need a supported, production-grade integration.
-
-**Where does my data live?**
-On your machine. Lite data in `storages/gowa-lite.db`, gateway sessions
-and chat storage in `storages/whatsapp.db` (or your Postgres via
-`DB_URI`), media under `storages/`/`statics/`, backups in
-`<db dir>/backups/`. Nothing is sent to a cloud service by this software;
-messages of course travel through WhatsApp itself, and webhooks go only
-to URLs you configure.
-
-**Do I need Docker, Node, or a database server?**
-No. The release binary is self-contained (SQLite built in). Docker
-Compose is offered as an alternative, and Node is only needed to rebuild
-the vendored UI from source.
-
 ## Documentation
 
 - [HANDOFF.md](./HANDOFF.md) — owner decisions and the live PR ledger (Arabic).
@@ -525,15 +609,24 @@ release, keeping CI green.
 | `HANDOFF.md`, `PROGRESS.md` | Live ledger and build history |
 | `NOTICE.md`, `LICENCE.txt`, `src/internal/lite/ui/LICENSE-GOWA-LITE` | Licence texts |
 
-## Licensing
+## Licence & credits
 
-See [NOTICE.md](./NOTICE.md) and the [FAQ](#faq) above for the plain-words
-version. In short: **GOWA-derived code is MIT** (© 2022 Aldino Kemal);
-the **Gowa-Lite UI is proprietary** (© 2026 Noiemany Mostafa Mohamed) —
-evaluation only, with production, commercial, hosted use, redistribution,
-and sublicensing requiring a written commercial licence from the
-copyright holder. Downloading and running the official GitHub release
-binaries is permitted for evaluation.
+Full text and boundary: [NOTICE.md](./NOTICE.md). In short:
+
+- **Gateway engine — MIT.** The WhatsApp gateway engine is
+  [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice)
+  (© 2022 Aldino Kemal, [LICENCE.txt](./LICENCE.txt)), built on
+  [whatsmeow](https://github.com/tulir/whatsmeow). We did not write the
+  gateway engine or whatsmeow; credit for them belongs to their authors.
+- **Inbox user interface — proprietary, evaluation only**
+  (© 2026 Noiemany Mostafa Mohamed, all rights reserved;
+  [full text](./src/internal/lite/ui/LICENSE-GOWA-LITE)). Production,
+  commercial, hosted use, redistribution, and sublicensing require a
+  written commercial licence from the copyright holder — contact
+  [@compnew2006](https://github.com/compnew2006). Downloading and running
+  the official GitHub release binaries is permitted for evaluation.
+  GitHub's "MIT" label comes from the gateway licence file alone and does
+  not cover the UI.
 
 This project is unofficial and not affiliated with WhatsApp. Use the
 official WhatsApp Business Platform when you need a supported,
@@ -543,7 +636,7 @@ production-grade integration.
 
 <div align="center">
 
-**gowa-unified** — one binary, every number, one inbox.
+**gowa-unified** — one WhatsApp number, your whole team answering.
 
 ⭐ [Star the repo](https://github.com/compnew2006/gowa-unified) ·
 [Download v0.0.2](https://github.com/compnew2006/gowa-unified/releases/tag/v0.0.2) ·
