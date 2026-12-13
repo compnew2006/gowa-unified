@@ -207,3 +207,43 @@ func TestTrialSettingsAndPlansCrossTenantLeak(t *testing.T) {
 	_, leaked := mine["trial_settings"]
 	require.False(t, leaked)
 }
+
+// TestAdminPlanPutOldClientPreservesDisplayFields: the shipped admin
+// UI sends only name+limits on PUT; absent display fields must
+// preserve stored landing data instead of wiping it. Explicit zero
+// values still clear.
+func TestAdminPlanPutOldClientPreservesDisplayFields(t *testing.T) {
+	app := testApp(openTestStore(t))
+	token := setupSuperAdmin(t, app, "bootstrap-passcode")
+
+	status, created := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
+		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 30,
+		"name_ar": "الاحترافية", "name_en": "Pro", "features_en": "5 devices",
+		"price_amount": 14900, "price_currency": "SAR", "price_period": "month",
+		"visible_on_landing": true, "sort_order": 2,
+	}, token)
+	require.Equal(t, http.StatusCreated, status, "body: %v", created)
+	planID, _ := created["id"].(string)
+	require.NotEmpty(t, planID)
+
+	// Old-client PUT: name + limits only.
+	status, updated := doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, map[string]any{
+		"name": "Pro", "max_devices": 6, "max_users": 10, "duration_days": 30,
+	}, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", updated)
+	require.Equal(t, float64(6), updated["max_devices"])
+	require.Equal(t, "الاحترافية", updated["name_ar"], "absent display fields must be preserved")
+	require.Equal(t, float64(14900), updated["price_amount"])
+	require.Equal(t, true, updated["visible_on_landing"])
+	require.Equal(t, float64(2), updated["sort_order"])
+
+	// Explicit zero values clear.
+	status, cleared := doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, map[string]any{
+		"name": "Pro", "max_devices": 6, "max_users": 10, "duration_days": 30,
+		"name_ar": "", "price_amount": 0, "visible_on_landing": false, "sort_order": 0,
+	}, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", cleared)
+	require.Equal(t, "", cleared["name_ar"])
+	require.Equal(t, float64(0), cleared["price_amount"])
+	require.Equal(t, false, cleared["visible_on_landing"])
+}

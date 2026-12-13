@@ -24,29 +24,67 @@ type planRequest struct {
 	StorageQuotaBytes int64  `json:"storage_quota_bytes"`
 	DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
 	DurationDays      int    `json:"duration_days"`
-	NameAR            string `json:"name_ar"`
-	NameEN            string `json:"name_en"`
-	FeaturesAR        string `json:"features_ar"`
-	FeaturesEN        string `json:"features_en"`
-	PriceAmount       int64  `json:"price_amount"`
-	PriceCurrency     string `json:"price_currency"`
-	PricePeriod       string `json:"price_period"`
-	VisibleOnLanding  bool   `json:"visible_on_landing"`
-	SortOrder         int    `json:"sort_order"`
-	IsTrial           bool   `json:"is_trial"`
+	// Display fields are pointers: on PUT, an absent field preserves
+	// the stored value, so older clients (the shipped admin UI sends
+	// only name+limits) cannot silently wipe landing data. Explicit
+	// zero values still clear/set.
+	NameAR           *string `json:"name_ar"`
+	NameEN           *string `json:"name_en"`
+	FeaturesAR       *string `json:"features_ar"`
+	FeaturesEN       *string `json:"features_en"`
+	PriceAmount      *int64  `json:"price_amount"`
+	PriceCurrency    *string `json:"price_currency"`
+	PricePeriod      *string `json:"price_period"`
+	VisibleOnLanding *bool   `json:"visible_on_landing"`
+	SortOrder        *int    `json:"sort_order"`
+	IsTrial          *bool   `json:"is_trial"`
 }
 
-func (req *planRequest) toPlan() *store.Plan {
-	return &store.Plan{
+// toPlan builds the plan to store. existing (PUT only, nil on
+// create) supplies display-field values the payload omitted.
+func (req *planRequest) toPlan(existing *store.Plan) *store.Plan {
+	p := &store.Plan{
 		Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
 		StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes,
 		DurationDays: req.DurationDays,
-		NameAR:       req.NameAR, NameEN: req.NameEN,
-		FeaturesAR: req.FeaturesAR, FeaturesEN: req.FeaturesEN,
-		PriceAmount: req.PriceAmount, PriceCurrency: req.PriceCurrency,
-		PricePeriod: req.PricePeriod, VisibleOnLanding: req.VisibleOnLanding,
-		SortOrder: req.SortOrder, IsTrial: req.IsTrial,
 	}
+	if existing != nil {
+		p.NameAR, p.NameEN = existing.NameAR, existing.NameEN
+		p.FeaturesAR, p.FeaturesEN = existing.FeaturesAR, existing.FeaturesEN
+		p.PriceAmount, p.PriceCurrency, p.PricePeriod = existing.PriceAmount, existing.PriceCurrency, existing.PricePeriod
+		p.VisibleOnLanding, p.SortOrder, p.IsTrial = existing.VisibleOnLanding, existing.SortOrder, existing.IsTrial
+	}
+	if req.NameAR != nil {
+		p.NameAR = *req.NameAR
+	}
+	if req.NameEN != nil {
+		p.NameEN = *req.NameEN
+	}
+	if req.FeaturesAR != nil {
+		p.FeaturesAR = *req.FeaturesAR
+	}
+	if req.FeaturesEN != nil {
+		p.FeaturesEN = *req.FeaturesEN
+	}
+	if req.PriceAmount != nil {
+		p.PriceAmount = *req.PriceAmount
+	}
+	if req.PriceCurrency != nil {
+		p.PriceCurrency = *req.PriceCurrency
+	}
+	if req.PricePeriod != nil {
+		p.PricePeriod = *req.PricePeriod
+	}
+	if req.VisibleOnLanding != nil {
+		p.VisibleOnLanding = *req.VisibleOnLanding
+	}
+	if req.SortOrder != nil {
+		p.SortOrder = *req.SortOrder
+	}
+	if req.IsTrial != nil {
+		p.IsTrial = *req.IsTrial
+	}
+	return p
 }
 
 // RegisterAdminRoutes mounts the super-admin routes on the Lite /api
@@ -61,7 +99,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
-		created, err := plans.CreatePlan(c.Context(), req.toPlan())
+		created, err := plans.CreatePlan(c.Context(), req.toPlan(nil))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -90,7 +128,11 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
-		updated, err := plans.UpdatePlan(c.Context(), c.Params("id"), req.toPlan())
+		existing, err := plans.GetPlan(c.Context(), c.Params("id"))
+		if err != nil {
+			return writeError(c, err)
+		}
+		updated, err := plans.UpdatePlan(c.Context(), c.Params("id"), req.toPlan(existing))
 		if err != nil {
 			return writeError(c, err)
 		}
