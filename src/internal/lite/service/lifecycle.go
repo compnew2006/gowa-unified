@@ -304,6 +304,14 @@ func isLifecycleChat(chatJID string) bool {
 		!strings.HasSuffix(chatJID, "@newsletter") && chatJID != "status@broadcast"
 }
 
+// isExcludedFromUnifiedChats is Lite's isExcludedFromUnifiedChats
+// (shared/whatsapp-identity.ts:13): groups, newsletters and
+// status@broadcast never enter the #/chats inbox — groups live in
+// #/groups only. Same JID set as isLifecycleChat's complement.
+func isExcludedFromUnifiedChats(chatJID string) bool {
+	return !isLifecycleChat(chatJID)
+}
+
 // isIndividualChat is Lite's queueChatCloseRating JID check: a
 // close rating is only queued for 1:1 chats.
 func isIndividualChat(chatJID string) bool {

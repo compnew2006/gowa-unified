@@ -291,6 +291,16 @@ func clampChatLimit(limit int) int {
 // counts are bounded by the per-device fetch cap below (1000, the
 // chat-storage repo max): beyond it a tab list/count covers the
 // newest 1000 chats per device, while all/total stay exact.
+//
+// Groups/newsletters/status never enter the inbox (Lite
+// isExcludedFromUnifiedChats, unified-chats-fetch.ts:131): they are
+// dropped at read time from the merged set, so rows already in the
+// chat storage / a remote gateway heal without cleanup, and the
+// excluded rows seen in the fetched window are subtracted from the
+// true total backing tab_counts.all (beyond the fetch cap that
+// subtraction covers only the fetched window, like the tab counts).
+// A group can never hold an assignment (lifecycle rejects @g.us),
+// so without this every group read as pending forever.
 func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q ChatListQuery) (*UnifiedChatsResult, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil {
@@ -385,6 +395,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 
 	var chats []listedChat
 	remoteTotal := 0
+	excludedSeen := 0 // group/newsletter/status rows dropped below
 	for _, dev := range scoped {
 		e := enrichFor(dev)
 		// Snippet visibility per chat on this device: the messages
@@ -403,6 +414,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 			}
 			unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, chatJIDs(rows))
 			for _, row := range rows {
+				if isExcludedFromUnifiedChats(row.JID) {
+					excludedSeen++
+					continue
+				}
 				chats = append(chats, listedChat{
 					chat:       s.enrichEmbeddedChat(ctx, dev, row, e, unread, previews, snippetVisible),
 					assignment: e.assignments[row.JID],
@@ -421,6 +436,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		remoteTotal += total
 		unread, previews := s.cachedEnrichment(ctx, tenantID, userID, dev, remoteChatJIDs(infos))
 		for _, info := range infos {
+			if isExcludedFromUnifiedChats(info.JID) {
+				excludedSeen++
+				continue
+			}
 			chats = append(chats, listedChat{
 				chat:       s.enrichRemoteChat(dev, info, e, unread, previews, snippetVisible),
 				assignment: e.assignments[info.JID],
@@ -547,6 +566,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		}
 		trueTotal += int(count)
 	}
+	// The embedded count and each gateway total include the
+	// group/newsletter/status rows dropped above; subtract the
+	// ones seen so all/total match the list the caller gets.
+	trueTotal = max(0, trueTotal-excludedSeen)
 	tabCounts["all"] = trueTotal
 	total := n
 	if (tab == "" || tab == "all") && (assigned == "" || assigned == "all") && q.ListID == 0 {
