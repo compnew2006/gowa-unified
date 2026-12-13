@@ -476,3 +476,11 @@
 
 ## 13. Overnight scenario round (2026-12-13)
 Upstream v10 merged (#64). Scenario testing A/B/C round1 564/602, fixes S1–S9 (#65–#71), round2 593/602. Reports ~/workspace/.scenarios-{a,b,c}/. Open: restore-orphan + gateway-adopt designs (owner intent), forward-into-pending policy confirm, Me-card lifecycle label (UI). Release gated on Instinct final + owner confirmation.
+
+## 14. Owner decisions 2026-12-13 ~06:50 EET (interactive card, all four)
+1. Release v0.0.2 NOW = production-ready confirmation. Sequence: orphan+adopt PRs → Instinct evaluation → cut v0.0.2 including them (fallback: v0.0.3 if genuinely blocked). Never re-tag v0.0.1. Verify LICENSE-GOWA-LITE inside release archive (both configs).
+2. Implement BOTH restore-orphan recovery + adopt pre-existing gateway device, one PR each.
+3. Forward into still-pending (unassigned) chat: ALLOWED («مسموح»). Code check: allowed by default; only tenant inbox policy require_claim blocks. Pin with regression test.
+4. Real-number test approved with a test number the owner will provide. Do not link any real number meanwhile.
+
+**Restore-orphan DONE (PR #72, merge 58e7e7e, CI green, reviewer GO):** orphan mapping visible disconnected/cached in GET /api/devices, DELETE drops mapping only (quota+id freed, recreate same id); known-remote never orphan-cleaned; cross-tenant 404. Instinct test owed (see PROGRESS.md).

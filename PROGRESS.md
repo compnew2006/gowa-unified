@@ -1000,3 +1000,14 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Remaining FAILs: orphan restore + gateway adopt (deferred, owner intent), B stub limits (edit/newsletters/calls endpoints in stub), forward-into-pending policy confirmation, C stale expectation.
 - Untested: real pairing/QR/send-receive real number (ordered out), embedded whatsmeow live, disk-quota inbound synthetic trigger, UI journeys beyond screenshots, 6h backup prune, rate-limit reset timing.
 - Release gate: Instinct final no-blocker + owner production-ready confirmation. No release/deploy done.
+
+**OWNER DECISIONS (2026-12-13 ~06:50 EET, interactive card, all four answered)**
+- Release v0.0.2 NOW («اطلع v0.0.2 دلوقتي») = production-ready confirmation; sequence: implement orphan+adopt, Instinct evaluation, then cut v0.0.2 including them (fallback v0.0.3 if blocked). Never re-tag v0.0.1. Verify LICENSE-GOWA-LITE in release archive (both configs).
+- Implement BOTH: restore-orphan slot recovery + adopt pre-existing device on external gateway («نفّذ الاتنين»), one PR each.
+- Forward into still-pending (unassigned) chat ALLOWED («مسموح») — verify in code, pin with regression test, record decision.
+- Real-number test approved with test number — owner provides number; do not link any real number meanwhile.
+
+**RESTORE-ORPHAN DONE (PR #72, 2026-12-13 ~07:05 EET; merge 58e7e7e; CI green all jobs; reviewer GO)**
+- Orphan mapping (no embedded slot, no connection_devices cache row) now visible in GET /api/devices (disconnected/cached, Embedded) and deletable via DELETE /devices/:id dropping only the mapping → quota+id freed, recreate/re-pair same id. Known-remote (cache row) never orphan-cleaned. Cross-tenant list-invisible + delete/status 404.
+- Instinct test owed: restore Lite DB without whatsapp.db → slot visible disconnected, devices_used counts it, DELETE frees quota, recreate same id 201; cross-tenant cannot see/delete; known-remote mapping not deletable as orphan.
+- Next: gateway-adopt PR, then forward-into-pending pin, then Instinct evaluations, then v0.0.2 release prep.
