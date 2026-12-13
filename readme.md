@@ -69,7 +69,8 @@ a pending queue that shows, instead of hides, the chats still waiting
 for someone to pick them up. Picking them up is still up to your team:
 there is no inbound auto-routing and no reply-time guarantee
 (replying to a pending chat auto-claims it by default policy only
-when the sender has `chats:assign` and a grant for that account).
+when the sender has `chats:assign` and their per-user account
+restriction, if any, covers that account).
 
 ## How it works
 
@@ -81,7 +82,8 @@ when the sender has `chats:assign` and a grant for that account).
    `chats:assign` permission (the seeded agent, manager, and
    tenant-admin roles all hold it; a custom role without it cannot),
    and replying to a pending chat auto-claims it for the sender only
-   when the sender holds that permission (default `auto_claim`
+   when the sender holds that permission and their per-user account
+   restriction, if any, covers that account (default `auto_claim`
    policy; configurable). Assigning a chat that is closed or already
    open under someone else additionally requires supervisor view
    (`chats:view_all`, an all-permissions role, or the tenant-admin
@@ -475,7 +477,9 @@ Verified against the repository and GitHub on 2026-12-13:
 - 🚧 **Landing page + trial signup: built, awaiting release** (plan display
   fields and trial settings merged in PR #76; the public
   plans/trial/signup API merged in PR #78; admin UI in PR #83; the
-  public landing + signup page lands with this change). The public
+  public landing + signup page is built and merged, but is not in
+  v0.0.2, with no guaranteed date or contents for a future release
+  until that release is actually cut). The public
   API routes need no Lite session, but they sit behind the global
   Basic Auth middleware when `APP_BASIC_AUTH` is set — as it must be
   on a non-loopback deployment without an authenticating proxy — so
