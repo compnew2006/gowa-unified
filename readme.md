@@ -81,12 +81,17 @@ there is no inbound auto-routing and no reply-time guarantee
    your customers already message. Add more numbers or branches the same
    way; they all land in the same inbox.
 2. **Assign chats** — new one-to-one conversations wait in a pending
-   queue. Teammates claim chats, a manager assigns them, or replying
-   to a pending chat auto-claims it for the sender (default
-   `auto_claim` policy; configurable). There is no inbound
-   auto-routing. Everyone can see who owns what,
-   which makes duplicate or forgotten replies far less likely — not
-   impossible.
+   queue. Claiming, assigning, or releasing a chat requires the
+   `chats:assign` permission (the seeded agent, manager, and
+   tenant-admin roles all hold it; a custom role without it cannot),
+   and replying to a pending chat auto-claims it for the sender only
+   when the sender holds that permission (default `auto_claim`
+   policy; configurable). Assigning a chat that is closed or already
+   open under someone else additionally requires supervisor view
+   (`chats:view_all`, an all-permissions role, or the tenant-admin
+   role — the seeded manager and admin). There is no inbound
+   auto-routing. Everyone can see who owns what, which makes
+   duplicate or forgotten replies far less likely — not impossible.
 3. **Answer, track, close** — reply from the inbox (always from the right
    number), leave internal notes, close the chat when it's resolved, and
    optionally ask the customer to rate the conversation 1–5.
@@ -212,10 +217,15 @@ filter; each reply automatically leaves from the number the customer
 wrote to. You can also restrict each teammate to specific accounts.
 
 **Can everyone see every chat?**
-Only if you let them. Roles and custom permissions decide who sees and
-does what, and message snippets are hidden from agents **without**
-`chats:view_all` (supervisor view) for chats that aren't assigned to
-them. Supervisors and tenant admins see all snippets on accounts they can access; an ordinary agent sees the full snippet only for their own open assigned chats.
+The chat list itself is tenant-scoped, not filtered per teammate by
+account: anyone with `chats:read` can list the rows (name, time,
+unread count) for the tenant's accounts. What protects the content
+is snippet redaction, not account filtering — message snippets are
+hidden from agents **without** supervisor view (`chats:view_all`, an
+all-permissions role, or the tenant-admin role) for chats that
+aren't assigned to them. Supervisors see all snippets in that list;
+an ordinary agent sees the full snippet only for their own open
+assigned chats.
 
 **How do we know a customer was actually answered — and happy?**
 Chats move through Pending → Open → Closed and can carry a named owner,
