@@ -1123,3 +1123,6 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **Chats-list audit PR 3/8 (P0-3 PSA/broadcast exclusion) PR #95 DONE (2026-12-13; CI green; merge 17f5e7d) — Instinct test owed**
 - isExcludedFromUnifiedChats now also 0@s.whatsapp.net, @broadcast, @bot (whatsmeow-verified system chats); list+total+tab_counts both sources, read-time heal. Residual: IsBot phone form + LegacyPSA 0@c.us not excluded (outside audit set). Instinct 7-item list in PR body. Queue: P1 identity/bidi, dates/sort, filters/search, P2 scroll/markers, discoverability/contrast.
+
+**Chats-list audit PR 4/8 (P1-4 identity+bidi) DONE (2026-12-13; Lite PR #6 merge a8d8a69 = new pin; wasla PR #96 merge 887d8ed, CI green) — Instinct test owed**
+- LID never shown as phone (phoneFromJid in row/fallback/header/forward/panel), implausible names (0/1/2, short/symbol, LID-equal) fall back to phone or localized unnamed-contact, normalized +grouped phone display, bidi isolation time+numeric names. Screenshots 390/1280 AR/EN dark/light synthetic. Instinct 6-item list in PR #96 body. Queue: P1-5 dates/sort, P1-6 filters/search, P2-7 scroll/markers, P2-8 discoverability/contrast.
