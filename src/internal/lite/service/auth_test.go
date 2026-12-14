@@ -112,19 +112,50 @@ func TestSetupRefusesWrongPasscode(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrInvalidPasscode)
 }
 
-func TestSetupWithoutEnvPasscodeNeedsVirginDB(t *testing.T) {
+// Hosted bootstrap race (P0): with no ADMIN_PASSCODE configured the
+// first visitor must NEVER become super-admin — setup is disabled
+// outright, on a virgin DB and after tenant users exist alike.
+func TestSetupWithoutEnvPasscodeIsDisabled(t *testing.T) {
 	st, auth := openAuthService(t)
 	ctx := context.Background()
 	t.Setenv("ADMIN_PASSCODE", "")
 
-	// No env passcode and no users at all: first-admin setup is allowed
-	// (Lite setupFirstAdmin without ADMIN_PASSCODE).
+	// Virgin DB, no passcode: refused, and nothing is created.
 	_, _, err := auth.Setup(ctx, "", "root", "password123", "Root", "")
+	require.ErrorIs(t, err, service.ErrSetupDisabled)
+	_, _, err = auth.Setup(ctx, "anything", "root", "password123", "Root", "")
+	require.ErrorIs(t, err, service.ErrSetupDisabled)
+	n, err := st.CountSuperAdmins(ctx)
 	require.NoError(t, err)
+	require.Zero(t, n)
 
-	// Once users exist, setup without a passcode is refused.
+	// Tenant users existing changes nothing while no passcode is set.
 	mustTenantAdmin(t, st, "Setup Co", "setup-admin", nil)
-	_, _, err = auth.Setup(ctx, "", "root2", "password123", "Root 2", "")
+	_, _, err = auth.Setup(ctx, "", "root", "password123", "Root", "")
+	require.ErrorIs(t, err, service.ErrSetupDisabled)
+}
+
+// Inverse race: a trial/tenant signup landing before the operator
+// completes setup must not lock setup forever. Availability is
+// counted by super-admins only, so with ADMIN_PASSCODE set setup
+// still works exactly once even though tenant users already exist.
+func TestSetupAfterTenantUsersWithPasscode(t *testing.T) {
+	st, auth := openAuthService(t)
+	ctx := context.Background()
+	mustTenantAdmin(t, st, "Trial Co", "trial-admin", nil)
+	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
+
+	// Wrong passcode still refused.
+	_, _, err := auth.Setup(ctx, "wrong-passcode", "root", "password123", "Root", "")
+	require.ErrorIs(t, err, service.ErrInvalidPasscode)
+
+	// Correct passcode creates the super-admin despite existing users.
+	_, user, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root", "")
+	require.NoError(t, err)
+	require.True(t, user.IsSuperAdmin)
+
+	// Second setup refused.
+	_, _, err = auth.Setup(ctx, "bootstrap-passcode", "root2", "password123", "Root 2", "")
 	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
 }
 
@@ -177,19 +208,22 @@ func TestLogoutAndLogoutEverywhere(t *testing.T) {
 func TestAuthStatus(t *testing.T) {
 	ctx := context.Background()
 
-	// Spec D25 truth table (PR17, owner defect D2): initialized means
-	// a super-admin exists; setup_available means Setup would accept
-	// a bootstrap attempt (no super-admin AND (ADMIN_PASSCODE is set
-	// OR zero users exist)). Each row gets a fresh store.
+	// Truth table: initialized means a super-admin exists;
+	// setup_available means Setup would accept a bootstrap attempt
+	// (no super-admin AND ADMIN_PASSCODE is set — tenant users never
+	// count); setup_disabled means no super-admin and no passcode
+	// configured. Each row gets a fresh store.
 	t.Run("virgin no passcode", func(t *testing.T) {
 		_, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "")
-		initialized, setupAvailable, passcodeRequired, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
-		require.True(t, setupAvailable)
-		// D34: no passcode configured → the Setup page shows no field.
+		// No passcode configured → setup disabled, never offered to
+		// the first visitor (hosted bootstrap race).
+		require.False(t, setupAvailable)
 		require.False(t, passcodeRequired)
+		require.True(t, setupDisabled)
 		require.Nil(t, user)
 	})
 
@@ -198,13 +232,14 @@ func TestAuthStatus(t *testing.T) {
 		// set), so the UI showed login instead of first-admin setup.
 		_, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "some-passcode")
-		initialized, setupAvailable, passcodeRequired, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.True(t, setupAvailable)
 		// D34: virgin DB + passcode set → the Setup page must show
 		// the «رمز الإعداد» field.
 		require.True(t, passcodeRequired)
+		require.False(t, setupDisabled)
 		require.Nil(t, user)
 	})
 
@@ -213,21 +248,23 @@ func TestAuthStatus(t *testing.T) {
 		t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
 		token, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root", "")
 		require.NoError(t, err)
-		initialized, setupAvailable, passcodeRequired, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.True(t, initialized)
 		require.False(t, setupAvailable)
 		// D34: an active super-admin exists → no passcode is ever
 		// required, even though ADMIN_PASSCODE is still set.
 		require.False(t, passcodeRequired)
+		require.False(t, setupDisabled)
 		require.Nil(t, user)
 
 		// An authenticated super-admin session still resolves.
-		initialized, setupAvailable, passcodeRequired, user, err = auth.AuthStatus(ctx, token)
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err = auth.AuthStatus(ctx, token)
 		require.NoError(t, err)
 		require.True(t, initialized)
 		require.False(t, setupAvailable)
 		require.False(t, passcodeRequired)
+		require.False(t, setupDisabled)
 		require.NotNil(t, user)
 		require.Equal(t, "root", user.User.Username)
 	})
@@ -236,21 +273,23 @@ func TestAuthStatus(t *testing.T) {
 		st, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "")
 		mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
-		initialized, setupAvailable, passcodeRequired, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.False(t, setupAvailable)
 		require.False(t, passcodeRequired)
+		require.True(t, setupDisabled)
 		require.Nil(t, user)
 
 		// The tenant admin can still log in and resolves.
 		token, _, err := auth.Login(ctx, "status-admin", "password123", "")
 		require.NoError(t, err)
-		initialized, setupAvailable, passcodeRequired, user, err = auth.AuthStatus(ctx, token)
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err = auth.AuthStatus(ctx, token)
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.False(t, setupAvailable)
 		require.False(t, passcodeRequired)
+		require.True(t, setupDisabled)
 		require.NotNil(t, user)
 		require.Equal(t, "status-admin", user.User.Username)
 	})
@@ -259,13 +298,15 @@ func TestAuthStatus(t *testing.T) {
 		st, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "some-passcode")
 		mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
-		initialized, setupAvailable, passcodeRequired, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.True(t, setupAvailable)
 		// D34: Setup would still demand the passcode (no
-		// super-admin, env set) even though tenant users exist.
+		// super-admin, env set) even though tenant users exist —
+		// a trial signup first does not lock setup.
 		require.True(t, passcodeRequired)
+		require.False(t, setupDisabled)
 		require.Nil(t, user)
 	})
 }

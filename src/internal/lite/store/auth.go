@@ -412,17 +412,6 @@ func (s *Store) GetRolePermissions(ctx context.Context, roleID int64) ([]string,
 	return out, nil
 }
 
-// CountUsers returns the total number of users (any tenant, any role).
-// The no-env-passcode setup path uses it: first-admin setup is only
-// allowed on a virgin database.
-func (s *Store) CountUsers(ctx context.Context) (int, error) {
-	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&n); err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
 // ExecForTest runs an arbitrary statement against the store. Test
 // support only (e.g. forcing a session into the past); production code
 // must not use it.

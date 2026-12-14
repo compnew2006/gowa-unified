@@ -92,6 +92,11 @@ func writeAuthError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "ALREADY_INITIALIZED", "message": "the system is already set up, please log in",
 		})
+	case errors.Is(err, service.ErrSetupDisabled):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code":    "SETUP_DISABLED",
+			"message": "setup is disabled: ADMIN_PASSCODE is not configured on the server; set it and restart, then complete setup with that passcode",
+		})
 	case errors.Is(err, service.ErrInvalidPasscode):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"code": "INVALID_PASSCODE", "message": "invalid admin passcode",
@@ -173,7 +178,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 
 	auth.Get("/status", func(c fiber.Ctx) error {
 		token, _ := extractToken(c)
-		initialized, setupAvailable, passcodeRequired, su, err := svc.AuthStatus(c.Context(), token)
+		initialized, setupAvailable, passcodeRequired, setupDisabled, su, err := svc.AuthStatus(c.Context(), token)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -184,11 +189,12 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "ok",
 			"results": fiber.Map{
-				"initialized":      initialized,
-				"setup_available":  setupAvailable,
+				"initialized":       initialized,
+				"setup_available":   setupAvailable,
 				"passcode_required": passcodeRequired,
-				"authenticated":    su != nil,
-				"user":             user,
+				"setup_disabled":    setupDisabled,
+				"authenticated":     su != nil,
+				"user":              user,
 				// The embedded GOWA device manager is the default
 				// connection, so GOWA is always configured here.
 				"gowaConfigured": true,
