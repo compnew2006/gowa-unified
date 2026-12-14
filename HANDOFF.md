@@ -504,3 +504,6 @@ Upstream v10 merged (#64). Scenario testing A/B/C round1 564/602, fixes S1–S9 
 
 ## 18. Landing copy criterion-4 fix (2026-12-14)
 - **DONE (Lite PR #19 merge 5c46853, pin 5c46853; wasla PR #115 merge 8867c95, CI green):** neutral step title «استلم وعيّن الشاتات» / "Claim and assign chats" + conditional away-reply copy AR/EN (Instinct PR #113 criterion 4 partial fix). Instinct retest owed (5-item list in PR #115 body). Details in PROGRESS.md.
+
+## 19. Accounts privacy route fix (2026-12-14)
+- **DONE (Lite PR #20 merge 17bab3c, pin 17bab3c; wasla PR #117 merge 222c949, CI green):** `GET /api/devices/:deviceId/user/privacy` implemented in Go (was never registered — fell to the admin group, raw 404 in the privacy card). Registered in the existing misc handler (`MiscService` already holds `svc.User`; zero GOWA-owned files, rest.go untouched), `accounts:read` gate, embedded via `MyPrivacySetting`, remote via `FetchForDevice` `/user/my/privacy`; cross-tenant 404, super-admin 403 at the gate (R20). Privacy card error is now localized + refresh retry (Lite PR #20). Instinct retest owed (6-item list in PR #117 body). Daily-reset route is a separate later PR. Details in PROGRESS.md.
