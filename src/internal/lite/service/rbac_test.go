@@ -640,3 +640,48 @@ func TestRolePermissionEditRevokesHolderSessions(t *testing.T) {
 	require.ErrorIs(t, roles.DeleteRole(ctxA, adminASU, otherRole.ID), service.ErrRoleInUse)
 	require.True(t, active(otherToken, otherHolder.ID), "refused role deletion must not revoke")
 }
+
+// P2 reliability: assigning another tenant's role by id answers the
+// same store.ErrNotFound (404) as a role id that never existed —
+// never a 400 that could confirm the foreign role exists. The
+// is_default lookup is likewise tenant-filtered (see
+// TestRoleServiceDefaultRoleIsPerTenant).
+func TestAssignForeignRoleIsNotFoundLikeUnknown(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	tenantA, adminA := mustTenantAdmin(t, st, "Oracle A Co", "oracle-a-admin", nil)
+	tenantB, adminB := mustTenantAdmin(t, st, "Oracle B Co", "oracle-b-admin", nil)
+	roles := service.NewRoleService(st)
+	ctxA := service.WithTenant(ctx, tenantA.ID, false)
+	ctxB := service.WithTenant(ctx, tenantB.ID, false)
+	users := service.NewUserService(st, service.NewTenantService(st))
+
+	roleA, err := roles.CreateRole(ctxA, mustSessionUser(t, st, adminA), service.RoleInput{
+		Name: "A Secret Role", Permissions: []string{"chats:read"},
+	})
+	require.NoError(t, err)
+
+	adminBSU := mustSessionUser(t, st, adminB)
+	_, errForeign := users.CreateUser(ctxB, adminBSU, service.UserCreateInput{
+		Username: "b-foreign-role", DisplayName: "B Foreign", Password: "password123",
+		RoleID: &roleA.ID,
+	})
+	require.ErrorIs(t, errForeign, store.ErrNotFound)
+
+	unknownID := int64(999999)
+	_, errUnknown := users.CreateUser(ctxB, adminBSU, service.UserCreateInput{
+		Username: "b-unknown-role", DisplayName: "B Unknown", Password: "password123",
+		RoleID: &unknownID,
+	})
+	require.ErrorIs(t, errUnknown, store.ErrNotFound)
+	require.Equal(t, errUnknown.Error(), errForeign.Error(),
+		"foreign and unknown role ids must be indistinguishable")
+
+	// B's own default still resolves for B (tenant-filtered lookup).
+	created, err := users.CreateUser(ctxB, adminBSU, service.UserCreateInput{
+		Username: "b-default-role", DisplayName: "B Default", Password: "password123",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created.User.RoleID)
+	require.NotEqual(t, roleA.ID, *created.User.RoleID)
+}

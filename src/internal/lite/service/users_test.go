@@ -57,12 +57,13 @@ func TestUserServiceCreateAndList(t *testing.T) {
 	})
 	require.ErrorAs(t, err, &valErr)
 
-	// Unknown role id → 400 INVALID_ROLE.
+	// Unknown role id → 404 NOT_FOUND (same answer as another
+	// tenant's role id; never an existence oracle).
 	_, err = users.CreateUser(tctx, adminSU, service.UserCreateInput{
 		Username: "bad-role", DisplayName: "Bad", Password: "password123",
 		RoleID: int64Ptr(999999),
 	})
-	require.ErrorIs(t, err, service.ErrInvalidRole)
+	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Create by role id (manager) works and resolves the role.
 	manager, err := st.GetRoleBySlug(ctx, "manager")
