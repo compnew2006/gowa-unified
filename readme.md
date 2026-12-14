@@ -538,7 +538,15 @@ container environment, e.g. Docker `env_file`):
 | `GOWA_URL` / `GOWA_USERNAME` / `GOWA_PASSWORD` | (empty) | Default external GOWA gateway connection (the embedded connection needs none). |
 | `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting stored gateway credentials. When set it is never copied into backups — restoring encrypted credentials needs the same secret. Changing it does not re-encrypt stored credentials: Lite still starts, but decrypting credentials stored under the old secret fails with an explicit error until the original secret is restored. |
 | `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network and loopback gateway URLs (including hostnames that resolve to them, and redirects into them); set `false` to allow any private target. Metadata/link-local targets stay blocked either way. |
-| `GOWA_URL_ALLOWLIST` | (empty) | Operator allowlist: comma-separated literal IPs admitted as private/loopback gateway targets (e.g. `127.0.0.1` for a gateway on the same host). Hostnames are not accepted. |
+| `GOWA_URL_ALLOWLIST` | (empty) | Operator allowlist: comma-separated literal IPs admitted as private/loopback gateway targets (e.g. `127.0.0.1` for a gateway on the same host). Hostnames are not accepted. **Per-IP, not per-port or per-tenant:** admitting an IP admits every port on it for every tenant — e.g. allowlisting `127.0.0.1` lets any tenant reach any loopback service on the host, directly or via a redirect to that IP. Only allowlist IPs whose every reachable port you are willing to expose to all tenants. |
+
+> [!WARNING]
+> **Migration (SSRF guard):** existing stored gateway connections that
+> point at private-network or loopback addresses will fail validation
+> after upgrading, until the operator either allowlists the gateway's
+> literal IP (`GOWA_URL_ALLOWLIST=<IP>`, e.g. `GOWA_URL_ALLOWLIST=127.0.0.1`)
+> or disables the guard entirely (`BLOCK_PRIVATE_GOWA_URL=false`).
+> Public gateway URLs are unaffected.
 
 > [!WARNING]
 > **`APP_BASE_PATH` must stay empty** in any deployment that includes the
