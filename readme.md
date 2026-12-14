@@ -470,7 +470,7 @@ in `src/.env` first — the example values in `.env.example` are public.
   reject it by design.
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with
   `go:embed`, built from the Gowa-Lite commit pinned in
-  `scripts/rebuild-lite-ui.sh` (currently `5087439`). Edit the Gowa-Lite
+  `scripts/rebuild-lite-ui.sh` (currently `d5029ce`). Edit the Gowa-Lite
   source and re-vendor with the script; never patch the built assets.
 - `AppVersion` is `v0.0.2`.
 
