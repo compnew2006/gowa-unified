@@ -491,6 +491,13 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
 	})
+
+	// Daily reset (Lite account.ts): GET/PUT
+	// /devices/:deviceId/daily-reset + POST …/run — see
+	// handler/dailyreset.go. Registered here because
+	// LifecycleService already holds the store, device resolver
+	// and hub; zero GOWA-owned file changes.
+	registerDailyResetRoutes(r, svc)
 }
 
 // lifeTarget decodes the :deviceId / :jid route params (see

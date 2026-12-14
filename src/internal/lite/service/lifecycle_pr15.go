@@ -166,9 +166,14 @@ func (s *LifecycleService) ResumeQueuedRatings(ctx context.Context, tenantID str
 
 // StartRatingRetry re-arms the prompt retry loop (Lite server.ts
 // ratingRetryTimer, 60s): an immediate resume (rows queued before
-// boot drain at startup) plus a tick every minute. It returns a stop
-// function; Stop disarms it. Safe to call repeatedly.
+// boot drain at startup) plus a tick every minute. It also starts
+// the daily-reset scheduler job (jobs.DailyResetJob, Lite
+// startDailyChatResetProcessor) so both share this existing
+// lite-owned start/stop lifecycle — the boot wiring already drives
+// it, no GOWA-owned change. It returns a stop function that stops
+// both; safe to call repeatedly.
 func (s *LifecycleService) StartRatingRetry(ctx context.Context) func() {
+	stopDailyReset := s.startDailyResetJob(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -191,6 +196,7 @@ func (s *LifecycleService) StartRatingRetry(ctx context.Context) func() {
 	return func() {
 		once.Do(func() { close(stop) })
 		<-done
+		stopDailyReset()
 	}
 }
 
