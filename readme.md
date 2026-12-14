@@ -178,12 +178,7 @@ that serves your team today can serve your customers tomorrow:
   is built and merged, but is **not in v0.0.2**, with no guaranteed
   date or contents for a future release until that release is
   actually cut. Until then, you evaluate by downloading
-  the release below — no hosted trial is live yet. Note the "public" API
-  needs no Lite session, but it is still mounted behind the global Basic
-  Auth middleware: on a deployment with `APP_BASIC_AUTH` set (required for
-  any non-loopback bind without an authenticating proxy), anonymous
-  visitors cannot reach it until that gate is reworked for the landing
-  launch.
+  the release below — no hosted trial is live yet.
 
 ## Self-hosted. One binary. Your data stays yours.
 
@@ -323,12 +318,24 @@ against `checksums-macos.txt` instead of `checksums.txt`.
 ./linux-amd64 rest --host 127.0.0.1
 ```
 
-The default bind is `0.0.0.0:3000`, and a boot guard refuses to start
-on a non-loopback bind with no `APP_BASIC_AUTH` (unless
+The default bind is `0.0.0.0:3000`. By default only the Lite surface
+is served (inbox, `/api`, ticket `/ws`), gated by Lite session auth —
+no `APP_BASIC_AUTH` needed. The parallel GOWA surface (device REST,
+MCP at `/mcp`, the original dashboard at `/gowa`, host `/ws`,
+`/statics`) is **not mounted** unless you opt in with
+`LITE_GOWA_SURFACE=operator`: it is guarded only by the single shared
+`APP_BASIC_AUTH` credential with no tenant isolation, so on a hosted
+multi-tenant deployment it would bypass Lite tenancy. With the opt-in
+(single-tenant / trusted network only), a boot guard again refuses a
+non-loopback bind with no `APP_BASIC_AUTH` (unless
 `APP_ALLOW_UNAUTHENTICATED=true` behind an authenticating reverse
-proxy) — so plain `./linux-amd64 rest` on a fresh machine exits with
-that refusal instead of serving. For a server deployment, set
-`APP_BASIC_AUTH` and see [Before you expose it](#before-you-expose-it).
+proxy). See [Before you expose it](#before-you-expose-it).
+
+> **Migration:** deployments that relied on the GOWA REST API, MCP,
+> gowa-ui at `/gowa`, or `/statics` next to Lite must now set
+> `LITE_GOWA_SURFACE=operator` (and keep `APP_BASIC_AUTH` set) —
+> otherwise those routes answer 404 and the shared Basic Auth prompt
+> in front of the Lite UI disappears. Lite itself is unaffected.
 
 **3. Open [http://localhost:3000](http://localhost:3000)** and do the
 first-run setup:
@@ -341,9 +348,9 @@ first-run setup:
 4. Log in as the tenant admin, add an account, and **scan the QR code**
    with WhatsApp on the phone you want to link.
 
-That's it — the inbox at `/`, the Lite API under `/api`, the live
-WebSocket at `/ws`, the GOWA REST API, MCP at `/mcp`, and the original
-GOWA dashboard at `/gowa` are all served by that one process.
+That's it — the inbox at `/`, the Lite API under `/api`, and the live
+WebSocket at `/ws` are served by that one process (plus the GOWA
+surface above, only with the operator opt-in).
 
 ### From source — authorized users only
 
@@ -380,16 +387,20 @@ docker compose up -d --build
 
 The image builds the same unified binary from `src/` (the vendored Lite UI
 is compiled in) and persists `storages/` and `statics/` as volumes.
-Compose publishes port 3000 on all interfaces, so set real
-`APP_BASIC_AUTH` credentials in `src/.env` before starting it — the
-example values in `.env.example` are public.
+Compose publishes port 3000 on all interfaces. The Lite surface is
+gated by Lite session auth; if you opt in to the GOWA surface
+(`LITE_GOWA_SURFACE=operator`), set real `APP_BASIC_AUTH` credentials
+in `src/.env` first — the example values in `.env.example` are public.
 
 ### Before you expose it
 
 - The server binds `0.0.0.0:3000` by default (`APP_PORT`, `APP_HOST`, or
-  `--host`/`--port`). A non-loopback bind requires `APP_BASIC_AUTH`
-  (`user:pass`, comma-separated) or `APP_ALLOW_UNAUTHENTICATED=true`
-  behind an authenticating reverse proxy.
+  `--host`/`--port`). The GOWA surface is off by default (see Quick
+  start); with `LITE_GOWA_SURFACE=operator`, a non-loopback bind
+  requires `APP_BASIC_AUTH` (`user:pass`, comma-separated) or
+  `APP_ALLOW_UNAUTHENTICATED=true` behind an authenticating reverse
+  proxy, and every holder of that shared credential can reach every
+  device — never enable it on a tenant-reachable deployment.
 - Behind a reverse proxy, leave `APP_TRUSTED_PROXIES` empty (the safe
   default: no forwarded header is trusted) unless the proxy must pass the
   public host and client IP: then set only the proxy's own range
@@ -480,10 +491,9 @@ Verified against the repository and GitHub on 2026-12-13:
   public landing + signup page is built and merged, but is not in
   v0.0.2, with no guaranteed date or contents for a future release
   until that release is actually cut). The public
-  API routes need no Lite session, but they sit behind the global
-  Basic Auth middleware when `APP_BASIC_AUTH` is set — as it must be
-  on a non-loopback deployment without an authenticating proxy — so
-  they are not anonymously reachable in that deployment shape today.
+  API routes need no Lite session and are anonymously reachable by
+  design (the GOWA surface and its shared Basic Auth gate are off by
+  default; see Quick start).
 - ⚠️ Honest limits: verification so far is GitHub CI plus local QA with
   synthetic data. Real WhatsApp protocol behavior (pairing, sync,
   send/receive) runs on the upstream GOWA/whatsmeow engine; end-to-end
@@ -558,7 +568,7 @@ container environment, e.g. Docker `env_file`):
 
 Everything else uses the upstream GOWA variables in
 [src/.env.example](./src/.env.example): `APP_PORT`, `APP_HOST`,
-`APP_DEBUG`, `APP_BASIC_AUTH`, `APP_BASE_PATH` (must stay empty, see
+`APP_DEBUG`, `APP_BASIC_AUTH`, `LITE_GOWA_SURFACE`, `APP_BASE_PATH` (must stay empty, see
 above), `APP_TRUSTED_ORIGINS`, `APP_TRUSTED_PROXIES`, `DB_URI`,
 `WHATSAPP_WEBHOOK`, `WHATSAPP_WEBHOOK_SECRET`,
 `WHATSAPP_AUTO_DOWNLOAD_MEDIA`, `MCP_ENABLED`, `CHATWOOT_*`, and the

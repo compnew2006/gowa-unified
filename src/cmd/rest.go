@@ -22,6 +22,7 @@ import (
 	litejobs "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
 	liteservice "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	litestore "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	litesurface "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/surface"
 	liteui "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ui"
 	litews "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
@@ -201,11 +202,27 @@ func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) 
 	app := fiber.New(restFiberConfig())
 	dm := svc.dm
 
+	// F-1 (hosted multi-tenant P0): with Lite enabled the parallel
+	// GOWA surface (device REST, MCP/OAuth, gowa-ui, host /ws,
+	// /statics, Chatwoot sync) is not mounted unless the operator
+	// opts in with LITE_GOWA_SURFACE=operator — see
+	// internal/lite/surface. The shared Basic Auth middleware below
+	// is part of that surface: it must not gate Lite tenants.
+	gowaSurface := litesurface.Enabled(opts.lite)
+	if opts.lite && !gowaSurface {
+		if raw := litesurface.RawValue(); raw != "" {
+			logrus.Warnf("%s=%q is not %q: GOWA surface stays disabled (fail closed)", litesurface.EnvVar, raw, litesurface.OperatorValue)
+		}
+		logrus.Info("GOWA surface disabled (Lite multi-tenant): device REST/MCP/gowa-ui/host-ws/statics not mounted; set LITE_GOWA_SURFACE=operator to restore")
+	}
+
 	// CORS must precede the static routes so cross-origin UIs (gowa-ui) can
 	// fetch media under /statics and authenticate with the headers below.
 	app.Use(newCORSMiddleware())
 
-	registerStoredStatic(app)
+	if gowaSurface {
+		registerStoredStatic(app)
+	}
 
 	app.Use(middleware.Recovery())
 	app.Use(middleware.RequestTimeout(middleware.DefaultRequestTimeout))
@@ -256,15 +273,19 @@ func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) 
 	if err != nil {
 		return nil, err
 	}
-	oauthServer, err := registerMcpOAuth(app, dm, svc.Deps, accounts)
-	if err != nil {
-		return nil, fmt.Errorf("initialize MCP OAuth: %w", err)
-	}
-	if oauthServer != nil {
-		app.Hooks().OnPostShutdown(func(error) error { return oauthServer.Close() })
+	oauthMounted := false
+	if gowaSurface {
+		oauthServer, err := registerMcpOAuth(app, dm, svc.Deps, accounts)
+		if err != nil {
+			return nil, fmt.Errorf("initialize MCP OAuth: %w", err)
+		}
+		if oauthServer != nil {
+			oauthMounted = true
+			app.Hooks().OnPostShutdown(func(error) error { return oauthServer.Close() })
+		}
 	}
 
-	if len(accounts) > 0 {
+	if gowaSurface && len(accounts) > 0 {
 		app.Use(middleware.WebsocketQueryAuth())
 		app.Use(newBasicAuthMiddleware(accounts))
 	}
@@ -283,21 +304,25 @@ func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) 
 	}
 
 	// Device management routes (no device_id required)
-	rest.InitRestDevice(apiGroup, svc.Device)
+	if gowaSurface {
+		rest.InitRestDevice(apiGroup, svc.Device)
+	}
 
 	// App info (version, limits) for standalone UIs; no device required
-	rest.InitRestAppInfo(apiGroup, dm)
+	if gowaSurface {
+		rest.InitRestAppInfo(apiGroup, dm)
+	}
 
 	// MCP endpoint — same usecase instances as REST, so both surfaces share
 	// one whatsmeow session. With OAuth disabled it keeps the existing global
 	// Basic Auth behavior; OAuth-enabled MCP was already mounted above.
-	if config.McpEnabled && oauthServer == nil {
+	if gowaSurface && config.McpEnabled && !oauthMounted {
 		uimcp.Register(apiGroup, dm, svc.Deps)
 	}
 
 	// Chatwoot sync and per-device configuration require authentication but
 	// select their own device, so mount them before DeviceMiddleware.
-	if config.ChatwootEnabled {
+	if gowaSurface && config.ChatwootEnabled {
 		apiGroup.Post("/chatwoot/sync", chatwootHandler.SyncHistory)
 		apiGroup.Get("/chatwoot/sync/status", chatwootHandler.SyncStatus)
 		apiGroup.Get("/chatwoot/configs", chatwootHandler.ListChatwootConfigs)
@@ -334,14 +359,16 @@ func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) 
 	// gowa-ui — a separate project released as one HTML file, served from
 	// the runtime-downloaded copy — moved to "/gowa". Both sit behind
 	// basic auth like the rest of the API surface.
-	registerUIRoute(apiGroup, ctx)
+	registerUIRoute(apiGroup, ctx, gowaSurface)
 
 	// Device-scoped operations (header-based). This must stay the LAST
 	// registration on apiGroup: Group("") registers a root "use" route that
 	// matches every path, so DeviceMiddleware would also run for anything
 	// mounted after it. TestDeviceGroupIsRegisteredLast pins the order.
-	headerDeviceGroup := apiGroup.Group("", middleware.DeviceMiddleware(dm))
-	registerDeviceScopedRoutes(headerDeviceGroup, svc)
+	if gowaSurface {
+		headerDeviceGroup := apiGroup.Group("", middleware.DeviceMiddleware(dm))
+		registerDeviceScopedRoutes(headerDeviceGroup, svc)
+	}
 	return app, nil
 }
 
@@ -851,7 +878,7 @@ func liteEmbeddedAvatarFetcher(ctx context.Context, userUsecase domainUser.IUser
 	return liteservice.FetchPublicImage(ctx, resp.URL)
 }
 
-func registerUIRoute(apiGroup fiber.Router, ctx context.Context) {
+func registerUIRoute(apiGroup fiber.Router, ctx context.Context, gowaSurface bool) {
 	if !config.AppUIEnabled {
 		// UI disabled (spec D11): keep the original behavior — `/`
 		// answers the disabled JSON and the Lite UI is not mounted.
@@ -864,7 +891,9 @@ func registerUIRoute(apiGroup fiber.Router, ctx context.Context) {
 			})
 		}
 		apiGroup.Get("/", disabled)
-		apiGroup.Get("/gowa", disabled)
+		if gowaSurface {
+			apiGroup.Get("/gowa", disabled)
+		}
 		return
 	}
 
@@ -873,6 +902,12 @@ func registerUIRoute(apiGroup fiber.Router, ctx context.Context) {
 	// /statics, /mcp and every GOWA REST prefix through to their owning
 	// routes (see liteui.Handler).
 	apiGroup.Use(liteui.Handler(config.AppBasePath))
+
+	if !gowaSurface {
+		// F-1: no gowa-ui at /gowa (liteui passes it through to 404)
+		// and no dashboard download/update goroutines.
+		return
+	}
 
 	uiManager := uiasset.New(uiasset.Config{
 		Repo:         config.AppUIRepo,
