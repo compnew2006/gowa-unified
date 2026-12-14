@@ -35,6 +35,7 @@ import (
 	"math"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -275,7 +276,7 @@ func writeError(c fiber.Ctx, err error) error {
 func decodedParam(c fiber.Ctx, name string) string {
 	decoded, err := decodeRouteParam(c, name)
 	if err != nil {
-		return c.Params(name)
+		return strings.Clone(c.Params(name))
 	}
 	return decoded
 }
@@ -285,7 +286,14 @@ func decodeRouteParam(c fiber.Ctx, name string) (string, error) {
 	if err != nil {
 		return "", &service.ValidationError{Msg: "invalid route param"}
 	}
-	return decoded, nil
+	// Clone: PathUnescape returns its input unallocated when there
+	// is nothing to unescape, and c.Params aliases Fiber's reusable
+	// request buffer — a param stored beyond the request (schedule
+	// recipient phone, ownership chat_jid) was silently overwritten
+	// by later requests ("628123456789@..." became
+	// "les123456789@..." from a following /schedules path; found by
+	// the F-18 race gate, TestScheduleInboxRoutes).
+	return strings.Clone(decoded), nil
 }
 
 // decodeJSON parses a request body, or answers 400 when it is not valid JSON.
