@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 )
 
@@ -1242,24 +1241,10 @@ GROUP BY device_id ORDER BY count DESC, average DESC`,
 
 // --- Analytics counts (Lite server/db/analytics-repo.ts) ---
 
-// lifecyclePairClause renders the (connection_id, device_id) IN
-// clause shared by the lifecycle counts (same shape as
-// CountCachedMessagesByDay); empty pairs mean unrestricted.
+// lifecyclePairClause is devicePairClause for the lifecycle counts
+// (bare pair = device on any connection, grant parity PR-D).
 func lifecyclePairClause(pairs []DeviceAccessPair, args *[]any) string {
-	if len(pairs) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.WriteString(" AND (connection_id, device_id) IN (")
-	for i, p := range pairs {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteString("(?, ?)")
-		*args = append(*args, p.ConnectionID, p.DeviceID)
-	}
-	sb.WriteString(")")
-	return sb.String()
+	return devicePairClause(pairs, args)
 }
 
 // CountOpenChats counts status='open' assignments (Lite
@@ -1368,12 +1353,16 @@ func (s *Store) ListClosedChatCountsByActor(ctx context.Context, tenantID string
 }
 
 // ListOpenChatCountsByUser counts open chats per assignee (Lite
-// getOpenChatCountsByUser — the assignable-agents sort key).
-func (s *Store) ListOpenChatCountsByUser(ctx context.Context, tenantID string) (map[int64]int, error) {
+// getOpenChatCountsByUser — the assignable-agents sort key). pairs
+// scopes the counts to the caller's grant (grant parity PR-D: a
+// restricted caller must not learn workload on ungranted accounts);
+// empty pairs = unrestricted.
+func (s *Store) ListOpenChatCountsByUser(ctx context.Context, tenantID string, pairs []DeviceAccessPair) (map[int64]int, error) {
+	args := []any{tenantID}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT assigned_user_id, COUNT(*) AS n FROM chat_assignments
-WHERE tenant_id = ? AND status = 'open' AND assigned_user_id IS NOT NULL
-GROUP BY assigned_user_id`, tenantID)
+WHERE tenant_id = ? AND status = 'open' AND assigned_user_id IS NOT NULL`+lifecyclePairClause(pairs, &args)+`
+GROUP BY assigned_user_id`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,7 @@ import (
 
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,7 +86,7 @@ func TestListChatsHonestFiltersAndPhoneSearch(t *testing.T) {
 
 	// Favourites chip: server-side over the whole set, total is the
 	// chip-filtered truth, tab_counts keep their un-chipped scope.
-	require.NoError(t, env.svc.SetChatFavourite(env.ctxA, env.userA.ID,
+	require.NoError(t, env.svc.SetChatFavourite(env.ctxA, &store.SessionUser{User: env.userA},
 		inboxDevA, inboxChatA2, "", true))
 	res = list(service.ChatListQuery{Limit: 100, FavouritesOnly: true})
 	require.Equal(t, []string{inboxChatA2}, jids(res))
@@ -108,7 +109,7 @@ func TestListChatsHonestFiltersAndPhoneSearch(t *testing.T) {
 	res = list(service.ChatListQuery{Limit: 100, UnreadOnly: true})
 	require.Equal(t, []string{inboxChatA1}, jids(res))
 	require.Equal(t, 1, res.Total)
-	require.NoError(t, env.svc.MarkChatUnread(env.ctxA, env.userA.ID,
+	require.NoError(t, env.svc.MarkChatUnread(env.ctxA, &store.SessionUser{User: env.userA},
 		inboxDevA, inboxChatA2, ""))
 	res = list(service.ChatListQuery{Limit: 100, UnreadOnly: true})
 	require.ElementsMatch(t, []string{inboxChatA1, inboxChatA2}, jids(res))

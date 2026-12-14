@@ -11,9 +11,9 @@ import (
 // Self-claim paths must honour the per-user account restriction
 // (device allow-list) the same way AssignChat's target check does:
 // a restricted agent may only claim chats on accounts granted to
-// them. An empty allow-list is unrestricted. ClaimChat refuses
-// (ErrForbidden); reopen assign-to-self simply does not claim,
-// leaving the chat pending. Grant parity PR-B: the send path now
+// them. An empty allow-list is unrestricted. Grant parity PR-D:
+// ClaimChat and ReopenChat both refuse a restricted actor outright
+// (ErrDeviceForbidden, chat state untouched). Grant parity PR-B: the send path now
 // refuses a restricted send outright (ErrDeviceForbidden) instead
 // of sending unclaimed.
 
@@ -37,7 +37,7 @@ func TestClaimChatRespectsAccountGrant(t *testing.T) {
 	// and the chat stays unclaimed.
 	restricted := restrictedAgent(t, env, env.tenantA.ID, "claim-restricted", lifeDevOther)
 	_, err := svc.ClaimChat(env.ctxA, restricted, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
-	require.ErrorIs(t, err, service.ErrForbidden)
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	state, err := svc.GetLifecycle(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
 	require.NoError(t, err)
 	require.Equal(t, "pending", state.Assignment.Status)
@@ -62,20 +62,21 @@ func TestReopenAssignToSelfRespectsAccountGrant(t *testing.T) {
 	svc := env.svc
 	restricted := restrictedAgent(t, env, env.tenantA.ID, "reopen-restricted", lifeDevOther)
 
-	// Closed chat reopened with assign-to-self by a restricted agent
-	// reopens to pending, unassigned — no error, no claim.
+	// Closed chat reopened by a restricted agent (assign-to-self or
+	// not): grant parity PR-D refuses outright, chat stays closed.
 	_, err := svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
-	res, err := svc.ReopenChat(env.ctxA, restricted, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{AssignToSelf: true})
+	_, err = svc.ReopenChat(env.ctxA, restricted, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{AssignToSelf: true})
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+	state, err := svc.GetLifecycle(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
 	require.NoError(t, err)
-	require.Equal(t, "pending", res.Assignment.Status)
-	require.Nil(t, res.Assignment.AssignedUserID)
+	require.Equal(t, "closed", state.Assignment.Status)
 
 	// A granted agent reopening with assign-to-self still claims it.
 	granted := restrictedAgent(t, env, env.tenantA.ID, "reopen-granted", lifeDevA)
 	_, err = svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
-	res, err = svc.ReopenChat(env.ctxA, granted, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{AssignToSelf: true})
+	res, err := svc.ReopenChat(env.ctxA, granted, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{AssignToSelf: true})
 	require.NoError(t, err)
 	require.Equal(t, "open", res.Assignment.Status)
 	require.Equal(t, granted.User.ID, *res.Assignment.AssignedUserID)

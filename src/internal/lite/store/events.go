@@ -224,20 +224,7 @@ func (s *Store) MaxCachedSeq(ctx context.Context) (int64, error) {
 // pairs mean unrestricted. Ordered for deterministic tests.
 func (s *Store) ListCachedGroupChatRefs(ctx context.Context, tenantID string, pairs []DeviceAccessPair) ([]CachedChatRef, error) {
 	args := []any{tenantID}
-	pairSQL := ""
-	if len(pairs) > 0 {
-		var sb strings.Builder
-		sb.WriteString(" AND (connection_id, device_id) IN (")
-		for i, p := range pairs {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString("(?, ?)")
-			args = append(args, p.ConnectionID, p.DeviceID)
-		}
-		sb.WriteString(")")
-		pairSQL = sb.String()
-	}
+	pairSQL := devicePairClause(pairs, &args)
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT connection_id, device_id, chat_jid
 FROM cached_messages
 WHERE tenant_id = ? AND chat_jid LIKE '%@g.us'`+pairSQL+`
@@ -295,20 +282,7 @@ WHERE tenant_id = ?
 // (Lite's pairClause); empty pairs mean unrestricted.
 func (s *Store) CountCachedMessagesByDay(ctx context.Context, tenantID string, pairs []DeviceAccessPair, isFromMe bool, startMs, endMs int64) (int, error) {
 	args := []any{tenantID, boolToInt(isFromMe), startMs, endMs}
-	pairSQL := ""
-	if len(pairs) > 0 {
-		var sb strings.Builder
-		sb.WriteString(" AND (connection_id, device_id) IN (")
-		for i, p := range pairs {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString("(?, ?)")
-			args = append(args, p.ConnectionID, p.DeviceID)
-		}
-		sb.WriteString(")")
-		pairSQL = sb.String()
-	}
+	pairSQL := devicePairClause(pairs, &args)
 	var n int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cached_messages
 WHERE tenant_id = ? AND is_from_me = ? AND is_revoked = 0

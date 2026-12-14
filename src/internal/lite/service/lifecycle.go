@@ -565,6 +565,14 @@ func (s *LifecycleService) GetLifecycle(ctx context.Context, user *store.Session
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	a, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
 	if err != nil {
 		return nil, err
@@ -598,16 +606,16 @@ func (s *LifecycleService) ClaimChat(ctx context.Context, user *store.SessionUse
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
-	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
 		return nil, err
 	}
-	// The per-user account restriction binds self-claim too, not
-	// just assignment: a restricted agent may only claim chats on
-	// accounts granted to them (empty allow-list = unrestricted,
-	// no supervisor bypass over an explicit restriction — same
-	// rule as assertTargetCanUseDevice).
-	if !deviceGrantAllows(user, connID, storageID) {
-		return nil, ErrForbidden
+	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
+		return nil, err
 	}
 	// F-4: the transition is a SQL CAS on the state just read; a
 	// concurrent winner makes the CAS fail and the loop re-reads, so
@@ -672,6 +680,14 @@ func (s *LifecycleService) AssignChat(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
 		return nil, err
 	}
@@ -935,6 +951,14 @@ func (s *LifecycleService) ReleaseChat(ctx context.Context, user *store.SessionU
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	// F-4: CAS on the state just read (see ClaimChat).
 	for attempt := 0; ; attempt++ {
 		existing, err := s.st.GetChatAssignment(ctx, tenantID, connID, storageID, chatJID)
@@ -1137,6 +1161,14 @@ func (s *LifecycleService) ReopenChat(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	// F-4: CAS on the state just read (see ClaimChat); a concurrent
 	// reopen/claim winner makes the loser re-read and answer the
 	// not-closed no-op instead of overwriting the winner.
@@ -1152,10 +1184,9 @@ func (s *LifecycleService) ReopenChat(ctx context.Context, user *store.SessionUs
 			return nil, err
 		}
 		now := time.Now().UTC()
-		// Assign-to-self honours the account restriction like ClaimChat:
-		// a restricted agent reopens to pending instead of claiming.
-		shouldClaim := opts.AssignToSelf && HasPermission(user, "chats:assign") &&
-			deviceGrantAllows(user, connID, storageID)
+		// Assign-to-self needs the assign permission; the device
+		// grant was already asserted for the actor above.
+		shouldClaim := opts.AssignToSelf && HasPermission(user, "chats:assign")
 		assignment := &store.ChatAssignment{
 			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
 			Status:         "pending",
@@ -1341,11 +1372,21 @@ func (s *LifecycleService) ListAssignableAgents(ctx context.Context, user *store
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	users, err := s.st.ListUsersByTenant(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	counts, err := s.st.ListOpenChatCountsByUser(ctx, tenantID)
+	// Open counts scope to the caller's grant (empty = tenant-wide,
+	// Lite's sort key; restricted = granted pairs only).
+	counts, err := s.st.ListOpenChatCountsByUser(ctx, tenantID, userDevicePairs(user))
 	if err != nil {
 		return nil, err
 	}
@@ -1919,6 +1960,14 @@ func (s *LifecycleService) SetArchive(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	synced, err := s.syncChatStateWithRemote(ctx, target,
 		"archive", "/chat/"+chatJID+"/archive", chatJID, archived)
 	if err != nil {
@@ -1950,6 +1999,14 @@ func (s *LifecycleService) SetPin(ctx context.Context, user *store.SessionUser, 
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	synced, err := s.syncChatStateWithRemote(ctx, target,
 		"pin", "/chat/"+chatJID+"/pin", chatJID, pinned)
 	if err != nil {
@@ -1981,6 +2038,14 @@ func (s *LifecycleService) SetBlock(ctx context.Context, user *store.SessionUser
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy resolved above (cross-tenant →
+	// 404), then the actor's device grant (ungranted → 403
+	// DEVICE_FORBIDDEN, nil actor fails closed, no supervisor
+	// bypass) — before any state read/write, so a refused call
+	// learns nothing and mutates nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	nowMs := time.Now().UTC().UnixMilli()
 	st, err := s.st.SetChatBlockedState(ctx, tenantID, connID, storageID, chatJID, blocked, nowMs)
 	if err != nil {
@@ -2007,6 +2072,11 @@ func (s *LifecycleService) ClearChat(ctx context.Context, user *store.SessionUse
 		return 0, 0, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy first (404), then the actor's
+	// device grant (403 DEVICE_FORBIDDEN, nil fails closed).
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return 0, 0, err
+	}
 	nowMs := time.Now().UTC().UnixMilli()
 	clearedBeforeMs, deletedMessages, err = s.st.ClearChatData(ctx, tenantID, connID, storageID, chatJID, nowMs)
 	if err != nil {
@@ -2036,6 +2106,12 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 		return 0, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-D: tenancy first (404), then the actor's
+	// device grant (403 DEVICE_FORBIDDEN, nil fails closed) —
+	// before the tombstone write.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return 0, err
+	}
 	nowMs := time.Now().UTC().UnixMilli()
 	var byID *int64
 	byName := ""

@@ -503,7 +503,7 @@ func TestGroupList(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	groups, err := svc.ListGroups(ctxA, groupDevAID, "")
+	groups, err := svc.ListGroups(ctxA, &store.SessionUser{}, groupDevAID, "")
 	require.NoError(t, err)
 	require.Len(t, groups, 2)
 	require.Equal(t, groupAlphaJID, groups[0].JID.String())
@@ -520,12 +520,12 @@ func TestGroupListCrossTenantIs404(t *testing.T) {
 	svc, ctxA, ctxB, _, _, _ := groupsFixture(t, st)
 
 	// Tenant A's device is invisible to tenant B, and vice versa.
-	_, err := svc.ListGroups(ctxB, groupDevAID, "")
+	_, err := svc.ListGroups(ctxB, &store.SessionUser{}, groupDevAID, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.ListGroups(ctxA, groupDevBID, "")
+	_, err = svc.ListGroups(ctxA, &store.SessionUser{}, groupDevBID, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	// Unknown device is the same 404.
-	_, err = svc.ListGroups(ctxA, "no-such-device", "")
+	_, err = svc.ListGroups(ctxA, &store.SessionUser{}, "no-such-device", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
@@ -533,18 +533,18 @@ func TestGroupCreate(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	id, err := svc.CreateGroup(ctxA, groupDevAID, "", "New Group", []string{"966500000001@s.whatsapp.net"})
+	id, err := svc.CreateGroup(ctxA, &store.SessionUser{}, groupDevAID, "", "New Group", []string{"966500000001@s.whatsapp.net"})
 	require.NoError(t, err)
 	require.NotEmpty(t, id)
 	require.True(t, strings.HasSuffix(id, "@g.us"), "group id: %q", id)
 
 	// The created group is immediately visible in the fake's state.
-	info, err := svc.GroupInfo(ctxA, groupDevAID, "", id)
+	info, err := svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", id)
 	require.NoError(t, err)
 	require.Equal(t, "New Group", info.GroupName.Name)
 
 	// Empty title is a validation error (Lite: اسم المجموعة مطلوب).
-	_, err = svc.CreateGroup(ctxA, groupDevAID, "", "  ", nil)
+	_, err = svc.CreateGroup(ctxA, &store.SessionUser{}, groupDevAID, "", "  ", nil)
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
 }
@@ -553,7 +553,7 @@ func TestGroupCreateCrossTenantIs404(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	_, err := svc.CreateGroup(ctxA, groupDevBID, "", "Sneaky Group", nil)
+	_, err := svc.CreateGroup(ctxA, &store.SessionUser{}, groupDevBID, "", "Sneaky Group", nil)
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
@@ -561,7 +561,7 @@ func TestGroupParticipants(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	resp, err := svc.ListParticipants(ctxA, groupDevAID, "", groupAlphaJID)
+	resp, err := svc.ListParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Equal(t, groupAlphaJID, resp.GroupID)
 	require.Equal(t, "Alpha Group", resp.Name)
@@ -569,42 +569,42 @@ func TestGroupParticipants(t *testing.T) {
 	require.Equal(t, "966500000001@s.whatsapp.net", resp.Participants[0].JID)
 
 	// Add a fourth participant.
-	statuses, err := svc.ManageParticipants(ctxA, groupDevAID, "", groupAlphaJID, "add",
+	statuses, err := svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "add",
 		[]string{"966500000004@s.whatsapp.net"})
 	require.NoError(t, err)
 	require.Len(t, statuses, 1)
 	require.Equal(t, "success", statuses[0].Status)
-	resp, err = svc.ListParticipants(ctxA, groupDevAID, "", groupAlphaJID)
+	resp, err = svc.ListParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Len(t, resp.Participants, 4)
 
 	// Remove it again.
-	statuses, err = svc.ManageParticipants(ctxA, groupDevAID, "", groupAlphaJID, "remove",
+	statuses, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "remove",
 		[]string{"966500000004@s.whatsapp.net"})
 	require.NoError(t, err)
 	require.Equal(t, "success", statuses[0].Status)
-	resp, err = svc.ListParticipants(ctxA, groupDevAID, "", groupAlphaJID)
+	resp, err = svc.ListParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Len(t, resp.Participants, 3)
 
 	// Promote / demote run without error.
-	_, err = svc.ManageParticipants(ctxA, groupDevAID, "", groupAlphaJID, "promote",
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "promote",
 		[]string{"966500000002@s.whatsapp.net"})
 	require.NoError(t, err)
-	_, err = svc.ManageParticipants(ctxA, groupDevAID, "", groupAlphaJID, "demote",
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "demote",
 		[]string{"966500000002@s.whatsapp.net"})
 	require.NoError(t, err)
 
 	// Unknown action / missing group / empty participants are
 	// validation errors (Lite: إجراء المشاركين غير صالح).
-	_, err = svc.ManageParticipants(ctxA, groupDevAID, "", groupAlphaJID, "explode",
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "explode",
 		[]string{"966500000002@s.whatsapp.net"})
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
-	_, err = svc.ManageParticipants(ctxA, groupDevAID, "", groupAlphaJID, "add", nil)
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "add", nil)
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
-	_, err = svc.ManageParticipants(ctxA, groupDevAID, "", "", "add",
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", "", "add",
 		[]string{"966500000002@s.whatsapp.net"})
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
@@ -614,9 +614,9 @@ func TestGroupParticipantsCrossTenantIs404(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	_, err := svc.ListParticipants(ctxA, groupDevBID, "", groupGammaJID)
+	_, err := svc.ListParticipants(ctxA, &store.SessionUser{}, groupDevBID, "", groupGammaJID)
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.ManageParticipants(ctxA, groupDevBID, "", groupGammaJID, "add",
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevBID, "", groupGammaJID, "add",
 		[]string{"966500000001@s.whatsapp.net"})
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
@@ -625,36 +625,36 @@ func TestGroupParticipantRequests(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	reqs, err := svc.ListParticipantRequests(ctxA, groupDevAID, "", groupAlphaJID)
+	reqs, err := svc.ListParticipantRequests(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Len(t, reqs, 1)
 	require.Equal(t, "966500000009@s.whatsapp.net", reqs[0].JID)
 
 	// Approve: the requester joins and the request disappears.
-	statuses, err := svc.DecideParticipantRequests(ctxA, groupDevAID, "", groupAlphaJID, "approve",
+	statuses, err := svc.DecideParticipantRequests(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "approve",
 		[]string{"966500000009@s.whatsapp.net"})
 	require.NoError(t, err)
 	require.Len(t, statuses, 1)
 	require.Equal(t, "success", statuses[0].Status)
-	reqs, err = svc.ListParticipantRequests(ctxA, groupDevAID, "", groupAlphaJID)
+	reqs, err = svc.ListParticipantRequests(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Empty(t, reqs)
-	resp, err := svc.ListParticipants(ctxA, groupDevAID, "", groupAlphaJID)
+	resp, err := svc.ListParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Len(t, resp.Participants, 4)
 
 	// Reject on an empty request list still answers success per
 	// participant (the usecase reports per-participant outcomes).
-	_, err = svc.DecideParticipantRequests(ctxA, groupDevAID, "", groupAlphaJID, "reject",
+	_, err = svc.DecideParticipantRequests(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "reject",
 		[]string{"966500000010@s.whatsapp.net"})
 	require.NoError(t, err)
 
 	// Unknown decision / empty participants are validation errors.
-	_, err = svc.DecideParticipantRequests(ctxA, groupDevAID, "", groupAlphaJID, "maybe",
+	_, err = svc.DecideParticipantRequests(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "maybe",
 		[]string{"966500000010@s.whatsapp.net"})
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
-	_, err = svc.DecideParticipantRequests(ctxA, groupDevAID, "", groupAlphaJID, "approve", nil)
+	_, err = svc.DecideParticipantRequests(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "approve", nil)
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
 }
@@ -663,7 +663,7 @@ func TestGroupParticipantRequestsCrossTenantIs404(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	_, err := svc.ListParticipantRequests(ctxA, groupDevBID, "", groupGammaJID)
+	_, err := svc.ListParticipantRequests(ctxA, &store.SessionUser{}, groupDevBID, "", groupGammaJID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
@@ -672,75 +672,75 @@ func TestGroupInfoInviteLeaveSettings(t *testing.T) {
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
 	// Group info.
-	info, err := svc.GroupInfo(ctxA, groupDevAID, "", groupAlphaJID)
+	info, err := svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Equal(t, "Alpha Group", info.GroupName.Name)
 	require.Equal(t, "Alpha topic", info.GroupTopic.Topic)
 
 	// Info from link.
-	fromLink, err := svc.GroupInfoFromLink(ctxA, groupDevAID, "", "https://chat.whatsapp.com/abc")
+	fromLink, err := svc.GroupInfoFromLink(ctxA, &store.SessionUser{}, groupDevAID, "", "https://chat.whatsapp.com/abc")
 	require.NoError(t, err)
 	require.Equal(t, "Linked Group", fromLink.Name)
 	require.Equal(t, 7, fromLink.ParticipantCount)
-	_, err = svc.GroupInfoFromLink(ctxA, groupDevAID, "", "  ")
+	_, err = svc.GroupInfoFromLink(ctxA, &store.SessionUser{}, groupDevAID, "", "  ")
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
 
 	// Join with link.
-	joined, err := svc.JoinGroupWithLink(ctxA, groupDevAID, "", "https://chat.whatsapp.com/abc")
+	joined, err := svc.JoinGroupWithLink(ctxA, &store.SessionUser{}, groupDevAID, "", "https://chat.whatsapp.com/abc")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(joined, "@g.us"))
-	_, err = svc.JoinGroupWithLink(ctxA, groupDevAID, "", "")
+	_, err = svc.JoinGroupWithLink(ctxA, &store.SessionUser{}, groupDevAID, "", "")
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
 
 	// Invite link (+ reset variant).
-	invite, err := svc.GetGroupInviteLink(ctxA, groupDevAID, "", groupAlphaJID, false)
+	invite, err := svc.GetGroupInviteLink(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, false)
 	require.NoError(t, err)
 	require.Equal(t, groupAlphaJID, invite.GroupID)
 	require.Contains(t, invite.InviteLink, "chat.whatsapp.com")
-	reset, err := svc.GetGroupInviteLink(ctxA, groupDevAID, "", groupAlphaJID, true)
+	reset, err := svc.GetGroupInviteLink(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, true)
 	require.NoError(t, err)
 	require.NotEqual(t, invite.InviteLink, reset.InviteLink)
 
 	// Name / topic / locked / announce round-trip through the fake.
-	require.NoError(t, svc.SetGroupName(ctxA, groupDevAID, "", groupBetaJID, "Beta Renamed"))
-	info, err = svc.GroupInfo(ctxA, groupDevAID, "", groupBetaJID)
+	require.NoError(t, svc.SetGroupName(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "Beta Renamed"))
+	info, err = svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID)
 	require.NoError(t, err)
 	require.Equal(t, "Beta Renamed", info.GroupName.Name)
-	require.NoError(t, svc.SetGroupTopic(ctxA, groupDevAID, "", groupBetaJID, "new topic"))
-	info, err = svc.GroupInfo(ctxA, groupDevAID, "", groupBetaJID)
+	require.NoError(t, svc.SetGroupTopic(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "new topic"))
+	info, err = svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID)
 	require.NoError(t, err)
 	require.Equal(t, "new topic", info.GroupTopic.Topic)
-	require.NoError(t, svc.SetGroupLocked(ctxA, groupDevAID, "", groupBetaJID, true))
-	info, err = svc.GroupInfo(ctxA, groupDevAID, "", groupBetaJID)
+	require.NoError(t, svc.SetGroupLocked(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, true))
+	info, err = svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID)
 	require.NoError(t, err)
 	require.True(t, info.GroupLocked.IsLocked)
-	require.NoError(t, svc.SetGroupAnnounce(ctxA, groupDevAID, "", groupBetaJID, true))
-	info, err = svc.GroupInfo(ctxA, groupDevAID, "", groupBetaJID)
+	require.NoError(t, svc.SetGroupAnnounce(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, true))
+	info, err = svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID)
 	require.NoError(t, err)
 	require.True(t, info.GroupAnnounce.IsAnnounce)
 
 	// Missing group id is a validation error on every setter.
-	require.Error(t, svc.SetGroupName(ctxA, groupDevAID, "", "", "x"))
-	require.Error(t, svc.SetGroupTopic(ctxA, groupDevAID, "", "", "x"))
-	require.Error(t, svc.SetGroupLocked(ctxA, groupDevAID, "", "", true))
-	require.Error(t, svc.SetGroupAnnounce(ctxA, groupDevAID, "", "", true))
-	_, err = svc.GetGroupInviteLink(ctxA, groupDevAID, "", "", false)
+	require.Error(t, svc.SetGroupName(ctxA, &store.SessionUser{}, groupDevAID, "", "", "x"))
+	require.Error(t, svc.SetGroupTopic(ctxA, &store.SessionUser{}, groupDevAID, "", "", "x"))
+	require.Error(t, svc.SetGroupLocked(ctxA, &store.SessionUser{}, groupDevAID, "", "", true))
+	require.Error(t, svc.SetGroupAnnounce(ctxA, &store.SessionUser{}, groupDevAID, "", "", true))
+	_, err = svc.GetGroupInviteLink(ctxA, &store.SessionUser{}, groupDevAID, "", "", false)
 	require.Error(t, err)
 
 	// Photo set + remove (nil upload = remove, Lite/GOWA semantics).
-	picID, err := svc.SetGroupPhoto(ctxA, groupDevAID, "", groupBetaJID,
+	picID, err := svc.SetGroupPhoto(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID,
 		&service.GroupPhotoUpload{Filename: "pic.png", Data: []byte{0x89, 0x50, 0x4e, 0x47}})
 	require.NoError(t, err)
 	require.Equal(t, "pic-1", picID)
-	picID, err = svc.SetGroupPhoto(ctxA, groupDevAID, "", groupBetaJID, nil)
+	picID, err = svc.SetGroupPhoto(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, nil)
 	require.NoError(t, err)
 	require.Equal(t, "", picID)
 
 	// Leave removes the group from the device.
-	require.NoError(t, svc.LeaveGroup(ctxA, groupDevAID, "", groupBetaJID))
-	_, err = svc.GroupInfo(ctxA, groupDevAID, "", groupBetaJID)
+	require.NoError(t, svc.LeaveGroup(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID))
+	_, err = svc.GroupInfo(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID)
 	require.Error(t, err)
 }
 
@@ -748,7 +748,7 @@ func TestGroupExportParticipants(t *testing.T) {
 	st := openTestStore(t)
 	svc, ctxA, _, _, _, _ := groupsFixture(t, st)
 
-	filename, csvBytes, err := svc.ExportParticipants(ctxA, groupDevAID, "", groupAlphaJID)
+	filename, csvBytes, err := svc.ExportParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID)
 	require.NoError(t, err)
 	require.Contains(t, filename, "participants.csv")
 	lines := strings.Split(strings.TrimSpace(string(csvBytes)), "\n")
@@ -1072,7 +1072,7 @@ func TestGroupRemoteList(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(ctx, "remote-1", tenantA.ID, ""))
 
-	groups, err := svc.ListGroups(ctxA, "remote-1", "")
+	groups, err := svc.ListGroups(ctxA, &store.SessionUser{}, "remote-1", "")
 	require.NoError(t, err)
 	require.Len(t, groups, 1)
 	require.Equal(t, groupRemoteJID, groups[0].JID.String())

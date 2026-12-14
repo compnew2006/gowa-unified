@@ -87,8 +87,11 @@ func RiyadhDayBounds(now time.Time) (day string, startMs, endMs int64) {
 }
 
 // analyticsPairs resolves the caller's device-pair filter (Lite
-// pairsForUser): nil = unrestricted (no pairs granted), otherwise the
-// parsed, deduped (connection, device) pairs.
+// pairsForUser): nil = unrestricted (empty grant), otherwise the
+// parsed, deduped (connection, device) pairs — a bare pair counts
+// the device on any connection, a scoped pair exactly its own
+// (devicePairClause, grant parity PR-D). A nil actor never reaches
+// here as unrestricted: Overview/Agents fail it closed first.
 func analyticsPairs(user *store.SessionUser) []store.DeviceAccessPair {
 	if user == nil || len(user.AllowedDevicePairs) == 0 {
 		return nil
@@ -106,7 +109,9 @@ func (s *AnalyticsService) Overview(ctx context.Context, user *store.SessionUser
 	}
 	day, startMs, endMs := RiyadhDayBounds(now)
 	ov := &AnalyticsOverview{Day: day}
-	if isSuper {
+	// Grant parity PR-D: nil actor fails closed to zeros, never the
+	// tenant's numbers (empty grant stays unrestricted).
+	if isSuper || user == nil {
 		return ov, nil
 	}
 	pairs := analyticsPairs(user)
@@ -151,7 +156,7 @@ func (s *AnalyticsService) Agents(ctx context.Context, user *store.SessionUser, 
 	if err != nil {
 		return nil, err
 	}
-	if isSuper {
+	if isSuper || user == nil {
 		return []AgentAnalyticsRow{}, nil
 	}
 	users, err := s.st.ListUsersByTenant(ctx, tenantID)

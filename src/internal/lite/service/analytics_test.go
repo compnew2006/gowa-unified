@@ -57,7 +57,9 @@ import (
 // Tenant B, ("", dev-c): 2 inbound today, 1 outbound today.
 //
 // Expected, tenant A unrestricted: received 5, sent 3.
-// Expected, tenant A restricted to ("", dev-a): received 3, sent 2.
+// Expected, tenant A restricted to ("", dev-a) bare: received 4,
+// sent 2 (bare = device on any connection, grant parity PR-D —
+// the ("gw-1", dev-a) inbound counts too).
 // Expected, tenant A restricted to ("", dev-b): received 1, sent 1.
 // Expected, tenant A restricted to ("gw-1", dev-a): received 1, sent 0.
 // Expected, tenant B unrestricted: received 2, sent 1.
@@ -197,11 +199,12 @@ func TestAnalyticsOverviewDeviceRestricted(t *testing.T) {
 	seedAnalyticsMessages(t, st, tenantA, tenantB)
 	svc := service.NewAnalyticsService(st)
 
-	// Bare grant ("", dev-a): the ("gw-1", dev-a) message is a
-	// different pair and must NOT be counted.
+	// Bare grant ("", dev-a): device on ANY connection
+	// (deviceGrantAllows semantics) — the ("gw-1", dev-a) inbound
+	// counts, dev-b does not.
 	ov, err := svc.Overview(ctxA, analyticsSession(adminA, tenantA.ID, "::dev-a"), analyticsNow())
 	require.NoError(t, err)
-	require.Equal(t, 3, ov.MessagesReceivedToday)
+	require.Equal(t, 4, ov.MessagesReceivedToday)
 	require.Equal(t, 2, ov.MessagesSentToday)
 
 	ov, err = svc.Overview(ctxA, analyticsSession(adminA, tenantA.ID, "::dev-b"), analyticsNow())

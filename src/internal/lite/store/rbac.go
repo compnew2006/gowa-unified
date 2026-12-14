@@ -623,6 +623,32 @@ func NormalizeDeviceAccessEntries(ids []string) []DeviceAccessPair {
 	return out
 }
 
+// devicePairClause renders the grant filter shared by the pair-scoped
+// counts (analytics, groups unread, assignable-agents): empty pairs =
+// unrestricted (no clause); a scoped pair matches its exact
+// (connection_id, device_id); a bare pair (empty connection) matches
+// the device on ANY connection — the deviceGrantAllows semantics every
+// assert surface uses (grant parity PR-D; the old tuple-IN clause read
+// a bare grant as embedded-only, so a bare-granted remote device was
+// assertable but invisible to the counts). Columns are unqualified:
+// every caller queries one table (or a subquery over one).
+func devicePairClause(pairs []DeviceAccessPair, args *[]any) string {
+	if len(pairs) == 0 {
+		return ""
+	}
+	conds := make([]string, 0, len(pairs))
+	for _, pr := range pairs {
+		if pr.ConnectionID == "" {
+			conds = append(conds, "device_id = ?")
+			*args = append(*args, pr.DeviceID)
+		} else {
+			conds = append(conds, "(connection_id = ? AND device_id = ?)")
+			*args = append(*args, pr.ConnectionID, pr.DeviceID)
+		}
+	}
+	return " AND (" + strings.Join(conds, " OR ") + ")"
+}
+
 // TenantOwnsDeviceGrant reports whether a device grant pair belongs
 // to the tenant (S7: grants are validated before they are stored, so
 // a cross-tenant or nonexistent id can never become live access if

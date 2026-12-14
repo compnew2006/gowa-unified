@@ -142,10 +142,21 @@ func NewGroupService(st *store.Store, devices *DeviceService, groups LiteGroupUs
 
 // --- shared helpers ---
 
-// resolve enforces tenancy for one device (cross-tenant → 404) and
-// returns where it lives. Every method below starts here.
-func (s *GroupService) resolve(ctx context.Context, deviceID, connectionID string) (*ResolvedDevice, error) {
-	return s.devices.ResolveDevice(ctx, deviceID, connectionID)
+// resolve enforces tenancy for one device (cross-tenant → 404),
+// then the caller's device grant (grant parity PR-D: in-tenant but
+// ungranted → 403 DEVICE_FORBIDDEN, nil actor fails closed, no
+// supervisor bypass), and returns where it lives. Every per-device
+// method below starts here, before any input validation or gateway
+// call, so a refused call learns nothing and mutates nothing.
+func (s *GroupService) resolve(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*ResolvedDevice, error) {
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return nil, err
+	}
+	return target, nil
 }
 
 // embeddedCtx builds the device-scoped context for an embedded call
@@ -225,8 +236,8 @@ func isGroupJID(jid string) bool {
 // surfaces GOWA's own outcome (the usecase panics MustLogin — the
 // Fiber recovery middleware renders it; the smoke test records the
 // exact status).
-func (s *GroupService) ListGroups(ctx context.Context, deviceID, connectionID string) ([]types.GroupInfo, error) {
-	target, err := s.resolve(ctx, deviceID, connectionID)
+func (s *GroupService) ListGroups(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) ([]types.GroupInfo, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +312,11 @@ func groupInfoFromResponse(resp domainGroup.GroupInfoResponse) types.GroupInfo {
 // CreateGroup creates a group on one device (Lite createDeviceGroup).
 // The title is required; participants are strings only (Lite
 // parseParticipants — empty entries dropped, empty list allowed).
-func (s *GroupService) CreateGroup(ctx context.Context, deviceID, connectionID, title string, participants []string) (string, error) {
+func (s *GroupService) CreateGroup(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, title string, participants []string) (string, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return "", err
+	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return "", &ValidationError{Msg: "group title is required"}
@@ -311,10 +326,6 @@ func (s *GroupService) CreateGroup(ctx context.Context, deviceID, connectionID, 
 		if p = strings.TrimSpace(p); p != "" {
 			clean = append(clean, p)
 		}
-	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
-		return "", err
 	}
 	if target.Embedded {
 		devCtx, err := s.embeddedCtx(ctx, target)
@@ -336,14 +347,14 @@ func (s *GroupService) CreateGroup(ctx context.Context, deviceID, connectionID, 
 
 // JoinGroupWithLink joins a group by invite link (Lite
 // joinGroupWithLink). The link is required.
-func (s *GroupService) JoinGroupWithLink(ctx context.Context, deviceID, connectionID, link string) (string, error) {
+func (s *GroupService) JoinGroupWithLink(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, link string) (string, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return "", err
+	}
 	link = strings.TrimSpace(link)
 	if link == "" {
 		return "", &ValidationError{Msg: "invite link is required"}
-	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
-		return "", err
 	}
 	if target.Embedded {
 		devCtx, err := s.embeddedCtx(ctx, target)
@@ -365,14 +376,14 @@ func (s *GroupService) JoinGroupWithLink(ctx context.Context, deviceID, connecti
 
 // GroupInfoFromLink previews a group from its invite link (Lite
 // getGroupInfoFromLink). The link is required.
-func (s *GroupService) GroupInfoFromLink(ctx context.Context, deviceID, connectionID, link string) (domainGroup.GetGroupInfoFromLinkResponse, error) {
+func (s *GroupService) GroupInfoFromLink(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, link string) (domainGroup.GetGroupInfoFromLinkResponse, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return domainGroup.GetGroupInfoFromLinkResponse{}, err
+	}
 	link = strings.TrimSpace(link)
 	if link == "" {
 		return domainGroup.GetGroupInfoFromLinkResponse{}, &ValidationError{Msg: "invite link is required"}
-	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
-		return domainGroup.GetGroupInfoFromLinkResponse{}, err
 	}
 	if target.Embedded {
 		devCtx, err := s.embeddedCtx(ctx, target)
@@ -392,12 +403,12 @@ func (s *GroupService) GroupInfoFromLink(ctx context.Context, deviceID, connecti
 
 // GroupInfo returns one group's info (Lite getGroupInfo → GOWA
 // /group/info). The group id is required.
-func (s *GroupService) GroupInfo(ctx context.Context, deviceID, connectionID, groupID string) (types.GroupInfo, error) {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) GroupInfo(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string) (types.GroupInfo, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return types.GroupInfo{}, err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return types.GroupInfo{}, err
 	}
 	if target.Embedded {
@@ -420,12 +431,12 @@ func (s *GroupService) GroupInfo(ctx context.Context, deviceID, connectionID, gr
 }
 
 // LeaveGroup leaves a group on one device (Lite leaveGroup).
-func (s *GroupService) LeaveGroup(ctx context.Context, deviceID, connectionID, groupID string) error {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) LeaveGroup(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return err
 	}
 	if target.Embedded {
@@ -459,12 +470,12 @@ func participantsResult(resp domainGroup.GetGroupParticipantsResponse) Participa
 
 // ListParticipants lists one group's participants (Lite
 // listGroupParticipants).
-func (s *GroupService) ListParticipants(ctx context.Context, deviceID, connectionID, groupID string) (ParticipantsResult, error) {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) ListParticipants(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string) (ParticipantsResult, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return ParticipantsResult{}, err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return ParticipantsResult{}, err
 	}
 	if target.Embedded {
@@ -491,12 +502,12 @@ func (s *GroupService) ListParticipants(ctx context.Context, deviceID, connectio
 // bytes), mirroring GOWA's ExportParticipants columns
 // (participant_jid, phone_number, lid, display_name, role) — Lite's
 // exportGroupParticipants streams the gateway's CSV verbatim.
-func (s *GroupService) ExportParticipants(ctx context.Context, deviceID, connectionID, groupID string) (string, []byte, error) {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) ExportParticipants(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string) (string, []byte, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return "", nil, err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return "", nil, err
 	}
 	if target.Embedded {
@@ -571,7 +582,11 @@ var formulaAfterSeparator = regexp.MustCompile(`([;,\t\r\n])( *)([=+\-@\x{FF1D}\
 // ManageParticipants runs one participant action (add/remove/promote/
 // demote) on a group (Lite manageGroupParticipants). The action must
 // be known; the group id and >= 1 participant are required.
-func (s *GroupService) ManageParticipants(ctx context.Context, deviceID, connectionID, groupID, action string, participants []string) ([]domainGroup.ParticipantStatus, error) {
+func (s *GroupService) ManageParticipants(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID, action string, participants []string) ([]domainGroup.ParticipantStatus, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := requireGroupID(groupID); err != nil {
 		return nil, err
 	}
@@ -580,10 +595,6 @@ func (s *GroupService) ManageParticipants(ctx context.Context, deviceID, connect
 		return nil, err
 	}
 	clean, err := requireParticipants(participants)
-	if err != nil {
-		return nil, err
-	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -610,12 +621,12 @@ func (s *GroupService) ManageParticipants(ctx context.Context, deviceID, connect
 
 // ListParticipantRequests lists a group's pending join requests
 // (Lite listParticipantRequests). An empty list is [] (never null).
-func (s *GroupService) ListParticipantRequests(ctx context.Context, deviceID, connectionID, groupID string) ([]domainGroup.GetGroupRequestParticipantsResponse, error) {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) ListParticipantRequests(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string) ([]domainGroup.GetGroupRequestParticipantsResponse, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return nil, err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return nil, err
 	}
 	if target.Embedded {
@@ -647,7 +658,11 @@ func (s *GroupService) ListParticipantRequests(ctx context.Context, deviceID, co
 // DecideParticipantRequests approves or rejects join requests (Lite
 // decideParticipantRequests). The decision must be approve/reject;
 // the group id and >= 1 participant are required.
-func (s *GroupService) DecideParticipantRequests(ctx context.Context, deviceID, connectionID, groupID, decision string, participants []string) ([]domainGroup.ParticipantStatus, error) {
+func (s *GroupService) DecideParticipantRequests(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID, decision string, participants []string) ([]domainGroup.ParticipantStatus, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := requireGroupID(groupID); err != nil {
 		return nil, err
 	}
@@ -656,10 +671,6 @@ func (s *GroupService) DecideParticipantRequests(ctx context.Context, deviceID, 
 		return nil, err
 	}
 	clean, err := requireParticipants(participants)
-	if err != nil {
-		return nil, err
-	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -687,16 +698,16 @@ func (s *GroupService) DecideParticipantRequests(ctx context.Context, deviceID, 
 
 // SetGroupName renames a group (Lite renameGroup). The group id and
 // the name are required.
-func (s *GroupService) SetGroupName(ctx context.Context, deviceID, connectionID, groupID, name string) error {
+func (s *GroupService) SetGroupName(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID, name string) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
 	if err := requireGroupID(groupID); err != nil {
 		return err
 	}
 	if strings.TrimSpace(name) == "" {
 		return &ValidationError{Msg: "group name is required"}
-	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
-		return err
 	}
 	if target.Embedded {
 		devCtx, err := s.embeddedCtx(ctx, target)
@@ -712,12 +723,12 @@ func (s *GroupService) SetGroupName(ctx context.Context, deviceID, connectionID,
 // SetGroupTopic sets a group's topic/description (Lite
 // updateGroupTopic). The group id is required; an empty topic clears
 // it (GOWA semantics).
-func (s *GroupService) SetGroupTopic(ctx context.Context, deviceID, connectionID, groupID, topic string) error {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) SetGroupTopic(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID, topic string) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return err
 	}
 	if target.Embedded {
@@ -733,12 +744,12 @@ func (s *GroupService) SetGroupTopic(ctx context.Context, deviceID, connectionID
 
 // SetGroupLocked locks/unlocks a group (Lite setGroupLocked). The
 // group id is required.
-func (s *GroupService) SetGroupLocked(ctx context.Context, deviceID, connectionID, groupID string, locked bool) error {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) SetGroupLocked(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string, locked bool) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return err
 	}
 	if target.Embedded {
@@ -754,12 +765,12 @@ func (s *GroupService) SetGroupLocked(ctx context.Context, deviceID, connectionI
 
 // SetGroupAnnounce sets announce-only mode (Lite setGroupAnnounce).
 // The group id is required.
-func (s *GroupService) SetGroupAnnounce(ctx context.Context, deviceID, connectionID, groupID string, announce bool) error {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) SetGroupAnnounce(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string, announce bool) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return err
 	}
 	if target.Embedded {
@@ -777,12 +788,12 @@ func (s *GroupService) SetGroupAnnounce(ctx context.Context, deviceID, connectio
 // getGroupInviteLink). The group id is required. The reset=true
 // groups:manage gate lives in the handler (Lite enforces it in
 // group-operations, next to the route guard).
-func (s *GroupService) GetGroupInviteLink(ctx context.Context, deviceID, connectionID, groupID string, reset bool) (domainGroup.GetGroupInviteLinkResponse, error) {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) GetGroupInviteLink(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string, reset bool) (domainGroup.GetGroupInviteLinkResponse, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return domainGroup.GetGroupInviteLinkResponse{}, err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return domainGroup.GetGroupInviteLinkResponse{}, err
 	}
 	if target.Embedded {
@@ -809,12 +820,12 @@ func (s *GroupService) GetGroupInviteLink(ctx context.Context, deviceID, connect
 // wrapped in a multipart FileHeader for the GOWA usecase — the
 // usecase's Photo field is the only bytes path it offers (PhotoURL is
 // MCP-only).
-func (s *GroupService) SetGroupPhoto(ctx context.Context, deviceID, connectionID, groupID string, upload *GroupPhotoUpload) (string, error) {
-	if err := requireGroupID(groupID); err != nil {
+func (s *GroupService) SetGroupPhoto(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string, upload *GroupPhotoUpload) (string, error) {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
 		return "", err
 	}
-	target, err := s.resolve(ctx, deviceID, connectionID)
-	if err != nil {
+	if err := requireGroupID(groupID); err != nil {
 		return "", err
 	}
 	if target.Embedded {
@@ -888,8 +899,10 @@ func fileHeaderFromBytes(filename string, data []byte) (*multipart.FileHeader, e
 // --- unified directory ---
 
 // userDevicePairs resolves the caller's device-pair filter (Lite
-// pairsForUser — analytics.go): nil = unrestricted, otherwise the
-// parsed, deduped (connection, device) pairs.
+// pairsForUser — analytics.go): nil = unrestricted (empty grant),
+// otherwise the parsed, deduped (connection, device) pairs. A nil
+// actor is NOT unrestricted (grant parity PR-D): callers fail it
+// closed before consulting pairs (directory/unread return empty).
 func userDevicePairs(user *store.SessionUser) []store.DeviceAccessPair {
 	if user == nil || len(user.AllowedDevicePairs) == 0 {
 		return nil
@@ -902,16 +915,23 @@ func userDevicePairs(user *store.SessionUser) []store.DeviceAccessPair {
 // devices, deduped by normalized (lowercased) JID, with unread counts
 // from the message cache. deviceIDs is the ?deviceIds= filter (scoped
 // "connection::device" keys or bare ids, Lite matchesSelectedDevice);
-// a requested id outside the caller's allowed pairs is 403. A
-// failing device lands in device_errors, never fails the directory.
-// Devices that are not logged in / connected are skipped (Lite).
+// a requested id outside the caller's allowed pairs is 403
+// DEVICE_FORBIDDEN. A failing device lands in device_errors, never
+// fails the directory. Devices that are not logged in / connected
+// are skipped (Lite).
+//
+// Grant parity PR-D: items/accounts/total_unread walk granted devices
+// only (empty grant = unrestricted, bare = any connection, scoped =
+// exact, no supervisor bypass); a nil actor fails closed to an empty
+// directory (never the tenant's); down-gateway connection errors are
+// grant-scoped like the chat list's.
 func (s *GroupService) ListUnifiedGroups(ctx context.Context, user *store.SessionUser, deviceIDs []string) (*UnifiedGroupsResult, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return nil, err
 	}
 	pairs := userDevicePairs(user)
-	restricted := len(pairs) > 0
+	restricted := grantRestricted(user)
 	selected := map[string]bool{}
 	for _, raw := range deviceIDs {
 		raw = strings.TrimSpace(raw)
@@ -925,13 +945,18 @@ func (s *GroupService) ListUnifiedGroups(ctx context.Context, user *store.Sessio
 	if restricted {
 		for raw := range selected {
 			if !pairMatchesFilter(store.ParseDeviceAccessEntry(raw), pairs) {
-				return nil, ErrForbidden
+				return nil, ErrDeviceForbidden
 			}
 		}
 	}
 	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if user == nil {
+		scoped, connErrs = nil, nil
+	} else if restricted {
+		connErrs = grantScopedConnectionErrors(ctx, s.st, tenantID, user, connErrs)
 	}
 	// Accounts surface (Lite listDevicesForAllConnections): the
 	// caller's accounts, filtered to the requested devices.
@@ -1219,8 +1244,10 @@ func (s *GroupService) GroupsUnread(ctx context.Context, user *store.SessionUser
 	if err != nil {
 		return 0, err
 	}
+	// Grant parity PR-D: nil actor fails closed to zero (a count
+	// surface, like the directory), never the tenant total.
 	if user == nil || user.User == nil {
-		return 0, &ValidationError{Msg: "session user is required"}
+		return 0, nil
 	}
 	refs, err := s.st.ListCachedGroupChatRefs(ctx, tenantID, userDevicePairs(user))
 	if err != nil {
@@ -1250,16 +1277,19 @@ func (s *GroupService) MarkGroupRead(ctx context.Context, user *store.SessionUse
 	if err != nil {
 		return 0, err
 	}
-	if user == nil || user.User == nil {
-		return 0, &ValidationError{Msg: "session user is required"}
+	// Grant parity PR-D: tenancy first (404), then the grant (403
+	// DEVICE_FORBIDDEN, nil actor fails closed), then validation —
+	// a refused call writes no read state.
+	target, err := s.resolve(ctx, user, deviceID, connectionID)
+	if err != nil {
+		return 0, err
+	}
+	if user.User == nil {
+		return 0, ErrDeviceForbidden
 	}
 	groupJID = strings.TrimSpace(groupJID)
 	if groupJID == "" || !isGroupJID(groupJID) {
 		return 0, &ValidationError{Msg: "invalid group id"}
-	}
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
-	if err != nil {
-		return 0, err
 	}
 	seq, err := s.st.MaxCachedSeq(ctx)
 	if err != nil {

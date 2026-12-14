@@ -382,7 +382,7 @@ func TestIngestFeedsInboxList(t *testing.T) {
 
 	// Marking the chat read clears the unread count (read seq = the
 	// global max cached seq).
-	seq, err := ienv.svc.MarkChatRead(ienv.ctxA, ienv.userA.ID, inboxDevA, inboxChatA1, "")
+	seq, err := ienv.svc.MarkChatRead(ienv.ctxA, &store.SessionUser{User: ienv.userA}, inboxDevA, inboxChatA1, "")
 	require.NoError(t, err)
 	require.Greater(t, seq, int64(0))
 	res, err = ienv.svc.ListChats(ienv.ctxA, ienv.sessionA(), service.ChatListQuery{Limit: 100})

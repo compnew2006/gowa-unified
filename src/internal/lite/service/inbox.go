@@ -1620,15 +1620,25 @@ func (s *InboxService) SetChatListMembership(ctx context.Context, actor *store.S
 // MarkChatRead records the chat as read (last-read time = now) and
 // returns the read seq. The seq is the message count in PR5 — a
 // monotonic proxy until PR6 populates cached_messages with real seqs.
-func (s *InboxService) MarkChatRead(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) (int64, error) {
+func (s *InboxService) MarkChatRead(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, connectionID string) (int64, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return 0, err
 	}
+	// Grant parity PR-D: tenancy first (404), then the actor's
+	// device grant (403 DEVICE_FORBIDDEN, nil fails closed) —
+	// before the embedded-chat check or any read-state write.
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return 0, err
 	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return 0, err
+	}
+	if actor.User == nil {
+		return 0, ErrDeviceForbidden
+	}
+	userID := actor.User.ID
 	now := time.Now().UTC()
 	if target.Embedded {
 		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
@@ -1647,7 +1657,7 @@ func (s *InboxService) MarkChatRead(ctx context.Context, userID int64, deviceID,
 
 // MarkChatUnread flags the chat as manually unread (the list shows it
 // as unread until it is read again).
-func (s *InboxService) MarkChatUnread(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
+func (s *InboxService) MarkChatUnread(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, connectionID string) error {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return err
@@ -1656,6 +1666,13 @@ func (s *InboxService) MarkChatUnread(ctx context.Context, userID int64, deviceI
 	if err != nil {
 		return err
 	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return err
+	}
+	if actor.User == nil {
+		return ErrDeviceForbidden
+	}
+	userID := actor.User.ID
 	if target.Embedded {
 		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
 			return err
@@ -1665,7 +1682,7 @@ func (s *InboxService) MarkChatUnread(ctx context.Context, userID int64, deviceI
 }
 
 // SetChatFavourite sets or clears the favourite flag on one chat.
-func (s *InboxService) SetChatFavourite(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, favourite bool) error {
+func (s *InboxService) SetChatFavourite(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, connectionID string, favourite bool) error {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return err
@@ -1674,6 +1691,13 @@ func (s *InboxService) SetChatFavourite(ctx context.Context, userID int64, devic
 	if err != nil {
 		return err
 	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return err
+	}
+	if actor.User == nil {
+		return ErrDeviceForbidden
+	}
+	userID := actor.User.ID
 	if target.Embedded {
 		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
 			return err
@@ -1684,12 +1708,24 @@ func (s *InboxService) SetChatFavourite(ctx context.Context, userID int64, devic
 
 // SetChatMute mutes (or unmutes) one chat and returns the resulting
 // muted_until in unix milliseconds: 8h → now+8h, 1w → now+7d,
-// always → -1, unmute → 0. Any other duration is a validation error.
-func (s *InboxService) SetChatMute(ctx context.Context, userID int64, deviceID, chatJID, connectionID, duration string) (int64, error) {
+// always → -1, unmute → 0. Any other duration is a validation error
+// (after tenancy + grant, grant parity PR-D).
+func (s *InboxService) SetChatMute(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, connectionID, duration string) (int64, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return 0, err
 	}
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return 0, err
+	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return 0, err
+	}
+	if actor.User == nil {
+		return 0, ErrDeviceForbidden
+	}
+	userID := actor.User.ID
 	var mutedUntilMs int64
 	switch strings.ToLower(strings.TrimSpace(duration)) {
 	case "8h":
@@ -1702,10 +1738,6 @@ func (s *InboxService) SetChatMute(ctx context.Context, userID int64, deviceID, 
 		mutedUntilMs = 0
 	default:
 		return 0, &ValidationError{Msg: "unknown mute duration: " + duration}
-	}
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
-	if err != nil {
-		return 0, err
 	}
 	if target.Embedded {
 		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
