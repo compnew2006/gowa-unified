@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,7 +12,6 @@ import (
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
-	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 )
 
 // Lifecycle (PR12): Lite's chat lifecycle, notes, close ratings and
@@ -1842,90 +1840,15 @@ func (s *LifecycleService) RecordRating(ctx context.Context, deviceID, chatJID, 
 
 // --- Chat state: archive / pin / block / clear / delete ---
 
-// syncChatStateWithRemote attempts the remote archive/pin call
-// first (Lite trySyncRemoteChatState): embedded devices go through
-// the GOWA chat usecase (the call itself is the verification, PR6
-// R15); remote devices go through the gateway's /chat/:jid/archive
-// or /pin endpoint. Returns (synced, error): a transient gateway
-// failure (not configured / 502 / 503 / unreachable) returns
-// (false, nil) — the local write still applies; any other error
-// aborts before the local write.
+// syncChatStateWithRemote attempts the archive/pin sync first
+// (Lite trySyncRemoteChatState) through the device's DevicePort
+// (F-15): embedded and remote transports live in device_port.go,
+// this service is transport-blind. Returns (synced, error): a
+// transient transport failure returns (false, nil) — the local
+// write still applies; any other error aborts before the local
+// write.
 func (s *LifecycleService) syncChatStateWithRemote(ctx context.Context, target *ResolvedDevice, kind, remotePath, chatJID string, value bool) (bool, error) {
-	if target.Embedded {
-		if s.deviceCtx == nil || s.chats == nil {
-			return false, fmt.Errorf("lite service: no embedded chat usecase configured")
-		}
-		devCtx, err := s.deviceCtx(ctx, target.SlotID)
-		if err != nil {
-			return false, err
-		}
-		return s.callEmbeddedChatState(devCtx, kind, chatJID, value)
-	}
-	if target.Client == nil {
-		return false, nil
-	}
-	var out any
-	body := map[string]any{"chat_jid": chatJID}
-	if kind == "archive" {
-		body["archived"] = value
-	} else {
-		body["pinned"] = value
-	}
-	err := target.Client.FetchForDevice(ctx, http.MethodPost, remotePath, nil, body, &out, target.GatewayID)
-	if err != nil {
-		if isTransientGatewayError(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-// callEmbeddedChatState runs one embedded archive/pin call. The
-// GOWA chat usecase panics with pkgError.ErrNotConnected /
-// ErrNotLoggedIn (utils.MustLogin, pkg/utils/whatsapp.go) when the
-// device has no live client; Lite's trySyncRemoteChatState treats
-// "not logged in" as synced=false (the status check returns early
-// and the local write still applies), so those panics are recovered
-// here and reported as not-synced. Any other panic re-panics — it is
-// a real bug, not a device state.
-func (s *LifecycleService) callEmbeddedChatState(ctx context.Context, kind, chatJID string, value bool) (synced bool, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			if authErr, ok := r.(pkgError.DeviceStateError); ok &&
-				(authErr == pkgError.ErrNotConnected || authErr == pkgError.ErrNotLoggedIn) {
-				synced, err = false, nil
-				return
-			}
-			panic(r)
-		}
-	}()
-	switch kind {
-	case "archive":
-		_, err = s.chats.ArchiveChat(ctx, domainChat.ArchiveChatRequest{ChatJID: chatJID, Archived: value})
-		if err != nil {
-			return false, err
-		}
-	case "pin":
-		_, err = s.chats.PinChat(ctx, domainChat.PinChatRequest{ChatJID: chatJID, Pinned: value})
-		if err != nil {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-// isTransientGatewayError mirrors Lite's trySyncRemoteChatState
-// catch: only a GowaError with code GOWA_NOT_CONFIGURED or status
-// 502 / 503 is transient — the local write still applies. Any other
-// error (including a raw transport error, which Lite rethrows) is a
-// hard error before the local write.
-func isTransientGatewayError(err error) bool {
-	var gwErr *GatewayError
-	if errors.As(err, &gwErr) {
-		return gwErr.Code == "GOWA_NOT_CONFIGURED" || gwErr.Status == 502 || gwErr.Status == 503
-	}
-	return false
+	return chatStatePort(target, s.chats, s.deviceCtx).SyncChatState(ctx, kind, remotePath, chatJID, value)
 }
 
 func toChatDeviceStateResult(st *store.ChatDeviceState, synced bool) *ChatDeviceStateResult {
