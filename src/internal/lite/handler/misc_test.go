@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 )
@@ -105,13 +107,22 @@ func TestMiscRoutesRegistered(t *testing.T) {
 }
 
 // stubPrivacyUser is the embedded user usecase for the privacy route.
-type stubPrivacyUser struct{}
+type stubPrivacyUser struct {
+	err      error
+	panicErr error
+}
 
 func (stubPrivacyUser) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
 	return domainUser.MyListNewsletterResponse{}, nil
 }
 
-func (stubPrivacyUser) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+func (s stubPrivacyUser) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	if s.panicErr != nil {
+		panic(s.panicErr)
+	}
+	if s.err != nil {
+		return domainUser.MyPrivacySettingResponse{}, s.err
+	}
 	return domainUser.MyPrivacySettingResponse{
 		GroupAdd: "contacts", LastSeen: "contacts", Status: "all",
 		Profile: "contacts", ReadReceipts: "all",
@@ -185,4 +196,56 @@ func TestAccountPrivacyRoute(t *testing.T) {
 	// No session → 401.
 	status, _, _ = doReq(t, app, "GET", "/api/devices/dev-a/user/privacy", nil, "")
 	require.Equal(t, http.StatusUnauthorized, status)
+}
+
+// Uninitialized/unlinked embedded slot → 409 DEVICE_NOT_READY with
+// the Arabic message (Instinct #117: this was a live 500
+// INTERNAL_ERROR). Both GOWA shapes: ErrWaCLI returned (no client)
+// and ErrNotLoggedIn panicked by utils.MustLogin. A genuine failure
+// stays 500 INTERNAL_ERROR generic, no raw text.
+func TestAccountPrivacyDeviceNotReady(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		stub       stubPrivacyUser
+		wantStatus int
+		wantCode   string
+		wantMsg    string
+	}{
+		{"returned ErrWaCLI", stubPrivacyUser{err: pkgError.ErrWaCLI},
+			http.StatusConflict, "DEVICE_NOT_READY", "الحساب لسه مش مربوط بواتساب"},
+		{"panicked ErrNotLoggedIn", stubPrivacyUser{panicErr: pkgError.ErrNotLoggedIn},
+			http.StatusConflict, "DEVICE_NOT_READY", "الحساب لسه مش مربوط بواتساب"},
+		{"panicked ErrNotConnected", stubPrivacyUser{panicErr: pkgError.ErrNotConnected},
+			http.StatusConflict, "DEVICE_NOT_READY", "الحساب لسه مش مربوط بواتساب"},
+		{"genuine failure", stubPrivacyUser{err: errors.New("boom: secret detail")},
+			http.StatusInternalServerError, "INTERNAL_ERROR", "حدث خطأ داخلي في الخادم"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTestStore(t)
+			tenants := service.NewTenantService(st)
+			auth := service.NewAuthService(st, tenants)
+			gateways := service.NewGatewayService(st)
+			devices := service.NewDeviceService(st, tenants, newFakeGroupDeviceUsecase(), gateways)
+			misc := service.NewMiscService(st, devices, nil, nil, tc.stub, nil,
+				func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+
+			app := fiber.New()
+			api := app.Group("/api")
+			handler.RegisterAuthRoutes(api, auth)
+			handler.RegisterMiscRoutes(api.Group("", auth.RequireAuth), misc)
+
+			mustTenantAdminHTTP(t, st, "Privacy NR Co", "privacy-nr-admin", nil)
+			token := loginAs(t, app, "privacy-nr-admin", "password123")
+			adminSU, err := st.GetSessionUser(context.Background(), token)
+			require.NoError(t, err)
+			require.NotNil(t, adminSU.TenantID)
+			require.NoError(t, st.MapDevice(context.Background(),
+				"111111111111@s.whatsapp.net", *adminSU.TenantID, "Line A"))
+
+			status, body, _ := doReq(t, app, "GET", "/api/devices/dev-a/user/privacy", nil, token)
+			require.Equal(t, tc.wantStatus, status, "%v", body)
+			require.Equal(t, tc.wantCode, body["code"])
+			require.Equal(t, tc.wantMsg, body["message"])
+		})
+	}
 }

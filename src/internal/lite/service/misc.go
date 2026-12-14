@@ -16,6 +16,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 )
 
 // Misc service (S8): the Lite misc surface that was never implemented
@@ -40,6 +41,13 @@ import (
 // ErrUnavailable is returned when a misc capability has no backend
 // wired in this build (handler maps it to 501 NOT_AVAILABLE).
 var ErrUnavailable = errors.New("lite service: not available in this build")
+
+// ErrDeviceNotReady is returned when the device exists for the
+// tenant but has no live WhatsApp session yet — an unlinked or
+// uninitialized slot (handler maps it to 409 DEVICE_NOT_READY, the
+// same code/status GOWA's own DeviceStateError carries, with a
+// localized message). It is a normal device state, never a 500.
+var ErrDeviceNotReady = errors.New("lite service: device not ready")
 
 // LiteNewsletterUsecase is the GOWA newsletter usecase surface this
 // service needs (domainNewsletter.INewsletterUsecase subset).
@@ -131,6 +139,14 @@ func (s *MiscService) ListNewsletters(ctx context.Context, deviceID, connectionI
 // UI's PrivacyResponse). This route was never implemented in Go, so
 // it fell through to the admin group and the privacy card rendered
 // its raw 404 {"message":"not found"}.
+//
+// A device with no live session (unlinked/uninitialized slot) is
+// ErrDeviceNotReady (409 DEVICE_NOT_READY), not a 500: embedded,
+// GOWA's MyPrivacySetting returns ErrWaCLI when the slot has no
+// client and panics ErrNotConnected/ErrNotLoggedIn via
+// utils.MustLogin when it has one that is not logged in; remote,
+// the gateway answers the same state as 409 DEVICE_NOT_READY.
+// Genuine failures keep their error (handler 500 generic).
 func (s *MiscService) AccountPrivacy(ctx context.Context, deviceID, connectionID string) (*domainUser.MyPrivacySettingResponse, error) {
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
@@ -142,9 +158,9 @@ func (s *MiscService) AccountPrivacy(ctx context.Context, deviceID, connectionID
 		}
 		devCtx, err := s.embeddedCtx(ctx, target)
 		if err != nil {
-			return nil, err
+			return nil, deviceNotReadyOr(err)
 		}
-		resp, err := s.lister.MyPrivacySetting(devCtx)
+		resp, err := s.callEmbeddedPrivacy(devCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -152,9 +168,46 @@ func (s *MiscService) AccountPrivacy(ctx context.Context, deviceID, connectionID
 	}
 	var resp domainUser.MyPrivacySettingResponse
 	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/my/privacy", nil, nil, &resp, target.GatewayID); err != nil {
+		var gwErr *GatewayError
+		if errors.As(err, &gwErr) && gwErr.Code == "DEVICE_NOT_READY" {
+			return nil, ErrDeviceNotReady
+		}
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// callEmbeddedPrivacy runs the embedded privacy usecase, recovering
+// the DeviceStateError panics utils.MustLogin raises for a slot
+// with no live session (same pattern as inbox Avatar / lifecycle
+// callEmbeddedChatState). Any other panic re-panics — a real bug,
+// not a device state.
+func (s *MiscService) callEmbeddedPrivacy(ctx context.Context) (resp domainUser.MyPrivacySettingResponse, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(pkgError.DeviceStateError); ok {
+				resp, err = domainUser.MyPrivacySettingResponse{}, ErrDeviceNotReady
+				return
+			}
+			panic(r)
+		}
+	}()
+	resp, err = s.lister.MyPrivacySetting(ctx)
+	if err != nil {
+		return domainUser.MyPrivacySettingResponse{}, deviceNotReadyOr(err)
+	}
+	return resp, nil
+}
+
+// deviceNotReadyOr maps a GOWA DeviceStateError (ErrWaCLI /
+// ErrNotConnected / ErrNotLoggedIn / ErrReconnect) to
+// ErrDeviceNotReady and passes every other error through.
+func deviceNotReadyOr(err error) error {
+	var stateErr pkgError.DeviceStateError
+	if errors.As(err, &stateErr) {
+		return ErrDeviceNotReady
+	}
+	return err
 }
 
 func nonNilMetadata(in []domainNewsletter.Metadata) []domainNewsletter.Metadata {
