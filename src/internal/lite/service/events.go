@@ -73,6 +73,13 @@ type RevokeChange struct {
 	MessageID string
 	RevokedBy string
 	RevokedAt time.Time
+	// ForEveryone distinguishes delete-for-everyone (protocol
+	// REVOKE, webhook message.revoked) from delete-for-me
+	// (events.DeleteForMe, webhook message.deleted). Only the
+	// former creates a retained placeholder for a message we
+	// never cached; both flag a cached row revoked, content
+	// retained either way.
+	ForEveryone bool
 }
 
 // GowaWebhookEnvelope is the GOWA webhook body (docs/webhook-payload.md).
@@ -696,16 +703,22 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 				return nil
 			}
 			if _, err := e.st.MarkCachedMessageRevoked(ctx, tenantID, evt.ConnectionID, evt.DeviceID,
-				evt.Revoke.ChatJID, evt.Revoke.MessageID, evt.Revoke.RevokedBy, evt.Revoke.RevokedAt); err != nil {
+				evt.Revoke.ChatJID, evt.Revoke.MessageID, evt.Revoke.RevokedBy, evt.Revoke.RevokedAt, evt.Revoke.ForEveryone); err != nil {
 				// Transient persist failure (L-29): propagate so
 				// the webhook sender redelivers; the mark is
 				// idempotent (is_revoked = 0 guard).
 				return err
 			}
+			// No content in the frame: the retained body reaches a
+			// client only through the content-gated messages
+			// endpoint (grant + redaction rules unchanged).
 			e.broadcast(tenantID, evt, map[string]any{
-				"chat_jid":   evt.Revoke.ChatJID,
-				"message_id": evt.Revoke.MessageID,
-				"revoked_by": evt.Revoke.RevokedBy,
+				"chat_jid":            evt.Revoke.ChatJID,
+				"message_id":          evt.Revoke.MessageID,
+				"revoked_by":          evt.Revoke.RevokedBy,
+				"revoked_at":          evt.Revoke.RevokedAt.UTC().Format(time.RFC3339),
+				"is_revoked":          true,
+				"delete_for_everyone": evt.Revoke.ForEveryone,
 			})
 		} else {
 			e.broadcast(tenantID, evt, nil)
@@ -1044,10 +1057,11 @@ func (e *EventIngest) normalizeWhatsmeowMessage(deviceID string, evt *events.Mes
 			}
 			base.Code = "MESSAGE_REVOKED"
 			base.Revoke = &RevokeChange{
-				ChatJID:   chatJID,
-				MessageID: targetID,
-				RevokedBy: evt.Info.Sender.ToNonAD().String(),
-				RevokedAt: evt.Info.Timestamp,
+				ChatJID:     chatJID,
+				MessageID:   targetID,
+				RevokedBy:   evt.Info.Sender.ToNonAD().String(),
+				RevokedAt:   evt.Info.Timestamp,
+				ForEveryone: true,
 			}
 			return base, true
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
@@ -1158,14 +1172,17 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 			Code: "MESSAGE_EDITED", ChatJID: chatJID, Message: msg,
 		})
 	case "message.deleted", "message.revoked":
+		// message.revoked = deleted for everyone; message.deleted
+		// = deleted for the user only (docs/webhook-payload.md).
 		return e.Ingest(ctx, IngestEvent{
 			ConnectionID: connectionID, DeviceID: deviceID,
 			Code: "MESSAGE_REVOKED", ChatJID: chatJID,
 			Revoke: &RevokeChange{
-				ChatJID:   chatJID,
-				MessageID: webhookString(payload, "id", "message_id"),
-				RevokedBy: webhookString(payload, "from", "sender_jid"),
-				RevokedAt: webhookTime(payload, "timestamp"),
+				ChatJID:     chatJID,
+				MessageID:   webhookString(payload, "id", "message_id"),
+				RevokedBy:   webhookString(payload, "from", "sender_jid"),
+				RevokedAt:   webhookTime(payload, "timestamp"),
+				ForEveryone: strings.ToLower(strings.TrimSpace(env.Event)) == "message.revoked",
 			},
 		})
 	case "message.reaction":

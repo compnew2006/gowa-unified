@@ -131,7 +131,14 @@ type UnifiedChat struct {
 	LastMessageTime   string `json:"last_message_time,omitempty"`
 	LastMessageText   string `json:"last_message_text,omitempty"`
 	LastMessageType   string `json:"last_message_type,omitempty"`
-	Archived          bool   `json:"archived"`
+	// LastMessageRevoked: the snippet message was deleted for
+	// everyone; LastMessageText is its retained content (served
+	// only when snippetVisible allows, like any snippet) and the
+	// UI marks it deleted in red. The flag/at are metadata (type/
+	// time class), served even when the text is redacted.
+	LastMessageRevoked   bool   `json:"last_message_revoked,omitempty"`
+	LastMessageRevokedAt string `json:"last_message_revoked_at,omitempty"`
+	Archived             bool   `json:"archived"`
 	// S5: pin/block state from chat_device_states (Lite UnifiedChat
 	// is_pinned/pinned_at_ms/is_blocked) — the UI's pin badge,
 	// blocked badge and pin/unpin menu state. Pinned-first ordering
@@ -1154,8 +1161,8 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 	}
 	// Unread (PR6, exact): seq-based counts from cached_messages
 	// (Lite countUnreadScoped); a manual-unread flag forces at least 1
-	// inside GetUnreadCounts. The preview is the latest non-revoked
-	// cached message with text or media.
+	// inside GetUnreadCounts. The preview is the latest cached
+	// message with text or media, revoked included and flagged.
 	if st, ok := e.states[row.JID]; ok {
 		c.IsPinned = st.IsPinned
 		c.PinnedAtMs = st.PinnedAtMs
@@ -1167,6 +1174,8 @@ func (s *InboxService) enrichEmbeddedChat(ctx context.Context, dev ScopedDevice,
 		// Type/time/unread stay (owner decision); only the text is
 		// content, and it follows the messages endpoint's rule.
 		c.LastMessageType = p.MediaType
+		c.LastMessageRevoked = p.IsRevoked
+		c.LastMessageRevokedAt = p.RevokedAt
 		if snippetVisible(row.JID) {
 			c.LastMessageText = p.Text
 		}
@@ -1204,6 +1213,8 @@ func (s *InboxService) enrichRemoteChat(dev ScopedDevice, info domainChat.ChatIn
 	c.UnreadCount = unread[key]
 	if p, ok := previews[key]; ok {
 		c.LastMessageType = p.MediaType
+		c.LastMessageRevoked = p.IsRevoked
+		c.LastMessageRevokedAt = p.RevokedAt
 		if snippetVisible(info.JID) {
 			c.LastMessageText = p.Text
 		}
@@ -1283,18 +1294,120 @@ func (s *InboxService) ListMessagesForUser(ctx context.Context, user *store.Sess
 }
 
 func (s *InboxService) listMessagesForTarget(ctx context.Context, target *ResolvedDevice, chatJID string, limit, offset int, search string, mediaOnly bool) (*ChatMessagesResult, error) {
+	// Deleted-for-everyone retention (owner order): GOWA deletes
+	// the row from its own store on revoke, so a revoked message
+	// survives only in cached_messages. Merge those rows into the
+	// live page (content retained, is_revoked + revoked_at set).
+	// This runs only on the content path — ListMessagesForUser
+	// returns the empty redacted page before reaching here, and
+	// the device grant was already asserted — so retained content
+	// reaches exactly the prior viewers, nobody new.
+	revoked := s.revokedCachedMessages(ctx, target, chatJID, search, mediaOnly)
+	fetchLimit, fetchOffset := limit, offset
+	if len(revoked) > 0 {
+		// Widen the live window so interleaving the revoked rows
+		// and slicing [offset, offset+limit) stays correct.
+		fetchLimit, fetchOffset = limit+offset+len(revoked), 0
+	}
 	var res *ChatMessagesResult
 	var err error
 	if target.Embedded {
-		res, err = s.listEmbeddedMessages(ctx, target.StorageID, chatJID, limit, offset, search, mediaOnly)
+		res, err = s.listEmbeddedMessages(ctx, target.StorageID, chatJID, fetchLimit, fetchOffset, search, mediaOnly)
 	} else {
-		res, err = s.listRemoteMessages(ctx, target, chatJID, limit, offset, search, mediaOnly)
+		res, err = s.listRemoteMessages(ctx, target, chatJID, fetchLimit, fetchOffset, search, mediaOnly)
 	}
 	if err != nil {
 		return nil, err
 	}
 	s.overlayCachedMessageFields(ctx, target, chatJID, res.Data)
-	return res, nil
+	if len(revoked) == 0 {
+		return res, nil
+	}
+	liveIDs := make(map[string]bool, len(res.Data))
+	for _, m := range res.Data {
+		liveIDs[m.ID] = true
+	}
+	merged := res.Data
+	added := 0
+	for _, c := range revoked {
+		if liveIDs[c.ID] {
+			continue // live row wins; overlay already flagged it
+		}
+		merged = append(merged, cachedToUnifiedMessage(target.StorageID, c))
+		added++
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		return parseChatTime(merged[i].Timestamp).After(parseChatTime(merged[j].Timestamp))
+	})
+	total := res.Pagination.Total + added
+	if offset > len(merged) {
+		merged = []UnifiedMessage{}
+	} else {
+		end := offset + limit
+		if end > len(merged) {
+			end = len(merged)
+		}
+		merged = merged[offset:end]
+	}
+	if merged == nil {
+		merged = []UnifiedMessage{}
+	}
+	return &ChatMessagesResult{
+		Data:       merged,
+		Pagination: Pagination{Limit: limit, Offset: offset, Total: total},
+	}, nil
+}
+
+// revokedCachedMessages loads the chat's revoked cached rows,
+// filtered like the live query (search matches retained content;
+// mediaOnly requires retained media). A cache error degrades to
+// the live page alone, never fails it (overlay convention).
+func (s *InboxService) revokedCachedMessages(ctx context.Context, target *ResolvedDevice, chatJID, search string, mediaOnly bool) []store.CachedMessage {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
+		return nil
+	}
+	rows, err := s.st.ListRevokedCachedMessages(ctx, tenantID, target.ConnectionID, target.StorageID, chatJID)
+	if err != nil {
+		return nil
+	}
+	out := rows[:0]
+	for _, c := range rows {
+		if mediaOnly && c.MediaType == "" {
+			continue
+		}
+		if search != "" && !strings.Contains(strings.ToLower(c.Content), strings.ToLower(search)) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// cachedToUnifiedMessage projects a retained revoked row onto the
+// message contract. A placeholder (unknown message) carries empty
+// content/media — the UI renders the deleted-no-content line.
+func cachedToUnifiedMessage(deviceID string, c store.CachedMessage) UnifiedMessage {
+	reactions := []ReactionInfo{}
+	if c.ReactionsJSON != "" && c.ReactionsJSON != "[]" {
+		var parsed []ReactionInfo
+		if err := json.Unmarshal([]byte(c.ReactionsJSON), &parsed); err == nil && parsed != nil {
+			reactions = parsed
+		}
+	}
+	fileLength := uint64(0)
+	if c.FileLength > 0 {
+		fileLength = uint64(c.FileLength)
+	}
+	return UnifiedMessage{
+		ID: c.ID, ChatJID: c.ChatJID, DeviceID: deviceID,
+		SenderJID: c.SenderJID, SenderDisplayName: c.SenderDisplayName,
+		Content: c.Content, Timestamp: c.Timestamp, IsFromMe: c.IsFromMe,
+		MediaType: c.MediaType, Reactions: reactions,
+		Filename: c.Filename, URL: c.URL, FileLength: fileLength,
+		IsRevoked: true, RevokedAt: c.RevokedAt, RevokedBy: c.RevokedBy,
+		IsEdited: c.IsEdited, EditedAt: c.EditedAt,
+	}
 }
 
 // overlayCachedMessageFields folds the cached_messages row into each
@@ -1342,6 +1455,28 @@ func (s *InboxService) overlayCachedMessageFields(ctx context.Context, target *R
 		msgs[i].IsRevoked = c.IsRevoked
 		msgs[i].RevokedAt = c.RevokedAt
 		msgs[i].RevokedBy = c.RevokedBy
+		if c.IsRevoked {
+			// Retention: a gateway that kept the row but blanked
+			// its payload gets the retained fields back from cache.
+			if msgs[i].Content == "" {
+				msgs[i].Content = c.Content
+			}
+			if msgs[i].MediaType == "" {
+				msgs[i].MediaType = c.MediaType
+			}
+			if msgs[i].Filename == "" {
+				msgs[i].Filename = c.Filename
+			}
+			if msgs[i].URL == "" {
+				msgs[i].URL = c.URL
+			}
+			if msgs[i].FileLength == 0 && c.FileLength > 0 {
+				msgs[i].FileLength = uint64(c.FileLength)
+			}
+			if msgs[i].SenderJID == "" {
+				msgs[i].SenderJID = c.SenderJID
+			}
+		}
 		msgs[i].IsEdited = c.IsEdited
 		msgs[i].EditedAt = c.EditedAt
 	}
