@@ -15,8 +15,9 @@ import (
 // network/UI glitch. The store now marks this state on open
 // failure/success and the UI handler answers SPA paths with an
 // explicit 503 degraded page instead of the app shell. /health
-// itself is GOWA-owned (rest.go) and cannot reflect Lite state
-// without a D30 exception — recorded in the ledger.
+// reflects this state too via HealthResponse below — the minimal
+// seam in GOWA-owned rest.go is an owner-approved D30 exception
+// (2026-12-14).
 var liteUnavailable atomic.Pointer[string]
 
 // MarkLiteUnavailable records a Lite init failure; the UI handler
@@ -54,4 +55,25 @@ users and tenants are offline. Check the server log for
 <p dir="rtl" lang="ar">خدمة Wasla متوقفة: فشل تشغيل قاعدة بيانات Lite أو مفتاح الإعدادات.
 راجع سجل الخادم وابحث عن <code>lite: UNAVAILABLE</code> ثم أصلح السبب وأعد التشغيل.</p>
 </body></html>`)
+}
+
+// HealthResponse is the Lite half of GET /health (owner-approved
+// D30 exception, 2026-12-14): the GOWA-owned handler in cmd/rest.go
+// passes its own device-manager verdict and sends what this returns.
+// Backward-compatible shape: healthy Lite (or Lite never enabled —
+// the degraded state is only set when init was attempted and failed)
+// keeps the exact historical 200 "OK" / 503 "Service Unavailable"
+// pair, so GOWA-only deployments and existing probes see no change.
+// Only enabled-but-degraded Lite changes the answer: 503 with a body
+// naming Lite, so a probe or operator can tell a Lite outage from a
+// device-surface outage. The failure reason stays in the log
+// (lite: UNAVAILABLE), not in this public response.
+func HealthResponse(gowaHealthy bool) (status int, body string) {
+	if LiteUnavailableReason() != "" {
+		return fiber.StatusServiceUnavailable, "Service Unavailable (lite degraded)"
+	}
+	if gowaHealthy {
+		return fiber.StatusOK, "OK"
+	}
+	return fiber.StatusServiceUnavailable, "Service Unavailable"
 }

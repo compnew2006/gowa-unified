@@ -28,3 +28,24 @@ func TestLiteUIDegradedWhenUnavailable(t *testing.T) {
 	require.Equal(t, fiber.StatusOK, status)
 	require.Contains(t, body, `<div id="root"></div>`)
 }
+
+// HealthResponse: only enabled-but-degraded Lite changes /health;
+// healthy Lite and GOWA-only keep the historical pair byte-identical.
+func TestHealthResponse(t *testing.T) {
+	MarkLiteAvailable()
+	status, body := HealthResponse(true)
+	require.Equal(t, fiber.StatusOK, status)
+	require.Equal(t, "OK", body)
+	status, body = HealthResponse(false)
+	require.Equal(t, fiber.StatusServiceUnavailable, status)
+	require.Equal(t, "Service Unavailable", body)
+
+	MarkLiteUnavailable("boom")
+	t.Cleanup(MarkLiteAvailable)
+	status, body = HealthResponse(true)
+	require.Equal(t, fiber.StatusServiceUnavailable, status)
+	require.Equal(t, "Service Unavailable (lite degraded)", body)
+	status, body = HealthResponse(false)
+	require.Equal(t, fiber.StatusServiceUnavailable, status)
+	require.Equal(t, "Service Unavailable (lite degraded)", body)
+}

@@ -528,8 +528,10 @@ Verified against the repository and GitHub on 2026-12-13:
 - `APP_BASE_PATH` must stay empty in any deployment that includes the Lite
   UI (see [Configuration](#configuration); L-21). This is a Lite-layer
   defect, not a design choice: the embedded UI is built for the absolute
-  root, so any non-empty base path breaks Lite completely. The constraint
-  lifts once the UI becomes base-path aware.
+  root, so any non-empty base path breaks Lite completely. Owner-confirmed
+  constraint (2026-12-14, L-21): no subpath support for now; startup logs a
+  loud WARNING when it is set. Not a permanent design decision — the
+  constraint lifts once the UI becomes base-path aware.
 - `storage_quota_bytes` counts only media successfully sent from Lite and
   never decrements; inbound media is capped separately by
   `disk_quota_bytes`. A separate 20 MiB per-file cap applies to media sent

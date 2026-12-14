@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -288,11 +287,14 @@ func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) 
 	// Health check endpoint (public, no auth)
 	// Registered at root path (ignoring AppBasePath) to ensure fixed availability
 	// for infrastructure health probes (Kubernetes liveness/readiness, Docker healthcheck, etc.)
+	// Lite half (owner-approved D30 exception, 2026-12-14): the
+	// decision logic lives in internal/lite/ui (HealthResponse);
+	// this seam only forwards the device-manager verdict. Healthy
+	// or absent Lite keeps the historical response byte-identical;
+	// enabled-but-degraded Lite answers 503 naming Lite.
 	app.Get("/health", func(c fiber.Ctx) error {
-		if dm != nil && dm.IsHealthy() {
-			return c.SendString("OK")
-		}
-		return c.Status(http.StatusServiceUnavailable).SendString("Service Unavailable")
+		status, body := liteui.HealthResponse(dm != nil && dm.IsHealthy())
+		return c.Status(status).SendString(body)
 	})
 
 	// Chatwoot webhook - registered BEFORE basic auth middleware so Chatwoot can
