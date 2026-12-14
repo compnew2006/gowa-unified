@@ -312,6 +312,35 @@ func TestScheduleFireGuardCancelsAfterGrantRevoked(t *testing.T) {
 	require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped after cancel")
 }
 
+// Fire guard vs grant-load failure (F-5): when the creator's grant
+// cannot be loaded at all, authorization is unproven — the sweep
+// must fail closed and cancel, never read the error as the empty
+// (unrestricted) grant and let the schedule fire.
+func TestScheduleFireGuardCancelsOnGrantLoadFailure(t *testing.T) {
+	env := newScheduleTestEnv(t, "fire-grantload")
+	agent := env.addAgent(t, "fire-grantload-agent")
+	agentSU := env.agentUser(t, agent.ID)
+
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-fire-grantload", "", futureInput("628123456789", "fire me"), nil)
+	require.NoError(t, err)
+
+	// Break the grant table: SessionUserForUser now errors.
+	_, err = env.st.ExecForTest(context.Background(),
+		"ALTER TABLE user_device_access RENAME TO user_device_access_bak")
+	require.NoError(t, err)
+	defer func() {
+		_, _ = env.st.ExecForTest(context.Background(),
+			"ALTER TABLE user_device_access_bak RENAME TO user_device_access")
+	}()
+
+	n, err := env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "unreadable grant fails closed: schedule cancelled")
+	cur, err := env.backend.Get(env.ctx, "dev-fire-grantload", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cur.Status)
+}
+
 // Fire guard vs transient backend failure: when Cancel fails and
 // the confirming Get also fails transiently, the ownership row must
 // survive so the next sweep retries — deleting it would disarm the

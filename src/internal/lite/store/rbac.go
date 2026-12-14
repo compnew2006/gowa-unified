@@ -667,27 +667,36 @@ SELECT
 // scoped: the user must belong to the tenant, else ErrNotFound).
 func (s *Store) SetUserDeviceAccess(ctx context.Context, tenantID string, userID int64, pairs []DeviceAccessPair) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		var n int
-		if err := tx.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM users WHERE id = ? AND tenant_id = ?", userID, tenantID).Scan(&n); err != nil {
-			return err
-		}
-		if n == 0 {
-			return ErrNotFound
-		}
-		if _, err := tx.ExecContext(ctx,
-			"DELETE FROM user_device_access WHERE user_id = ?", userID); err != nil {
-			return err
-		}
-		for _, p := range pairs {
-			if _, err := tx.ExecContext(ctx, `
+		return setUserDeviceAccessTx(ctx, tx, tenantID, userID, pairs)
+	})
+}
+
+// setUserDeviceAccessTx is SetUserDeviceAccess inside a caller's
+// transaction, so the atomic user create/update (F-5) writes the
+// user row, its grants, and any session revocation together or not
+// at all. The tenant check runs on the transaction's own view, so a
+// just-inserted user is visible to it.
+func setUserDeviceAccessTx(ctx context.Context, tx *sql.Tx, tenantID string, userID int64, pairs []DeviceAccessPair) error {
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM users WHERE id = ? AND tenant_id = ?", userID, tenantID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM user_device_access WHERE user_id = ?", userID); err != nil {
+		return err
+	}
+	for _, p := range pairs {
+		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO user_device_access (connection_id, user_id, device_id, tenant_id)
 VALUES (?, ?, ?, ?)`, p.ConnectionID, userID, p.DeviceID, tenantID); err != nil {
-				return fmt.Errorf("lite store: set user device access: %w", err)
-			}
+			return fmt.Errorf("lite store: set user device access: %w", err)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // GetUserDeviceAccess returns a user's allow-list, in Lite's two
