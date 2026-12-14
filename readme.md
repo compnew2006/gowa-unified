@@ -640,6 +640,13 @@ where noted:
   `admin_count`, `is_locked`, …) without the member roster; use
   `/group/participants` for members. `GET /user/info` device entries use
   lowercase keys.
+- `GET /devices` may omit `jid` (empty) for a registry/unpaired
+  slot that has no WhatsApp identity yet — use the device `id` as
+  the identity until the slot pairs and reports a JID. This is a
+  known GOWA-surface limit (L-13, owner decision 2026-12-14:
+  Lite-side only, no GOWA change); the Lite dashboard and `/api`
+  never use an empty JID as identity — they fall back to the slot/
+  gateway id and render `jid` as absent/`null`.
 - New in v10: per-device proxy (`PUT/GET /devices/:device_id/proxy`,
   `POST /devices/:device_id/proxy/check`, `proxy_url` on device create),
   Prometheus metrics at `GET /metrics` (Basic Auth), and idempotent sends
