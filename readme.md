@@ -170,7 +170,11 @@ that serves your team today can serve your customers tomorrow:
 - 🎛️ **Plans, quotas & expiry** — per-tenant limits on devices, users, and
   media storage, with plan expiry that locks a tenant out while keeping
   its data. The platform owner assigns plans manually; there is no
-  built-in billing.
+  built-in billing. Plan limits are **soft/advisory guardrails, not
+  billing-grade hard caps**: they are checked when a device, user, or
+  upload is created, so simultaneous creates can overshoot a limit,
+  and `0` means unlimited. Treat them as plan shaping for trusted
+  tenants, not as a meter you can invoice against.
 - 🚧 **Trial signup: built, not yet released** — plan display fields, trial
   settings, and the public plans/trial/signup API are merged
   (PR #76, PR #78, PR #83), and the public **landing + signup page**
@@ -463,7 +467,7 @@ in `src/.env` first — the example values in `.env.example` are public.
   reject it by design.
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with
   `go:embed`, built from the Gowa-Lite commit pinned in
-  `scripts/rebuild-lite-ui.sh` (currently `0e17893`). Edit the Gowa-Lite
+  `scripts/rebuild-lite-ui.sh` (currently `fd76d0b`). Edit the Gowa-Lite
   source and re-vendor with the script; never patch the built assets.
 - `AppVersion` is `v0.0.2`.
 
@@ -527,6 +531,12 @@ Verified against the repository and GitHub on 2026-12-13:
   never decrements; inbound media is capped separately by
   `disk_quota_bytes`. A separate 20 MiB per-file cap applies to media sent
   from Lite (`MaxMediaUploadBytes`).
+- Plan limits are soft/advisory by design (owner decision): the
+  device/user checks are check-then-create without a lock, so
+  concurrent creates can exceed a plan limit, and a limit of `0`
+  means unlimited — in the admin UI an empty limit field is rejected
+  rather than silently saved as `0`/unlimited. Do not sell these
+  limits as hard, billing-grade caps.
 
 The live ledger is [HANDOFF.md](./HANDOFF.md) (Arabic) and the full build
 history is [PROGRESS.md](./PROGRESS.md).
@@ -739,11 +749,14 @@ release, keeping CI green.
 
 Full text and boundary: [NOTICE.md](./NOTICE.md). In short:
 
-- **Gateway engine — MIT.** The WhatsApp gateway engine is
+- **Backend — MIT, open-core on purpose.** The WhatsApp gateway engine is
   [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice)
   (© 2022 Aldino Kemal, [LICENCE.txt](./LICENCE.txt)), built on
   [whatsmeow](https://github.com/tulir/whatsmeow). We did not write the
   gateway engine or whatsmeow; credit for them belongs to their authors.
+  The new multi-tenant Lite backend (`src/internal/lite/` outside
+  `ui/`) is also MIT, intentionally: anyone may build commercially on
+  the backend; the moat is operations, the UI, and support.
 - **Inbox user interface — proprietary, evaluation only**
   (© 2026 Noiemany Mostafa Mohamed, all rights reserved;
   [full text](./src/internal/lite/ui/LICENSE-GOWA-LITE)). Production,
@@ -755,8 +768,8 @@ Full text and boundary: [NOTICE.md](./NOTICE.md). In short:
   embed this proprietary UI, so those paths are for authorized users
   only (written licence holders, or the owner/contributors acting for
   the owner); the open clone/build instructions elsewhere in this
-  README grant no rights over the UI. GitHub's "MIT" label comes from
-  the gateway licence file alone and does not cover the UI.
+  README grant no rights over the UI. GitHub's "MIT" label covers the
+  backend (gateway + Lite backend) and does not cover the UI.
 
 This project is unofficial and not affiliated with WhatsApp. Use the
 official WhatsApp Business Platform when you need a supported,
