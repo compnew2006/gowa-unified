@@ -148,9 +148,11 @@ func (s *ScheduleService) startGrantSweep() {
 		ticker := time.NewTicker(scheduleGrantSweepInterval)
 		defer ticker.Stop()
 		for {
-			if n, err := s.CancelSchedulesOutsideCreatorGrant(context.Background()); err == nil && n > 0 {
-				log.Printf("[schedules] sweep cancelled %d schedule(s) outside creator grant or tenant expiry (F-9)", n)
-			}
+			runBackgroundTick("schedules-grant-sweep", func() {
+				if n, err := s.CancelSchedulesOutsideCreatorGrant(context.Background()); err == nil && n > 0 {
+					log.Printf("[schedules] sweep cancelled %d schedule(s) outside creator grant or tenant expiry (F-9)", n)
+				}
+			})
 			<-ticker.C
 		}
 	}()

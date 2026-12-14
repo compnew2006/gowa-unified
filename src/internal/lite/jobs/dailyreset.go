@@ -137,7 +137,7 @@ func (j *DailyResetJob) Start(ctx context.Context) func() {
 
 func (j *DailyResetJob) tickLoop(ctx context.Context, gen uint64) {
 	defer j.wg.Done()
-	j.Tick(ctx, j.now())
+	runJobTick("daily-reset", func() { j.Tick(ctx, j.now()) })
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {

@@ -175,7 +175,7 @@ func (j *DedupJob) Start(ctx context.Context) func() {
 // meantime. One self-rescheduling timer, no goroutine to leak.
 func (j *DedupJob) tickLoop(ctx context.Context, gen uint64) {
 	defer j.wg.Done()
-	j.tick(ctx)
+	runJobTick("media-dedup", func() { j.tick(ctx) })
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {
