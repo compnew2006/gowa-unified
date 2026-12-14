@@ -86,7 +86,8 @@ func (s *UserService) ListUsers(ctx context.Context) ([]*store.SessionUser, erro
 // CreateUser creates a tenant user. Validation errors are
 // ValidationError (400); a duplicate username is ErrUsernameTaken
 // (409); the plan quota is 409 QUOTA_EXCEEDED; an unknown role is
-// ErrInvalidRole (400); a role the caller may not grant is
+// store.ErrNotFound (404, foreign ids indistinguishable); a role
+// the caller may not grant is
 // ErrPrivilegeEscalation (403).
 func (s *UserService) CreateUser(ctx context.Context, caller *store.SessionUser, input UserCreateInput) (*store.SessionUser, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
@@ -328,7 +329,9 @@ func (s *UserService) isAdmin(ctx context.Context, user *store.User) (bool, erro
 }
 
 // resolveRoleForUser resolves the role for a create/update: an
-// explicit role_id wins (unknown → ErrInvalidRole); else the legacy
+// explicit role_id wins (unknown or another tenant's →
+// store.ErrNotFound, 404 — indistinguishable, so the answer never
+// confirms a foreign role exists); else the legacy
 // role enum (admin/agent); else the tenant default role. Assigning a
 // role whose permission set is not a subset of the caller's own is
 // refused (Lite's non-admin escalation guard — fix round 1, C1).
@@ -337,7 +340,7 @@ func (s *UserService) resolveRoleForUser(ctx context.Context, caller *store.Sess
 		role, err := s.st.GetRoleByID(ctx, *roleID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				return nil, ErrInvalidRole
+				return nil, store.ErrNotFound
 			}
 			return nil, err
 		}
@@ -383,7 +386,8 @@ func (s *UserService) resolveRoleForUser(ctx context.Context, caller *store.Sess
 // 31 keys — R21 set form). The subset rule (not admin-equivalence
 // alone) is what stops a 2-key caller minting a manager (fix round
 // 1, C1). Custom roles are tenant-scoped: a role owned by another
-// tenant does not resolve here at all (ErrInvalidRole).
+// tenant does not resolve here at all (store.ErrNotFound — the same
+// 404 as a role id that never existed).
 func (s *UserService) assertMayAssignRole(ctx context.Context, caller *store.SessionUser, role *store.Role) error {
 	if caller == nil {
 		return ErrPrivilegeEscalation
@@ -393,7 +397,7 @@ func (s *UserService) assertMayAssignRole(ctx context.Context, caller *store.Ses
 		return err
 	}
 	if !isSuper && role.TenantID != nil && *role.TenantID != tenantID {
-		return ErrInvalidRole
+		return store.ErrNotFound
 	}
 	perms, err := s.st.GetRolePermissions(ctx, role.ID)
 	if err != nil {
