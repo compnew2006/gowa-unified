@@ -45,6 +45,16 @@ func TestPresenceChecker(t *testing.T) {
 	require.False(t, check(ctx, superAdmin, "", inboxDevA, inboxChatA1))
 	// No user at all: denied.
 	require.False(t, check(ctx, nil, "", inboxDevA, inboxChatA1))
+
+	// Grant parity: a supervisor restricted to another account is
+	// denied on this device (no supervisor bypass); granted this
+	// device (bare pair) passes; empty grant above already passed.
+	restricted := *userA
+	restricted.AllowedDevicePairs = []string{"::1212121212@s.whatsapp.net"}
+	require.False(t, check(ctx, &restricted, "", inboxDevA, inboxChatA1))
+	granted := *userA
+	granted.AllowedDevicePairs = []string{"::" + inboxDevA}
+	require.True(t, check(ctx, &granted, "", inboxDevA, inboxChatA1))
 }
 
 func TestPresenceCheckerRemote(t *testing.T) {

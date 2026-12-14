@@ -536,3 +536,110 @@ func TestInboxChatsTabsHTTP(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, status, "%s body: %v", path, body)
 	}
 }
+
+// Grant parity PR-A over HTTP (owner chose full filtering): a user
+// restricted to acct A lists only acct-A chats (rows + total +
+// tab_counts + accounts) and gets 403 DEVICE_FORBIDDEN with Lite's
+// Arabic message reading acct-B messages; empty grant is
+// unrestricted; cross-tenant stays 404 NOT_FOUND.
+func TestInboxGrantParityHTTP(t *testing.T) {
+	st := openTestStore(t)
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := chatstorage.NewStorageRepository(db)
+	require.NoError(t, repo.InitializeSchema())
+
+	const (
+		devB  = "1212121212@s.whatsapp.net"
+		chatB = "8888888888@s.whatsapp.net"
+	)
+	fake := newHandlerFakeDevices()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, seed := range []struct{ dev, jid, name string }{
+		{hInboxDevA, hInboxChatA1, "Alice"},
+		{devB, chatB, "BravoSecret"},
+	} {
+		require.NoError(t, repo.StoreChat(&domainChatStorage.Chat{
+			DeviceID: seed.dev, JID: seed.jid, Name: seed.name,
+			LastMessageTime: now.Add(-time.Hour), CreatedAt: now, UpdatedAt: now,
+		}))
+		require.NoError(t, repo.StoreMessage(&domainChatStorage.Message{
+			ID: "m-" + seed.jid, ChatJID: seed.jid, DeviceID: seed.dev, Sender: seed.jid,
+			Content: "hello " + seed.name, Timestamp: now.Add(-time.Hour),
+			CreatedAt: now, UpdatedAt: now,
+		}))
+	}
+	devA, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
+	require.NoError(t, err)
+	fake.setLoggedIn(devA.ID, hInboxDevA, "1111111111")
+	devBSlot, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-b2"})
+	require.NoError(t, err)
+	fake.setLoggedIn(devBSlot.ID, devB, "1212121212")
+
+	app := testInboxApp(t, st, fake, repo)
+	tokenA := mustTenantAdmin(t, app, st, 0, "grant-a")
+	tokenB := mustTenantAdmin(t, app, st, 0, "grant-b")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantA, "Line A"))
+	require.NoError(t, st.MapDevice(ctx, devB, tenantA, "Line B2"))
+
+	restricted := mustLimitedToken(t, app, st, tokenA, "Grant Chats", "grant-chats",
+		[]string{"chats:read", "chats:view_all"})
+	restrictTokenToDevices(t, st, restricted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: hInboxDevA})
+
+	// List: only acct A — row, total, tab_counts, accounts.
+	status, body, _ := doReq(t, app, "GET", "/api/unified/chats?limit=100", nil, restricted)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	data, _ := results["data"].([]any)
+	require.Len(t, data, 1)
+	require.Equal(t, hInboxChatA1, data[0].(map[string]any)["jid"])
+	require.Equal(t, float64(1), results["total"])
+	tabCounts, _ := results["tab_counts"].(map[string]any)
+	require.Equal(t, float64(1), tabCounts["all"])
+	accounts, _ := results["accounts"].([]any)
+	require.Len(t, accounts, 1)
+	require.Equal(t, hInboxDevA, accounts[0].(map[string]any)["id"])
+
+	// Search for the ungranted chat: nothing.
+	status, body, _ = doReq(t, app, "GET", "/api/unified/chats?limit=100&search=BravoSecret", nil, restricted)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Empty(t, results["data"])
+	require.Equal(t, float64(0), results["total"])
+
+	// Messages on the ungranted device: 403 DEVICE_FORBIDDEN + Arabic.
+	status, body, _ = doReq(t, app, "GET",
+		"/api/unified/chats/"+devB+"/"+chatB+"/messages?limit=50", nil, restricted)
+	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
+	require.Equal(t, "DEVICE_FORBIDDEN", body["code"])
+	require.Equal(t, "غير مصرح لك بالوصول إلى حساب واتساب هذا", body["message"])
+
+	// Messages on the granted device: 200.
+	status, body, _ = doReq(t, app, "GET",
+		"/api/unified/chats/"+hInboxDevA+"/"+hInboxChatA1+"/messages?limit=50", nil, restricted)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+
+	// Empty grant = unrestricted: both accounts listed, acct-B read OK.
+	unrestricted := mustLimitedToken(t, app, st, tokenA, "Grant None", "grant-none",
+		[]string{"chats:read", "chats:view_all"})
+	status, body, _ = doReq(t, app, "GET", "/api/unified/chats?limit=100", nil, unrestricted)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, float64(2), results["total"])
+	status, _, _ = doReq(t, app, "GET",
+		"/api/unified/chats/"+devB+"/"+chatB+"/messages?limit=50", nil, unrestricted)
+	require.Equal(t, http.StatusOK, status)
+
+	// Cross-tenant restricted admin: 404 NOT_FOUND, never 403.
+	restrictTokenToDevices(t, st, tokenB,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "1313131313@s.whatsapp.net"})
+	status, body, _ = doReq(t, app, "GET",
+		"/api/unified/chats/"+devB+"/"+chatB+"/messages?limit=50", nil, tokenB)
+	require.Equal(t, http.StatusNotFound, status, "body: %v", body)
+	require.Equal(t, "NOT_FOUND", body["code"])
+}

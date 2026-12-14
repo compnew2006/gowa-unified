@@ -19,6 +19,12 @@ import (
 // (fail-closed); the platform super-admin owns no tenant's devices and
 // is denied outright.
 //
+// Grant parity: presence on a device outside the user's device
+// grant is denied outright (empty grant = unrestricted, bare grant
+// = any connection, no supervisor bypass) — a restricted agent
+// must not join, or learn the viewers of, an ungranted account's
+// chat room. Checked on the resolved pair, after tenancy.
+//
 // S9: presence is also gated like chat content (contentAccessDecision,
 // the L-31 predicate). CHAT_VIEWING both announces the viewer to the
 // room and returns the room's viewer names, so an agent must not join
@@ -42,6 +48,12 @@ func NewPresenceChecker(devices *DeviceService, inbox *InboxService) ws.Presence
 		target, err := devices.ResolveDevice(tctx, deviceID, strings.TrimSpace(connectionID))
 		if err != nil {
 			return false
+		}
+		if len(user.AllowedDevicePairs) > 0 {
+			su := &store.SessionUser{AllowedDevicePairs: user.AllowedDevicePairs}
+			if !deviceGrantAllows(su, target.ConnectionID, target.StorageID) {
+				return false
+			}
 		}
 		if target.Embedded {
 			if inbox.VerifyEmbeddedChat(tctx, target.StorageID, chatJID) != nil {
