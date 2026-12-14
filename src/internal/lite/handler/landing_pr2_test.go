@@ -197,7 +197,8 @@ func TestPublicSignupHappyIsolationAndNoSuperAdmin(t *testing.T) {
 		"expiry = now + snapshot duration_days")
 
 	// Store truth: snapshot plan frozen from trial settings, admin
-	// tenant-scoped with unverified email, super-admin count unmoved.
+	// tenant-scoped, super-admin count unmoved. F-12: the email in
+	// the signup body is ignored — nothing is stored.
 	tenantRow, err := st.GetTenant(ctx, tenantID)
 	require.NoError(t, err)
 	snap, err := st.GetPlan(ctx, tenantRow.PlanID)
@@ -210,8 +211,8 @@ func TestPublicSignupHappyIsolationAndNoSuperAdmin(t *testing.T) {
 	require.Equal(t, int64(1<<30), snap.StorageQuotaBytes)
 	adminRow, err := st.GetUserByUsername(ctx, "acme-admin")
 	require.NoError(t, err)
-	require.Equal(t, "acme-admin@example.com", adminRow.Email)
-	require.False(t, adminRow.EmailVerified, "email stored unverified (D-L6)")
+	require.Empty(t, adminRow.Email, "F-12: signup email is not collected or stored")
+	require.False(t, adminRow.EmailVerified)
 	require.NotNil(t, adminRow.TenantID)
 	require.Equal(t, tenantID, *adminRow.TenantID)
 	nSuper, err := st.CountSuperAdmins(ctx)
@@ -277,7 +278,6 @@ func TestPublicSignupValidationAndDuplicateAtomicity(t *testing.T) {
 		"bad username":   func(b map[string]any) { b["username"] = "x!" },
 		"short tenant":   func(b map[string]any) { b["tenant_name"] = "x" },
 		"missing tenant": func(b map[string]any) { b["tenant_name"] = "" },
-		"bad email":      func(b map[string]any) { b["email"] = "not-an-email" },
 	} {
 		body := signupBody("valid-admin")
 		mutate(body)

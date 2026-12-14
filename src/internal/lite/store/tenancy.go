@@ -103,11 +103,11 @@ type User struct {
 	RoleID       *int64
 	PasswordHash string
 	IsActive     bool
-	// Email is the optional contact email collected at public signup
-	// (migration 017, spec D-L6); "" when none was given. It is not a
-	// login identifier and is not unique. EmailVerified stays false:
-	// PR2 stores the email unverified and no verification flow exists
-	// yet (optional/default-off, no guaranteed SMTP).
+	// Email/EmailVerified are legacy (migration 017): signup stopped
+	// collecting an email in F-12 (stored unverified, never used —
+	// no mail sender), so new users always have ""/false. The
+	// columns stay so pre-F-12 rows keep their data; nothing reads
+	// these fields for auth or recovery.
 	Email         string
 	EmailVerified bool
 	CreatedAt     time.Time
@@ -408,8 +408,9 @@ func (s *Store) CreateTenantWithAdmin(ctx context.Context, t *Tenant, admin *Use
 // so this path can never mint a super-admin — the DB CHECK backs
 // that), and a duplicate username fails the whole transaction, so
 // no partial tenant (or, in signup, snapshot plan) is left behind.
-// admin.Email is stored as given with email_verified = 0 (PR2:
-// collected unverified); "" stores NULL.
+// F-12: email is no longer collected at signup (it was stored
+// unverified and never used), so new admins store NULL; the
+// migration-017 columns stay for rows created before the removal.
 func insertTenantWithAdminTx(ctx context.Context, tx *sql.Tx, t *Tenant, admin *User) error {
 	if t.ID == "" {
 		t.ID = newID("tnt")
@@ -426,12 +427,11 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 	}
 	admin.TenantID = &t.ID
 	admin.CreatedAt = now
-	admin.EmailVerified = false
 	res, err := tx.ExecContext(ctx, `
-INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, email, email_verified, created_at)
-VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?, 0, ?)`,
+INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
+VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 		admin.TenantID, admin.Username, admin.DisplayName, admin.Role, admin.Role,
-		admin.PasswordHash, boolInt(admin.IsActive), toNullString(admin.Email), unix(now))
+		admin.PasswordHash, boolInt(admin.IsActive), unix(now))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return ErrUsernameTaken

@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"strconv"
+
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/gofiber/fiber/v3"
@@ -309,5 +311,32 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			out = append(out, toUserResponse(u))
 		}
 		return c.JSON(fiber.Map{"users": out})
+	})
+
+	// Super-admin recovery (F-12): reset a tenant ADMIN's password.
+	// All of that admin's sessions are revoked in the same
+	// transaction; a non-admin or another tenant's user is a 404.
+	// Rate-limited per actor + IP (429 RATE_LIMITED).
+	admin.Post("/tenants/:id/users/:userId/reset-password", func(c fiber.Ctx) error {
+		var req struct {
+			NewPassword string `json:"new_password"`
+		}
+		if err := decodeJSON(c, &req); err != nil {
+			return err
+		}
+		userID, err := strconv.ParseInt(c.Params("userId"), 10, 64)
+		if err != nil {
+			return writeError(c, store.ErrNotFound)
+		}
+		actor := service.SessionUserFromLocals(c)
+		revoked, err := tenants.ResetTenantAdminPassword(c.Context(), actor.User.ID,
+			c.Params("id"), userID, req.NewPassword, c.IP())
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "password reset",
+			"results": fiber.Map{"revokedCount": revoked},
+		})
 	})
 }

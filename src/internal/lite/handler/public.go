@@ -114,7 +114,10 @@ func RegisterPublicRoutes(r fiber.Router, svc *service.PublicService) {
 			Username    string `json:"username"`
 			Password    string `json:"password"`
 			DisplayName string `json:"display_name"`
-			Email       string `json:"email"`
+			// F-12: no email field — signup no longer collects one
+			// (it was stored unverified and never used; there is no
+			// mail sender). A client still sending email is ignored
+			// like any other extra field.
 		}
 		if err := decodeJSON(c, &req); err != nil {
 			return err
@@ -122,7 +125,6 @@ func RegisterPublicRoutes(r fiber.Router, svc *service.PublicService) {
 		res, err := svc.Signup(c.Context(), service.SignupInput{
 			TenantName: req.TenantName, Username: req.Username,
 			Password: req.Password, DisplayName: req.DisplayName,
-			Email: req.Email,
 		}, c.IP())
 		if err != nil {
 			return writeError(c, err)
