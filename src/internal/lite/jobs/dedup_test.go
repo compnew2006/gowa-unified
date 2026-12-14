@@ -413,3 +413,18 @@ func TestDedupDynamicReArmsWhenTenantCreated(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	require.False(t, sameFile(t, a, c), "two tenants: dynamic job must pause")
 }
+
+// F-17: dedup pausing (second tenant) is an announced state, and
+// PausedReason reports it instead of silence.
+func TestDedupPausedReasonAnnounced(t *testing.T) {
+	st, _ := openDedupStore(t, "one", "two")
+	job := jobs.NewDynamicDedupJob(st, t.TempDir(),
+		jobs.WithDedupInterval(10*time.Millisecond),
+		jobs.WithDedupStartupDelay(time.Millisecond))
+	stop := job.Start(context.Background())
+	defer stop()
+	require.Eventually(t, func() bool {
+		return job.PausedReason() != ""
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Contains(t, job.PausedReason(), "exactly one tenant")
+}

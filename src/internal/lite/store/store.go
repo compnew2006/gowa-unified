@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ui"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
 )
 
@@ -78,6 +79,19 @@ func (s *Store) Close() error {
 // path — the key is never silently regenerated (that would orphan
 // every stored secret) and an existing key file is never overwritten.
 func OpenLiteDB(path string) (*Store, error) {
+	st, err := openLiteDB(path)
+	// F-17: record availability where the UI handler can see it —
+	// a failed open must announce itself (degraded page + loud log),
+	// not leave a working-looking shell over a dead /api.
+	if err != nil {
+		ui.MarkLiteUnavailable(err.Error())
+	} else {
+		ui.MarkLiteAvailable()
+	}
+	return st, err
+}
+
+func openLiteDB(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultLiteDBPath()
 	}

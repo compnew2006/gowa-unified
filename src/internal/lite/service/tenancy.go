@@ -15,6 +15,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -136,6 +137,17 @@ type TenantService struct {
 	// shrink it.
 	resetLimiter       *attemptLimiter
 	passwordResetLimit int
+	// mediaGuardFailOpen counts GuardMediaDownload decisions that
+	// allowed a download because a check errored (F-17): fail-open
+	// must be countable, not just a log line nobody aggregates.
+	mediaGuardFailOpen atomic.Int64
+}
+
+// MediaGuardFailOpenCount is the number of media downloads allowed
+// by a guard error since boot (F-17). Zero in healthy operation; a
+// rising count means quota/expiry enforcement is degraded.
+func (s *TenantService) MediaGuardFailOpenCount() int64 {
+	return s.mediaGuardFailOpen.Load()
 }
 
 // NewTenantService builds a TenantService over a Lite store.
@@ -421,7 +433,8 @@ func (s *TenantService) GuardMediaDownload(ctx context.Context, deviceID string,
 		return nil
 	}
 	if err != nil {
-		log.Printf("lite disk quota: device %s tenant lookup failed, allowing download: %v", deviceID, err)
+		n := s.mediaGuardFailOpen.Add(1)
+		log.Printf("lite disk quota: device %s tenant lookup failed, allowing download (fail-open #%d): %v", deviceID, n, err)
 		return nil
 	}
 	// F-9 full stop: an expired tenant downloads no inbound media.
@@ -433,7 +446,8 @@ func (s *TenantService) GuardMediaDownload(ctx context.Context, deviceID string,
 			log.Printf("lite expiry: skipping %d-byte download for expired tenant (device %s)", sizeBytes, deviceID)
 			return expErr
 		}
-		log.Printf("lite expiry: tenant check for device %s failed, allowing download: %v", deviceID, err)
+		n := s.mediaGuardFailOpen.Add(1)
+		log.Printf("lite expiry: tenant check for device %s failed, allowing download (fail-open #%d): %v", deviceID, n, err)
 		return nil
 	}
 	err = s.CheckDiskQuota(ctx, tenantID, sizeBytes)
@@ -446,7 +460,8 @@ func (s *TenantService) GuardMediaDownload(ctx context.Context, deviceID string,
 			sizeBytes, tenantID, deviceID, qErr)
 		return qErr
 	}
-	log.Printf("lite disk quota: check for tenant %s failed, allowing download: %v", tenantID, err)
+	n := s.mediaGuardFailOpen.Add(1)
+	log.Printf("lite disk quota: check for tenant %s failed, allowing download (fail-open #%d): %v", tenantID, n, err)
 	return nil
 }
 
