@@ -229,7 +229,11 @@ func scheduleDefinitivelyNotFound(err error) bool {
 // scheduleCreatorStillGranted reports whether the schedule's
 // creator may still use its device: the creator must exist, be
 // active, belong to the row's tenant (or be the super-admin), and
-// hold a grant covering the resolved pair. Resolution failure
+// hold a grant covering the resolved pair. A grant-load failure
+// counts as NOT granted (F-5 fail-closed: an unreadable grant must
+// never read as the empty, unrestricted one — the sweep then tries
+// to cancel, and if device resolution is down too the row is kept
+// and retried next round). Device-resolution failure alone still
 // counts as granted (fail-safe: never cancel on a transient
 // lookup error — the next sweep re-checks).
 func (s *ScheduleService) scheduleCreatorStillGranted(ctx context.Context, row store.ScheduleOwnershipRow) bool {
@@ -247,7 +251,10 @@ func (s *ScheduleService) scheduleCreatorStillGranted(ctx context.Context, row s
 	}
 	su, err := s.st.SessionUserForUser(ctx, creator)
 	if err != nil {
-		return true
+		// F-5 fail-closed: the creator's grant (or role) could not
+		// be loaded, so authorization is unproven — never treat it
+		// as the empty, unrestricted grant.
+		return false
 	}
 	if len(su.AllowedDevicePairs) == 0 {
 		return true // unrestricted: no resolution needed

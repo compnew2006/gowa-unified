@@ -510,6 +510,43 @@ func (s *Store) DeleteTenant(ctx context.Context, id string) error {
 // assigning a custom role) is used as-is; otherwise role_id resolves
 // from the legacy role column's system role (admin/agent).
 func (s *Store) CreateUser(ctx context.Context, u *User) (*User, error) {
+	var created *User
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		created, err = insertUserTx(ctx, tx, u)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+// CreateUserWithDeviceAccess inserts a tenant user and its device
+// grant in ONE transaction (F-5): if the grant write fails, no user
+// row survives — a half-created user with an empty (unrestricted)
+// grant must never exist. pairs is the complete allow-list (nil or
+// empty = unrestricted, as everywhere else).
+func (s *Store) CreateUserWithDeviceAccess(ctx context.Context, u *User, pairs []DeviceAccessPair) (*User, error) {
+	if u.TenantID == nil {
+		return nil, fmt.Errorf("lite store: user %q needs a tenant_id to hold a device grant", u.Username)
+	}
+	var created *User
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		created, err = insertUserTx(ctx, tx, u)
+		if err != nil {
+			return err
+		}
+		return setUserDeviceAccessTx(ctx, tx, *u.TenantID, created.ID, pairs)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func insertUserTx(ctx context.Context, tx *sql.Tx, u *User) (*User, error) {
 	if u.TenantID == nil && u.Role != "super_admin" {
 		return nil, fmt.Errorf("lite store: user %q needs a tenant_id (only super_admin may have none)", u.Username)
 	}
@@ -517,13 +554,13 @@ func (s *Store) CreateUser(ctx context.Context, u *User) (*User, error) {
 	var res sql.Result
 	var err error
 	if u.RoleID != nil {
-		res, err = s.db.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			nullableString(u.TenantID), u.Username, u.DisplayName, u.Role, *u.RoleID,
 			u.PasswordHash, boolInt(u.IsActive), unix(u.CreatedAt))
 	} else {
-		res, err = s.db.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 INSERT INTO users (tenant_id, username, display_name, role, role_id, password_hash, is_active, created_at)
 VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 			nullableString(u.TenantID), u.Username, u.DisplayName, u.Role, u.Role,
@@ -542,10 +579,11 @@ VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 	u.ID = id
 	if u.RoleID == nil && u.Role != "super_admin" {
 		var roleID int64
-		if err := s.db.QueryRowContext(ctx,
-			"SELECT id FROM roles WHERE slug = ?", u.Role).Scan(&roleID); err == nil {
-			u.RoleID = &roleID
+		if err := tx.QueryRowContext(ctx,
+			"SELECT id FROM roles WHERE slug = ?", u.Role).Scan(&roleID); err != nil {
+			return nil, fmt.Errorf("lite store: resolve role for new user: %w", err)
 		}
+		u.RoleID = &roleID
 	}
 	return u, nil
 }
@@ -554,9 +592,67 @@ VALUES (?, ?, ?, ?, (SELECT id FROM roles WHERE slug = ?), ?, ?, ?)`,
 // service resolves "keep current" for unset fields before calling).
 // Unknown id or another tenant's user → ErrNotFound. Sessions are NOT
 // revoked here — the service revokes them when the password, role, or
-// device access changed or the user was deactivated (Lite Task 1.1/S4).
+// device access changed or the user was deactivated (Lite Task 1.1/S4);
+// the user-edit path goes through UpdateUserAtomic so the row, the
+// grant, and the revocation commit together (F-5).
 func (s *Store) UpdateUser(ctx context.Context, tenantID string, id int64, u *User) (*User, error) {
-	res, err := s.db.ExecContext(ctx, `
+	var updated *User
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		updated, err = updateUserTx(ctx, tx, tenantID, id, u)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// UserUpdateAtomic bundles one user edit: the full-row user update,
+// an optional device-grant replacement, and an optional revocation
+// of every session of the user. UpdateUserAtomic applies all of it
+// in a single transaction (F-5).
+type UserUpdateAtomic struct {
+	User           *User
+	Pairs          []DeviceAccessPair // complete new allow-list, when ReplaceGrants
+	ReplaceGrants  bool
+	RevokeSessions bool
+}
+
+// UpdateUserAtomic applies a user edit atomically (F-5): user row +
+// grant replacement + session revocation commit together or not at
+// all. A failure at any step — including the revocation — rolls the
+// whole edit back, so e.g. a password change can never land while
+// the old sessions stay live, and a grant change can never land
+// without its revocation (or vice versa).
+func (s *Store) UpdateUserAtomic(ctx context.Context, tenantID string, id int64, upd UserUpdateAtomic) (*User, error) {
+	var updated *User
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		updated, err = updateUserTx(ctx, tx, tenantID, id, upd.User)
+		if err != nil {
+			return err
+		}
+		if upd.ReplaceGrants {
+			if err := setUserDeviceAccessTx(ctx, tx, tenantID, id, upd.Pairs); err != nil {
+				return err
+			}
+		}
+		if upd.RevokeSessions {
+			if _, err := deleteAllSessions(ctx, tx, id, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func updateUserTx(ctx context.Context, tx *sql.Tx, tenantID string, id int64, u *User) (*User, error) {
+	res, err := tx.ExecContext(ctx, `
 UPDATE users
 SET display_name = ?, role = ?, role_id = ?, password_hash = ?, is_active = ?
 WHERE id = ? AND tenant_id = ?`,
@@ -567,7 +663,8 @@ WHERE id = ? AND tenant_id = ?`,
 	if err := expectOneRow(res, "user"); err != nil {
 		return nil, err
 	}
-	return s.GetUserByIDScoped(ctx, tenantID, id)
+	return scanUser(tx.QueryRowContext(ctx,
+		"SELECT "+userColumns+" FROM users WHERE id = ? AND tenant_id = ?", id, tenantID))
 }
 
 // DeleteUser deletes a tenant-scoped user. Sessions, preferences, and

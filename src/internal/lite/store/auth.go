@@ -227,11 +227,16 @@ func (s *Store) SessionUserForUser(ctx context.Context, user *User) (*SessionUse
 			return nil, err
 		}
 	}
-	if ids, pairs, err := s.GetUserDeviceAccess(ctx, user.ID); err == nil {
-		su.AllowedDeviceIDs, su.AllowedDevicePairs = ids, pairs
-	} else {
-		su.AllowedDeviceIDs, su.AllowedDevicePairs = []string{}, []string{}
+	// Fail closed (F-5): an empty grant means unrestricted, so a
+	// grant read error must never degrade to an empty allow-list.
+	// Propagate it — every caller (session validation, WS resolver,
+	// user listing, assignment/schedule checks) refuses on error
+	// rather than treating the user as unrestricted.
+	ids, pairs, err := s.GetUserDeviceAccess(ctx, user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("lite store: load device grant: %w", err)
 	}
+	su.AllowedDeviceIDs, su.AllowedDevicePairs = ids, pairs
 	if theme, lang, err := s.GetUserPreferences(ctx, user.ID); err == nil {
 		su.Theme, su.Language = theme, lang
 	}
@@ -283,13 +288,20 @@ func (s *Store) DeleteSession(ctx context.Context, rawToken string) error {
 // tenant's logout-everywhere can never touch another tenant's sessions
 // (spec D16/R-T4).
 func (s *Store) DeleteAllSessionsForUser(ctx context.Context, userID int64, keepTokenHash string) (int64, error) {
+	return deleteAllSessions(ctx, s.db, userID, keepTokenHash)
+}
+
+// deleteAllSessions is DeleteAllSessionsForUser over any executor, so
+// the atomic user update (UpdateUserAtomic) revokes sessions inside
+// the same transaction as the user row and grant writes (F-5).
+func deleteAllSessions(ctx context.Context, db execer, userID int64, keepTokenHash string) (int64, error) {
 	var res sql.Result
 	var err error
 	if keepTokenHash == "" {
-		res, err = s.db.ExecContext(ctx,
+		res, err = db.ExecContext(ctx,
 			"DELETE FROM sessions WHERE user_id = ?", userID)
 	} else {
-		res, err = s.db.ExecContext(ctx,
+		res, err = db.ExecContext(ctx,
 			"DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", userID, keepTokenHash)
 	}
 	if err != nil {

@@ -301,7 +301,9 @@ func TestScheduleFireGuardCancelsAfterGrantRevoked(t *testing.T) {
 		[]store.DeviceAccessPair{{DeviceID: "9999999999@s.whatsapp.net"}}))
 	n, err = env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 1, n)
+	// The constructor's background 15s sweep may cancel first; the
+	// status + ownership assertions below are the proof either way.
+	require.Contains(t, []int{0, 1}, n)
 	cur, err := env.backend.Get(env.ctx, "dev-fire", created.ScheduleID)
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", cur.Status)
@@ -309,6 +311,42 @@ func TestScheduleFireGuardCancelsAfterGrantRevoked(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "active", cur.Status)
 	_, err = env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-fire")
+	require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped after cancel")
+}
+
+// Fire guard vs grant-load failure (F-5): when the creator's grant
+// cannot be loaded at all, authorization is unproven — the sweep
+// must fail closed and cancel, never read the error as the empty
+// (unrestricted) grant and let the schedule fire.
+func TestScheduleFireGuardCancelsOnGrantLoadFailure(t *testing.T) {
+	env := newScheduleTestEnv(t, "fire-grantload")
+	agent := env.addAgent(t, "fire-grantload-agent")
+	agentSU := env.agentUser(t, agent.ID)
+
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-fire-grantload", "", futureInput("628123456789", "fire me"), nil)
+	require.NoError(t, err)
+
+	// Break the grant table: SessionUserForUser now errors.
+	_, err = env.st.ExecForTest(context.Background(),
+		"ALTER TABLE user_device_access RENAME TO user_device_access_bak")
+	require.NoError(t, err)
+	defer func() {
+		_, _ = env.st.ExecForTest(context.Background(),
+			"ALTER TABLE user_device_access_bak RENAME TO user_device_access")
+	}()
+
+	n, err := env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
+	require.NoError(t, err)
+	// The constructor's background 15s sweep may cancel first
+	// (CI flake on PR #145: log showed it cancelling, manual sweep
+	// then counted 0). Either way the schedule must end cancelled
+	// with its ownership row dropped — under the old fail-open code
+	// nothing ever cancels it.
+	require.Contains(t, []int{0, 1}, n)
+	cur, err := env.backend.Get(env.ctx, "dev-fire-grantload", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cur.Status, "unreadable grant fails closed: schedule cancelled")
+	_, err = env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-fire-grantload")
 	require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped after cancel")
 }
 

@@ -133,14 +133,12 @@ func (s *UserService) CreateUser(ctx context.Context, caller *store.SessionUser,
 		PasswordHash: hash,
 		IsActive:     true,
 	}
-	created, err := s.st.CreateUser(ctx, user)
+	// User row + device grant in one transaction (F-5): a grant
+	// write failure must not leave a created user behind holding
+	// the empty (unrestricted) grant.
+	created, err := s.st.CreateUserWithDeviceAccess(ctx, user, pairs)
 	if err != nil {
 		return nil, err
-	}
-	if pairs != nil {
-		if err := s.st.SetUserDeviceAccess(ctx, tenantID, created.ID, pairs); err != nil {
-			return nil, err
-		}
 	}
 	return s.st.SessionUserForUser(ctx, created)
 }
@@ -216,20 +214,20 @@ func (s *UserService) UpdateUser(ctx context.Context, caller *store.SessionUser,
 			return nil, err
 		}
 	}
-	updated, err := s.st.UpdateUser(ctx, tenantID, id, &next)
+	changedDevices = input.AllowedDeviceIDs != nil
+	// User row + grant replacement + session revocation in one
+	// transaction (F-5): any step failing rolls the whole edit
+	// back — a password/role/device/deactivation change can never
+	// land while the target's old sessions stay live, and a failed
+	// revocation can never leave a half-applied edit behind.
+	updated, err := s.st.UpdateUserAtomic(ctx, tenantID, id, store.UserUpdateAtomic{
+		User:           &next,
+		Pairs:          pairs,
+		ReplaceGrants:  changedDevices,
+		RevokeSessions: changedRole || changedPassword || changedDevices || changedActive,
+	})
 	if err != nil {
 		return nil, err
-	}
-	if input.AllowedDeviceIDs != nil {
-		if err := s.st.SetUserDeviceAccess(ctx, tenantID, id, pairs); err != nil {
-			return nil, err
-		}
-		changedDevices = true
-	}
-	if changedRole || changedPassword || changedDevices || changedActive {
-		if _, err := s.st.DeleteAllSessionsForUser(ctx, id, ""); err != nil {
-			return nil, err
-		}
 	}
 	return s.st.SessionUserForUser(ctx, updated)
 }
