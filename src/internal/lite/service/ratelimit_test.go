@@ -347,3 +347,50 @@ func TestAttemptLimiterPruneThrottled(t *testing.T) {
 	require.NoError(t, err)
 	require.Less(t, len(limiter.entries), 100)
 }
+
+// F-16: the limiter map has a hard cap — spraying distinct keys in
+// one window cannot grow it without bound; existing keys keep
+// counting and expired entries free space again.
+func TestAttemptLimiterHardCap(t *testing.T) {
+	limiter := newAttemptLimiter(time.Minute)
+	limiter.maxEntries = 4
+	now := time.Now()
+	limiter.now = func() time.Time { return now }
+	for i := range 4 {
+		_, err := limiter.reserve([]limitKey{{key: fmt.Sprintf("k-%d", i), limit: 10}})
+		require.NoError(t, err)
+	}
+	_, err := limiter.reserve([]limitKey{{key: "one-too-many", limit: 10}})
+	var rateErr *RateLimitError
+	require.ErrorAs(t, err, &rateErr)
+	// An existing key still reserves.
+	_, err = limiter.reserve([]limitKey{{key: "k-0", limit: 10}})
+	require.NoError(t, err)
+	// After the window rolls, expired entries are force-pruned and
+	// new keys fit again.
+	now = now.Add(2 * time.Minute)
+	_, err = limiter.reserve([]limitKey{{key: "fresh", limit: 10}})
+	require.NoError(t, err)
+}
+
+// F-16: outstanding WS tickets are capped per session.
+func TestWsTicketCapPerSession(t *testing.T) {
+	auth, _ := openRateLimitService(t)
+	ctx := context.Background()
+	token, su, err := auth.Login(ctx, "limit-user", "password123", "")
+	require.NoError(t, err)
+	for range maxWsTicketsPerSession {
+		_, err := auth.IssueWsTicket(ctx, su.User.ID, token)
+		require.NoError(t, err)
+	}
+	_, err = auth.IssueWsTicket(ctx, su.User.ID, token)
+	var rateErr *RateLimitError
+	require.ErrorAs(t, err, &rateErr)
+}
+
+// F-16: pagination offset clamps instead of defeating collection caps.
+func TestClampOffset(t *testing.T) {
+	require.Equal(t, 0, clampOffset(-5))
+	require.Equal(t, 10, clampOffset(10))
+	require.Equal(t, maxListOffset, clampOffset(1_000_000_000))
+}

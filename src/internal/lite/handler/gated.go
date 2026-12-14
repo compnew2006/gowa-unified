@@ -51,11 +51,14 @@ func (g *gatedRouter) declare(method, path string, handler any, handlers []any) 
 	if !ok || gate.Kind == service.GateUndeclared {
 		panic(fmt.Sprintf("lite handler: route %s %s has no declared gate in service routeGateTable (F-14 default-deny)", method, pattern))
 	}
+	// F-16: every Lite route also carries its per-route body cap
+	// (bodylimit.go), after the gate so auth semantics answer first.
+	limit := bodyLimitFor(pattern)
 	switch gate.Kind {
 	case service.GateTenant, service.GatePermission, service.GateSuperAdmin:
-		return service.GateMiddleware(gate), append([]any{handler}, handlers...)
+		return service.GateMiddleware(gate), append([]any{limit, handler}, handlers...)
 	default:
-		return handler, handlers
+		return limit, append([]any{handler}, handlers...)
 	}
 }
 

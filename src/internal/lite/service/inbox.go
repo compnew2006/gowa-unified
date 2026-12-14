@@ -441,6 +441,29 @@ func clampChatLimit(limit int) int {
 	return limit
 }
 
+// maxListOffset caps pagination depth (F-16). ListChats collection
+// is capped per device at max(1000, limit+offset), so an unbounded
+// offset (e.g. 10^9) defeated the collection cap and forced
+// unbounded enrichment memory; message offsets scan in SQL. 10k is
+// far past any real paging depth (100 pages of chats) and bounds
+// the worst case. Past it the offset clamps — the page is empty or
+// the deepest page, never an error the UI cannot render. Measured
+// 2026-12-14 (50k chats, one device): offset 0 ≈ 0.5s (the honest
+// full-scan counts), offset 9900 ≈ 2.4s, offset 49000 ≈ 9s — deep
+// paging is enrichment-bound, so the cap sits at 10k (100 pages);
+// search/filters are the way to reach deeper chats.
+const maxListOffset = 10000
+
+func clampOffset(offset int) int {
+	if offset < 0 {
+		return 0
+	}
+	if offset > maxListOffset {
+		return maxListOffset
+	}
+	return offset
+}
+
 // ListChats returns the unified chat list across the caller's devices:
 // embedded chats from the chat-storage repo, remote chats from each
 // enabled gateway (device-scoped by header). A down gateway
@@ -518,10 +541,7 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		userCreated = user.User.CreatedAt
 	}
 	limit := clampChatLimit(q.Limit)
-	offset := q.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	offset := clampOffset(q.Offset)
 	// Validate tab/assigned_to up front (Lite parseUnifiedChatsQuery
 	// 400s on unknown values; silently emptying the list hid S1).
 	tab := strings.ToLower(strings.TrimSpace(q.Tab))
@@ -1234,9 +1254,7 @@ func (s *InboxService) ListMessages(ctx context.Context, userID int64, deviceID,
 	if limit > 100 {
 		limit = 100
 	}
-	if offset < 0 {
-		offset = 0
-	}
+	offset = clampOffset(offset)
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err
@@ -1260,9 +1278,7 @@ func (s *InboxService) ListMessagesForUser(ctx context.Context, user *store.Sess
 	if limit > 100 {
 		limit = 100
 	}
-	if offset < 0 {
-		offset = 0
-	}
+	offset = clampOffset(offset)
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err

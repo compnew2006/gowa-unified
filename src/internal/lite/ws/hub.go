@@ -145,6 +145,7 @@ type Broadcaster interface {
 type wsConn interface {
 	WriteMessage(messageType int, data []byte) error
 	SetWriteDeadline(t time.Time) error
+	SetReadLimit(limit int64)
 	Close() error
 }
 
@@ -166,6 +167,17 @@ const (
 	// socket within one interval. 30s keeps the per-connection
 	// session+tenant lookups negligible against a local SQLite DB.
 	defaultRevalidateInterval = 30 * time.Second
+	// F-16 resource bounds. Client→server frames are presence only
+	// (three codes + ids, well under 1 KiB), so a 64 KiB read limit
+	// is generous headroom that still stops one socket forcing an
+	// unbounded allocation. Connection caps: 32 sockets per user
+	// (tabs/devices/reconnect storms) and 4096 per process — past
+	// either, new upgrades are refused (503 before upgrade when the
+	// pre-check sees it; serveConn re-checks under the hub lock and
+	// closes, so racing upgrades cannot overshoot).
+	defaultReadLimit      = 64 << 10
+	defaultMaxConns       = 4096
+	defaultMaxConnsPerUsr = 32
 )
 
 // Hub is the Lite WS hub: ticket-authenticated, tenant-scoped,
@@ -184,6 +196,10 @@ type Hub struct {
 	// RevalidateInterval is the L-11 session revalidation period
 	// (staleness bound for revocation on an open socket).
 	RevalidateInterval time.Duration
+	// MaxConns / MaxConnsPerUser are the F-16 connection caps
+	// (defaults above; tests shrink them).
+	MaxConns        int
+	MaxConnsPerUser int
 	// PresenceChecker authorizes presence frames; nil denies all.
 	PresenceChecker PresenceChecker
 	// ContentFilter drops ungranted-device frames and redacts
@@ -224,6 +240,8 @@ func NewHub(consume TicketConsumer, resolve UserResolver, status StatusProvider)
 		ViewerTTL:             defaultViewerTTL,
 		PresenceSweepInterval: defaultPresenceSweepInterval,
 		RevalidateInterval:    defaultRevalidateInterval,
+		MaxConns:              defaultMaxConns,
+		MaxConnsPerUser:       defaultMaxConnsPerUsr,
 		clients:               make(map[*client]struct{}),
 		viewers:               make(map[presenceKey]map[*client]viewer),
 		stopCh:                make(chan struct{}),
@@ -291,15 +309,51 @@ func (h *Hub) Handler() fiber.Handler {
 				"code": "UNAUTHORIZED", "message": "session revoked",
 			})
 		}
+		// F-16: refuse past the connection caps before upgrading
+		// (serveConn re-checks under the lock; this pre-check keeps
+		// the common refusal a clean 503 instead of a dropped socket).
+		if !h.admits(user.ID) {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"code": "TOO_MANY_CONNECTIONS", "message": "too many live connections, retry shortly",
+			})
+		}
 		return websocket.New(func(conn *websocket.Conn) {
 			h.serveConn(conn, user, check)
 		})(c)
 	}
 }
 
+// admits reports whether one more socket for userID fits the F-16
+// caps. A non-positive cap disables that bound (tests that build a
+// Hub literally); NewHub always sets the defaults.
+func (h *Hub) admits(userID int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.admitsLocked(userID)
+}
+
+func (h *Hub) admitsLocked(userID int64) bool {
+	if h.MaxConns > 0 && len(h.clients) >= h.MaxConns {
+		return false
+	}
+	if h.MaxConnsPerUser > 0 {
+		n := 0
+		for cl := range h.clients {
+			if cl.user != nil && cl.user.ID == userID {
+				n++
+			}
+		}
+		if n >= h.MaxConnsPerUser {
+			return false
+		}
+	}
+	return true
+}
+
 // serveConn runs the read loop for one socket; the write/flush pump
 // runs in its own goroutine.
 func (h *Hub) serveConn(conn wsConn, user *WsUser, check SessionCheck) {
+	conn.SetReadLimit(defaultReadLimit)
 	cl := &client{
 		hub:      h,
 		conn:     conn,
@@ -310,6 +364,11 @@ func (h *Hub) serveConn(conn wsConn, user *WsUser, check SessionCheck) {
 		done:     make(chan struct{}),
 	}
 	h.mu.Lock()
+	if !h.admitsLocked(user.ID) {
+		h.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	h.clients[cl] = struct{}{}
 	h.mu.Unlock()
 	defer h.removeClient(cl)

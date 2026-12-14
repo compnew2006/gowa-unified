@@ -110,13 +110,24 @@ type attemptLimiter struct {
 	now        func() time.Time // seam for tests
 	nextWindow uint64
 	lastPrune  time.Time
+	// maxEntries is the F-16 hard cap on distinct keys. Pruning
+	// only removes expired entries, so spraying distinct
+	// usernames/IPs inside one window grew the map without bound.
+	// Past the cap, attempts needing a NEW key are refused
+	// (RateLimitError) while existing keys keep counting — memory
+	// stays bounded (~a few MB) and already-seen users/IPs are
+	// never locked out by someone else's spray.
+	maxEntries int
 }
+
+const defaultLimiterMaxEntries = 65536
 
 func newAttemptLimiter(window time.Duration) *attemptLimiter {
 	return &attemptLimiter{
-		entries: make(map[string]*limitEntry),
-		window:  window,
-		now:     time.Now,
+		entries:    make(map[string]*limitEntry),
+		window:     window,
+		now:        time.Now,
+		maxEntries: defaultLimiterMaxEntries,
 	}
 }
 
@@ -144,6 +155,30 @@ func (l *attemptLimiter) reserve(keys []limitKey) (attemptReservation, error) {
 	}
 	if retryAfter > 0 {
 		return nil, &RateLimitError{RetryAfter: retryAfter}
+	}
+	// F-16 hard cap: refuse attempts that would create entries past
+	// maxEntries. Expired entries are force-pruned first (the
+	// once-a-minute throttle in pruneLocked must not turn the cap
+	// into a lockout after a spray window rolls over).
+	if l.maxEntries > 0 {
+		newKeys := 0
+		for _, k := range keys {
+			if l.entries[k.key] == nil {
+				newKeys++
+			}
+		}
+		if len(l.entries)+newKeys > l.maxEntries {
+			l.pruneExpiredLocked(now)
+			newKeys = 0
+			for _, k := range keys {
+				if l.entries[k.key] == nil {
+					newKeys++
+				}
+			}
+			if len(l.entries)+newKeys > l.maxEntries {
+				return nil, &RateLimitError{RetryAfter: l.window}
+			}
+		}
 	}
 	res := make(attemptReservation, len(keys))
 	for _, k := range keys {
@@ -191,6 +226,10 @@ func (l *attemptLimiter) pruneLocked(now time.Time) {
 		return
 	}
 	l.lastPrune = now
+	l.pruneExpiredLocked(now)
+}
+
+func (l *attemptLimiter) pruneExpiredLocked(now time.Time) {
 	for k, e := range l.entries {
 		if !now.Before(e.windowStart.Add(l.window)) {
 			delete(l.entries, k)

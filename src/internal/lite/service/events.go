@@ -280,12 +280,22 @@ func (e *EventIngest) Stop() {
 	e.flushDrops()
 }
 
+// ingestEventTimeout bounds one queued event's store/hook work
+// (F-16): the single worker must not stall behind one slow event
+// while the bounded queue drops everything behind it. 30s matches
+// the store busy timeout; a timed-out event is logged and the
+// worker moves on (the drop counter covers queue-full refusals,
+// this covers accepted-but-stuck work).
+const ingestEventTimeout = 30 * time.Second
+
 // ingestOne ingests one queued event under the background-tick
 // recover: a panicking event must not kill the ingest worker (or
 // the process); the next event still processes.
 func (e *EventIngest) ingestOne(evt IngestEvent) {
 	runBackgroundTick("events-ingest", func() {
-		if err := e.Ingest(context.Background(), evt); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ingestEventTimeout)
+		defer cancel()
+		if err := e.Ingest(ctx, evt); err != nil {
 			log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
 		}
 	})

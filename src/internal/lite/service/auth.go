@@ -40,6 +40,17 @@ const (
 // ticket is single-use and lives 30 seconds.
 const wsTicketTTL = 30 * time.Second
 
+// F-16 ticket caps: outstanding (unconsumed, unexpired) tickets are
+// bounded per session and globally. Without a cap one authenticated
+// session could mint tickets for the whole 30s TTL at request rate,
+// growing the map (and the O(n) expiry sweep on every issue)
+// without bound. 16 per session covers tabs + reconnect storms;
+// past either cap IssueWsTicket answers RateLimitError (429).
+const (
+	maxWsTicketsPerSession = 16
+	maxWsTickets           = 8192
+)
+
 type wsTicket struct {
 	userID      int64
 	sessionHash string
@@ -452,17 +463,26 @@ func (a *AuthService) IssueWsTicket(ctx context.Context, userID int64, rawToken 
 		return "", err
 	}
 	ticket := hex.EncodeToString(raw[:])
+	sessionHash := store.HashSessionToken(rawToken)
 	a.ticketsMu.Lock()
 	defer a.ticketsMu.Unlock()
 	now := time.Now()
+	sessionTickets := 0
 	for k, entry := range a.tickets {
 		if entry.expiresAt.Before(now) {
 			delete(a.tickets, k)
+			continue
 		}
+		if entry.sessionHash == sessionHash {
+			sessionTickets++
+		}
+	}
+	if sessionTickets >= maxWsTicketsPerSession || len(a.tickets) >= maxWsTickets {
+		return "", &RateLimitError{RetryAfter: wsTicketTTL}
 	}
 	a.tickets[ticket] = wsTicket{
 		userID:      userID,
-		sessionHash: store.HashSessionToken(rawToken),
+		sessionHash: sessionHash,
 		expiresAt:   now.Add(wsTicketTTL),
 	}
 	return ticket, nil
