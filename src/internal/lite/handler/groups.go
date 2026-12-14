@@ -31,6 +31,7 @@ import (
 // group (r): 17 per-device routes under /devices/:deviceId/groups
 // and 3 unified routes under /unified/groups.
 func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
+	r = gated(r) // F-14: every route must declare its gate
 	read := service.RequirePermission("groups", "read")
 	write := service.RequirePermission("groups", "write")
 	manage := service.RequirePermission("groups", "manage")

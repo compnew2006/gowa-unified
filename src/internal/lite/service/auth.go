@@ -446,7 +446,20 @@ func isSafeCookieMutationRequest(c fiber.Ctx) bool {
 // (platform scope for the super-admin), and records both on the request
 // locals + context. No/invalid session → 401; expired tenant → 403
 // TENANT_EXPIRED.
+//
+// F-14: RequireAuth consults the declarative gate table
+// (service/gate.go). A declared public/webhook route passes without
+// a session even when Fiber group middleware leaks RequireAuth onto
+// it (registration order no longer decides), and after the session
+// validates the declared gate is enforced here too — the
+// super-admin reaches only GateSelf/GateSuperAdmin routes (R20 by
+// default, not per-route opt-in). An undeclared path still requires
+// a session, then falls through to the unknown-route 404.
 func (a *AuthService) RequireAuth(c fiber.Ctx) error {
+	gate, declared := gateForRequest(c.Method(), c.Path())
+	if declared && (gate.Kind == GatePublic || gate.Kind == GateWebhook) {
+		return c.Next()
+	}
 	token, source := extractAuthToken(c)
 	if token == "" {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
@@ -487,6 +500,9 @@ func (a *AuthService) RequireAuth(c fiber.Ctx) error {
 	c.Locals("lite_user_id", su.User.ID)
 	c.Locals("lite_raw_token", token)
 	c.SetContext(WithTenant(c.Context(), tenantID, su.IsSuperAdmin))
+	if declared && !enforceGate(c, gate) {
+		return nil // denial already written; stop the chain
+	}
 	return c.Next()
 }
 
@@ -495,45 +511,28 @@ func (a *AuthService) RequireAuth(c fiber.Ctx) error {
 // user on an admin route → 403 FORBIDDEN (the route exists; the caller
 // is not platform).
 //
-// S8: the admin group is a Fiber "use" middleware on the whole /api
-// prefix, registered last, so it also runs for /api paths no Lite
-// route matched. Those are unknown routes, not admin routes: answer
-// 404 NOT_FOUND instead of masking a missing route as 403
-// "super-admin only" (which hid the unimplemented misc routes). A
-// matched admin route never reaches the 404 branch — only paths
-// outside /api/admin do, and no Lite route registers after the admin
-// group, so nothing legitimate is shadowed.
+// F-14: the decision comes from the declarative gate table, not
+// from sniffing the path for an /admin prefix. The admin group is
+// Fiber "use" middleware on the whole /api prefix, so it also runs
+// for routes registered after it and for unknown paths: a declared
+// non-admin route passes through to its own gate (registration
+// order cannot silently shadow it), an undeclared path answers 404
+// NOT_FOUND (S8 — never mask a missing route as 403), and only a
+// declared GateSuperAdmin route requires the super-admin.
 func (a *AuthService) RequireSuperAdmin(c fiber.Ctx) error {
-	su, _ := c.Locals("lite_user").(*store.SessionUser)
-	if su == nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"code": "UNAUTHORIZED", "message": "authentication required",
-		})
-	}
-	if !isAdminAPIPath(c.Path()) {
+	gate, declared := gateForRequest(c.Method(), c.Path())
+	if !declared {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"code": "NOT_FOUND", "message": "not found",
 		})
 	}
-	if !su.IsSuperAdmin {
-		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"code": "FORBIDDEN", "message": "super-admin only",
-		})
+	if gate.Kind != GateSuperAdmin {
+		return c.Next()
+	}
+	if !enforceGate(c, gate) {
+		return nil // denial already written; stop the chain
 	}
 	return c.Next()
-}
-
-// isAdminAPIPath reports whether path is under the Lite admin mount
-// (<base>/api/admin[/...]). The first "/api/" segment anchors the
-// check, so a device id literally named "api" under /api/devices/…
-// cannot fake an admin path.
-func isAdminAPIPath(path string) bool {
-	i := strings.Index(path, "/api/")
-	if i < 0 {
-		return path == "/api/admin" || strings.HasSuffix(path, "/api/admin")
-	}
-	rest := path[i+len("/api/"):]
-	return rest == "admin" || strings.HasPrefix(rest, "admin/")
 }
 
 // SessionUserFromLocals returns the session user RequireAuth stored on

@@ -26,6 +26,7 @@ import (
 // group (r): 4 device-scoped (schedules.ts) + 4 chat-scoped
 // (inbox-schedules.ts).
 func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
+	r = gated(r) // F-14: every route must declare its gate
 	// --- device-scoped (schedules.ts) ---
 	r.Get("/devices/:deviceId/schedules", service.RequirePermission("schedules", "read"), func(c fiber.Ctx) error {
 		list, err := svc.ListDeviceSchedules(c.Context(), service.SessionUserFromLocals(c),
@@ -33,9 +34,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		if err != nil {
 			return writeError(c, err)
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
-			"data": list.Data, "pagination": list.Pagination,
-		}})
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": scheduleListResults(list)})
 	})
 
 	r.Post("/devices/:deviceId/schedules", service.RequirePermission("schedules", "write"), func(c fiber.Ctx) error {
@@ -86,9 +85,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 		if err != nil {
 			return writeError(c, err)
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
-			"data": list.Data, "pagination": list.Pagination,
-		}})
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": scheduleListResults(list)})
 	})
 
 	r.Post("/unified/chats/:deviceId/:jid/schedules", service.RequirePermission("schedules", "write"), func(c fiber.Ctx) error {
@@ -253,4 +250,16 @@ func parseScheduleWeekdays(raw string) []int {
 		}
 	}
 	return days
+}
+
+// scheduleListResults is the list envelope for both schedule
+// surfaces, including the F-14 unified redaction signal
+// (content_redacted + redaction_reason) when items were withheld.
+func scheduleListResults(list service.ScheduleList) fiber.Map {
+	results := fiber.Map{"data": list.Data, "pagination": list.Pagination}
+	if list.ContentRedacted {
+		results["content_redacted"] = true
+		results["redaction_reason"] = list.RedactionReason
+	}
+	return results
 }

@@ -20,6 +20,7 @@ import (
 // RegisterAnalyticsRoutes mounts the 2 analytics routes on the Lite
 // /api group (r): GET /analytics/overview and GET /analytics/agents.
 func RegisterAnalyticsRoutes(r fiber.Router, svc *service.AnalyticsService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/analytics/overview", service.RequirePermission("analytics", "read"), func(c fiber.Ctx) error {
 		ov, err := svc.Overview(c.Context(), service.SessionUserFromLocals(c), time.Now())
 		if err != nil {

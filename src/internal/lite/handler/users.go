@@ -19,6 +19,7 @@ import (
 
 // RegisterUserRoutes mounts the user routes on the Lite /api group (r).
 func RegisterUserRoutes(r fiber.Router, svc *service.UserService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/users", service.RequirePermission("users", "read"), func(c fiber.Ctx) error {
 		list, err := svc.ListUsers(c.Context())
 		if err != nil {

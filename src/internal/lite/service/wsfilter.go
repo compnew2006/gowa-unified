@@ -111,8 +111,21 @@ func NewWsContentFilter(st *store.Store) ws.ContentFilter {
 			return replacements, drops
 		}
 		if !isLifecycleChat(chatJID) {
-			// Group/channel/status: the predicate always allows.
-			return nil, drops
+			// Group/channel/status: tenant recipients are allowed
+			// by the predicate; F-14 default-deny still redacts
+			// for the platform super-admin (and malformed JIDs
+			// redact for everyone).
+			var replacements map[int64]ws.WsEvent
+			for _, user := range recipients {
+				if !user.IsSuperAdmin && isExplicitNonLifecycleJID(chatJID) {
+					continue
+				}
+				if replacements == nil {
+					replacements = make(map[int64]ws.WsEvent)
+				}
+				replacements[user.ID] = ws.RedactContentEvent(event, "pending")
+			}
+			return replacements, drops
 		}
 		assignment, err := st.GetChatAssignment(context.Background(),
 			tenantID, event.ConnectionID, event.DeviceID, chatJID)

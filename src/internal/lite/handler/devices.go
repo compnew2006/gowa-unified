@@ -71,6 +71,7 @@ func toAccountResponse(a service.AccountSummary) fiber.Map {
 // RegisterDeviceRoutes mounts the Lite device/account routes on the
 // Lite /api group (r).
 func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/devices", service.RequirePermission("accounts", "read"), func(c fiber.Ctx) error {
 		devices, connErrs, err := svc.ListDevices(c.Context(), service.SessionUserFromLocals(c))
 		if err != nil {

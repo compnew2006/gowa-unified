@@ -540,7 +540,10 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	default:
 		return nil, &ValidationError{Msg: "invalid archived: " + q.Archived + " (allowed: exclude, only, include)"}
 	}
-	supervisor := isSuper || hasSupervisorView(user)
+	// F-14: the super-admin is not a tenant supervisor; snippets
+	// redact via contentAccessDecision and tabs filter as a plain
+	// agent (over HTTP the gate denies it before this runs).
+	supervisor := hasSupervisorView(user)
 	search := newChatSearch(q.Search)
 
 	// D27 repair + S1: tab/assignee/list filtering and tab_counts are

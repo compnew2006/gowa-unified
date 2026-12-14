@@ -19,6 +19,7 @@ import (
 // service still applies to revoke_own callers — C2), history is
 // any-permission chats:read | groups:read.
 func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Post("/unified/chats/:deviceId/:jid/send", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {

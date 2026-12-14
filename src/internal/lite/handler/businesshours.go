@@ -15,6 +15,7 @@ import (
 
 // RegisterBusinessHoursRoutes mounts the 2 PR13 routes.
 func RegisterBusinessHoursRoutes(r fiber.Router, svc *service.BusinessHoursService) {
+	r = gated(r) // F-14: every route must declare its gate
 	// GET /api/accounts/:deviceId/business-hours (Lite
 	// business-hours.ts — accounts:read). Returns the library
 	// defaults for a device with no saved row.

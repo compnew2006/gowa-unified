@@ -91,6 +91,7 @@ func (req *planRequest) toPlan(existing *store.Plan) *store.Plan {
 // group (r): tenant CRUD, plan CRUD, trial settings, plan assignment
 // and expiry — all under /api/admin/*.
 func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *service.PlanService) {
+	r = gated(r) // F-14: every route must declare its gate
 	admin := r.Group("/admin")
 
 	// --- Plans ---

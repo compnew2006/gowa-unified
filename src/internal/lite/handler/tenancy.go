@@ -421,6 +421,7 @@ func toUserResponse(u *store.User) userResponse {
 // tenant comes from the session (PR3 sets the locals); a request with no
 // tenant gets 401.
 func RegisterTenancyRoutes(r fiber.Router, tenants *service.TenantService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/tenancy", service.RequireTenant, func(c fiber.Ctx) error {
 		tenantID, isSuper, err := service.TenantFromSession(c.Context())
 		if err != nil {

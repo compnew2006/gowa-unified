@@ -20,6 +20,7 @@ import (
 
 // RegisterInboxRoutes mounts the 14 unified-inbox routes.
 func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/unified/chats", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
 		// The Lite UI sends assignedTo (camelCase, api/requests/
 		// chats.ts); assigned_to is the snake_case alias the scenario

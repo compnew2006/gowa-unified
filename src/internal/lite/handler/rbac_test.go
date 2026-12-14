@@ -149,16 +149,15 @@ func TestSuperAdminFailsClosedOnTenantRoutes(t *testing.T) {
 	// only. On tenant routes it is denied AT THE GATE (403) — its
 	// all-keys session is not implicit tenant permission, and the
 	// pre-R20 fail-closed outcomes (create 400 / list empty / by-id
-	// 404) no longer apply. GET /api/canned-responses stays 200-empty
-	// because it is R19-ungated.
+	// 404) no longer apply. F-14: GET /api/canned-responses is
+	// R19 session-only for tenant users, but the default-deny gate
+	// now denies the super-admin there too (previously 200-empty).
 	st := openTestStore(t)
 	app := testRBACApp(st)
 	superToken := setupSuperAdmin(t, app, "rbac-super-passcode")
 
 	status, body, _ := doReq(t, app, "GET", "/api/canned-responses", nil, superToken)
-	require.Equal(t, http.StatusOK, status, "body: %v", body)
-	list, _ := body["results"].([]any)
-	require.Empty(t, list)
+	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
 
 	status, body, _ = doReq(t, app, "POST", "/api/canned-responses",
 		map[string]any{"title": "Hi", "body": "Hello"}, superToken)
