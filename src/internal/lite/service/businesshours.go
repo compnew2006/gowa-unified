@@ -574,6 +574,11 @@ func (s *BusinessHoursService) UpdateSettings(ctx context.Context, actor *store.
 // the last 12h. Anything else returns (nil, nil) — fail-silent, like
 // Lite: an unexpected error only logs, it never blocks ingestion.
 func (s *BusinessHoursService) MaybeScheduleAwayReply(ctx context.Context, tenantID string, in InboundAwayReply) (*store.PendingAwayReply, error) {
+	// F-9 full stop: inbound to an expired tenant schedules no
+	// away reply (fail-silent, like every other skip here).
+	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
+		return nil, nil
+	}
 	deviceID := strings.TrimSpace(in.DeviceID)
 	chatJID := normalizeWhatsAppJID(strings.TrimSpace(in.ChatJID))
 	senderJID := normalizeWhatsAppJID(strings.TrimSpace(in.SenderJID))
@@ -700,6 +705,11 @@ func (s *BusinessHoursService) FirePendingAwayReply(ctx context.Context, pending
 		return AwayReplyFailed, err
 	}
 	tenantID, connID := pending.TenantID, pending.ConnectionID
+	// F-9 full stop: a reply armed before expiry never fires after
+	// it — drop the pending row, send nothing.
+	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
+		return s.cancelPending(ctx, tenantID, pendingID)
+	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, pending.DeviceID)
 	if errors.Is(err, store.ErrNotFound) {
 		settings = defaultBusinessHoursSettings(pending.DeviceID)

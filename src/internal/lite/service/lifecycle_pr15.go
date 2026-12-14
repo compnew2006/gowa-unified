@@ -89,6 +89,22 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 			log.Printf("[close-rating] rating prompt for closed event %d needs intervention — gateway send failed over 24h of retries; the row stays 'failed' for manual follow-up", closedEventID)
 		}
 	}
+	// F-9 full stop: an expired tenant's queued rating prompt
+	// never sends — expire it like a disabled setting (a renewal
+	// later must not resurrect a stale prompt). Fail closed on a
+	// lookup error too: re-queue with backoff, never send blind.
+	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
+		var expErr *TenantExpiredError
+		if errors.As(err, &expErr) {
+			if err := s.st.ExpireCloseRatings(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID); err != nil {
+				log.Printf("[close-rating] expire rating %d (tenant expired) failed: %v", closedEventID, err)
+			}
+		} else {
+			log.Printf("[close-rating] tenant expiry check for %d failed: %v", closedEventID, err)
+			failClaimed()
+		}
+		return
+	}
 	enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
 	if err != nil {
 		log.Printf("[close-rating] read setting for %d failed: %v", closedEventID, err)
@@ -429,6 +445,10 @@ func ratingScoreFromText(text string) int {
 // pending rating exists for the chat.
 func (s *LifecycleService) HandleCloseRatingIngest(ctx context.Context, tenantID string, evt IngestEvent) {
 	if evt.Code != "MESSAGE_RECEIVED" || evt.Message == nil {
+		return
+	}
+	// F-9 full stop: no rating capture for an expired tenant.
+	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
 		return
 	}
 	msg := evt.Message

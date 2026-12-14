@@ -38,9 +38,14 @@ type publicUserResponse struct {
 	AllowedDeviceIDs   []string `json:"allowed_device_ids"`
 	AllowedDevicePairs []string `json:"allowed_device_pairs"`
 	IsActive           bool     `json:"is_active"`
-	CreatedAt          string   `json:"created_at"`
-	Theme              string   `json:"theme"`
-	Language           string   `json:"language"`
+	// TenantExpiresAt is the tenant's subscription expiry (F-9):
+	// the UI warns inside the last 7 days. Null = never expires /
+	// super-admin. Set only on self responses (login/me/status/
+	// preferences) via withTenantExpiry; user lists leave it null.
+	TenantExpiresAt *string `json:"tenant_expires_at"`
+	CreatedAt       string  `json:"created_at"`
+	Theme           string  `json:"theme"`
+	Language        string  `json:"language"`
 }
 
 func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
@@ -64,6 +69,17 @@ func toPublicUserResponse(su *store.SessionUser) publicUserResponse {
 		IsActive: su.User.IsActive, CreatedAt: formatTime(su.User.CreatedAt),
 		Theme: su.Theme, Language: su.Language,
 	}
+}
+
+// withTenantExpiry stamps the tenant expiry onto a self response
+// (F-9 countdown). Best-effort: a lookup failure leaves it null.
+func withTenantExpiry(c fiber.Ctx, svc *service.AuthService, su *store.SessionUser) publicUserResponse {
+	resp := toPublicUserResponse(su)
+	if expiresAt := svc.TenantExpiresAt(c.Context(), su); expiresAt != nil {
+		formatted := formatTime(*expiresAt)
+		resp.TenantExpiresAt = &formatted
+	}
+	return resp
 }
 
 // writeAuthError maps auth errors to Lite's stable codes. Shared
@@ -135,7 +151,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		service.SetSessionCookie(c, token)
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "logged in",
-			"results": fiber.Map{"token": token, "user": toPublicUserResponse(su)},
+			"results": fiber.Map{"token": token, "user": withTenantExpiry(c, svc, su)},
 		})
 	})
 
@@ -173,19 +189,19 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 	auth.Get("/me", svc.RequireAuth, func(c fiber.Ctx) error {
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "ok",
-			"results": toPublicUserResponse(service.SessionUserFromLocals(c)),
+			"results": withTenantExpiry(c, svc, service.SessionUserFromLocals(c)),
 		})
 	})
 
 	auth.Get("/status", func(c fiber.Ctx) error {
 		token, _ := extractToken(c)
-		initialized, setupAvailable, passcodeRequired, setupDisabled, su, err := svc.AuthStatus(c.Context(), token)
+		initialized, setupAvailable, passcodeRequired, setupDisabled, tenantExpired, tenantExpiresAt, su, err := svc.AuthStatus(c.Context(), token)
 		if err != nil {
 			return writeError(c, err)
 		}
 		var user any
 		if su != nil {
-			user = toPublicUserResponse(su)
+			user = withTenantExpiry(c, svc, su)
 		}
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "ok",
@@ -195,6 +211,8 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 				"passcode_required": passcodeRequired,
 				"setup_disabled":    setupDisabled,
 				"authenticated":     su != nil,
+				"tenant_expired":    tenantExpired,
+				"tenant_expires_at": formatTimePtr(tenantExpiresAt),
 				"user":              user,
 				// The embedded GOWA device manager is the default
 				// connection, so GOWA is always configured here.
@@ -252,7 +270,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		}
 		return c.JSON(fiber.Map{
 			"code": "SUCCESS", "message": "preferences saved",
-			"results": toPublicUserResponse(updated),
+			"results": withTenantExpiry(c, svc, updated),
 		})
 	})
 }
