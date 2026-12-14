@@ -1,4 +1,4 @@
-// Lifecycle PR15 additions: inbox-policy send-path enforcement,
+// Lifecycle policy additions: inbox-policy send-path enforcement,
 // close-rating prompt send, rating capture on ingest, and the
 // prompt retry ticker.
 //

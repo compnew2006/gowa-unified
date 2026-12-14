@@ -9,11 +9,9 @@ package service
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -518,40 +516,6 @@ func (s *TenantService) ValidateUserSession(ctx context.Context, userID int64) e
 		return fmt.Errorf("%w: user %d has no tenant", ErrSessionInvalid, userID)
 	}
 	return s.ValidateTenantSession(ctx, *user.TenantID)
-}
-
-// BootstrapSuperAdmin creates the platform super-admin (tenant_id NULL)
-// from the ADMIN_PASSCODE bootstrap passcode. It works only while NO
-// admin exists (spec D6/D13/R-T1); the HTTP setup route lands in PR3.
-// The passcode is compared against the ADMIN_PASSCODE environment value.
-// NOTE (audit L-06): no HTTP route calls this — AuthService.Setup is
-// the live bootstrap and carries the rate limit. If this ever gains a
-// caller, it needs the same attempt cap.
-func (s *TenantService) BootstrapSuperAdmin(ctx context.Context, passcode, username, password string) (*store.User, error) {
-	expected := os.Getenv("ADMIN_PASSCODE")
-	if expected == "" {
-		return nil, ErrSetupDisabled
-	}
-	if subtle.ConstantTimeCompare([]byte(passcode), []byte(expected)) != 1 {
-		return nil, ErrInvalidPasscode
-	}
-	if strings.TrimSpace(username) == "" || password == "" {
-		return nil, &ValidationError{Msg: "super-admin username and password are required"}
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
-	if err != nil {
-		return nil, fmt.Errorf("lite service: hash super-admin password: %w", err)
-	}
-	user, err := s.store.CreateSuperAdmin(ctx, &store.User{
-		Username:     username,
-		DisplayName:  username,
-		PasswordHash: string(hash),
-		IsActive:     true,
-	})
-	if errors.Is(err, store.ErrSuperAdminExists) {
-		return nil, ErrAlreadyBootstrapped
-	}
-	return user, err
 }
 
 // PlanService owns plan CRUD.

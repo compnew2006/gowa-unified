@@ -1,4 +1,4 @@
-// PR15 (lifecycle carry-overs): inbox-policy send-path enforcement
+// Lifecycle policy (carry-overs): inbox-policy send-path enforcement
 // (Lite enforceInboxPolicyBeforeSend), close-rating prompt send
 // (Lite sendChatCloseRatingPrompt) gated on the settings KV, and
 // rating capture wired into ingest (Lite captureChatCloseRating).
