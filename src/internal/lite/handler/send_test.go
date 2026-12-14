@@ -304,13 +304,24 @@ func TestReactionRevokeForwardHistoryHTTP(t *testing.T) {
 		map[string]any{}, agentToken)
 	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
 
-	// Forward: 200 with the forwarded message id.
+	// Forward of the just-revoked hm2: refused — retained deleted
+	// content is visible on our side, never re-sendable.
 	status, body, _ = doReq(t, app, "POST",
 		"/api/unified/chats/"+hInboxDevA+"/"+hInboxChatA1+"/messages/hm2/forward",
 		map[string]any{"target_device_id": hInboxDevA, "target_jid": hInboxChatA1}, tokenA)
+	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+
+	// Forward of a live message: 200 with the forwarded message id.
+	require.NoError(t, repo.StoreMessage(&domainChatStorage.Message{
+		ID: "hm3", ChatJID: hInboxChatA1, DeviceID: hInboxDevA, Sender: hInboxDevA,
+		Content: "live", IsFromMe: true, Timestamp: now, CreatedAt: now, UpdatedAt: now,
+	}))
+	status, body, _ = doReq(t, app, "POST",
+		"/api/unified/chats/"+hInboxDevA+"/"+hInboxChatA1+"/messages/hm3/forward",
+		map[string]any{"target_device_id": hInboxDevA, "target_jid": hInboxChatA1}, tokenA)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	results, _ := body["results"].(map[string]any)
-	require.Equal(t, "fwd-hm2", results["message_id"])
+	require.Equal(t, "fwd-hm3", results["message_id"])
 
 	// History: 200, count clamped (500 → 200).
 	status, body, _ = doReq(t, app, "POST",

@@ -81,7 +81,7 @@ func TestCachedMessagesUnreadCandidateAndRevoke(t *testing.T) {
 	require.NoError(t, err)
 
 	// Revoking the inbound message removes it from unread counts.
-	revoked, err := st.MarkCachedMessageRevoked(ctx, evTenantA, "", evDevice, evChat1, "m1", "me", now)
+	revoked, err := st.MarkCachedMessageRevoked(ctx, evTenantA, "", evDevice, evChat1, "m1", "me", now, true)
 	require.NoError(t, err)
 	require.True(t, revoked)
 	got, err := st.GetCachedMessage(ctx, evTenantA, "", evDevice, evChat1, "m1")
@@ -89,8 +89,8 @@ func TestCachedMessagesUnreadCandidateAndRevoke(t *testing.T) {
 	require.True(t, got.IsRevoked)
 	require.Equal(t, "me", got.RevokedBy)
 
-	// Revoking a message that was never cached is a no-op (false).
-	revoked, err = st.MarkCachedMessageRevoked(ctx, evTenantA, "", evDevice, evChat1, "nope", "me", now)
+	// A delete-for-me of a message that was never cached is a no-op (false).
+	revoked, err = st.MarkCachedMessageRevoked(ctx, evTenantA, "", evDevice, evChat1, "nope", "me", now, false)
 	require.NoError(t, err)
 	require.False(t, revoked)
 }
@@ -165,8 +165,9 @@ func TestLastMessagePreviews(t *testing.T) {
 		evMsg("m3", evChat2, "only", true, now.Add(-2*time.Minute)),
 	}, store.UpsertCachedOptions{})
 	require.NoError(t, err)
-	// Revoke the newest message of chat 1: the preview falls back to the older one.
-	_, err = st.MarkCachedMessageRevoked(ctx, evTenantA, "", evDevice, evChat1, "m2", "me", now)
+	// Revoke the newest message of chat 1: retention keeps it as
+	// the preview, flagged revoked with its content.
+	_, err = st.MarkCachedMessageRevoked(ctx, evTenantA, "", evDevice, evChat1, "m2", "me", now, true)
 	require.NoError(t, err)
 
 	refs := []store.CachedChatRef{
@@ -175,7 +176,9 @@ func TestLastMessagePreviews(t *testing.T) {
 	}
 	previews, err := st.GetLastMessagePreviews(ctx, evTenantA, refs)
 	require.NoError(t, err)
-	require.Equal(t, "old", previews["::"+evDevice+"::"+evChat1].Text)
+	require.Equal(t, "new", previews["::"+evDevice+"::"+evChat1].Text)
+	require.True(t, previews["::"+evDevice+"::"+evChat1].IsRevoked)
+	require.NotEmpty(t, previews["::"+evDevice+"::"+evChat1].RevokedAt)
 	require.Equal(t, "only", previews["::"+evDevice+"::"+evChat2].Text)
 
 	// A media-only message (empty content, non-empty media_type) is a preview.

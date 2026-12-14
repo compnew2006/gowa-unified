@@ -443,6 +443,9 @@ func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID
 	if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
 		return SendResult{}, err
 	}
+	if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil && cached.IsRevoked {
+		return SendResult{}, &ValidationError{Msg: "cannot react to a revoked message"}
+	}
 	if target.Embedded {
 		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
 		if err != nil {
@@ -549,14 +552,20 @@ func (s *SendService) RevokeMessage(ctx context.Context, caller *store.SessionUs
 		}
 	}
 	now := time.Now().UTC()
-	_, _ = s.st.MarkCachedMessageRevoked(ctx, tenantID, connectionID, deviceID, chatJID, messageID, "me", now)
+	// Own delete-for-everyone: retain content, flag + timestamp;
+	// a never-cached target (chats:revoke bypass) leaves an empty
+	// deleted placeholder, never invented content.
+	_, _ = s.st.MarkCachedMessageRevoked(ctx, tenantID, connectionID, deviceID, chatJID, messageID, "me", now, true)
 	if s.hub != nil {
 		s.hub.Broadcast(tenantID, ws.WsEvent{
 			Code: "MESSAGE_REVOKED", DeviceID: deviceID, ConnectionID: connectionID,
 			Result: map[string]any{
-				"chat_jid":   chatJID,
-				"message_id": messageID,
-				"revoked_by": "me",
+				"chat_jid":            chatJID,
+				"message_id":          messageID,
+				"revoked_by":          "me",
+				"revoked_at":          now.Format(time.RFC3339),
+				"is_revoked":          true,
+				"delete_for_everyone": true,
 			},
 		})
 	}
@@ -593,6 +602,9 @@ func (s *SendService) EditMessage(ctx context.Context, caller *store.SessionUser
 	}
 	if err := s.verifyOwnMessage(ctx, tenantID, target, connectionID, deviceID, chatJID, messageID, "edited", "edit"); err != nil {
 		return SendResult{}, err
+	}
+	if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil && cached.IsRevoked {
+		return SendResult{}, &ValidationError{Msg: "cannot edit a revoked message"}
 	}
 	if target.Embedded {
 		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
@@ -760,6 +772,13 @@ func (s *SendService) verifyRevokeOwnership(ctx context.Context, tenantID string
 func (s *SendService) verifyOwnMessage(ctx context.Context, tenantID string, target *ResolvedDevice, connectionID, deviceID, chatJID, messageID, pastTense, verb string) error {
 	cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID)
 	if err == nil {
+		if cached.IsRevoked {
+			// Already deleted for everyone (retained row or empty
+			// placeholder): never an ownership proof — a placeholder
+			// created by a chats:revoke bypass must not let a
+			// revoke_own agent pass on a second attempt.
+			return &ValidationError{Msg: "message already revoked"}
+		}
 		if !cached.IsFromMe {
 			return &ValidationError{Msg: "only your own messages can be " + pastTense}
 		}

@@ -98,6 +98,17 @@ func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID 
 		merged.MediaType = firstNonBlank(msg.MediaType, existing.MediaType)
 		merged.Filename = firstNonBlank(msg.Filename, existing.Filename)
 		merged.URL = firstNonBlank(msg.URL, existing.URL)
+		// Deleted-for-everyone retention (owner order): once a row is
+		// revoked with retained payload, no later upsert (edit-after-
+		// delete, history-sync stub) may overwrite that payload. An
+		// empty revoked placeholder still accepts the late original.
+		if existing.IsRevoked && (existing.Content != "" || existing.MediaType != "") {
+			merged.Content = existing.Content
+			merged.MediaType = existing.MediaType
+			merged.Filename = existing.Filename
+			merged.URL = existing.URL
+			merged.FileLength = existing.FileLength
+		}
 		merged.ContextMetadata = firstNonBlank(msg.ContextMetadata, existing.ContextMetadata)
 		if msg.ReactionsJSON != "" && msg.ReactionsJSON != "[]" {
 			merged.ReactionsJSON = msg.ReactionsJSON
@@ -106,7 +117,7 @@ func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID 
 			merged.Timestamp = msg.Timestamp
 			merged.TimestampMs = msg.TimestampMs
 		}
-		if msg.FileLength != 0 {
+		if msg.FileLength != 0 && !(existing.IsRevoked && (existing.Content != "" || existing.MediaType != "")) {
 			merged.FileLength = msg.FileLength
 		}
 		merged.IsFromMe = existing.IsFromMe || msg.IsFromMe
@@ -121,6 +132,9 @@ func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID 
 		// has none — the message was deleted elsewhere.
 		if (existing.Content != "" || existing.MediaType != "") && msg.Content == "" && msg.MediaType == "" {
 			merged.IsRevoked = true
+			if merged.RevokedAt == "" {
+				merged.RevokedAt = now.Format(time.RFC3339)
+			}
 		}
 		if opts.MarkUnreadCandidate && !msg.IsFromMe && !merged.IsRevoked {
 			merged.IsUnreadCandidate = true
@@ -386,22 +400,115 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
 	return out, rows.Err()
 }
 
-// MarkCachedMessageRevoked flags a cached message as revoked. Returns
-// false when the message was never cached (no-op).
-func (s *Store) MarkCachedMessageRevoked(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id, by string, at time.Time) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+// MarkCachedMessageRevoked flags a cached message as revoked,
+// retaining its content (deleted-for-everyone stays visible on our
+// side, marked deleted — owner order). With placeholder=true (a
+// delete-for-everyone of a message we never cached) it inserts an
+// empty revoked stub — no invented content — timestamped at the
+// revoke, unless the chat history was cleared/deleted at or after
+// that instant (a deliberate clear must not resurrect). A
+// delete-for-me (placeholder=false) of an unknown message stays a
+// no-op. Returns true when a row was newly flagged or created;
+// an already-revoked row keeps its first revoked_at/by.
+func (s *Store) MarkCachedMessageRevoked(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id, by string, at time.Time, placeholder bool) (bool, error) {
+	if id == "" || chatJID == "" {
+		return false, nil
+	}
+	changed := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		existing, err := s.getCachedMessageTx(ctx, tx, tenantID, connectionID, deviceID, chatJID, id)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		now := time.Now().UTC()
+		if existing != nil {
+			if existing.IsRevoked {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, `
 UPDATE cached_messages
-SET is_revoked = 1, revoked_at = ?, revoked_by = ?, updated_at = ?
+SET is_revoked = 1, revoked_at = ?, revoked_by = ?, is_unread_candidate = 0, updated_at = ?
 WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ? AND is_revoked = 0`,
-		at.UTC().Format(time.RFC3339), by, unix(time.Now().UTC()), tenantID, connectionID, deviceID, chatJID, id)
+				at.UTC().Format(time.RFC3339), by, unix(now), tenantID, connectionID, deviceID, chatJID, id); err != nil {
+				return err
+			}
+			changed = true
+			return nil
+		}
+		if !placeholder {
+			return nil
+		}
+		// Cleared/deleted history guard: the revoke predates (or
+		// equals) a deliberate clear/delete stamp — no stub.
+		var clearedMs, deletedMs sql.NullInt64
+		_ = tx.QueryRowContext(ctx, `
+SELECT cleared_before_ms FROM chat_device_states
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
+			tenantID, connectionID, deviceID, chatJID).Scan(&clearedMs)
+		_ = tx.QueryRowContext(ctx, `
+SELECT deleted_at_ms FROM deleted_chats
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
+			tenantID, connectionID, deviceID, chatJID).Scan(&deletedMs)
+		if (clearedMs.Valid && clearedMs.Int64 >= at.UnixMilli()) ||
+			(deletedMs.Valid && deletedMs.Int64 >= at.UnixMilli()) {
+			return nil
+		}
+		var maxSeq sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM cached_messages`).Scan(&maxSeq); err != nil {
+			return err
+		}
+		seq := int64(1)
+		if maxSeq.Valid {
+			seq = maxSeq.Int64 + 1
+		}
+		senderJID := ""
+		if strings.Contains(by, "@") {
+			senderJID = by
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO cached_messages
+  (connection_id, device_id, chat_jid, id, seq, sender_jid, sender_display_name,
+   content, timestamp, timestamp_ms, is_from_me, media_type, reactions_json,
+   context_metadata, filename, url, file_length, is_revoked, revoked_at, revoked_by,
+   is_edited, edited_at, is_unread_candidate, cached_at, updated_at, tenant_id)
+VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, '', '[]', '', '', '', 0, 1, ?, ?, 0, NULL, 0, ?, ?, ?)`,
+			connectionID, deviceID, chatJID, id, seq, senderJID,
+			at.UTC().Format(time.RFC3339), at.UnixMilli(), boolToInt(by == "me"),
+			at.UTC().Format(time.RFC3339), by, unix(now), unix(now), tenantID); err != nil {
+			return err
+		}
+		if err := s.touchChatSyncStateTx(ctx, tx, tenantID, connectionID, deviceID, chatJID, now); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	return changed, err
+}
+
+// ListRevokedCachedMessages returns every revoked cached row of one
+// chat, newest first — the messages endpoint merges these into the
+// live page because GOWA deletes the row from its own store on
+// revoke, so retained content exists only here.
+func (s *Store) ListRevokedCachedMessages(ctx context.Context, tenantID, connectionID, deviceID, chatJID string) ([]CachedMessage, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT `+cachedMessageColumns+`
+FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND is_revoked = 1
+ORDER BY timestamp_ms DESC, seq DESC`, tenantID, connectionID, deviceID, chatJID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
+	defer func() { _ = rows.Close() }()
+	var out []CachedMessage
+	for rows.Next() {
+		m, err := scanCachedMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
 	}
-	return n == 1, nil
+	return out, rows.Err()
 }
 
 // MarkCachedMessageEdited applies an own-message edit to the cached
@@ -412,7 +519,7 @@ func (s *Store) MarkCachedMessageEdited(ctx context.Context, tenantID, connectio
 	res, err := s.db.ExecContext(ctx, `
 UPDATE cached_messages
 SET content = ?, is_edited = 1, edited_at = ?, updated_at = ?
-WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ?`,
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND id = ? AND is_revoked = 0`,
 		content, at.UTC().Format(time.RFC3339), unix(time.Now().UTC()), tenantID, connectionID, deviceID, chatJID, id)
 	if err != nil {
 		return false, err
@@ -592,28 +699,38 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
 type LastMessagePreview struct {
 	Text      string
 	MediaType string
+	// IsRevoked/RevokedAt: the latest message was deleted for
+	// everyone; Text is its retained content (snippet visibility
+	// still gates it) and the UI marks it deleted in red. An
+	// unknown-message placeholder has empty Text/MediaType.
+	IsRevoked bool
+	RevokedAt string
 }
 
-// GetLastMessagePreviews returns, per chat, the latest non-revoked
-// message that has text or media (Lite getLastMessagePreviews: one
-// batched statement per page, latest by timestamp_ms then seq).
+// GetLastMessagePreviews returns, per chat, the latest message that
+// has text or media — revoked included, flagged (deleted-for-
+// everyone retention: the snippet shows the retained text marked
+// deleted instead of silently falling back to an older message).
+// One batched statement per page, latest by timestamp_ms then seq.
 func (s *Store) GetLastMessagePreviews(ctx context.Context, tenantID string, refs []CachedChatRef) (map[string]LastMessagePreview, error) {
 	out := make(map[string]LastMessagePreview, len(refs))
 	for _, ref := range refs {
 		var text, mediaType string
+		var isRevoked int64
+		var revokedAt sql.NullString
 		err := s.db.QueryRowContext(ctx, `
-SELECT content, media_type FROM cached_messages
+SELECT content, media_type, is_revoked, revoked_at FROM cached_messages
 WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
-  AND is_revoked = 0 AND (content != '' OR media_type != '')
+  AND (content != '' OR media_type != '' OR is_revoked = 1)
 ORDER BY timestamp_ms DESC, seq DESC LIMIT 1`,
-			tenantID, ref.ConnectionID, ref.DeviceID, ref.ChatJID).Scan(&text, &mediaType)
+			tenantID, ref.ConnectionID, ref.DeviceID, ref.ChatJID).Scan(&text, &mediaType, &isRevoked, &revokedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		out[CachedChatKey(ref)] = LastMessagePreview{Text: text, MediaType: mediaType}
+		out[CachedChatKey(ref)] = LastMessagePreview{Text: text, MediaType: mediaType, IsRevoked: isRevoked != 0, RevokedAt: revokedAt.String}
 	}
 	return out, nil
 }
