@@ -3,6 +3,7 @@ package handler_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // Unknown-route honesty (S8): a tenant user on an unregistered /api
@@ -107,26 +109,103 @@ func TestMiscRoutesRegistered(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, status)
 }
 
-// stubPrivacyUser is the embedded user usecase for the privacy route.
+// stubPrivacyUser is the embedded user usecase for the account
+// privacy + user/* routes: canned success answers, captured writes,
+// err/panicErr injection for the device-not-ready states.
 type stubPrivacyUser struct {
 	err      error
 	panicErr error
+
+	pushName       string
+	avatarFilename string
+	avatarBytes    []byte
 }
 
-func (stubPrivacyUser) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
-	return domainUser.MyListNewsletterResponse{}, nil
-}
-
-func (s stubPrivacyUser) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+func (s *stubPrivacyUser) gate() error {
 	if s.panicErr != nil {
 		panic(s.panicErr)
 	}
-	if s.err != nil {
-		return domainUser.MyPrivacySettingResponse{}, s.err
+	return s.err
+}
+
+func (s *stubPrivacyUser) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.MyListNewsletterResponse{}, err
+	}
+	return domainUser.MyListNewsletterResponse{}, nil
+}
+
+func (s *stubPrivacyUser) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.MyPrivacySettingResponse{}, err
 	}
 	return domainUser.MyPrivacySettingResponse{
 		GroupAdd: "contacts", LastSeen: "contacts", Status: "all",
 		Profile: "contacts", ReadReceipts: "all",
+	}, nil
+}
+
+func (s *stubPrivacyUser) MyListContacts(_ context.Context, _ pagination.Request) (domainUser.MyListContactsResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.MyListContactsResponse{}, err
+	}
+	jid, _ := types.ParseJID("3333333333@s.whatsapp.net")
+	return domainUser.MyListContactsResponse{
+		Data: []domainUser.MyListContactsResponseData{{JID: jid, Name: "Contact One"}},
+	}, nil
+}
+
+func (s *stubPrivacyUser) ChangePushName(_ context.Context, req domainUser.ChangePushNameRequest) error {
+	if err := s.gate(); err != nil {
+		return err
+	}
+	s.pushName = req.PushName
+	return nil
+}
+
+func (s *stubPrivacyUser) ChangeAvatar(_ context.Context, req domainUser.ChangeAvatarRequest) error {
+	if err := s.gate(); err != nil {
+		return err
+	}
+	s.avatarFilename = req.Avatar.Filename
+	file, err := req.Avatar.Open()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	s.avatarBytes, err = io.ReadAll(file)
+	return err
+}
+
+func (s *stubPrivacyUser) Avatar(_ context.Context, _ domainUser.AvatarRequest) (domainUser.AvatarResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.AvatarResponse{}, err
+	}
+	return domainUser.AvatarResponse{URL: "https://cdn.example/avatar.jpg", ID: "pic-1", Type: "image"}, nil
+}
+
+func (s *stubPrivacyUser) Info(_ context.Context, _ domainUser.InfoRequest) (domainUser.InfoResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.InfoResponse{}, err
+	}
+	return domainUser.InfoResponse{Data: []domainUser.InfoResponseData{
+		{VerifiedName: "Shop", Status: "open"},
+	}}, nil
+}
+
+func (s *stubPrivacyUser) IsOnWhatsApp(_ context.Context, _ domainUser.CheckRequest) (domainUser.CheckResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.CheckResponse{}, err
+	}
+	return domainUser.CheckResponse{IsOnWhatsApp: true}, nil
+}
+
+func (s *stubPrivacyUser) BusinessProfile(_ context.Context, req domainUser.BusinessProfileRequest) (domainUser.BusinessProfileResponse, error) {
+	if err := s.gate(); err != nil {
+		return domainUser.BusinessProfileResponse{}, err
+	}
+	return domainUser.BusinessProfileResponse{
+		JID: req.Phone, Email: "shop@example.com",
 	}, nil
 }
 
@@ -141,7 +220,7 @@ func TestAccountPrivacyRoute(t *testing.T) {
 	auth := service.NewAuthService(st, tenants)
 	gateways := service.NewGatewayService(st)
 	devices := service.NewDeviceService(st, tenants, newFakeGroupDeviceUsecase(), gateways)
-	misc := service.NewMiscService(st, devices, nil, nil, stubPrivacyUser{}, nil,
+	misc := service.NewMiscService(st, devices, nil, nil, &stubPrivacyUser{}, nil,
 		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
 
 	app := fiber.New()
@@ -207,18 +286,18 @@ func TestAccountPrivacyRoute(t *testing.T) {
 func TestAccountPrivacyDeviceNotReady(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		stub       stubPrivacyUser
+		stub       *stubPrivacyUser
 		wantStatus int
 		wantCode   string
 		wantMsg    string
 	}{
-		{"returned ErrWaCLI", stubPrivacyUser{err: pkgError.ErrWaCLI},
+		{"returned ErrWaCLI", &stubPrivacyUser{err: pkgError.ErrWaCLI},
 			http.StatusConflict, "DEVICE_NOT_READY", "الحساب لسه مش مربوط بواتساب"},
-		{"panicked ErrNotLoggedIn", stubPrivacyUser{panicErr: pkgError.ErrNotLoggedIn},
+		{"panicked ErrNotLoggedIn", &stubPrivacyUser{panicErr: pkgError.ErrNotLoggedIn},
 			http.StatusConflict, "DEVICE_NOT_READY", "الحساب لسه مش مربوط بواتساب"},
-		{"panicked ErrNotConnected", stubPrivacyUser{panicErr: pkgError.ErrNotConnected},
+		{"panicked ErrNotConnected", &stubPrivacyUser{panicErr: pkgError.ErrNotConnected},
 			http.StatusConflict, "DEVICE_NOT_READY", "الحساب لسه مش مربوط بواتساب"},
-		{"genuine failure", stubPrivacyUser{err: errors.New("boom: secret detail")},
+		{"genuine failure", &stubPrivacyUser{err: errors.New("boom: secret detail")},
 			http.StatusInternalServerError, "INTERNAL_ERROR", "حدث خطأ داخلي في الخادم"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,7 +342,7 @@ func TestAccountPrivacyDeviceGrant(t *testing.T) {
 	auth := service.NewAuthService(st, tenants)
 	gateways := service.NewGatewayService(st)
 	devices := service.NewDeviceService(st, tenants, newFakeGroupDeviceUsecase(), gateways)
-	misc := service.NewMiscService(st, devices, nil, nil, stubPrivacyUser{}, nil,
+	misc := service.NewMiscService(st, devices, nil, nil, &stubPrivacyUser{}, nil,
 		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
 
 	app := fiber.New()
@@ -313,4 +392,269 @@ func TestAccountPrivacyDeviceGrant(t *testing.T) {
 	status, body, _ = doReq(t, app, "GET", path, nil, other)
 	require.Equal(t, http.StatusNotFound, status, "%v", body)
 	require.Equal(t, "NOT_FOUND", body["code"])
+}
+
+// accountUserApp builds the misc-routes app with the stub user
+// usecase and one tenant admin whose dev-a is mapped (the privacy
+// tests' setup, shared by the user/* route tests).
+func accountUserApp(t *testing.T, stub *stubPrivacyUser, tenantName, username string) (*fiber.App, *store.Store, string) {
+	t.Helper()
+	st := openTestStore(t)
+	tenants := service.NewTenantService(st)
+	auth := service.NewAuthService(st, tenants)
+	gateways := service.NewGatewayService(st)
+	devices := service.NewDeviceService(st, tenants, newFakeGroupDeviceUsecase(), gateways)
+	misc := service.NewMiscService(st, devices, nil, nil, stub, nil,
+		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+
+	app := fiber.New()
+	api := app.Group("/api")
+	handler.RegisterAuthRoutes(api, auth)
+	handler.RegisterMiscRoutes(api.Group("", auth.RequireAuth), misc)
+
+	mustTenantAdminHTTP(t, st, tenantName, username, nil)
+	token := loginAs(t, app, username, "password123")
+	adminSU, err := st.GetSessionUser(context.Background(), token)
+	require.NoError(t, err)
+	require.NotNil(t, adminSU.TenantID)
+	require.NoError(t, st.MapDevice(context.Background(),
+		"111111111111@s.whatsapp.net", *adminSU.TenantID, "Line A"))
+	return app, st, token
+}
+
+// Account user/* routes (Lite account.ts siblings of privacy):
+// embedded success envelopes with Lite's exact success messages,
+// validation 400s with Lite's exact Arabic copy, missing
+// accounts:read/write → 403, cross-tenant → 404, super-admin denied
+// at the RequirePermission gate (R20), no session → 401.
+func TestAccountUserRoutes(t *testing.T) {
+	stub := &stubPrivacyUser{}
+	app, st, token := accountUserApp(t, stub, "User Routes Co", "user-routes-admin")
+	base := "/api/devices/dev-a/user"
+
+	status, body, _ := doReq(t, app, "GET", base+"/contacts?connection_id=", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	require.Equal(t, "SUCCESS", body["code"])
+	contacts, _ := body["results"].([]any)
+	require.Len(t, contacts, 1)
+	contact, _ := contacts[0].(map[string]any)
+	require.Equal(t, "3333333333@s.whatsapp.net", contact["jid"])
+	require.Equal(t, "Contact One", contact["name"])
+
+	status, body, _ = doReq(t, app, "POST", base+"/pushname",
+		map[string]any{"push_name": "  متجر الاختبار  "}, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	require.Equal(t, "SUCCESS", body["code"])
+	require.Equal(t, "تم تحديث اسم الحساب", body["message"])
+	require.Equal(t, "متجر الاختبار", stub.pushName)
+
+	status, body, _ = doReq(t, app, "POST", base+"/avatar", map[string]any{
+		"filename": "pic.png", "mimeType": "image/png", "dataBase64": "iVBORw==",
+	}, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	require.Equal(t, "تم تحديث الصورة الشخصية", body["message"])
+	require.Equal(t, "pic.png", stub.avatarFilename)
+	require.NotEmpty(t, stub.avatarBytes)
+
+	status, body, _ = doReq(t, app, "GET", base+"/avatar?phone=966500000001&is_preview=true", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	results, _ := body["results"].(map[string]any)
+	require.Equal(t, "https://cdn.example/avatar.jpg", results["url"])
+
+	status, body, _ = doReq(t, app, "GET", base+"/info?phone=966500000001", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	results, _ = body["results"].(map[string]any)
+	data, _ := results["data"].([]any)
+	require.Len(t, data, 1)
+
+	status, body, _ = doReq(t, app, "GET", base+"/check?phone=966500000001", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, true, results["is_on_whatsapp"])
+
+	status, body, _ = doReq(t, app, "GET", base+"/business-profile?phone=966500000001", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, "shop@example.com", results["email"])
+
+	// Validation: Lite's exact Arabic copy, VALIDATION_ERROR code.
+	for _, tc := range []struct {
+		method, path string
+		body         any
+		msg          string
+	}{
+		{"POST", base + "/pushname", map[string]any{"push_name": "  "}, "الاسم مطلوب"},
+		{"POST", base + "/pushname", map[string]any{"push_name": 42}, "الاسم مطلوب"},
+		{"POST", base + "/avatar", map[string]any{
+			"filename": "a.bmp", "mimeType": "image/bmp", "dataBase64": "aGk=",
+		}, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)"},
+		{"GET", base + "/avatar", nil, "الرقم أو المعرّف مطلوب"},
+		{"GET", base + "/info?phone=", nil, "الرقم أو المعرّف مطلوب"},
+		{"GET", base + "/check", nil, "الرقم مطلوب"},
+		{"GET", base + "/business-profile", nil, "الرقم مطلوب"},
+	} {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, token)
+		require.Equal(t, http.StatusBadRequest, status, "%s %s %v", tc.method, tc.path, body)
+		require.Equal(t, "VALIDATION_ERROR", body["code"], tc.path)
+		require.Equal(t, tc.msg, body["message"], tc.path)
+	}
+
+	// Missing accounts:read → 403 on reads; accounts:read alone → 403
+	// on writes.
+	readOnly := mustLimitedToken(t, app, st, token, "Accounts Read", "user-routes-read",
+		[]string{"accounts:read"})
+	noAccounts := mustLimitedToken(t, app, st, token, "No Accounts", "user-routes-none",
+		[]string{"notes:read"})
+	for _, tc := range []struct {
+		method, path, tok string
+		body              any
+	}{
+		{"GET", base + "/contacts", noAccounts, nil},
+		{"GET", base + "/avatar?phone=966500000001", noAccounts, nil},
+		{"GET", base + "/info?phone=966500000001", noAccounts, nil},
+		{"GET", base + "/check?phone=966500000001", noAccounts, nil},
+		{"GET", base + "/business-profile?phone=966500000001", noAccounts, nil},
+		{"POST", base + "/pushname", readOnly, map[string]any{"push_name": "X"}},
+		{"POST", base + "/avatar", readOnly, map[string]any{
+			"mimeType": "image/png", "dataBase64": "aGk=",
+		}},
+	} {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, tc.tok)
+		require.Equal(t, http.StatusForbidden, status, "%s %s %v", tc.method, tc.path, body)
+		require.Equal(t, "FORBIDDEN", body["code"], tc.path)
+	}
+	// The read-only token can read.
+	status, _, _ = doReq(t, app, "GET", base+"/contacts", nil, readOnly)
+	require.Equal(t, http.StatusOK, status)
+
+	// Cross-tenant admin → 404 NOT_FOUND, never 403.
+	mustTenantAdminHTTP(t, st, "User Routes Other Co", "user-routes-other", nil)
+	other := loginAs(t, app, "user-routes-other", "password123")
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", base + "/contacts", nil},
+		{"POST", base + "/pushname", map[string]any{"push_name": "X"}},
+		{"POST", base + "/avatar", map[string]any{"mimeType": "image/png", "dataBase64": "aGk="}},
+		{"GET", base + "/avatar?phone=966500000001", nil},
+		{"GET", base + "/info?phone=966500000001", nil},
+		{"GET", base + "/check?phone=966500000001", nil},
+		{"GET", base + "/business-profile?phone=966500000001", nil},
+	} {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, other)
+		require.Equal(t, http.StatusNotFound, status, "%s %s %v", tc.method, tc.path, body)
+		require.Equal(t, "NOT_FOUND", body["code"], tc.path)
+	}
+
+	// Super-admin: denied at the tenant gate (R20).
+	superToken := setupSuperAdmin(t, app, "user-routes-passcode")
+	status, body, _ = doReq(t, app, "GET", base+"/contacts", nil, superToken)
+	require.Equal(t, http.StatusForbidden, status, "%v", body)
+	require.Equal(t, "FORBIDDEN", body["code"])
+	status, body, _ = doReq(t, app, "POST", base+"/pushname",
+		map[string]any{"push_name": "X"}, superToken)
+	require.Equal(t, http.StatusForbidden, status, "%v", body)
+
+	// No session → 401.
+	status, _, _ = doReq(t, app, "GET", base+"/contacts", nil, "")
+	require.Equal(t, http.StatusUnauthorized, status)
+}
+
+// Business profile 404 mapping at the handler: only the
+// missing-business-profile failure becomes 404
+// BUSINESS_PROFILE_NOT_FOUND with Lite's Arabic message; a genuine
+// failure stays the generic 500.
+func TestAccountBusinessProfileNotFoundRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		stub       *stubPrivacyUser
+		wantStatus int
+		wantCode   string
+		wantMsg    string
+	}{
+		{"missing business profile",
+			&stubPrivacyUser{err: errors.New("missing jid in business profile")},
+			http.StatusNotFound, "BUSINESS_PROFILE_NOT_FOUND",
+			"هذا الرقم ليس حساب واتساب أعمال — لا يوجد ملف أعمال لعرضه"},
+		{"genuine failure",
+			&stubPrivacyUser{err: errors.New("boom: secret detail")},
+			http.StatusInternalServerError, "INTERNAL_ERROR", "حدث خطأ داخلي في الخادم"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _, token := accountUserApp(t, tc.stub, "Biz Co", "biz-admin")
+			status, body, _ := doReq(t, app, "GET",
+				"/api/devices/dev-a/user/business-profile?phone=966500000001", nil, token)
+			require.Equal(t, tc.wantStatus, status, "%v", body)
+			require.Equal(t, tc.wantCode, body["code"])
+			require.Equal(t, tc.wantMsg, body["message"])
+		})
+	}
+}
+
+// Unlinked embedded slot on the user/* routes → 409
+// DEVICE_NOT_READY with the Arabic message (returned and panicked
+// shapes), never the generic 500.
+func TestAccountUserRoutesDeviceNotReadyRoute(t *testing.T) {
+	for _, stub := range []*stubPrivacyUser{
+		{err: pkgError.ErrWaCLI},
+		{panicErr: pkgError.ErrNotLoggedIn},
+	} {
+		app, _, token := accountUserApp(t, stub, "NR Co", "nr-admin")
+		for _, tc := range []struct {
+			method, path string
+			body         any
+		}{
+			{"GET", "/api/devices/dev-a/user/contacts", nil},
+			{"POST", "/api/devices/dev-a/user/pushname", map[string]any{"push_name": "X"}},
+			{"GET", "/api/devices/dev-a/user/check?phone=966500000001", nil},
+		} {
+			status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, token)
+			require.Equal(t, http.StatusConflict, status, "%s %v", tc.path, body)
+			require.Equal(t, "DEVICE_NOT_READY", body["code"], tc.path)
+			require.Equal(t, "الحساب لسه مش مربوط بواتساب", body["message"], tc.path)
+		}
+	}
+}
+
+// Device-grant parity on the user/* routes (Lite account.ts asserts
+// assertDeviceAccess on every one): a restricted accounts:read+write
+// user outside the grant gets 403 DEVICE_FORBIDDEN; inside the grant
+// the routes succeed; cross-tenant stays 404.
+func TestAccountUserRoutesDeviceGrant(t *testing.T) {
+	app, st, token := accountUserApp(t, &stubPrivacyUser{}, "Grant Co", "grant-admin")
+	base := "/api/devices/dev-a/user"
+	routes := []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", base + "/contacts", nil},
+		{"POST", base + "/pushname", map[string]any{"push_name": "X"}},
+		{"POST", base + "/avatar", map[string]any{"mimeType": "image/png", "dataBase64": "aGk="}},
+		{"GET", base + "/avatar?phone=966500000001", nil},
+		{"GET", base + "/info?phone=966500000001", nil},
+		{"GET", base + "/check?phone=966500000001", nil},
+		{"GET", base + "/business-profile?phone=966500000001", nil},
+	}
+
+	restricted := mustLimitedToken(t, app, st, token, "Grant Restricted", "grant-restricted",
+		[]string{"accounts:read", "accounts:write"})
+	restrictTokenToDevices(t, st, restricted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "999999999999@s.whatsapp.net"})
+	for _, tc := range routes {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, restricted)
+		require.Equal(t, http.StatusForbidden, status, "%s %s %v", tc.method, tc.path, body)
+		require.Equal(t, "DEVICE_FORBIDDEN", body["code"], tc.path)
+		require.Equal(t, "غير مصرح لك بالوصول إلى حساب واتساب هذا", body["message"], tc.path)
+	}
+
+	granted := mustLimitedToken(t, app, st, token, "Grant Granted", "grant-granted",
+		[]string{"accounts:read", "accounts:write"})
+	restrictTokenToDevices(t, st, granted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "111111111111@s.whatsapp.net"})
+	for _, tc := range routes {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, granted)
+		require.Equal(t, http.StatusOK, status, "%s %s %v", tc.method, tc.path, body)
+		require.Equal(t, "SUCCESS", body["code"], tc.path)
+	}
 }

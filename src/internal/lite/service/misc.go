@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	domainCall "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/call"
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
@@ -17,6 +20,7 @@ import (
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 )
 
 // Misc service (S8): the Lite misc surface that was never implemented
@@ -63,12 +67,37 @@ type LiteCallUsecase interface {
 }
 
 // LiteUserUsecase is the GOWA user usecase surface this service
-// needs: the followed-channel list and the account privacy settings
-// (domainUser subset; svc.User in cmd/rest.go satisfies both, so no
-// wiring change is needed for the privacy route).
+// needs: the followed-channel list, the account privacy settings and
+// the account user/* routes (contacts, push name, avatar, lookups)
+// (domainUser subset; svc.User in cmd/rest.go is the full
+// domainUser.IUserUsecase, so it satisfies this with no wiring
+// change).
 type LiteUserUsecase interface {
 	MyListNewsletter(ctx context.Context, req pagination.Request) (domainUser.MyListNewsletterResponse, error)
 	MyPrivacySetting(ctx context.Context) (domainUser.MyPrivacySettingResponse, error)
+	MyListContacts(ctx context.Context, req pagination.Request) (domainUser.MyListContactsResponse, error)
+	ChangePushName(ctx context.Context, req domainUser.ChangePushNameRequest) error
+	ChangeAvatar(ctx context.Context, req domainUser.ChangeAvatarRequest) error
+	Avatar(ctx context.Context, req domainUser.AvatarRequest) (domainUser.AvatarResponse, error)
+	Info(ctx context.Context, req domainUser.InfoRequest) (domainUser.InfoResponse, error)
+	IsOnWhatsApp(ctx context.Context, req domainUser.CheckRequest) (domainUser.CheckResponse, error)
+	BusinessProfile(ctx context.Context, req domainUser.BusinessProfileRequest) (domainUser.BusinessProfileResponse, error)
+}
+
+// ErrBusinessProfileNotFound is returned when a business-profile
+// lookup targets a number that is not a WhatsApp Business account
+// (handler maps it to 404 BUSINESS_PROFILE_NOT_FOUND with Lite's
+// Arabic message, shared/business-profile.ts).
+var ErrBusinessProfileNotFound = errors.New("lite service: business profile not found")
+
+// accountValidation is a Lite account-route validation refusal: 400
+// VALIDATION_ERROR with Lite's exact Arabic message. It rides
+// PolicyError (which renders Msg verbatim) because ValidationError's
+// Error() prefixes "lite service: ", which would corrupt the exact
+// copy — and changing that rendering globally would rewrite every
+// other route's validation message in the same PR.
+func accountValidation(msg string) error {
+	return &PolicyError{Code: "VALIDATION_ERROR", Status: http.StatusBadRequest, Msg: msg}
 }
 
 // MiscService serves Lite misc (statuses/channels/calls) for one
@@ -133,77 +162,78 @@ func (s *MiscService) ListNewsletters(ctx context.Context, deviceID, connectionI
 	return nonNilMetadata(resp.Data), nil
 }
 
-// AccountPrivacy returns one device's WhatsApp privacy settings
-// (Lite getAccountPrivacy → GOWA GET /user/my/privacy; the response
-// fields group_add/last_seen/status/profile/read_receipts are the
-// UI's PrivacyResponse). This route was never implemented in Go, so
-// it fell through to the admin group and the privacy card rendered
-// its raw 404 {"message":"not found"}.
+// --- account user/* routes (Lite server/routes/account.ts) ---
 //
-// A device with no live session (unlinked/uninitialized slot) is
-// ErrDeviceNotReady (409 DEVICE_NOT_READY), not a 500: embedded,
-// GOWA's MyPrivacySetting returns ErrWaCLI when the slot has no
-// client and panics ErrNotConnected/ErrNotLoggedIn via
-// utils.MustLogin when it has one that is not logged in; remote,
-// the gateway answers the same state as 409 DEVICE_NOT_READY.
-// Genuine failures keep their error (handler 500 generic).
-func (s *MiscService) AccountPrivacy(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*domainUser.MyPrivacySettingResponse, error) {
+// The privacy route landed first (PR #117/#121/#123); its siblings —
+// contacts, push name, avatar read/write, info/check/business-profile
+// lookups — were never implemented in Go, so the profile tab's push
+// name and avatar controls answered the unknown-route 404. Every
+// route below follows the privacy pattern exactly: tenancy first
+// (ResolveDevice, cross-tenant 404), then the actor's device grant
+// (403 DEVICE_FORBIDDEN), embedded via the GOWA user usecase, remote
+// via the gateway REST path Lite's gowaFetch calls, and a device with
+// no live session is ErrDeviceNotReady (409), never a 500 — embedded
+// DeviceStateError returned (ErrWaCLI, no client) or panicked
+// (utils.MustLogin), remote gateway 409 DEVICE_NOT_READY. An unwired
+// usecase answers ErrUnavailable (501).
+
+// resolveAccountDevice resolves one account route's device: tenancy
+// first (404), then the actor's allow-list (403 DEVICE_FORBIDDEN
+// outside the grant) — see assertDeviceGrant for the order rationale.
+func (s *MiscService) resolveAccountDevice(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*ResolvedDevice, error) {
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
-	// Lite account.ts asserts device access on the privacy route too
-	// (assertDeviceAccess before resolveOwnedDeviceConnection):
-	// tenancy first (404 above), then the actor's allow-list (403
-	// DEVICE_FORBIDDEN outside the grant) — see assertDeviceGrant.
 	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return nil, err
 	}
-	if target.Embedded {
-		if s.lister == nil {
-			return nil, ErrUnavailable
-		}
-		devCtx, err := s.embeddedCtx(ctx, target)
-		if err != nil {
-			return nil, deviceNotReadyOr(err)
-		}
-		resp, err := s.callEmbeddedPrivacy(devCtx)
-		if err != nil {
-			return nil, err
-		}
-		return &resp, nil
-	}
-	var resp domainUser.MyPrivacySettingResponse
-	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/my/privacy", nil, nil, &resp, target.GatewayID); err != nil {
-		var gwErr *GatewayError
-		if errors.As(err, &gwErr) && gwErr.Code == "DEVICE_NOT_READY" {
-			return nil, ErrDeviceNotReady
-		}
-		return nil, err
-	}
-	return &resp, nil
+	return target, nil
 }
 
-// callEmbeddedPrivacy runs the embedded privacy usecase, recovering
-// the DeviceStateError panics utils.MustLogin raises for a slot
-// with no live session (same pattern as inbox Avatar / lifecycle
-// callEmbeddedChatState). Any other panic re-panics — a real bug,
-// not a device state.
-func (s *MiscService) callEmbeddedPrivacy(ctx context.Context) (resp domainUser.MyPrivacySettingResponse, err error) {
+// callEmbeddedUser runs one embedded user usecase call, recovering
+// the DeviceStateError panics utils.MustLogin raises for a slot with
+// no live session and mapping a returned DeviceStateError the same
+// way (both → ErrDeviceNotReady). Any other panic re-panics — a real
+// bug, not a device state.
+func callEmbeddedUser[T any](fn func() (T, error)) (result T, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if _, ok := r.(pkgError.DeviceStateError); ok {
-				resp, err = domainUser.MyPrivacySettingResponse{}, ErrDeviceNotReady
+				var zero T
+				result, err = zero, ErrDeviceNotReady
 				return
 			}
 			panic(r)
 		}
 	}()
-	resp, err = s.lister.MyPrivacySetting(ctx)
+	result, err = fn()
 	if err != nil {
-		return domainUser.MyPrivacySettingResponse{}, deviceNotReadyOr(err)
+		var zero T
+		return zero, deviceNotReadyOr(err)
 	}
-	return resp, nil
+	return result, nil
+}
+
+// embeddedUserCtx is embeddedCtx with the device-not-ready mapping
+// the account routes share.
+func (s *MiscService) embeddedUserCtx(ctx context.Context, target *ResolvedDevice) (context.Context, error) {
+	devCtx, err := s.embeddedCtx(ctx, target)
+	if err != nil {
+		return nil, deviceNotReadyOr(err)
+	}
+	return devCtx, nil
+}
+
+// gatewayDeviceNotReadyOr maps a remote gateway's 409
+// DEVICE_NOT_READY to ErrDeviceNotReady (localized at the handler,
+// no raw upstream text) and passes every other error through.
+func gatewayDeviceNotReadyOr(err error) error {
+	var gwErr *GatewayError
+	if errors.As(err, &gwErr) && gwErr.Code == "DEVICE_NOT_READY" {
+		return ErrDeviceNotReady
+	}
+	return err
 }
 
 // deviceNotReadyOr maps a GOWA DeviceStateError (ErrWaCLI /
@@ -213,6 +243,413 @@ func deviceNotReadyOr(err error) error {
 	var stateErr pkgError.DeviceStateError
 	if errors.As(err, &stateErr) {
 		return ErrDeviceNotReady
+	}
+	return err
+}
+
+// AccountPrivacy returns one device's WhatsApp privacy settings
+// (Lite getAccountPrivacy → GOWA GET /user/my/privacy; the response
+// fields group_add/last_seen/status/profile/read_receipts are the
+// UI's PrivacyResponse).
+func (s *MiscService) AccountPrivacy(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*domainUser.MyPrivacySettingResponse, error) {
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := callEmbeddedUser(func() (domainUser.MyPrivacySettingResponse, error) {
+			return s.lister.MyPrivacySetting(devCtx)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
+	}
+	var resp domainUser.MyPrivacySettingResponse
+	if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/my/privacy", nil, nil, &resp, target.GatewayID); err != nil {
+		return nil, gatewayDeviceNotReadyOr(err)
+	}
+	return &resp, nil
+}
+
+// AccountContacts lists one device's synced contacts (Lite
+// listAccountContacts → GOWA GET /user/my/contacts, results = data
+// ?? []).
+func (s *MiscService) AccountContacts(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) ([]domainUser.MyListContactsResponseData, error) {
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	var resp domainUser.MyListContactsResponse
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = callEmbeddedUser(func() (domainUser.MyListContactsResponse, error) {
+			return s.lister.MyListContacts(devCtx, pagination.Request{})
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/my/contacts", nil, nil, &resp, target.GatewayID); err != nil {
+		return nil, gatewayDeviceNotReadyOr(err)
+	}
+	if resp.Data == nil {
+		return []domainUser.MyListContactsResponseData{}, nil
+	}
+	return resp.Data, nil
+}
+
+// ChangeAccountPushName sets one device's WhatsApp push name (Lite
+// changeAccountPushName → GOWA POST /user/pushname). The name is
+// trimmed and required — Lite validates before device access, so an
+// empty name is a 400 even for an unknown device.
+func (s *MiscService) ChangeAccountPushName(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, pushName string) error {
+	pushName = strings.TrimSpace(pushName)
+	if pushName == "" {
+		return accountValidation("الاسم مطلوب")
+	}
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if target.Embedded {
+		if s.lister == nil {
+			return ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return err
+		}
+		_, err = callEmbeddedUser(func() (struct{}, error) {
+			return struct{}{}, s.lister.ChangePushName(devCtx, domainUser.ChangePushNameRequest{PushName: pushName})
+		})
+		return err
+	}
+	var out map[string]any
+	if err := target.Client.FetchForDevice(ctx, http.MethodPost, "/user/pushname", nil,
+		map[string]any{"push_name": pushName}, &out, target.GatewayID); err != nil {
+		return gatewayDeviceNotReadyOr(err)
+	}
+	return nil
+}
+
+// AccountAvatarUpload is Lite's JSON base64 image payload for the
+// avatar write ({filename, mimeType, dataBase64}).
+type AccountAvatarUpload struct {
+	Filename   string
+	MimeType   string
+	DataBase64 string
+}
+
+// decodeAccountAvatarUpload is Lite's decodeImageUpload
+// (server/middleware/auth.ts): jpeg/jpg/png/webp/gif only, filename
+// basename sanitized (default upload.png), decoded size 1..5 MiB.
+// The Arabic messages are Lite's exact validation copy.
+func decodeAccountAvatarUpload(up AccountAvatarUpload) (string, []byte, error) {
+	mimeType := strings.ToLower(strings.TrimSpace(up.MimeType))
+	dataBase64 := strings.TrimSpace(up.DataBase64)
+	filename := "upload.png"
+	if name := strings.TrimSpace(up.Filename); name != "" {
+		filename = strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+				r == '.' || r == '_' || r == '-' {
+				return r
+			}
+			return '_'
+		}, path.Base(name))
+		if filename == "" || filename == "." {
+			filename = "upload.png"
+		}
+	}
+	switch mimeType {
+	case "image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif":
+	default:
+		return "", nil, accountValidation("صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)")
+	}
+	if dataBase64 == "" {
+		return "", nil, accountValidation("صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)")
+	}
+	// Node's Buffer.from(base64) ignores whitespace; match it.
+	compact := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, dataBase64)
+	// RawStdEncoding after stripping padding matches Buffer.from's
+	// leniency (unpadded input decodes; all-padding input is empty
+	// and falls into the size refusal below, as in Lite).
+	data, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(compact, "="))
+	if err != nil {
+		return "", nil, accountValidation("صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)")
+	}
+	if len(data) == 0 || len(data) > 5*1024*1024 {
+		return "", nil, accountValidation("حجم الصورة يجب ألا يتجاوز 5 ميجابايت")
+	}
+	return filename, data, nil
+}
+
+// ChangeAccountAvatar sets one device's WhatsApp profile picture
+// (Lite changeAccountAvatar → GOWA POST /user/avatar multipart field
+// "avatar"). Lite asserts device access before decoding the upload,
+// so tenancy/grant refusals win over a bad image. On success the
+// device's cached avatars are cleared (Lite deleteCachedAvatars,
+// scoped here to the resolved tenant+connection+device pair the
+// cache is keyed by) so the inbox refetches the new picture.
+func (s *MiscService) ChangeAccountAvatar(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string, up AccountAvatarUpload) error {
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	filename, data, err := decodeAccountAvatarUpload(up)
+	if err != nil {
+		return err
+	}
+	fh, err := fileHeaderFromBytes(filename, data)
+	if err != nil {
+		return err
+	}
+	if target.Embedded {
+		if s.lister == nil {
+			return ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return err
+		}
+		if _, err := callEmbeddedUser(func() (struct{}, error) {
+			return struct{}{}, s.lister.ChangeAvatar(devCtx, domainUser.ChangeAvatarRequest{Avatar: fh})
+		}); err != nil {
+			return err
+		}
+	} else {
+		var out map[string]any
+		if err := target.Client.PostMultipartForDevice(ctx, "/user/avatar", "avatar", fh, nil, &out, target.GatewayID); err != nil {
+			return gatewayDeviceNotReadyOr(err)
+		}
+	}
+	if tenantID, _, err := TenantFromSession(ctx); err == nil && s.st != nil {
+		_ = s.st.DeleteCachedAvatars(ctx, tenantID, target.ConnectionID, target.StorageID)
+	}
+	return nil
+}
+
+// normalizeSearchQuery is Lite's shared/whatsapp-identity.ts
+// normalizeSearchQuery: Arabic-Indic digits become ASCII, a
+// phone-shaped query (digits and +().- punctuation) compacts to bare
+// digits, anything else (a JID) passes through trimmed.
+func normalizeSearchQuery(raw string) string {
+	ascii := strings.Map(func(r rune) rune {
+		switch {
+		case r >= '٠' && r <= '٩':
+			return '0' + (r - '٠')
+		case r >= '۰' && r <= '۹':
+			return '0' + (r - '۰')
+		}
+		return r
+	}, raw)
+	trimmed := strings.TrimSpace(ascii)
+	if trimmed == "" {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r >= '0' && r <= '9' || unicode.IsSpace(r) ||
+			r == '+' || r == '(' || r == ')' || r == '.' || r == '-' {
+			continue
+		}
+		return trimmed
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r == '+' || r == '(' || r == ')' || r == '.' || r == '-' {
+			return -1
+		}
+		return r
+	}, trimmed)
+}
+
+// lookupPhone normalizes one lookup target and enforces Lite's
+// required-phone validation (before device access, as in Lite).
+// sanitize applies GOWA's REST-layer SanitizePhone (info/avatar/
+// business-profile) so the embedded usecase sees the same JID the
+// remote gateway's REST handler would build; check does not sanitize
+// in GOWA either.
+func lookupPhone(raw, emptyMsg string, sanitize bool) (string, error) {
+	phone := normalizeSearchQuery(raw)
+	if phone == "" {
+		return "", accountValidation(emptyMsg)
+	}
+	if sanitize {
+		utils.SanitizePhone(&phone)
+	}
+	return phone, nil
+}
+
+// LookupAccountAvatar returns one number/JID's avatar URL on a
+// device (Lite lookupUserAvatar → GOWA GET /user/avatar).
+func (s *MiscService) LookupAccountAvatar(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string, isPreview, isCommunity bool) (*domainUser.AvatarResponse, error) {
+	phone, err := lookupPhone(rawPhone, "الرقم أو المعرّف مطلوب", true)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	var resp domainUser.AvatarResponse
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = callEmbeddedUser(func() (domainUser.AvatarResponse, error) {
+			return s.lister.Avatar(devCtx, domainUser.AvatarRequest{
+				Phone: phone, IsPreview: isPreview, IsCommunity: isCommunity,
+			})
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		query := map[string]string{"phone": phone}
+		if isPreview {
+			query["is_preview"] = "true"
+		}
+		if isCommunity {
+			query["is_community"] = "true"
+		}
+		if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/avatar", query, nil, &resp, target.GatewayID); err != nil {
+			return nil, gatewayDeviceNotReadyOr(err)
+		}
+	}
+	return &resp, nil
+}
+
+// LookupAccountInfo returns one number/JID's user info on a device
+// (Lite lookupUserInfo → GOWA GET /user/info; results pass through
+// exactly as GOWA/Lite serve them).
+func (s *MiscService) LookupAccountInfo(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string) (*domainUser.InfoResponse, error) {
+	phone, err := lookupPhone(rawPhone, "الرقم أو المعرّف مطلوب", true)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	var resp domainUser.InfoResponse
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = callEmbeddedUser(func() (domainUser.InfoResponse, error) {
+			return s.lister.Info(devCtx, domainUser.InfoRequest{Phone: phone})
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/info",
+		map[string]string{"phone": phone}, nil, &resp, target.GatewayID); err != nil {
+		return nil, gatewayDeviceNotReadyOr(err)
+	}
+	return &resp, nil
+}
+
+// LookupAccountCheck reports whether one number is on WhatsApp
+// (Lite lookupUserCheck → GOWA GET /user/check).
+func (s *MiscService) LookupAccountCheck(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string) (*domainUser.CheckResponse, error) {
+	phone, err := lookupPhone(rawPhone, "الرقم مطلوب", false)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	var resp domainUser.CheckResponse
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = callEmbeddedUser(func() (domainUser.CheckResponse, error) {
+			return s.lister.IsOnWhatsApp(devCtx, domainUser.CheckRequest{Phone: phone})
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/check",
+		map[string]string{"phone": phone}, nil, &resp, target.GatewayID); err != nil {
+		return nil, gatewayDeviceNotReadyOr(err)
+	}
+	return &resp, nil
+}
+
+// LookupBusinessProfile returns one number's WhatsApp Business
+// profile (Lite lookupBusinessProfile → GOWA GET
+// /user/business-profile). A personal number has no business
+// profile: whatsmeow reports exactly "missing jid in business
+// profile" — that case, and only that case, becomes
+// ErrBusinessProfileNotFound (404) so the UI shows its informative
+// empty state; every other failure stays an error.
+func (s *MiscService) LookupBusinessProfile(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string) (*domainUser.BusinessProfileResponse, error) {
+	phone, err := lookupPhone(rawPhone, "الرقم مطلوب", true)
+	if err != nil {
+		return nil, err
+	}
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	var resp domainUser.BusinessProfileResponse
+	if target.Embedded {
+		if s.lister == nil {
+			return nil, ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = callEmbeddedUser(func() (domainUser.BusinessProfileResponse, error) {
+			return s.lister.BusinessProfile(devCtx, domainUser.BusinessProfileRequest{Phone: phone})
+		})
+		if err != nil {
+			return nil, businessProfileOr(err)
+		}
+	} else if err := target.Client.FetchForDevice(ctx, http.MethodGet, "/user/business-profile",
+		map[string]string{"phone": phone}, nil, &resp, target.GatewayID); err != nil {
+		return nil, businessProfileOr(gatewayDeviceNotReadyOr(err))
+	}
+	return &resp, nil
+}
+
+// businessProfileOr maps only the missing-business-profile failure
+// (shared/business-profile.ts isMissingBusinessProfileErrorMessage:
+// case-insensitive substring) to ErrBusinessProfileNotFound.
+func businessProfileOr(err error) error {
+	if strings.Contains(strings.ToLower(err.Error()), "missing jid in business profile") {
+		return ErrBusinessProfileNotFound
 	}
 	return err
 }
