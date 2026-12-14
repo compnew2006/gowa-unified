@@ -78,6 +78,7 @@ var routeGateTable = []RouteGate{
 	{Method: "PUT", Pattern: "/api/admin/tenants/:id/plan", Kind: GateSuperAdmin},
 	{Method: "PUT", Pattern: "/api/admin/tenants/:id/expiry", Kind: GateSuperAdmin},
 	{Method: "GET", Pattern: "/api/admin/tenants/:id/users", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/tenants/:id/users/:userId/reset-password", Kind: GateSuperAdmin},
 
 	// analytics.go
 	{Method: "GET", Pattern: "/api/analytics/overview", Kind: GatePermission, Keys: []string{"analytics:read"}},
@@ -91,6 +92,7 @@ var routeGateTable = []RouteGate{
 	{Method: "GET", Pattern: "/api/auth/status", Kind: GatePublic},
 	{Method: "POST", Pattern: "/api/auth/setup", Kind: GatePublic},
 	{Method: "POST", Pattern: "/api/auth/ws-ticket", Kind: GateSelf},
+	{Method: "POST", Pattern: "/api/auth/change-password", Kind: GateSelf},
 	{Method: "PUT", Pattern: "/api/me/preferences", Kind: GateSelf},
 
 	// businesshours.go

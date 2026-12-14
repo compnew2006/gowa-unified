@@ -131,10 +131,21 @@ func (e *TenantExpiredError) Unwrap() error { return ErrTenantExpired }
 // quota enforcement.
 type TenantService struct {
 	store *store.Store
+	// Super-admin password-reset limiter (F-12): its own
+	// attemptLimiter on the login window. Field cap so tests can
+	// shrink it.
+	resetLimiter       *attemptLimiter
+	passwordResetLimit int
 }
 
 // NewTenantService builds a TenantService over a Lite store.
-func NewTenantService(s *store.Store) *TenantService { return &TenantService{store: s} }
+func NewTenantService(s *store.Store) *TenantService {
+	return &TenantService{
+		store:              s,
+		resetLimiter:       newAttemptLimiter(defaultLoginWindow),
+		passwordResetLimit: defaultPasswordResetLimit,
+	}
+}
 
 // Store exposes the underlying store for handlers that need tenant-scoped
 // reads (e.g. listing a tenant's users/devices). All such reads go through
@@ -214,6 +225,41 @@ func (s *TenantService) ListTenantUsers(ctx context.Context, tenantID string) ([
 		return nil, err
 	}
 	return s.store.ListUsersByTenant(ctx, tenantID)
+}
+
+// ResetTenantAdminPassword is the super-admin recovery path (F-12):
+// set a tenant admin's password and revoke all of that admin's
+// sessions atomically (store.ResetTenantAdminPassword — a
+// non-admin, another tenant's user, or an unknown id is
+// ErrNotFound and revokes nothing). The route is GateSuperAdmin;
+// actorID is the super-admin making the call, recorded in the audit
+// log line (no audit-log table exists in Lite; ids only, never the
+// password). Every attempt counts against the per-actor + per-IP
+// cap — including successes and not-founds — so a hijacked
+// super-admin session cannot reset passwords unboundedly.
+// Validation runs before the limiter so a typo never burns budget.
+func (s *TenantService) ResetTenantAdminPassword(ctx context.Context, actorID int64, tenantID string, userID int64, newPassword, clientIP string) (int64, error) {
+	if err := validateNewPassword(newPassword); err != nil {
+		return 0, err
+	}
+	keys := []limitKey{{key: passwordResetActorKey(actorID), limit: s.passwordResetLimit}}
+	if clientIP != "" {
+		keys = append(keys, limitKey{key: passwordResetIPKey(clientIP), limit: s.passwordResetLimit})
+	}
+	if _, err := s.resetLimiter.reserve(keys); err != nil {
+		return 0, err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return 0, fmt.Errorf("lite service: hash reset password: %w", err)
+	}
+	revoked, err := s.store.ResetTenantAdminPassword(ctx, tenantID, userID, string(hash))
+	if err != nil {
+		return 0, err
+	}
+	log.Printf("lite audit: tenant admin password reset by super-admin %d for user %d in tenant %s, %d session(s) revoked",
+		actorID, userID, tenantID, revoked)
+	return revoked, nil
 }
 
 // DeleteTenant removes a tenant and everything it owns (cascade).

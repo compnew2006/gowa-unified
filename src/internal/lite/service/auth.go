@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/url"
 	"os"
 	"strconv"
@@ -58,6 +59,9 @@ type AuthService struct {
 	loginUserLimit int
 	loginIPLimit   int
 	setupLimit     int
+	// Self-change caps (F-12), fields for the same test reason.
+	passwordChangeUserLimit int
+	passwordChangeIPLimit   int
 
 	ticketsMu sync.Mutex
 	tickets   map[string]wsTicket
@@ -68,11 +72,13 @@ type AuthService struct {
 func NewAuthService(s *store.Store, tenants *TenantService) *AuthService {
 	return &AuthService{
 		store: s, tenants: tenants,
-		limiter:        newAttemptLimiter(defaultLoginWindow),
-		loginUserLimit: defaultLoginUserLimit,
-		loginIPLimit:   defaultLoginIPLimit,
-		setupLimit:     defaultSetupLimit,
-		tickets:        make(map[string]wsTicket),
+		limiter:                 newAttemptLimiter(defaultLoginWindow),
+		loginUserLimit:          defaultLoginUserLimit,
+		loginIPLimit:            defaultLoginIPLimit,
+		setupLimit:              defaultSetupLimit,
+		passwordChangeUserLimit: defaultPasswordChangeUserLimit,
+		passwordChangeIPLimit:   defaultPasswordChangeIPLimit,
+		tickets:                 make(map[string]wsTicket),
 	}
 }
 
@@ -143,6 +149,78 @@ func (a *AuthService) LogoutEverywhere(ctx context.Context, userID int64, keepRa
 		keep = store.HashSessionToken(keepRawToken)
 	}
 	return a.store.DeleteAllSessionsForUser(ctx, userID, keep)
+}
+
+// validateNewPassword is the F-12 rule for a password being set by
+// change/reset: the existing 8-character minimum plus bcrypt's
+// 72-byte input limit (signup already refuses longer instead of
+// truncating silently).
+func validateNewPassword(password string) error {
+	if len(password) < 8 {
+		return &ValidationError{Msg: "password must be at least 8 characters"}
+	}
+	if len(password) > 72 {
+		return &ValidationError{Msg: "password must be at most 72 characters"}
+	}
+	return nil
+}
+
+// ChangePassword is self-service password change (F-12), open to
+// every authenticated user including the super-admin (GateSelf): the
+// current password must verify, the new one must differ, and on
+// success EVERY session is revoked in the same transaction as the
+// hash update — then a fresh session is issued for this caller
+// (rotation: the old token is dead, the user is not logged out).
+// Returns the new raw token and how many sessions were revoked.
+//
+// Guessing the current password is rate-limited like login (per
+// user + per IP, reserved before the bcrypt compare; only failures
+// accumulate — success clears the user counter and refunds the IP).
+// A wrong current password is ErrInvalidCredentials, the same code
+// as a wrong login password. No audit-log table exists in Lite, so
+// the audit entry is a server log line (ids only, never passwords).
+func (a *AuthService) ChangePassword(ctx context.Context, userID int64, currentPassword, newPassword, rawToken, clientIP string) (string, int64, error) {
+	if err := validateNewPassword(newPassword); err != nil {
+		return "", 0, err
+	}
+	if newPassword == currentPassword {
+		return "", 0, &ValidationError{Msg: "new password must differ from the current password"}
+	}
+	userKey := passwordChangeUserKey(userID)
+	keys := []limitKey{{key: userKey, limit: a.passwordChangeUserLimit}}
+	if clientIP != "" {
+		keys = append(keys, limitKey{key: passwordChangeIPKey(clientIP), limit: a.passwordChangeIPLimit})
+	}
+	res, err := a.limiter.reserve(keys)
+	if err != nil {
+		return "", 0, err
+	}
+	user, err := a.store.GetUserByID(ctx, userID)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(currentPassword)); err != nil {
+		return "", 0, store.ErrInvalidCredentials
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return "", 0, err
+	}
+	revoked, err := a.store.ChangeOwnPassword(ctx, userID, user.PasswordHash, string(hash))
+	if err != nil {
+		return "", 0, err
+	}
+	a.limiter.reset(res, userKey)
+	if clientIP != "" {
+		a.limiter.refund(res, passwordChangeIPKey(clientIP))
+	}
+	a.revokeWsTickets(store.HashSessionToken(rawToken))
+	token, err := a.store.CreateSession(ctx, userID)
+	if err != nil {
+		return "", revoked, err
+	}
+	log.Printf("lite audit: password changed by user %d (self), %d session(s) revoked", userID, revoked)
+	return token, revoked, nil
 }
 
 // ValidateSession resolves a raw token to its session user, re-checking

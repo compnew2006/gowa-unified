@@ -50,6 +50,14 @@ const (
 	defaultLoginIPLimit   = 30
 	defaultSetupLimit     = 5
 	defaultLoginWindow    = 15 * time.Minute
+	// Password change/reset caps (F-12), same 15-minute window:
+	// self-change mirrors the login caps (it verifies the current
+	// password); super-admin reset is rarer and counts every
+	// attempt, so 10/window per actor and per IP is generous for
+	// real recoveries and tight for abuse.
+	defaultPasswordChangeUserLimit = defaultLoginUserLimit
+	defaultPasswordChangeIPLimit   = defaultLoginIPLimit
+	defaultPasswordResetLimit      = 10
 	// Public signup caps (landing PR2, spec D-L6): account creation
 	// is far rarer than login, so the window is an hour and the caps
 	// are tight — 5 signups/hour from one IP (a branch NAT sharing
@@ -209,3 +217,20 @@ const setupGlobalKey = "setup:global"
 func signupIPKey(ip string) string { return "signup:ip:" + ip }
 
 const signupGlobalKey = "signup:global"
+
+// Password change/reset keys (F-12). Self-change guesses the CURRENT
+// password, so it is capped like login (per user + per IP, failures
+// accumulate); a super-admin reset needs no credential guess, so its
+// cap bounds abuse of a hijacked super-admin session (per actor +
+// per IP, every attempt counts).
+func passwordChangeUserKey(userID int64) string {
+	return fmt.Sprintf("pwchange:user:%d", userID)
+}
+
+func passwordChangeIPKey(ip string) string { return "pwchange:ip:" + ip }
+
+func passwordResetActorKey(actorID int64) string {
+	return fmt.Sprintf("pwreset:actor:%d", actorID)
+}
+
+func passwordResetIPKey(ip string) string { return "pwreset:ip:" + ip }

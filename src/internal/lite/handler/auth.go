@@ -242,6 +242,33 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		})
 	})
 
+	// Self-service password change (F-12): every authenticated user,
+	// super-admin included. All sessions are revoked and a fresh
+	// token is issued (rotation) — returned like login and set as
+	// the cookie, so the caller swaps its credential instead of
+	// being logged out. Wrong current password → 401
+	// INVALID_CREDENTIALS; guessing is rate-limited (429).
+	auth.Post("/change-password", svc.RequireAuth, func(c fiber.Ctx) error {
+		var req struct {
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
+		}
+		if err := decodeJSON(c, &req); err != nil {
+			return err
+		}
+		su := service.SessionUserFromLocals(c)
+		token, revoked, err := svc.ChangePassword(c.Context(), su.User.ID,
+			req.CurrentPassword, req.NewPassword, service.RawTokenFromLocals(c), c.IP())
+		if err != nil {
+			return writeAuthError(c, err)
+		}
+		service.SetSessionCookie(c, token)
+		return c.JSON(fiber.Map{
+			"code": "SUCCESS", "message": "password changed",
+			"results": fiber.Map{"token": token, "revokedCount": revoked},
+		})
+	})
+
 	auth.Post("/ws-ticket", svc.RequireAuth, func(c fiber.Ctx) error {
 		su := service.SessionUserFromLocals(c)
 		ticket, err := svc.IssueWsTicket(c.Context(), su.User.ID, service.RawTokenFromLocals(c))

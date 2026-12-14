@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"net/mail"
 	"strings"
 	"unicode/utf8"
 
@@ -63,7 +62,9 @@ type SignupInput struct {
 	Username    string
 	Password    string
 	DisplayName string // optional; defaults to Username
-	Email       string // optional; stored unverified (spec D-L6)
+	// F-12: no Email — signup used to collect one, stored
+	// unverified and never used (no mail sender exists), so
+	// collecting it only created dead PII. Removed.
 }
 
 // SignupResult is a completed signup: the snapshot plan, the new
@@ -84,8 +85,7 @@ type SignupResult struct {
 // at least 8 characters (the existing minimum in users.go/auth.go
 // Setup — spec D-L6's min-10 fallback applies only when no rule
 // exists). Tenant/display names are length-capped so the public
-// endpoint cannot store unbounded text; email, when given, must
-// parse as a single address.
+// endpoint cannot store unbounded text.
 func validateSignup(input *SignupInput) error {
 	input.TenantName = strings.TrimSpace(input.TenantName)
 	if n := utf8.RuneCountInString(input.TenantName); n < 2 || n > 100 {
@@ -107,13 +107,6 @@ func validateSignup(input *SignupInput) error {
 	}
 	if n := utf8.RuneCountInString(input.DisplayName); n < 2 || n > 100 {
 		return &ValidationError{Msg: "display_name must be 2-100 characters"}
-	}
-	input.Email = strings.TrimSpace(input.Email)
-	if input.Email != "" {
-		addr, err := mail.ParseAddress(input.Email)
-		if err != nil || addr.Address != input.Email || len(input.Email) > 254 {
-			return &ValidationError{Msg: "email must be a valid email address"}
-		}
 	}
 	return nil
 }
@@ -162,7 +155,6 @@ func (s *PublicService) Signup(ctx context.Context, input SignupInput, clientIP 
 		Role:         "admin",
 		PasswordHash: string(hash),
 		IsActive:     true,
-		Email:        input.Email,
 	})
 	if err != nil {
 		return nil, err
