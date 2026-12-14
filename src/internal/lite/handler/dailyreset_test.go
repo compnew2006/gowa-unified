@@ -278,3 +278,114 @@ func TestDailyResetHTTPFlowRemote(t *testing.T) {
 	require.Equal(t, true, results["enabled"])
 	require.Equal(t, float64(4), results["reset_hour"])
 }
+
+// restrictTokenToDevices sets the token user's device allow-list
+// (empty pairs = unrestricted, the Lite rule).
+func restrictTokenToDevices(t *testing.T, st *store.Store, token string, pairs ...store.DeviceAccessPair) {
+	t.Helper()
+	su, err := st.GetSessionUser(context.Background(), token)
+	require.NoError(t, err)
+	require.NotNil(t, su.TenantID)
+	require.NoError(t, st.SetUserDeviceAccess(context.Background(), *su.TenantID, su.User.ID, pairs))
+}
+
+// Device-grant parity (Lite assertDeviceAccess on all three
+// daily-reset routes): accounts:read/write alone is not device
+// access. A restricted user outside the grant gets 403
+// DEVICE_FORBIDDEN (Lite's Arabic message) on GET/PUT/run and
+// nothing is saved or reset; inside the grant and with an empty
+// allow-list (unrestricted) all three succeed. Cross-tenant stays
+// 404 NOT_FOUND even for a restricted user — tenancy resolves
+// before the grant check (claim pattern), so the 403/404 split
+// never probes another tenant's devices.
+func TestDailyResetDeviceGrant(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	fake := newHandlerFakeDevices()
+	dev, err := fake.AddDevice(ctx, domainDevice.AddRequest{DeviceID: "main-a"})
+	require.NoError(t, err)
+	fake.setLoggedIn(dev.ID, hLifeDevA, "1111111111")
+
+	app := testLifecycleApp(t, st, fake, &handlerFakeChatUsecase{})
+	tokenA := mustTenantAdmin(t, app, st, 0, "dr-grant-a")
+	tokenB := mustTenantAdmin(t, app, st, 0, "dr-grant-b")
+	tenantA := tenantIDForToken(t, app, tokenA)
+	require.NoError(t, st.MapDevice(ctx, hLifeDevA, tenantA, "Line A"))
+	path := "/api/devices/" + hLifeDevA + "/daily-reset"
+	putBody := map[string]any{"enabled": true, "reset_hour": 5, "timezone": "Africa/Cairo"}
+
+	// Seed an open assigned chat: a forbidden run must not reset it.
+	adminSU, err := st.GetSessionUser(ctx, tokenA)
+	require.NoError(t, err)
+	seedAssignment(t, st, tenantA, "", hLifeDevA, hLifeChatA1, "open", adminSU.User.ID)
+
+	// Restricted to another device, holding accounts:read+write.
+	restricted := mustLimitedToken(t, app, st, tokenA, "DR Restricted", "dr-restricted",
+		[]string{"accounts:read", "accounts:write"})
+	restrictTokenToDevices(t, st, restricted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "9999999999@s.whatsapp.net"})
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"GET", path, nil},
+		{"PUT", path, putBody},
+		{"POST", path + "/run", map[string]any{}},
+	} {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, restricted)
+		require.Equal(t, http.StatusForbidden, status, "%s body: %v", tc.method, body)
+		require.Equal(t, "DEVICE_FORBIDDEN", body["code"], tc.method)
+		require.Equal(t, "غير مصرح لك بالوصول إلى حساب واتساب هذا", body["message"], tc.method)
+	}
+	// Nothing saved, nothing reset.
+	status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ := body["results"].(map[string]any)
+	require.Equal(t, false, results["enabled"])
+	a, err := st.GetChatAssignment(ctx, tenantA, "", hLifeDevA, hLifeChatA1)
+	require.NoError(t, err)
+	require.Equal(t, "open", a.Status)
+
+	// Granted this device: all three succeed.
+	granted := mustLimitedToken(t, app, st, tokenA, "DR Granted", "dr-granted",
+		[]string{"accounts:read", "accounts:write"})
+	restrictTokenToDevices(t, st, granted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: hLifeDevA})
+	status, _, _ = doReq(t, app, "GET", path, nil, granted)
+	require.Equal(t, http.StatusOK, status)
+	status, body, _ = doReq(t, app, "PUT", path, putBody, granted)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	status, body, _ = doReq(t, app, "POST", path+"/run", map[string]any{}, granted)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, float64(1), results["reset_count"])
+
+	// Empty allow-list = unrestricted: all three succeed.
+	unrestricted := mustLimitedToken(t, app, st, tokenA, "DR Unrestricted", "dr-unrestricted",
+		[]string{"accounts:read", "accounts:write"})
+	status, _, _ = doReq(t, app, "GET", path, nil, unrestricted)
+	require.Equal(t, http.StatusOK, status)
+	status, _, _ = doReq(t, app, "PUT", path, putBody, unrestricted)
+	require.Equal(t, http.StatusOK, status)
+	status, _, _ = doReq(t, app, "POST", path+"/run", map[string]any{}, unrestricted)
+	require.Equal(t, http.StatusOK, status)
+
+	// Cross-tenant restricted user: 404 NOT_FOUND on all three,
+	// never 403 (tenancy before grant).
+	restrictTokenToDevices(t, st, tokenB,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "9999999999@s.whatsapp.net"})
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"GET", path, nil},
+		{"PUT", path, putBody},
+		{"POST", path + "/run", map[string]any{}},
+	} {
+		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, tokenB)
+		require.Equal(t, http.StatusNotFound, status, "%s body: %v", tc.method, body)
+		require.Equal(t, "NOT_FOUND", body["code"], tc.method)
+	}
+}

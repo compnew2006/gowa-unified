@@ -10,6 +10,7 @@ import (
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
@@ -248,4 +249,68 @@ func TestAccountPrivacyDeviceNotReady(t *testing.T) {
 			require.Equal(t, tc.wantMsg, body["message"])
 		})
 	}
+}
+
+// Device-grant parity on privacy (Lite account.ts asserts
+// assertDeviceAccess on GET /user/privacy too): a restricted
+// accounts:read user outside the grant gets 403 DEVICE_FORBIDDEN
+// with Lite's Arabic message; inside the grant and with an empty
+// allow-list (unrestricted) the read succeeds; cross-tenant stays
+// 404 (tenancy before grant, the daily-reset/claim pattern).
+func TestAccountPrivacyDeviceGrant(t *testing.T) {
+	st := openTestStore(t)
+	tenants := service.NewTenantService(st)
+	auth := service.NewAuthService(st, tenants)
+	gateways := service.NewGatewayService(st)
+	devices := service.NewDeviceService(st, tenants, newFakeGroupDeviceUsecase(), gateways)
+	misc := service.NewMiscService(st, devices, nil, nil, stubPrivacyUser{}, nil,
+		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+
+	app := fiber.New()
+	api := app.Group("/api")
+	handler.RegisterAuthRoutes(api, auth)
+	handler.RegisterMiscRoutes(api.Group("", auth.RequireAuth), misc)
+
+	mustTenantAdminHTTP(t, st, "Privacy Grant Co", "privacy-grant-admin", nil)
+	token := loginAs(t, app, "privacy-grant-admin", "password123")
+	adminSU, err := st.GetSessionUser(context.Background(), token)
+	require.NoError(t, err)
+	require.NotNil(t, adminSU.TenantID)
+	require.NoError(t, st.MapDevice(context.Background(),
+		"111111111111@s.whatsapp.net", *adminSU.TenantID, "Line A"))
+	path := "/api/devices/dev-a/user/privacy"
+
+	// Restricted to another device, holding accounts:read.
+	restricted := mustLimitedToken(t, app, st, token, "Privacy Restricted", "privacy-restricted",
+		[]string{"accounts:read"})
+	restrictTokenToDevices(t, st, restricted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "999999999999@s.whatsapp.net"})
+	status, body, _ := doReq(t, app, "GET", path, nil, restricted)
+	require.Equal(t, http.StatusForbidden, status, "%v", body)
+	require.Equal(t, "DEVICE_FORBIDDEN", body["code"])
+	require.Equal(t, "غير مصرح لك بالوصول إلى حساب واتساب هذا", body["message"])
+
+	// Granted this device (canonical storage JID): 200.
+	granted := mustLimitedToken(t, app, st, token, "Privacy Granted", "privacy-granted",
+		[]string{"accounts:read"})
+	restrictTokenToDevices(t, st, granted,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "111111111111@s.whatsapp.net"})
+	status, body, _ = doReq(t, app, "GET", path, nil, granted)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	require.Equal(t, "SUCCESS", body["code"])
+
+	// Empty allow-list = unrestricted: 200.
+	unrestricted := mustLimitedToken(t, app, st, token, "Privacy Unrestricted", "privacy-unrestricted",
+		[]string{"accounts:read"})
+	status, _, _ = doReq(t, app, "GET", path, nil, unrestricted)
+	require.Equal(t, http.StatusOK, status)
+
+	// Cross-tenant restricted admin: 404 NOT_FOUND, never 403.
+	mustTenantAdminHTTP(t, st, "Privacy Grant Other Co", "privacy-grant-other", nil)
+	other := loginAs(t, app, "privacy-grant-other", "password123")
+	restrictTokenToDevices(t, st, other,
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: "999999999999@s.whatsapp.net"})
+	status, body, _ = doReq(t, app, "GET", path, nil, other)
+	require.Equal(t, http.StatusNotFound, status, "%v", body)
+	require.Equal(t, "NOT_FOUND", body["code"])
 }

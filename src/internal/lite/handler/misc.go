@@ -35,6 +35,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	// zero GOWA-owned file changes.
 	r.Get("/devices/:deviceId/user/privacy", accountsRead, func(c fiber.Ctx) error {
 		res, err := svc.AccountPrivacy(c.Context(),
+			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)

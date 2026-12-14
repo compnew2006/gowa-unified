@@ -678,6 +678,35 @@ func deviceGrantAllows(su *store.SessionUser, connectionID, deviceID string) boo
 	return false
 }
 
+// ErrDeviceForbidden is Lite's assertDeviceAccess refusal
+// (server/middleware/auth.ts): the caller holds an explicit device
+// allow-list that does not cover the resolved (connection, device).
+// Handler maps it to 403 DEVICE_FORBIDDEN with Lite's Arabic message
+// «غير مصرح لك بالوصول إلى حساب واتساب هذا».
+var ErrDeviceForbidden = errors.New("lite service: device forbidden")
+
+// assertDeviceGrant enforces the per-user device allow-list for one
+// resolved (connection, device) pair — the Lite assertDeviceAccess
+// check account.ts runs on the daily-reset and privacy routes. An
+// empty allow-list is unrestricted (deviceGrantAllows). A nil actor
+// fails closed: every HTTP caller passes the session user
+// (RequireAuth), so nil is a programming error, never a bypass —
+// unlike the deviceGrantAllows predicate, whose nil-true serves the
+// optional claim/auto-assign logic.
+//
+// Order: callers resolve tenancy first (cross-tenant → 404
+// NOT_FOUND, the claim pattern and spec D16/R-T4), then this grant
+// check (in-tenant but outside the grant → 403 DEVICE_FORBIDDEN).
+// Lite asserts the grant before resolving ownership; Wasla keeps
+// tenancy first so a restricted user cannot probe another tenant's
+// device existence via the 403/404 split.
+func assertDeviceGrant(actor *store.SessionUser, connectionID, deviceID string) error {
+	if actor == nil || !deviceGrantAllows(actor, connectionID, deviceID) {
+		return ErrDeviceForbidden
+	}
+	return nil
+}
+
 // assertTargetCanUseDevice enforces Lite's assign target checks:
 // the target must hold a chat permission (chats:read or
 // chats:write) and, when they carry an explicit device allow-list,

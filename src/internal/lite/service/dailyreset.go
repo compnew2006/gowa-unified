@@ -69,8 +69,14 @@ func validateDailyResetInput(in DailyResetInput) (enabled bool, resetHour int, t
 // resolveDailyResetDevice resolves the (connection, device) pair for
 // a daily-reset call: tenant-scoped (cross-tenant → 404 NOT_FOUND),
 // embedded connection_id "" + remote, rows keyed by the resolved
-// pair (Lite resolveOwnedDeviceConnection).
-func (s *LifecycleService) resolveDailyResetDevice(ctx context.Context, deviceID, connectionID string) (tenantID, connID, storageID string, err error) {
+// pair (Lite resolveOwnedDeviceConnection). After tenancy, the
+// actor's device allow-list is asserted (Lite assertDeviceAccess on
+// all three account.ts daily-reset routes): a restricted user whose
+// grant does not cover the resolved pair gets 403 DEVICE_FORBIDDEN,
+// so accounts:read/write alone never reaches another account's
+// settings or run-now. Tenancy first (404) before grant (403) — see
+// assertDeviceGrant.
+func (s *LifecycleService) resolveDailyResetDevice(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (tenantID, connID, storageID string, err error) {
 	tenantID, err = s.tenantForLifecycle(ctx)
 	if err != nil {
 		return "", "", "", err
@@ -82,14 +88,17 @@ func (s *LifecycleService) resolveDailyResetDevice(ctx context.Context, deviceID
 	if err != nil {
 		return "", "", "", err
 	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return "", "", "", err
+	}
 	return tenantID, target.ConnectionID, target.StorageID, nil
 }
 
 // GetDailyResetSettings returns one device's settings (Lite
 // getDailyResetSettings): the defaults (disabled, hour 2, timezone
 // "") for a device with no saved row.
-func (s *LifecycleService) GetDailyResetSettings(ctx context.Context, deviceID, connectionID string) (*store.DailyResetSettings, error) {
-	tenantID, connID, storageID, err := s.resolveDailyResetDevice(ctx, deviceID, connectionID)
+func (s *LifecycleService) GetDailyResetSettings(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*store.DailyResetSettings, error) {
+	tenantID, connID, storageID, err := s.resolveDailyResetDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -106,8 +115,8 @@ func (s *LifecycleService) GetDailyResetSettings(ctx context.Context, deviceID, 
 // UpdateDailyResetSettings saves the settings (Lite
 // updateDailyResetSettings, schedule-change last_run_date
 // adjustment in the store).
-func (s *LifecycleService) UpdateDailyResetSettings(ctx context.Context, deviceID, connectionID string, in DailyResetInput) (*store.DailyResetSettings, error) {
-	tenantID, connID, storageID, err := s.resolveDailyResetDevice(ctx, deviceID, connectionID)
+func (s *LifecycleService) UpdateDailyResetSettings(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string, in DailyResetInput) (*store.DailyResetSettings, error) {
+	tenantID, connID, storageID, err := s.resolveDailyResetDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +133,7 @@ func (s *LifecycleService) UpdateDailyResetSettings(ctx context.Context, deviceI
 // chats go back to pending, released events are written, and a
 // tenant-scoped CHAT_DAILY_RESET is broadcast when anything moved.
 func (s *LifecycleService) RunDailyResetNow(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*store.DailyResetResult, error) {
-	tenantID, connID, storageID, err := s.resolveDailyResetDevice(ctx, deviceID, connectionID)
+	tenantID, connID, storageID, err := s.resolveDailyResetDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}

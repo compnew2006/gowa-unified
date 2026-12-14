@@ -121,7 +121,7 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 
 	// Account privacy (embedded, connection_id omitted and explicit "").
 	for _, connID := range []string{"", ""} {
-		priv, err := svc.AccountPrivacy(ctx, inboxDevA, connID)
+		priv, err := svc.AccountPrivacy(ctx, &store.SessionUser{User: env.userA}, inboxDevA, connID)
 		require.NoError(t, err)
 		require.Equal(t, "contacts", priv.GroupAdd)
 		require.Equal(t, "contacts", priv.LastSeen)
@@ -131,7 +131,7 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	}
 
 	// Cross-tenant device → 404 on every misc route.
-	_, err = svc.AccountPrivacy(env.ctxB, inboxDevA, "")
+	_, err = svc.AccountPrivacy(env.ctxB, &store.SessionUser{User: env.userB}, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = svc.ListNewsletters(env.ctxB, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
@@ -174,18 +174,18 @@ func TestMiscAccountPrivacyDeviceNotReady(t *testing.T) {
 		{panicErr: pkgError.ErrNotConnected},
 		{panicErr: pkgError.ErrNotLoggedIn},
 	} {
-		_, err := mk(lister).AccountPrivacy(env.ctxA, inboxDevA, "")
+		_, err := mk(lister).AccountPrivacy(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, "")
 		require.ErrorIs(t, err, service.ErrDeviceNotReady)
 	}
 
 	// Genuine internal failure: unchanged (handler 500 generic).
 	boom := errors.New("privacy boom")
-	_, err := mk(privacyLister{err: boom}).AccountPrivacy(env.ctxA, inboxDevA, "")
+	_, err := mk(privacyLister{err: boom}).AccountPrivacy(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, "")
 	require.ErrorIs(t, err, boom)
 	require.NotErrorIs(t, err, service.ErrDeviceNotReady)
 
 	// Cross-tenant stays 404 even when the device is not ready.
-	_, err = mk(privacyLister{err: pkgError.ErrWaCLI}).AccountPrivacy(env.ctxB, inboxDevA, "")
+	_, err = mk(privacyLister{err: pkgError.ErrWaCLI}).AccountPrivacy(env.ctxB, &store.SessionUser{User: env.userB}, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
@@ -200,7 +200,7 @@ func TestMiscUnavailableWhenNotWired(t *testing.T) {
 	require.ErrorIs(t, svc.RejectCall(ctx, inboxDevA, "", "x@s.whatsapp.net", "C"), service.ErrUnavailable)
 	_, err = svc.ListCalls(ctx, inboxDevA, "", 10, 0, "")
 	require.ErrorIs(t, err, service.ErrUnavailable)
-	_, err = svc.AccountPrivacy(ctx, inboxDevA, "")
+	_, err = svc.AccountPrivacy(ctx, &store.SessionUser{User: env.userA}, inboxDevA, "")
 	require.ErrorIs(t, err, service.ErrUnavailable)
 }
 
@@ -325,7 +325,7 @@ func TestMiscRemote(t *testing.T) {
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
 	dev := "966500000001@s.whatsapp.net"
 
-	priv, err := svc.AccountPrivacy(ctx, dev, conn.ID)
+	priv, err := svc.AccountPrivacy(ctx, &store.SessionUser{User: env.userA}, dev, conn.ID)
 	require.NoError(t, err)
 	require.Equal(t, "all", priv.GroupAdd)
 	require.Equal(t, "none", priv.LastSeen)
@@ -334,13 +334,13 @@ func TestMiscRemote(t *testing.T) {
 	require.Equal(t, "none", priv.ReadReceipts)
 
 	// Cross-tenant remote device → 404, gateway never answers for B.
-	_, err = svc.AccountPrivacy(env.ctxB, dev, conn.ID)
+	_, err = svc.AccountPrivacy(env.ctxB, &store.SessionUser{User: env.userB}, dev, conn.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Remote unlinked slot: gateway 409 DEVICE_NOT_READY maps to
 	// ErrDeviceNotReady (localized at the handler, no raw English).
 	privacyNotReady = true
-	_, err = svc.AccountPrivacy(ctx, dev, conn.ID)
+	_, err = svc.AccountPrivacy(ctx, &store.SessionUser{User: env.userA}, dev, conn.ID)
 	require.ErrorIs(t, err, service.ErrDeviceNotReady)
 	privacyNotReady = false
 

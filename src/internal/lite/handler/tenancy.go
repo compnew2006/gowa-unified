@@ -6,6 +6,8 @@
 // 403 TENANT_EXPIRED; service.ErrNoPlan → 409 NO_PLAN;
 // *service.ValidationError → 400 VALIDATION_ERROR;
 // service.ErrForbidden → 403 FORBIDDEN (schedule ownership rule, PR7);
+// service.ErrDeviceForbidden → 403 DEVICE_FORBIDDEN (Lite
+// assertDeviceAccess, Arabic message);
 // *service.GatewayError → its status + code (gateway registry / remote
 // calls); anything else → 500 INTERNAL_ERROR with a generic message
 // (L-07: the raw error is logged server-side, never rendered).
@@ -201,6 +203,12 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrForbidden):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"code": "FORBIDDEN", "message": "forbidden",
+		})
+	case errors.Is(err, service.ErrDeviceForbidden):
+		// Lite assertDeviceAccess: explicit allow-list does not cover
+		// the resolved device (daily-reset + privacy routes).
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "DEVICE_FORBIDDEN", "message": "غير مصرح لك بالوصول إلى حساب واتساب هذا",
 		})
 	case errors.Is(err, service.ErrSendInProgress):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
