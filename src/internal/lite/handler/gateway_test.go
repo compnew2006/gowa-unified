@@ -4,10 +4,21 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+// TestMain operator-allowlists loopback for the whole package: the
+// mock gateways are httptest servers on 127.0.0.1, which since the
+// F-3 SSRF fix is a private target admitted only via
+// GOWA_URL_ALLOWLIST — exactly how an operator admits a same-host
+// gateway in production.
+func TestMain(m *testing.M) {
+	_ = os.Setenv("GOWA_URL_ALLOWLIST", "127.0.0.1,::1")
+	os.Exit(m.Run())
+}
 
 func TestGatewayHTTPFlow(t *testing.T) {
 	// Mock remote GOWA for the probe/test paths.

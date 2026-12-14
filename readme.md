@@ -537,8 +537,8 @@ container environment, e.g. Docker `env_file`):
 | `LITE_DEDUP_DRY_RUN` | `false` | `true` makes the dedup job report instead of change. |
 | `GOWA_URL` / `GOWA_USERNAME` / `GOWA_PASSWORD` | (empty) | Default external GOWA gateway connection (the embedded connection needs none). |
 | `GOWA_SETTINGS_SECRET` | (auto-generated key file) | Secret for encrypting stored gateway credentials. When set it is never copied into backups — restoring encrypted credentials needs the same secret. Changing it does not re-encrypt stored credentials: Lite still starts, but decrypting credentials stored under the old secret fails with an explicit error until the original secret is restored. |
-| `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network gateway URLs (loopback excepted); set `false` to allow. |
-| `GOWA_URL_ALLOWLIST` | (empty) | Comma-separated literal IPs to admit as gateway URLs. |
+| `BLOCK_PRIVATE_GOWA_URL` | `true` | Blocks private-network and loopback gateway URLs (including hostnames that resolve to them, and redirects into them); set `false` to allow any private target. Metadata/link-local targets stay blocked either way. |
+| `GOWA_URL_ALLOWLIST` | (empty) | Operator allowlist: comma-separated literal IPs admitted as private/loopback gateway targets (e.g. `127.0.0.1` for a gateway on the same host). Hostnames are not accepted. |
 
 > [!WARNING]
 > **`APP_BASE_PATH` must stay empty** in any deployment that includes the

@@ -179,10 +179,11 @@ import (
 //     non-2xx → upstream status when 4xx else 502, missing/invalid
 //     envelope → NOT_GOWA_SERVER (502).
 //   - Probe = GET /devices (8s) + GET /app/info (6s, best-effort).
-//   - URL validation mirrors validateGowaUrl: http/https only,
-//     metadata/link-local hosts always blocked, private hosts blocked
-//     by default (BLOCK_PRIVATE_GOWA_URL=false opts out, loopback
-//     always allowed, GOWA_URL_ALLOWLIST admits literal IPs only).
+//   - URL validation: http/https only, metadata/link-local hosts
+//     always blocked, private/loopback hosts blocked by default
+//     (BLOCK_PRIVATE_GOWA_URL=false opts out, GOWA_URL_ALLOWLIST
+//     admits literal IPs only); dials and redirects are re-vetted
+//     against what the host resolves to (SSRF guard, F-3).
 //   - Probing is IMPLICIT on save: creating/updating an enabled
 //     connection probes it and rejects a failed probe with 400
 //     CONNECTION_PROBE_FAILED; a disabled connection is never probed.

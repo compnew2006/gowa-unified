@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -12,6 +13,17 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
 )
+
+// TestMain operator-allowlists loopback for the whole package: the
+// mock gateways are httptest servers on 127.0.0.1, which since the
+// F-3 SSRF fix is a private target admitted only via
+// GOWA_URL_ALLOWLIST — exactly how an operator admits a same-host
+// gateway in production. SSRF tests override it per-test with
+// t.Setenv to prove the default-deny behaviour.
+func TestMain(m *testing.M) {
+	_ = os.Setenv("GOWA_URL_ALLOWLIST", "127.0.0.1,::1")
+	os.Exit(m.Run())
+}
 
 // mockGowaServer is a fake remote GOWA gateway: it answers the device +
 // app/info routes with GOWA envelopes and records the Authorization
@@ -227,9 +239,29 @@ func TestGowaClientV9BareDevices(t *testing.T) {
 }
 
 func TestValidateGowaURL(t *testing.T) {
-	// Loopback is always allowed (the live gateway runs there).
+	// F-3: loopback has no built-in exception any more — without an
+	// operator allowlist entry it is rejected like any private host
+	// (TestMain allowlists it for the mock gateways; clear it here).
+	t.Setenv("GOWA_URL_ALLOWLIST", "")
+	t.Setenv("BLOCK_PRIVATE_GOWA_URL", "")
+	for _, raw := range []string{
+		"http://127.0.0.1:8080/", "http://127.0.0.2:8080/",
+		"http://[::1]:8080/", "http://localhost:8080/",
+		"http://localhost.:8080/", "http://gw.localhost:8080/",
+	} {
+		_, err := service.ValidateGowaURL(raw)
+		require.Error(t, err, raw)
+	}
+	// …and admitted when the operator allowlists the literal IP.
+	t.Setenv("GOWA_URL_ALLOWLIST", "127.0.0.1,::1")
 	_, err := service.ValidateGowaURL("http://127.0.0.1:8080/")
 	require.NoError(t, err)
+	_, err = service.ValidateGowaURL("http://[::1]:8080/")
+	require.NoError(t, err)
+	// A different loopback address is still not admitted.
+	_, err = service.ValidateGowaURL("http://127.0.0.2:8080/")
+	require.Error(t, err)
+	t.Setenv("GOWA_URL_ALLOWLIST", "")
 	// Non-http(s) schemes are rejected.
 	_, err = service.ValidateGowaURL("ftp://example.com/")
 	require.Error(t, err)
@@ -253,6 +285,9 @@ func TestValidateGowaURL(t *testing.T) {
 	t.Setenv("BLOCK_PRIVATE_GOWA_URL", "false")
 	_, err = service.ValidateGowaURL("http://192.168.1.5:3000/")
 	require.NoError(t, err)
+	// The opt-out never admits metadata/link-local targets.
+	_, err = service.ValidateGowaURL("http://169.254.169.254/")
+	require.Error(t, err)
 }
 
 func TestGatewayServiceCRUD(t *testing.T) {
@@ -298,10 +333,13 @@ func TestGatewayServiceCRUD(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 
-	// Cross-tenant access → 404 (spec R-T4).
+	// Cross-tenant access → 404 (spec R-T4), including resolving a
+	// live client for another tenant's connection.
 	_, err = gw.GetConnection(ctxB, created.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	err = gw.DeleteConnection(ctxB, created.ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = gw.ClientFor(ctxB, created.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Rename + enable flips the lifecycle status (Lite: 'unknown' on re-enable).
