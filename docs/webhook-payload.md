@@ -284,6 +284,10 @@ enabled, or it will answer its own messages.
 With outgoing webhooks enabled, the sender reserves one of 64 slots before sending to WhatsApp.
 If all slots are busy, new sends wait for a slot or their request deadline. Delivery runs in
 the background after WhatsApp acknowledges the send. Incoming events use a separate pool.
+GOWA checks the sending slot's webhook configuration before sending and again before
+webhook delivery. If the configuration changed or cannot be verified, GOWA skips
+that callback and logs a warning. This keeps earlier messages from reaching a
+replacement destination. The WhatsApp send result remains unchanged.
 
 ### Text Message
 
@@ -360,6 +364,8 @@ the background after WhatsApp acknowledges the send. Incoming events use a separ
   when nothing is mentioned.
 - `mentions_everyone` is `true` when the message mentions the whole group (`ContextInfo.nonJIDMentions`). Omitted
   otherwise, also when `body` only contains the same text typed by hand.
+- `group_mentions` lists the community groups the message @mentions (`ContextInfo.groupMentions`), in order, without
+  duplicates. Omitted when there are none. Like the other mention fields, it applies to `message` events only.
 - Mentions in a media caption are rewritten from `@<lid>` to `@<phone>` in `body`, as they already are in text.
 
 ### Reaction Message
@@ -384,7 +390,7 @@ the background after WhatsApp acknowledges the send. Incoming events use a separ
 ```
 
 For a removal, `reaction` is an empty string. The optional `removed_reaction`
-contains the removed emoji when it was available in local chat storage. It is
+contains the removed emoji when it was available in GOWA's chat storage. It is
 omitted when the original reaction is unknown.
 
 ### Poll Messages
@@ -1442,6 +1448,10 @@ A logout or temporary ban is sent as `device.logged_out` or `device.temporary_ba
 | `payload.auto_reconnect`     | boolean  | Disconnected: whether GOWA reconnects by itself                                                                     |
 
 ## Media Messages
+
+Media paths stay the same when `APP_STATICS_REQUIRE_AUTH=true`. Use the API's
+Basic Auth credentials when fetching a file from GOWA over HTTPS. By default,
+anyone with the file URL can download it.
 
 ### Image Message
 
