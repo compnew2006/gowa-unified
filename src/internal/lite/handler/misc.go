@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	channels := service.RequirePermission("misc", "channels.manage")
 	callsReject := service.RequirePermission("misc", "calls.reject")
 	accountsRead := service.RequirePermission("accounts", "read")
+	accountsWrite := service.RequirePermission("accounts", "write")
 
 	r.Get("/misc/statuses", statusRead, func(c fiber.Ctx) error {
 		res, err := svc.ListStatuses(c.Context(), service.SessionUserFromLocals(c),
@@ -37,6 +39,110 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 		res, err := svc.AccountPrivacy(c.Context(),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	// Account user/* siblings of privacy (Lite account.ts):
+	// contacts, push name, avatar read/write and the info/check/
+	// business-profile lookups. Same registration rationale as
+	// privacy — MiscService holds svc.User, zero GOWA-owned changes.
+	// connection_id arrives per the UI (query for contacts/avatar
+	// lookup, body for pushname/avatar write, absent for
+	// info/check/business-profile) and requestConnectionID +
+	// ResolveDevice handle absent exactly as the privacy route does.
+	r.Get("/devices/:deviceId/user/contacts", accountsRead, func(c fiber.Ctx) error {
+		res, err := svc.AccountContacts(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	r.Post("/devices/:deviceId/user/pushname", accountsWrite, func(c fiber.Ctx) error {
+		// Lite reads push_name as unknown: a non-string is empty and
+		// fails the required-name validation, not JSON decoding.
+		var body struct {
+			PushName any `json:"push_name"`
+		}
+		if len(c.Body()) > 0 {
+			if err := json.Unmarshal(c.Body(), &body); err != nil {
+				return writeError(c, &service.ValidationError{Msg: "invalid JSON body"})
+			}
+		}
+		pushName, _ := body.PushName.(string)
+		if err := svc.ChangeAccountPushName(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c), pushName); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث اسم الحساب"})
+	})
+
+	r.Post("/devices/:deviceId/user/avatar", accountsWrite, func(c fiber.Ctx) error {
+		var body struct {
+			Filename   any `json:"filename"`
+			MimeType   any `json:"mimeType"`
+			DataBase64 any `json:"dataBase64"`
+		}
+		if len(c.Body()) > 0 {
+			if err := json.Unmarshal(c.Body(), &body); err != nil {
+				return writeError(c, &service.ValidationError{Msg: "invalid JSON body"})
+			}
+		}
+		str := func(v any) string { s, _ := v.(string); return s }
+		if err := svc.ChangeAccountAvatar(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c),
+			service.AccountAvatarUpload{
+				Filename:   str(body.Filename),
+				MimeType:   str(body.MimeType),
+				DataBase64: str(body.DataBase64),
+			}); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث الصورة الشخصية"})
+	})
+
+	r.Get("/devices/:deviceId/user/avatar", accountsRead, func(c fiber.Ctx) error {
+		res, err := svc.LookupAccountAvatar(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c),
+			c.Query("phone"), c.Query("is_preview") == "true", c.Query("is_community") == "true")
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	r.Get("/devices/:deviceId/user/info", accountsRead, func(c fiber.Ctx) error {
+		res, err := svc.LookupAccountInfo(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c), c.Query("phone"))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	r.Get("/devices/:deviceId/user/check", accountsRead, func(c fiber.Ctx) error {
+		res, err := svc.LookupAccountCheck(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c), c.Query("phone"))
+		if err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
+	})
+
+	r.Get("/devices/:deviceId/user/business-profile", accountsRead, func(c fiber.Ctx) error {
+		res, err := svc.LookupBusinessProfile(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c), c.Query("phone"))
 		if err != nil {
 			return writeError(c, err)
 		}

@@ -458,6 +458,17 @@ ON CONFLICT(connection_id, device_id, jid) DO UPDATE SET
 	return err
 }
 
+// DeleteCachedAvatars clears every cached avatar for one
+// tenant+connection+device (Lite deleteCachedAvatars after an avatar
+// change, scoped to the pair the cache is keyed by).
+func (s *Store) DeleteCachedAvatars(ctx context.Context, tenantID, connectionID, deviceID string) error {
+	_, err := s.db.ExecContext(ctx, `
+DELETE FROM contact_avatars
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
+		tenantID, connectionID, deviceID)
+	return err
+}
+
 // --- Per-connection device cache (R8 + I2) ---
 
 // ConnectionDevice is one device as last seen live on one gateway,

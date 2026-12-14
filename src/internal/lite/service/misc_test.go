@@ -2,8 +2,10 @@ package service_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/require"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // Misc (S8): statuses / newsletters list+directory / call reject /
@@ -58,16 +61,44 @@ func (f *fakeCallUsecase) ListCallLogs(_ context.Context, req domainCall.ListCal
 	}, nil
 }
 
-type fakeNewsletterLister struct{}
+// fakeAccountUser is the embedded GOWA user usecase stub: canned
+// success answers, captured requests, and err/panicErr injection for
+// the device-not-ready states (returned ErrWaCLI, panicked
+// MustLogin errors).
+type fakeAccountUser struct {
+	err      error
+	panicErr error
 
-func (fakeNewsletterLister) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	pushName       string
+	avatarFilename string
+	avatarBytes    []byte
+	avatarReq      domainUser.AvatarRequest
+	infoReq        domainUser.InfoRequest
+	checkReq       domainUser.CheckRequest
+	businessReq    domainUser.BusinessProfileRequest
+}
+
+func (f *fakeAccountUser) gate() error {
+	if f.panicErr != nil {
+		panic(f.panicErr)
+	}
+	return f.err
+}
+
+func (f *fakeAccountUser) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.MyPrivacySettingResponse{}, err
+	}
 	return domainUser.MyPrivacySettingResponse{
 		GroupAdd: "contacts", LastSeen: "contacts", Status: "all",
 		Profile: "contacts", ReadReceipts: "all",
 	}, nil
 }
 
-func (fakeNewsletterLister) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
+func (f *fakeAccountUser) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.MyListNewsletterResponse{}, err
+	}
 	m := domainNewsletter.Metadata{ID: "120363000000000002@newsletter"}
 	m.ThreadMeta.Name.Text = "Followed"
 	return domainUser.MyListNewsletterResponse{
@@ -75,17 +106,87 @@ func (fakeNewsletterLister) MyListNewsletter(_ context.Context, _ pagination.Req
 	}, nil
 }
 
-func newMiscService(env *inboxEnv) (*service.MiscService, *fakeNewsletterUsecase, *fakeCallUsecase) {
+func (f *fakeAccountUser) MyListContacts(_ context.Context, _ pagination.Request) (domainUser.MyListContactsResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.MyListContactsResponse{}, err
+	}
+	jid, _ := types.ParseJID("3333333333@s.whatsapp.net")
+	return domainUser.MyListContactsResponse{
+		Data: []domainUser.MyListContactsResponseData{{JID: jid, Name: "Contact One"}},
+	}, nil
+}
+
+func (f *fakeAccountUser) ChangePushName(_ context.Context, req domainUser.ChangePushNameRequest) error {
+	if err := f.gate(); err != nil {
+		return err
+	}
+	f.pushName = req.PushName
+	return nil
+}
+
+func (f *fakeAccountUser) ChangeAvatar(_ context.Context, req domainUser.ChangeAvatarRequest) error {
+	if err := f.gate(); err != nil {
+		return err
+	}
+	f.avatarFilename = req.Avatar.Filename
+	file, err := req.Avatar.Open()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	f.avatarBytes, err = io.ReadAll(file)
+	return err
+}
+
+func (f *fakeAccountUser) Avatar(_ context.Context, req domainUser.AvatarRequest) (domainUser.AvatarResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.AvatarResponse{}, err
+	}
+	f.avatarReq = req
+	return domainUser.AvatarResponse{URL: "https://cdn.example/avatar.jpg", ID: "pic-1", Type: "image"}, nil
+}
+
+func (f *fakeAccountUser) Info(_ context.Context, req domainUser.InfoRequest) (domainUser.InfoResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.InfoResponse{}, err
+	}
+	f.infoReq = req
+	return domainUser.InfoResponse{Data: []domainUser.InfoResponseData{
+		{VerifiedName: "Shop", Status: "open"},
+	}}, nil
+}
+
+func (f *fakeAccountUser) IsOnWhatsApp(_ context.Context, req domainUser.CheckRequest) (domainUser.CheckResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.CheckResponse{}, err
+	}
+	f.checkReq = req
+	return domainUser.CheckResponse{IsOnWhatsApp: true}, nil
+}
+
+func (f *fakeAccountUser) BusinessProfile(_ context.Context, req domainUser.BusinessProfileRequest) (domainUser.BusinessProfileResponse, error) {
+	if err := f.gate(); err != nil {
+		return domainUser.BusinessProfileResponse{}, err
+	}
+	f.businessReq = req
+	return domainUser.BusinessProfileResponse{
+		JID: req.Phone, Email: "shop@example.com",
+		Categories: []domainUser.BusinessProfileCategory{{ID: "1", Name: "Retail"}},
+	}, nil
+}
+
+func newMiscService(env *inboxEnv) (*service.MiscService, *fakeNewsletterUsecase, *fakeCallUsecase, *fakeAccountUser) {
 	nl := &fakeNewsletterUsecase{}
 	calls := &fakeCallUsecase{}
+	user := &fakeAccountUser{}
 	svc := service.NewMiscService(env.st, env.devices, nl, calls,
-		fakeNewsletterLister{}, env.repo, groupTestDeviceCtx)
-	return svc, nl, calls
+		user, env.repo, groupTestDeviceCtx)
+	return svc, nl, calls, user
 }
 
 func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	env := newInboxEnv(t)
-	svc, nl, calls := newMiscService(env)
+	svc, nl, calls, _ := newMiscService(env)
 	ctx := env.ctxA
 
 	list, err := svc.ListNewsletters(ctx, inboxDevA, "")
@@ -140,24 +241,6 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	require.ErrorIs(t, svc.RejectCall(env.ctxB, inboxDevA, "", "x@s.whatsapp.net", "C"), store.ErrNotFound)
 }
 
-// privacyLister is a configurable embedded user usecase for the
-// device-not-ready privacy states.
-type privacyLister struct {
-	err      error
-	panicErr error
-}
-
-func (l privacyLister) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
-	if l.panicErr != nil {
-		panic(l.panicErr)
-	}
-	return domainUser.MyPrivacySettingResponse{}, l.err
-}
-
-func (privacyLister) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
-	return domainUser.MyListNewsletterResponse{}, nil
-}
-
 // Unlinked/uninitialized embedded slot → ErrDeviceNotReady (409
 // DEVICE_NOT_READY at the handler), never a 500: GOWA returns
 // ErrWaCLI when the slot has no client and panics
@@ -169,7 +252,7 @@ func TestMiscAccountPrivacyDeviceNotReady(t *testing.T) {
 		return service.NewMiscService(env.st, env.devices, nil, nil, lister, nil, groupTestDeviceCtx)
 	}
 
-	for _, lister := range []privacyLister{
+	for _, lister := range []*fakeAccountUser{
 		{err: pkgError.ErrWaCLI},
 		{panicErr: pkgError.ErrNotConnected},
 		{panicErr: pkgError.ErrNotLoggedIn},
@@ -180,12 +263,12 @@ func TestMiscAccountPrivacyDeviceNotReady(t *testing.T) {
 
 	// Genuine internal failure: unchanged (handler 500 generic).
 	boom := errors.New("privacy boom")
-	_, err := mk(privacyLister{err: boom}).AccountPrivacy(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, "")
+	_, err := mk(&fakeAccountUser{err: boom}).AccountPrivacy(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, "")
 	require.ErrorIs(t, err, boom)
 	require.NotErrorIs(t, err, service.ErrDeviceNotReady)
 
 	// Cross-tenant stays 404 even when the device is not ready.
-	_, err = mk(privacyLister{err: pkgError.ErrWaCLI}).AccountPrivacy(env.ctxB, &store.SessionUser{User: env.userB}, inboxDevA, "")
+	_, err = mk(&fakeAccountUser{err: pkgError.ErrWaCLI}).AccountPrivacy(env.ctxB, &store.SessionUser{User: env.userB}, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
@@ -200,13 +283,28 @@ func TestMiscUnavailableWhenNotWired(t *testing.T) {
 	require.ErrorIs(t, svc.RejectCall(ctx, inboxDevA, "", "x@s.whatsapp.net", "C"), service.ErrUnavailable)
 	_, err = svc.ListCalls(ctx, inboxDevA, "", 10, 0, "")
 	require.ErrorIs(t, err, service.ErrUnavailable)
-	_, err = svc.AccountPrivacy(ctx, &store.SessionUser{User: env.userA}, inboxDevA, "")
+	actor := &store.SessionUser{User: env.userA}
+	_, err = svc.AccountPrivacy(ctx, actor, inboxDevA, "")
+	require.ErrorIs(t, err, service.ErrUnavailable)
+	_, err = svc.AccountContacts(ctx, actor, inboxDevA, "")
+	require.ErrorIs(t, err, service.ErrUnavailable)
+	require.ErrorIs(t, svc.ChangeAccountPushName(ctx, actor, inboxDevA, "", "Name"), service.ErrUnavailable)
+	require.ErrorIs(t, svc.ChangeAccountAvatar(ctx, actor, inboxDevA, "", service.AccountAvatarUpload{
+		Filename: "a.png", MimeType: "image/png", DataBase64: "aGk=",
+	}), service.ErrUnavailable)
+	_, err = svc.LookupAccountAvatar(ctx, actor, inboxDevA, "", "3333333333", false, false)
+	require.ErrorIs(t, err, service.ErrUnavailable)
+	_, err = svc.LookupAccountInfo(ctx, actor, inboxDevA, "", "3333333333")
+	require.ErrorIs(t, err, service.ErrUnavailable)
+	_, err = svc.LookupAccountCheck(ctx, actor, inboxDevA, "", "3333333333")
+	require.ErrorIs(t, err, service.ErrUnavailable)
+	_, err = svc.LookupBusinessProfile(ctx, actor, inboxDevA, "", "3333333333")
 	require.ErrorIs(t, err, service.ErrUnavailable)
 }
 
 func TestMiscStatusesEmbedded(t *testing.T) {
 	env := newInboxEnv(t)
-	svc, _, _ := newMiscService(env)
+	svc, _, _, _ := newMiscService(env)
 	now := time.Now().UTC()
 	seed := func(id, sender, content, mediaType string, ts time.Time) {
 		require.NoError(t, env.repo.StoreMessage(&domainChatStorage.Message{
@@ -241,7 +339,7 @@ func TestMiscStatusesEmbedded(t *testing.T) {
 
 func TestMiscRemote(t *testing.T) {
 	env := newInboxEnv(t)
-	svc, _, _ := newMiscService(env)
+	svc, _, _, _ := newMiscService(env)
 	ctx := env.ctxA
 
 	var rejectBody map[string]any
@@ -370,4 +468,468 @@ func TestMiscRemote(t *testing.T) {
 	require.Equal(t, conn.ID, res.Data[0].ConnectionID)
 	require.Len(t, res.Accounts, 1)
 	require.Equal(t, 1, res.Accounts[0].StatusCount)
+}
+
+// Account user/* routes, embedded: every sibling of privacy answers
+// through the GOWA user usecase with Lite's normalization (Arabic
+// digits, phone punctuation, SanitizePhone parity for
+// info/avatar/business but not check), and the avatar write clears
+// the device's cached avatars.
+func TestAccountUserRoutesEmbedded(t *testing.T) {
+	env := newInboxEnv(t)
+	svc, _, _, user := newMiscService(env)
+	ctx := env.ctxA
+	actor := env.sessionA()
+
+	contacts, err := svc.AccountContacts(ctx, actor, inboxDevA, "")
+	require.NoError(t, err)
+	require.Len(t, contacts, 1)
+	require.Equal(t, "3333333333@s.whatsapp.net", contacts[0].JID.String())
+	require.Equal(t, "Contact One", contacts[0].Name)
+
+	require.NoError(t, svc.ChangeAccountPushName(ctx, actor, inboxDevA, "", "  متجر الاختبار  "))
+	require.Equal(t, "متجر الاختبار", user.pushName)
+
+	// Seed a cached avatar for this device and another tenant/device:
+	// only this pair's rows clear on a successful avatar change.
+	now := time.Now().UTC()
+	for _, row := range []struct{ tenant, conn, device string }{
+		{env.tenantA.ID, "", inboxDevA},
+		{env.tenantA.ID, "", inboxDevB},
+		{env.tenantB.ID, "", inboxDevA},
+	} {
+		require.NoError(t, env.st.UpsertCachedAvatar(ctx, row.tenant, &store.CachedAvatar{
+			ConnectionID: row.conn, DeviceID: row.device,
+			JID: "3333333333@s.whatsapp.net", Status: "ok", UpdatedAt: now,
+		}))
+	}
+	png := []byte{0x89, 'P', 'N', 'G'}
+	require.NoError(t, svc.ChangeAccountAvatar(ctx, actor, inboxDevA, "", service.AccountAvatarUpload{
+		Filename: "../my pic!.png", MimeType: " Image/PNG ",
+		DataBase64: base64.StdEncoding.EncodeToString(png),
+	}))
+	require.Equal(t, "my_pic_.png", user.avatarFilename) // basename + sanitized
+	require.Equal(t, png, user.avatarBytes)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, "", inboxDevA, "3333333333@s.whatsapp.net")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, "", inboxDevB, "3333333333@s.whatsapp.net")
+	require.NoError(t, err)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantB.ID, "", inboxDevA, "3333333333@s.whatsapp.net")
+	require.NoError(t, err)
+
+	// Default filename when none is sent.
+	require.NoError(t, svc.ChangeAccountAvatar(ctx, actor, inboxDevA, "", service.AccountAvatarUpload{
+		MimeType: "image/jpeg", DataBase64: base64.StdEncoding.EncodeToString(png),
+	}))
+	require.Equal(t, "upload.png", user.avatarFilename)
+
+	avatar, err := svc.LookupAccountAvatar(ctx, actor, inboxDevA, "", "+966 500-000-001", true, false)
+	require.NoError(t, err)
+	require.Equal(t, "https://cdn.example/avatar.jpg", avatar.URL)
+	require.Equal(t, "966500000001@s.whatsapp.net", user.avatarReq.Phone)
+	require.True(t, user.avatarReq.IsPreview)
+	require.False(t, user.avatarReq.IsCommunity)
+
+	info, err := svc.LookupAccountInfo(ctx, actor, inboxDevA, "", "٩٦٦٥٠٠٠٠٠٠٠١")
+	require.NoError(t, err)
+	require.Len(t, info.Data, 1)
+	require.Equal(t, "Shop", info.Data[0].VerifiedName)
+	require.Equal(t, "966500000001@s.whatsapp.net", user.infoReq.Phone)
+
+	check, err := svc.LookupAccountCheck(ctx, actor, inboxDevA, "", "(966) 500.000.001")
+	require.NoError(t, err)
+	require.True(t, check.IsOnWhatsApp)
+	require.Equal(t, "966500000001", user.checkReq.Phone) // check: no SanitizePhone
+
+	biz, err := svc.LookupBusinessProfile(ctx, actor, inboxDevA, "", "966500000001@s.whatsapp.net")
+	require.NoError(t, err)
+	require.Equal(t, "shop@example.com", biz.Email)
+	require.Equal(t, "966500000001@s.whatsapp.net", user.businessReq.Phone)
+
+	// Cross-tenant device → 404 on every route, usecase untouched.
+	actorB := env.sessionB()
+	_, err = svc.AccountContacts(env.ctxB, actorB, inboxDevA, "")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.ErrorIs(t, svc.ChangeAccountPushName(env.ctxB, actorB, inboxDevA, "", "X"), store.ErrNotFound)
+	require.ErrorIs(t, svc.ChangeAccountAvatar(env.ctxB, actorB, inboxDevA, "", service.AccountAvatarUpload{
+		MimeType: "image/png", DataBase64: "aGk=",
+	}), store.ErrNotFound)
+	_, err = svc.LookupAccountAvatar(env.ctxB, actorB, inboxDevA, "", "3333333333", false, false)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = svc.LookupAccountInfo(env.ctxB, actorB, inboxDevA, "", "3333333333")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = svc.LookupAccountCheck(env.ctxB, actorB, inboxDevA, "", "3333333333")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = svc.LookupBusinessProfile(env.ctxB, actorB, inboxDevA, "", "3333333333")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Restricted grant outside this device → 403 DEVICE_FORBIDDEN.
+	restricted := env.sessionA()
+	restricted.AllowedDevicePairs = []string{"9999999999@s.whatsapp.net"}
+	_, err = svc.AccountContacts(ctx, restricted, inboxDevA, "")
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+	require.ErrorIs(t, svc.ChangeAccountPushName(ctx, restricted, inboxDevA, "", "X"),
+		service.ErrDeviceForbidden)
+	_, err = svc.LookupAccountCheck(ctx, restricted, inboxDevA, "", "3333333333")
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+}
+
+// Lite validation copy, exact: empty push name, empty lookup phone
+// (per-route message), avatar mime/size. Validation wins before
+// device resolution for push name and lookups (Lite order); the
+// avatar decode runs after tenancy/grant (Lite asserts access
+// first), so a cross-tenant bad image is a 404, not a 400.
+func TestAccountUserRoutesValidation(t *testing.T) {
+	env := newInboxEnv(t)
+	svc, _, _, _ := newMiscService(env)
+	ctx := env.ctxA
+	actor := env.sessionA()
+
+	var valErr *service.PolicyError
+	err := svc.ChangeAccountPushName(ctx, actor, inboxDevA, "", "   ")
+	require.ErrorAs(t, err, &valErr)
+	require.Equal(t, "VALIDATION_ERROR", valErr.Code)
+	require.Equal(t, http.StatusBadRequest, valErr.Status)
+	require.Equal(t, "الاسم مطلوب", valErr.Msg)
+	// Even for an unknown device (Lite validates first).
+	err = svc.ChangeAccountPushName(ctx, actor, "nope@s.whatsapp.net", "", "")
+	require.ErrorAs(t, err, &valErr)
+	require.Equal(t, "الاسم مطلوب", valErr.Msg)
+
+	for _, tc := range []struct {
+		name string
+		call func() error
+		msg  string
+	}{
+		{"avatar lookup", func() error {
+			_, err := svc.LookupAccountAvatar(ctx, actor, inboxDevA, "", " +()-. ", false, false)
+			return err
+		}, "الرقم أو المعرّف مطلوب"},
+		{"info", func() error {
+			_, err := svc.LookupAccountInfo(ctx, actor, inboxDevA, "", "")
+			return err
+		}, "الرقم أو المعرّف مطلوب"},
+		{"check", func() error {
+			_, err := svc.LookupAccountCheck(ctx, actor, inboxDevA, "", "")
+			return err
+		}, "الرقم مطلوب"},
+		{"business", func() error {
+			_, err := svc.LookupBusinessProfile(ctx, actor, inboxDevA, "", "")
+			return err
+		}, "الرقم مطلوب"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			var valErr *service.PolicyError
+			require.ErrorAs(t, err, &valErr)
+			require.Equal(t, tc.msg, valErr.Msg)
+		})
+	}
+
+	big := base64.StdEncoding.EncodeToString(make([]byte, 5*1024*1024+1))
+	for _, tc := range []struct {
+		name string
+		up   service.AccountAvatarUpload
+		msg  string
+	}{
+		{"bad mime", service.AccountAvatarUpload{
+			Filename: "a.bmp", MimeType: "image/bmp", DataBase64: "aGk=",
+		}, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)"},
+		{"empty data", service.AccountAvatarUpload{
+			Filename: "a.png", MimeType: "image/png", DataBase64: "  ",
+		}, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)"},
+		{"bad base64", service.AccountAvatarUpload{
+			Filename: "a.png", MimeType: "image/png", DataBase64: "!!!",
+		}, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)"},
+		{"empty decoded", service.AccountAvatarUpload{
+			Filename: "a.png", MimeType: "image/png", DataBase64: "====",
+		}, "حجم الصورة يجب ألا يتجاوز 5 ميجابايت"},
+		{"too big", service.AccountAvatarUpload{
+			Filename: "a.png", MimeType: "image/png", DataBase64: big,
+		}, "حجم الصورة يجب ألا يتجاوز 5 ميجابايت"},
+	} {
+		t.Run("avatar "+tc.name, func(t *testing.T) {
+			err := svc.ChangeAccountAvatar(ctx, actor, inboxDevA, "", tc.up)
+			var valErr *service.PolicyError
+			require.ErrorAs(t, err, &valErr)
+			require.Equal(t, tc.msg, valErr.Msg)
+		})
+	}
+
+	// Cross-tenant + bad image: tenancy first (404), decode never runs.
+	err = svc.ChangeAccountAvatar(env.ctxB, env.sessionB(), inboxDevA, "", service.AccountAvatarUpload{
+		MimeType: "image/bmp", DataBase64: "aGk=",
+	})
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// Unlinked slot on every account user route: returned ErrWaCLI and
+// panicked MustLogin errors both map to ErrDeviceNotReady; a genuine
+// failure passes through unchanged.
+func TestAccountUserRoutesDeviceNotReady(t *testing.T) {
+	env := newInboxEnv(t)
+	actor := env.sessionA()
+	calls := func(svc *service.MiscService) []func() error {
+		return []func() error{
+			func() error { _, err := svc.AccountContacts(env.ctxA, actor, inboxDevA, ""); return err },
+			func() error { return svc.ChangeAccountPushName(env.ctxA, actor, inboxDevA, "", "Name") },
+			func() error {
+				return svc.ChangeAccountAvatar(env.ctxA, actor, inboxDevA, "", service.AccountAvatarUpload{
+					MimeType: "image/png", DataBase64: "aGk=",
+				})
+			},
+			func() error {
+				_, err := svc.LookupAccountAvatar(env.ctxA, actor, inboxDevA, "", "3333333333", false, false)
+				return err
+			},
+			func() error {
+				_, err := svc.LookupAccountInfo(env.ctxA, actor, inboxDevA, "", "3333333333")
+				return err
+			},
+			func() error {
+				_, err := svc.LookupAccountCheck(env.ctxA, actor, inboxDevA, "", "3333333333")
+				return err
+			},
+			func() error {
+				_, err := svc.LookupBusinessProfile(env.ctxA, actor, inboxDevA, "", "3333333333")
+				return err
+			},
+		}
+	}
+	for _, user := range []*fakeAccountUser{
+		{err: pkgError.ErrWaCLI},
+		{panicErr: pkgError.ErrNotConnected},
+		{panicErr: pkgError.ErrNotLoggedIn},
+	} {
+		svc := service.NewMiscService(env.st, env.devices, nil, nil, user, nil, groupTestDeviceCtx)
+		for i, call := range calls(svc) {
+			require.ErrorIs(t, call(), service.ErrDeviceNotReady, "call %d", i)
+		}
+	}
+	boom := errors.New("user boom")
+	svc := service.NewMiscService(env.st, env.devices, nil, nil,
+		&fakeAccountUser{err: boom}, nil, groupTestDeviceCtx)
+	for i, call := range calls(svc) {
+		err := call()
+		require.ErrorIs(t, err, boom, "call %d", i)
+		require.NotErrorIs(t, err, service.ErrDeviceNotReady, "call %d", i)
+	}
+}
+
+// Business profile: only the missing-business-profile failure maps
+// to ErrBusinessProfileNotFound (case-insensitive); other failures
+// stay errors.
+func TestAccountBusinessProfileNotFoundMapping(t *testing.T) {
+	env := newInboxEnv(t)
+	actor := env.sessionA()
+	for _, tc := range []struct {
+		err    error
+		notFnd bool
+	}{
+		{errors.New("missing jid in business profile"), true},
+		{errors.New("GetBusinessProfile: Missing JID In Business Profile"), true},
+		{errors.New("missing jid"), false},
+		{errors.New("business profile unavailable"), false},
+	} {
+		svc := service.NewMiscService(env.st, env.devices, nil, nil,
+			&fakeAccountUser{err: tc.err}, nil, groupTestDeviceCtx)
+		_, err := svc.LookupBusinessProfile(env.ctxA, actor, inboxDevA, "", "3333333333")
+		if tc.notFnd {
+			require.ErrorIs(t, err, service.ErrBusinessProfileNotFound, tc.err)
+		} else {
+			require.ErrorIs(t, err, tc.err)
+			require.NotErrorIs(t, err, service.ErrBusinessProfileNotFound)
+		}
+	}
+}
+
+// Account user/* routes, remote: the fake gateway sees Lite's GOWA
+// paths with X-Device-Id, the avatar write as multipart field
+// "avatar", and its 409 DEVICE_NOT_READY / missing-business-profile
+// 500 map exactly like the embedded states.
+func TestAccountUserRoutesRemote(t *testing.T) {
+	env := newInboxEnv(t)
+	svc, _, _, _ := newMiscService(env)
+	ctx := env.ctxA
+	actor := env.sessionA()
+
+	notReady := false
+	businessMissing := false
+	var pushBody map[string]any
+	var avatarField, avatarFilename string
+	var avatarBytes []byte
+	queries := map[string]string{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/devices", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, gowaDevicesPage([]map[string]any{
+			{"id": "remote-1", "phone_number": "966500000001", "state": "logged_in",
+				"jid": "966500000001@s.whatsapp.net", "created_at": "2026-12-11T00:00:00Z"},
+		}))
+	})
+	mux.HandleFunc("/app/info", func(w http.ResponseWriter, r *http.Request) {
+		writeGowaEnvelope(w, map[string]any{"version": "1.0.0", "os": "linux", "base_path": ""})
+	})
+	guard := func(w http.ResponseWriter, r *http.Request) bool {
+		require.Equal(t, "remote-1", r.Header.Get("X-Device-Id"), r.URL.Path)
+		queries[r.URL.Path] = r.URL.RawQuery
+		if notReady {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "DEVICE_NOT_READY", "message": "WhatsApp is not logged in",
+			})
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("/user/my/contacts", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w, r) {
+			return
+		}
+		writeGowaEnvelope(w, map[string]any{
+			"data": []map[string]any{{"jid": "3333333333@s.whatsapp.net", "name": "Remote Contact"}},
+		})
+	})
+	mux.HandleFunc("/user/pushname", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w, r) {
+			return
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&pushBody))
+		writeGowaEnvelope(w, map[string]any{"status": "ok"})
+	})
+	mux.HandleFunc("/user/avatar", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w, r) {
+			return
+		}
+		if r.Method == http.MethodPost {
+			require.NoError(t, r.ParseMultipartForm(1<<20))
+			files := r.MultipartForm.File["avatar"]
+			require.Len(t, files, 1)
+			avatarField = "avatar"
+			avatarFilename = files[0].Filename
+			f, err := files[0].Open()
+			require.NoError(t, err)
+			defer func() { _ = f.Close() }()
+			avatarBytes, err = io.ReadAll(f)
+			require.NoError(t, err)
+			writeGowaEnvelope(w, map[string]any{"status": "ok"})
+			return
+		}
+		writeGowaEnvelope(w, map[string]any{
+			"url": "https://cdn.example/remote.jpg", "id": "pic-r", "type": "image",
+		})
+	})
+	mux.HandleFunc("/user/info", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w, r) {
+			return
+		}
+		writeGowaEnvelope(w, map[string]any{
+			"data": []map[string]any{{"verified_name": "Remote Shop", "status": "open"}},
+		})
+	})
+	mux.HandleFunc("/user/check", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w, r) {
+			return
+		}
+		writeGowaEnvelope(w, map[string]any{"is_on_whatsapp": true})
+	})
+	mux.HandleFunc("/user/business-profile", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w, r) {
+			return
+		}
+		if businessMissing {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "ERROR", "message": "missing jid in business profile",
+			})
+			return
+		}
+		writeGowaEnvelope(w, map[string]any{
+			"jid": "966500000001@s.whatsapp.net", "email": "remote@example.com",
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	conn, err := env.gateways.CreateConnection(ctx, service.GatewayConnectionInput{
+		Name: "Remote", URL: srv.URL, Enabled: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
+	dev := "966500000001@s.whatsapp.net"
+
+	contacts, err := svc.AccountContacts(ctx, actor, dev, conn.ID)
+	require.NoError(t, err)
+	require.Len(t, contacts, 1)
+	require.Equal(t, "Remote Contact", contacts[0].Name)
+
+	require.NoError(t, svc.ChangeAccountPushName(ctx, actor, dev, conn.ID, " Remote Name "))
+	require.Equal(t, "Remote Name", pushBody["push_name"])
+
+	// Seed + clear the remote pair's cached avatars on avatar change.
+	require.NoError(t, env.st.UpsertCachedAvatar(ctx, env.tenantA.ID, &store.CachedAvatar{
+		ConnectionID: conn.ID, DeviceID: dev,
+		JID: "3333333333@s.whatsapp.net", Status: "ok", UpdatedAt: time.Now().UTC(),
+	}))
+	png := []byte{0x89, 'P', 'N', 'G'}
+	require.NoError(t, svc.ChangeAccountAvatar(ctx, actor, dev, conn.ID, service.AccountAvatarUpload{
+		Filename: "pic.png", MimeType: "image/png",
+		DataBase64: base64.StdEncoding.EncodeToString(png),
+	}))
+	require.Equal(t, "avatar", avatarField)
+	require.Equal(t, "pic.png", avatarFilename)
+	require.Equal(t, png, avatarBytes)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, conn.ID, dev, "3333333333@s.whatsapp.net")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	avatar, err := svc.LookupAccountAvatar(ctx, actor, dev, conn.ID, "966500000002", true, true)
+	require.NoError(t, err)
+	require.Equal(t, "https://cdn.example/remote.jpg", avatar.URL)
+	require.Contains(t, queries["/user/avatar"], "is_preview=true")
+	require.Contains(t, queries["/user/avatar"], "is_community=true")
+	require.Contains(t, queries["/user/avatar"], "phone=966500000002%40s.whatsapp.net")
+
+	info, err := svc.LookupAccountInfo(ctx, actor, dev, conn.ID, "966500000002")
+	require.NoError(t, err)
+	require.Equal(t, "Remote Shop", info.Data[0].VerifiedName)
+
+	check, err := svc.LookupAccountCheck(ctx, actor, dev, conn.ID, "966500000002")
+	require.NoError(t, err)
+	require.True(t, check.IsOnWhatsApp)
+	require.Equal(t, "phone=966500000002", queries["/user/check"])
+
+	biz, err := svc.LookupBusinessProfile(ctx, actor, dev, conn.ID, "966500000002")
+	require.NoError(t, err)
+	require.Equal(t, "remote@example.com", biz.Email)
+
+	// Missing business profile on the gateway (500 + whatsmeow
+	// message) → ErrBusinessProfileNotFound, not a 502 passthrough.
+	businessMissing = true
+	_, err = svc.LookupBusinessProfile(ctx, actor, dev, conn.ID, "966500000002")
+	require.ErrorIs(t, err, service.ErrBusinessProfileNotFound)
+	businessMissing = false
+
+	// Remote unlinked slot: gateway 409 DEVICE_NOT_READY maps to
+	// ErrDeviceNotReady on every route.
+	notReady = true
+	_, err = svc.AccountContacts(ctx, actor, dev, conn.ID)
+	require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	require.ErrorIs(t, svc.ChangeAccountPushName(ctx, actor, dev, conn.ID, "Name"),
+		service.ErrDeviceNotReady)
+	require.ErrorIs(t, svc.ChangeAccountAvatar(ctx, actor, dev, conn.ID, service.AccountAvatarUpload{
+		MimeType: "image/png", DataBase64: "aGk=",
+	}), service.ErrDeviceNotReady)
+	_, err = svc.LookupAccountAvatar(ctx, actor, dev, conn.ID, "966500000002", false, false)
+	require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	_, err = svc.LookupAccountInfo(ctx, actor, dev, conn.ID, "966500000002")
+	require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	_, err = svc.LookupAccountCheck(ctx, actor, dev, conn.ID, "966500000002")
+	require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	_, err = svc.LookupBusinessProfile(ctx, actor, dev, conn.ID, "966500000002")
+	require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	notReady = false
+
+	// Cross-tenant remote device → 404, gateway never answers for B.
+	_, err = svc.AccountContacts(env.ctxB, env.sessionB(), dev, conn.ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }

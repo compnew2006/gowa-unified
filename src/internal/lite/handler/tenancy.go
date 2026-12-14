@@ -221,6 +221,13 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "DEVICE_NOT_READY", "message": "الحساب لسه مش مربوط بواتساب",
 		})
+	case errors.Is(err, service.ErrBusinessProfileNotFound):
+		// Lite shared/business-profile.ts: a personal number has no
+		// business profile — 404 with the Arabic message, so the UI
+		// shows its informative empty state.
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"code": "BUSINESS_PROFILE_NOT_FOUND", "message": "هذا الرقم ليس حساب واتساب أعمال — لا يوجد ملف أعمال لعرضه",
+		})
 	case errors.Is(err, service.ErrUnavailable):
 		// S8/D33: a capability with no backend in this build says so
 		// explicitly (501), never a misleading 403 "super-admin only".
