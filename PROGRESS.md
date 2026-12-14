@@ -1305,3 +1305,9 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **F-20 daily UX DONE (2026-12-14; Lite #36-#40, wasla #187-#191, pin fd76d0b -> d5029ce, CI green) — Instinct retest owed**
 - Per-chat composer draft + multiline textarea; local 0-prefixed number rejected UI + backend schedules guard (D30, lite/* only); desktop WS indicator + honest disconnected; dialog focus trap + dirty discard confirm; GB quotas + end-of-day expiry + confirm lowering/plan-assign. Empty-limit already F-8. Screenshots ~/workspace/wasla-f20-screenshots/. Details in HANDOFF.md. No deploy/release/real numbers.
+
+**F-15 architecture debt, incremental steps DONE (2026-12-14; wasla PRs #193 38954cf, #194 d2df164, CI green incl. Go/Race/Frontend/govulncheck/check) — Instinct retest owed**
+- Evidence: no TenantID type, 64/216 exported store methods without tenantID, embedded branching inbox 46/devices 35/misc 25/groups 20/send 18/lifecycle 6, registerLiteAPI 223 lines + 9 globals + 7 post-build setters in rest.go.
+- #193: store.TenantID at canned boundary (compile-error on string swaps) + AST tenant-scope guard test (new unscoped store method fails CI; 64 existing allowlisted with reasons, rot-checked; negative-checked).
+- #194: service.DevicePort; lifecycle chat-state migrated, zero if-embedded in lifecycle.go, semantics verbatim, no test changes.
+- Deferred by design (plan in HANDOFF §48): TenantID remainder file-by-file at touch (typed session context last), DevicePort misc→groups→send→inbox→devices one PR each, service/store package split only if forced. Composition root lite.New/App.Stop = D30 exception awaiting owner (plan recorded). No deploy/release/real numbers.
