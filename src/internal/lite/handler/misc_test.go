@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
+	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/handler"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/gofiber/fiber/v3"
@@ -99,5 +101,88 @@ func TestMiscRoutesRegistered(t *testing.T) {
 
 	// No session → 401.
 	status, _, _ = doReq(t, app, "GET", "/api/misc/statuses", nil, "")
+	require.Equal(t, http.StatusUnauthorized, status)
+}
+
+// stubPrivacyUser is the embedded user usecase for the privacy route.
+type stubPrivacyUser struct{}
+
+func (stubPrivacyUser) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
+	return domainUser.MyListNewsletterResponse{}, nil
+}
+
+func (stubPrivacyUser) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	return domainUser.MyPrivacySettingResponse{
+		GroupAdd: "contacts", LastSeen: "contacts", Status: "all",
+		Profile: "contacts", ReadReceipts: "all",
+	}, nil
+}
+
+// Account privacy route: embedded device (connection_id omitted and
+// explicit "") → 200 with the UI PrivacyResponse fields; missing
+// accounts:read → 403; cross-tenant → 404; super-admin denied at the
+// RequirePermission gate (R20, like every tenant route).
+func TestAccountPrivacyRoute(t *testing.T) {
+	st := openTestStore(t)
+	tenants := service.NewTenantService(st)
+	plans := service.NewPlanService(st)
+	auth := service.NewAuthService(st, tenants)
+	gateways := service.NewGatewayService(st)
+	devices := service.NewDeviceService(st, tenants, newFakeGroupDeviceUsecase(), gateways)
+	misc := service.NewMiscService(st, devices, nil, nil, stubPrivacyUser{}, nil,
+		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+
+	app := fiber.New()
+	api := app.Group("/api")
+	handler.RegisterAuthRoutes(api, auth)
+	authed := api.Group("", auth.RequireAuth)
+	handler.RegisterMiscRoutes(authed, misc)
+	handler.RegisterAdminRoutes(api.Group("", auth.RequireAuth, auth.RequireSuperAdmin), tenants, plans)
+
+	mustTenantAdminHTTP(t, st, "Privacy Co", "privacy-admin", nil)
+	token := loginAs(t, app, "privacy-admin", "password123")
+	adminSU, err := st.GetSessionUser(context.Background(), token)
+	require.NoError(t, err)
+	require.NotNil(t, adminSU.TenantID)
+	// dev-a (fake manager) is mapped to this tenant by its JID.
+	require.NoError(t, st.MapDevice(context.Background(),
+		"111111111111@s.whatsapp.net", *adminSU.TenantID, "Line A"))
+
+	for _, path := range []string{
+		"/api/devices/dev-a/user/privacy",
+		"/api/devices/dev-a/user/privacy?connection_id=",
+	} {
+		status, body, _ := doReq(t, app, "GET", path, nil, token)
+		require.Equal(t, http.StatusOK, status, "%s %v", path, body)
+		require.Equal(t, "SUCCESS", body["code"])
+		results, _ := body["results"].(map[string]any)
+		require.Equal(t, "contacts", results["group_add"])
+		require.Equal(t, "contacts", results["last_seen"])
+		require.Equal(t, "all", results["status"])
+		require.Equal(t, "contacts", results["profile"])
+		require.Equal(t, "all", results["read_receipts"])
+	}
+
+	// Missing accounts:read → 403 at the gate.
+	limited := mustLimitedToken(t, app, st, token, "No Accounts", "privacy-limited", []string{"notes:read"})
+	status, body, _ := doReq(t, app, "GET", "/api/devices/dev-a/user/privacy", nil, limited)
+	require.Equal(t, http.StatusForbidden, status, "%v", body)
+	require.Equal(t, "FORBIDDEN", body["code"])
+
+	// Cross-tenant admin → 404 NOT_FOUND, never 403.
+	mustTenantAdminHTTP(t, st, "Privacy Other Co", "privacy-other", nil)
+	other := loginAs(t, app, "privacy-other", "password123")
+	status, body, _ = doReq(t, app, "GET", "/api/devices/dev-a/user/privacy", nil, other)
+	require.Equal(t, http.StatusNotFound, status, "%v", body)
+	require.Equal(t, "NOT_FOUND", body["code"])
+
+	// Super-admin: denied at the tenant gate (R20).
+	superToken := setupSuperAdmin(t, app, "privacy-passcode")
+	status, body, _ = doReq(t, app, "GET", "/api/devices/dev-a/user/privacy", nil, superToken)
+	require.Equal(t, http.StatusForbidden, status, "%v", body)
+	require.Equal(t, "FORBIDDEN", body["code"])
+
+	// No session → 401.
+	status, _, _ = doReq(t, app, "GET", "/api/devices/dev-a/user/privacy", nil, "")
 	require.Equal(t, http.StatusUnauthorized, status)
 }

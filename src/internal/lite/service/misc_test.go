@@ -58,6 +58,13 @@ func (f *fakeCallUsecase) ListCallLogs(_ context.Context, req domainCall.ListCal
 
 type fakeNewsletterLister struct{}
 
+func (fakeNewsletterLister) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	return domainUser.MyPrivacySettingResponse{
+		GroupAdd: "contacts", LastSeen: "contacts", Status: "all",
+		Profile: "contacts", ReadReceipts: "all",
+	}, nil
+}
+
 func (fakeNewsletterLister) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
 	m := domainNewsletter.Metadata{ID: "120363000000000002@newsletter"}
 	m.ThreadMeta.Name.Text = "Followed"
@@ -110,7 +117,20 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	require.Equal(t, "CALL1", logs.Data[0].CallMetadata.CallID)
 	require.Equal(t, 1, logs.Pagination.Total)
 
+	// Account privacy (embedded, connection_id omitted and explicit "").
+	for _, connID := range []string{"", ""} {
+		priv, err := svc.AccountPrivacy(ctx, inboxDevA, connID)
+		require.NoError(t, err)
+		require.Equal(t, "contacts", priv.GroupAdd)
+		require.Equal(t, "contacts", priv.LastSeen)
+		require.Equal(t, "all", priv.Status)
+		require.Equal(t, "contacts", priv.Profile)
+		require.Equal(t, "all", priv.ReadReceipts)
+	}
+
 	// Cross-tenant device → 404 on every misc route.
+	_, err = svc.AccountPrivacy(env.ctxB, inboxDevA, "")
+	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = svc.ListNewsletters(env.ctxB, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = svc.ListCalls(env.ctxB, inboxDevA, "", 10, 0, "")
@@ -128,6 +148,8 @@ func TestMiscUnavailableWhenNotWired(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrUnavailable)
 	require.ErrorIs(t, svc.RejectCall(ctx, inboxDevA, "", "x@s.whatsapp.net", "C"), service.ErrUnavailable)
 	_, err = svc.ListCalls(ctx, inboxDevA, "", 10, 0, "")
+	require.ErrorIs(t, err, service.ErrUnavailable)
+	_, err = svc.AccountPrivacy(ctx, inboxDevA, "")
 	require.ErrorIs(t, err, service.ErrUnavailable)
 }
 
@@ -188,6 +210,13 @@ func TestMiscRemote(t *testing.T) {
 			"data": []map[string]any{{"id": "120363000000000003@newsletter"}},
 		})
 	})
+	mux.HandleFunc("/user/my/privacy", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "remote-1", r.Header.Get("X-Device-Id"))
+		writeGowaEnvelope(w, map[string]any{
+			"group_add": "all", "last_seen": "none", "status": "contacts",
+			"profile": "all", "read_receipts": "none",
+		})
+	})
 	mux.HandleFunc("/newsletter/directory", func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "remote-1", r.Header.Get("X-Device-Id"))
 		require.Equal(t, "books", r.URL.Query().Get("search_text"))
@@ -233,6 +262,18 @@ func TestMiscRemote(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
 	dev := "966500000001@s.whatsapp.net"
+
+	priv, err := svc.AccountPrivacy(ctx, dev, conn.ID)
+	require.NoError(t, err)
+	require.Equal(t, "all", priv.GroupAdd)
+	require.Equal(t, "none", priv.LastSeen)
+	require.Equal(t, "contacts", priv.Status)
+	require.Equal(t, "all", priv.Profile)
+	require.Equal(t, "none", priv.ReadReceipts)
+
+	// Cross-tenant remote device → 404, gateway never answers for B.
+	_, err = svc.AccountPrivacy(env.ctxB, dev, conn.ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
 
 	list, err := svc.ListNewsletters(ctx, dev, conn.ID)
 	require.NoError(t, err)
