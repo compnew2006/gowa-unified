@@ -91,7 +91,7 @@ func TestListChatsGrantFiltering(t *testing.T) {
 	require.NoError(t, env.st.SetChatMute(ctx, env.tenantA.ID, env.userA.ID, "", grantAcctB, grantChatB1, -1))
 	// An open assignment to the caller on acct B must not inflate
 	// the me/open tab counts either.
-	_, _, err = env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+	_, _, err = env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, store.AssignmentState{},
 		&store.ChatAssignment{ConnectionID: "", DeviceID: grantAcctB, ChatJID: grantChatB1,
 			Status: "open", AssignedUserID: &env.userA.ID},
 		&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})

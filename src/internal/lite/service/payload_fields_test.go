@@ -134,7 +134,7 @@ func TestListMessagesPayloadFieldsRedacted(t *testing.T) {
 		Role: "agent", PasswordHash: "x", IsActive: true,
 	})
 	require.NoError(t, err)
-	_, _, err = env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+	_, _, err = env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, store.AssignmentState{},
 		&store.ChatAssignment{
 			ConnectionID: "", DeviceID: inboxDevA, ChatJID: inboxChatA1,
 			Status: "open", AssignedUserID: &other.ID,

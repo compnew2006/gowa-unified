@@ -50,7 +50,7 @@ func TestListChatsExcludesGroupsNewslettersStatus(t *testing.T) {
 	seed(inboxDevB, groupB, "B Group")
 	// Even a (legacy/direct-DB) assignment row on the group must not
 	// pull it into the inbox, in any tab.
-	_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+	_, _, err := env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, store.AssignmentState{},
 		&store.ChatAssignment{
 			ConnectionID: "", DeviceID: inboxDevA, ChatJID: groupA,
 			Status: "open", AssignedUserID: &env.userA.ID,
@@ -487,7 +487,7 @@ func TestListChatsExcludesSystemChatsPSABroadcastBot(t *testing.T) {
 	seed(inboxDevB, bot, "Meta AI")
 	// Even a (legacy/direct-DB) assignment row on the PSA chat must
 	// not pull it into the inbox or the me/open counts.
-	_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+	_, _, err := env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, store.AssignmentState{},
 		&store.ChatAssignment{
 			ConnectionID: "", DeviceID: inboxDevA, ChatJID: psa,
 			Status: "open", AssignedUserID: &env.userA.ID,

@@ -25,7 +25,7 @@ func TestListChatsLifecycleSummary(t *testing.T) {
 	closedAt := time.Now().UTC().Truncate(time.Second)
 
 	assign := func(tenantID string, a *store.ChatAssignment) {
-		_, _, err := env.st.SaveAssignmentEvent(ctx, tenantID, a,
+		_, _, err := env.st.SaveAssignmentEventCAS(ctx, tenantID, store.AssignmentState{}, a,
 			&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
 		require.NoError(t, err)
 	}

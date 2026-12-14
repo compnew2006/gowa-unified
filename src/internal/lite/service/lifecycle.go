@@ -427,15 +427,47 @@ func (s *LifecycleService) tenantForLifecycle(ctx context.Context) (string, erro
 // readAssignment loads the assignment or the default pending one
 // (Lite: a missing row reads as defaultChatAssignment).
 func (s *LifecycleService) readAssignment(ctx context.Context, tenantID, connectionID, deviceID, chatJID string) (*store.ChatAssignment, error) {
+	a, _, err := s.readAssignmentState(ctx, tenantID, connectionID, deviceID, chatJID)
+	return a, err
+}
+
+// readAssignmentState is readAssignment plus whether the row exists
+// — the CAS expectation a lifecycle transition is based on (F-4):
+// a no-row chat and a pending row read identically but transition
+// differently (insert vs update), and only the expectation keeps a
+// concurrent delete from being resurrected by an insert.
+func (s *LifecycleService) readAssignmentState(ctx context.Context, tenantID, connectionID, deviceID, chatJID string) (*store.ChatAssignment, bool, error) {
 	a, err := s.st.GetChatAssignment(ctx, tenantID, connectionID, deviceID, chatJID)
 	if errors.Is(err, store.ErrNotFound) {
-		return store.DefaultChatAssignment(deviceID, chatJID), nil
+		return store.DefaultChatAssignment(deviceID, chatJID), false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	a.ConnectionID = connectionID
-	return a, nil
+	return a, true, nil
+}
+
+// lifecycleCASAttempts bounds the re-read/re-evaluate loop every
+// lifecycle transition runs when its CAS loses to a concurrent
+// transition (F-4). One retry settles the common race (the loser
+// re-reads the winner's state and answers exactly what a sequential
+// call would: ALREADY_CLAIMED, CHAT_CLOSED, FORBIDDEN, or the
+// idempotent no-op); the bound only bites under a sustained
+// transition storm on one chat, where the caller gets the same 409
+// ALREADY_CLAIMED a lost claim gets instead of spinning.
+const lifecycleCASAttempts = 4
+
+// saveAssignmentCAS is SaveAssignmentEventCAS with the store's
+// tombstone sentinel mapped to the service's ErrChatDeleted (404
+// CHAT_DELETED). store.ErrAssignmentConflict passes through for the
+// caller's retry loop.
+func (s *LifecycleService) saveAssignmentCAS(ctx context.Context, tenantID string, expected store.AssignmentState, assignment *store.ChatAssignment, ev *store.LifecycleEvent) (*store.ChatAssignment, *store.LifecycleEvent, error) {
+	saved, event, err := s.st.SaveAssignmentEventCAS(ctx, tenantID, expected, assignment, ev)
+	if errors.Is(err, store.ErrChatDeleted) {
+		return nil, nil, ErrChatDeleted
+	}
+	return saved, event, err
 }
 
 // assertChatNotDeleted is the tombstone guard (Lite
@@ -538,35 +570,47 @@ func (s *LifecycleService) ClaimChat(ctx context.Context, user *store.SessionUse
 	if !deviceGrantAllows(user, connID, storageID) {
 		return nil, ErrForbidden
 	}
-	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
-	if err != nil {
-		return nil, err
+	// F-4: the transition is a SQL CAS on the state just read; a
+	// concurrent winner makes the CAS fail and the loop re-reads, so
+	// exactly one of N concurrent claims succeeds and the rest answer
+	// ALREADY_CLAIMED (or CHAT_CLOSED) like a sequential call.
+	for attempt := 0; ; attempt++ {
+		existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
+		if err != nil {
+			return nil, err
+		}
+		if existing.Status == "closed" {
+			return nil, ErrChatClosed
+		}
+		if existing.Status == "open" && existing.AssignedUserID != nil {
+			return nil, ErrAlreadyClaimed
+		}
+		now := time.Now().UTC()
+		actorID := user.User.ID
+		assignment := &store.ChatAssignment{
+			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+			Status: "open", AssignedUserID: &actorID,
+			AssignedAt: &now, ClaimedAt: &now,
+			CachedTitle:    strings.TrimSpace(opts.CachedTitle),
+			LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
+		}
+		if assignment.CachedTitle == "" {
+			assignment.CachedTitle = existing.CachedTitle
+		}
+		saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
+			lifecycleEvent(now, "claimed", user, &actorID, user.User.DisplayName, ""))
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return nil, ErrAlreadyClaimed
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		return &LifecycleResult{Assignment: saved, Event: event}, nil
 	}
-	if existing.Status == "closed" {
-		return nil, ErrChatClosed
-	}
-	if existing.Status == "open" && existing.AssignedUserID != nil {
-		return nil, ErrAlreadyClaimed
-	}
-	now := time.Now().UTC()
-	actorID := user.User.ID
-	assignment := &store.ChatAssignment{
-		ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-		Status: "open", AssignedUserID: &actorID,
-		AssignedAt: &now, ClaimedAt: &now,
-		CachedTitle:    strings.TrimSpace(opts.CachedTitle),
-		LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
-	}
-	if assignment.CachedTitle == "" {
-		assignment.CachedTitle = existing.CachedTitle
-	}
-	saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-		lifecycleEvent(now, "claimed", user, &actorID, user.User.DisplayName, ""))
-	if err != nil {
-		return nil, err
-	}
-	s.broadcastLifecycle(tenantID, saved, event)
-	return &LifecycleResult{Assignment: saved, Event: event}, nil
 }
 
 // AssignChat assigns a chat to a user (Lite assignChat). A nil
@@ -602,54 +646,65 @@ func (s *LifecycleService) AssignChat(ctx context.Context, user *store.SessionUs
 	if err := s.assertTargetCanUseDevice(ctx, targetUser, connID, storageID); err != nil {
 		return nil, err
 	}
-	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
-	if err != nil {
-		return nil, err
-	}
-	supervisor := hasSupervisorView(user)
-	if !supervisor {
-		if existing.Status == "closed" {
-			return nil, ErrForbidden
+	// F-4: CAS on the state just read (see ClaimChat); a lost race
+	// re-reads, so permission, no-op and event type are all decided
+	// against the winner's state, never overwritten blindly.
+	for attempt := 0; ; attempt++ {
+		existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
+		if err != nil {
+			return nil, err
 		}
-		if existing.Status == "open" && existing.AssignedUserID != nil &&
-			user != nil && user.User != nil && *existing.AssignedUserID != user.User.ID {
-			return nil, ErrForbidden
+		supervisor := hasSupervisorView(user)
+		if !supervisor {
+			if existing.Status == "closed" {
+				return nil, ErrForbidden
+			}
+			if existing.Status == "open" && existing.AssignedUserID != nil &&
+				user != nil && user.User != nil && *existing.AssignedUserID != user.User.ID {
+				return nil, ErrForbidden
+			}
 		}
+		if existing.Status == "open" && existing.AssignedUserID != nil && *existing.AssignedUserID == *targetUserID {
+			return &LifecycleResult{Assignment: existing}, nil
+		}
+		now := time.Now().UTC()
+		isTransfer := existing.Status == "open" && existing.AssignedUserID != nil && *existing.AssignedUserID != *targetUserID
+		isSelfClaim := *targetUserID == user.User.ID && existing.Status != "open"
+		eventType := "assigned"
+		switch {
+		case isTransfer:
+			eventType = "transferred"
+		case isSelfClaim:
+			eventType = "claimed"
+		}
+		claimedAt := existing.ClaimedAt
+		if *targetUserID == user.User.ID {
+			claimedAt = &now
+		}
+		assignment := &store.ChatAssignment{
+			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+			Status: "open", AssignedUserID: targetUserID,
+			AssignedAt: &now, ClaimedAt: claimedAt,
+			CachedTitle:    strings.TrimSpace(opts.CachedTitle),
+			LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
+		}
+		if assignment.CachedTitle == "" {
+			assignment.CachedTitle = existing.CachedTitle
+		}
+		saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
+			lifecycleEvent(now, eventType, user, targetUserID, targetUser.DisplayName, opts.Note))
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return nil, ErrAlreadyClaimed
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		return &LifecycleResult{Assignment: saved, Event: event}, nil
 	}
-	if existing.Status == "open" && existing.AssignedUserID != nil && *existing.AssignedUserID == *targetUserID {
-		return &LifecycleResult{Assignment: existing}, nil
-	}
-	now := time.Now().UTC()
-	isTransfer := existing.Status == "open" && existing.AssignedUserID != nil && *existing.AssignedUserID != *targetUserID
-	isSelfClaim := *targetUserID == user.User.ID && existing.Status != "open"
-	eventType := "assigned"
-	switch {
-	case isTransfer:
-		eventType = "transferred"
-	case isSelfClaim:
-		eventType = "claimed"
-	}
-	claimedAt := existing.ClaimedAt
-	if *targetUserID == user.User.ID {
-		claimedAt = &now
-	}
-	assignment := &store.ChatAssignment{
-		ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-		Status: "open", AssignedUserID: targetUserID,
-		AssignedAt: &now, ClaimedAt: claimedAt,
-		CachedTitle:    strings.TrimSpace(opts.CachedTitle),
-		LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
-	}
-	if assignment.CachedTitle == "" {
-		assignment.CachedTitle = existing.CachedTitle
-	}
-	saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-		lifecycleEvent(now, eventType, user, targetUserID, targetUser.DisplayName, opts.Note))
-	if err != nil {
-		return nil, err
-	}
-	s.broadcastLifecycle(tenantID, saved, event)
-	return &LifecycleResult{Assignment: saved, Event: event}, nil
 }
 
 // deviceGrantAllows reports whether a user's device allow-list
@@ -841,47 +896,56 @@ func (s *LifecycleService) ReleaseChat(ctx context.Context, user *store.SessionU
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
-	existing, err := s.st.GetChatAssignment(ctx, tenantID, connID, storageID, chatJID)
-	if errors.Is(err, store.ErrNotFound) {
-		// No row: nothing to release (Lite returns the default
-		// assignment with no event).
-		return &LifecycleResult{Assignment: store.DefaultChatAssignment(storageID, chatJID)}, nil
+	// F-4: CAS on the state just read (see ClaimChat).
+	for attempt := 0; ; attempt++ {
+		existing, err := s.st.GetChatAssignment(ctx, tenantID, connID, storageID, chatJID)
+		if errors.Is(err, store.ErrNotFound) {
+			// No row: nothing to release (Lite returns the default
+			// assignment with no event).
+			return &LifecycleResult{Assignment: store.DefaultChatAssignment(storageID, chatJID)}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if existing.Status == "pending" {
+			return &LifecycleResult{Assignment: existing}, nil
+		}
+		supervisor := hasSupervisorView(user)
+		if existing.Status == "closed" && !supervisor {
+			return nil, ErrForbidden
+		}
+		if existing.Status == "open" && existing.AssignedUserID != nil &&
+			user != nil && user.User != nil && *existing.AssignedUserID != user.User.ID && !supervisor {
+			return nil, ErrForbidden
+		}
+		now := time.Now().UTC()
+		assignment := &store.ChatAssignment{
+			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+			Status:         "pending",
+			CachedTitle:    strings.TrimSpace(opts.CachedTitle),
+			LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
+		}
+		if assignment.CachedTitle == "" {
+			assignment.CachedTitle = existing.CachedTitle
+		}
+		targetName := ""
+		if existing.AssignedUserName != nil {
+			targetName = *existing.AssignedUserName
+		}
+		saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, true), assignment,
+			lifecycleEvent(now, "released", user, existing.AssignedUserID, targetName, opts.Note))
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return nil, ErrAlreadyClaimed
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		return &LifecycleResult{Assignment: saved, Event: event}, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if existing.Status == "pending" {
-		return &LifecycleResult{Assignment: existing}, nil
-	}
-	supervisor := hasSupervisorView(user)
-	if existing.Status == "closed" && !supervisor {
-		return nil, ErrForbidden
-	}
-	if existing.Status == "open" && existing.AssignedUserID != nil &&
-		user != nil && user.User != nil && *existing.AssignedUserID != user.User.ID && !supervisor {
-		return nil, ErrForbidden
-	}
-	now := time.Now().UTC()
-	assignment := &store.ChatAssignment{
-		ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-		Status:         "pending",
-		CachedTitle:    strings.TrimSpace(opts.CachedTitle),
-		LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
-	}
-	if assignment.CachedTitle == "" {
-		assignment.CachedTitle = existing.CachedTitle
-	}
-	targetName := ""
-	if existing.AssignedUserName != nil {
-		targetName = *existing.AssignedUserName
-	}
-	saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-		lifecycleEvent(now, "released", user, existing.AssignedUserID, targetName, opts.Note))
-	if err != nil {
-		return nil, err
-	}
-	s.broadcastLifecycle(tenantID, saved, event)
-	return &LifecycleResult{Assignment: saved, Event: event}, nil
 }
 
 // CloseChat closes a chat (Lite closeChat). A second close of an
@@ -918,92 +982,103 @@ func (s *LifecycleService) CloseChat(ctx context.Context, user *store.SessionUse
 	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
 		return nil, err
 	}
-	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
-	if err != nil {
-		return nil, err
-	}
-	if existing.Status == "closed" {
-		return &CloseResult{Assignment: existing}, nil
-	}
-	if existing.Status == "open" && existing.AssignedUserID != nil &&
-		user != nil && user.User != nil && *existing.AssignedUserID != user.User.ID && !hasSupervisorView(user) {
-		return nil, ErrForbidden
-	}
-	now := time.Now().UTC()
-	reason := strings.TrimSpace(opts.Reason)
-	if utf8.RuneCountInString(reason) > MaxLifecycleNoteRunes {
-		reason = string([]rune(reason)[:MaxLifecycleNoteRunes])
-	}
-	ratedUserID := user.User.ID
-	ratedUserName := user.User.DisplayName
-	if existing.Status == "open" && existing.AssignedUserID != nil {
-		ratedUserID = *existing.AssignedUserID
-		if existing.AssignedUserName != nil {
-			ratedUserName = *existing.AssignedUserName
-		}
-	}
-	actorID := user.User.ID
-	assignment := &store.ChatAssignment{
-		ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-		Status: "closed", ClosedByID: &actorID, ClosedAt: &now,
-		CloseReason:    reason,
-		CachedTitle:    strings.TrimSpace(opts.CachedTitle),
-		LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
-	}
-	if assignment.CachedTitle == "" {
-		assignment.CachedTitle = existing.CachedTitle
-	}
-	var targetID *int64
-	var targetName string
-	if ratedUserID != actorID {
-		targetID = &ratedUserID
-		targetName = ratedUserName
-	}
-	saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-		lifecycleEvent(now, "closed", user, targetID, targetName, reason))
-	if err != nil {
-		return nil, err
-	}
-	queued := false
-	if event != nil && isIndividualChat(chatJID) {
-		// PR15: Lite queues only when the close-rating setting is
-		// enabled for the device (queueChatCloseRating reads
-		// close_rating_enabled:<pair>).
-		enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, connID, storageID)
+	// F-4: CAS on the state just read (see ClaimChat); a concurrent
+	// close loser re-reads "closed" and answers the idempotent
+	// no-op, so exactly one close event (and rating) is recorded.
+	for attempt := 0; ; attempt++ {
+		existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
 		if err != nil {
 			return nil, err
 		}
-		if enabled {
-			blocked, err := s.st.IsChatBlocked(ctx, tenantID, connID, storageID, chatJID)
+		if existing.Status == "closed" {
+			return &CloseResult{Assignment: existing}, nil
+		}
+		if existing.Status == "open" && existing.AssignedUserID != nil &&
+			user != nil && user.User != nil && *existing.AssignedUserID != user.User.ID && !hasSupervisorView(user) {
+			return nil, ErrForbidden
+		}
+		now := time.Now().UTC()
+		reason := strings.TrimSpace(opts.Reason)
+		if utf8.RuneCountInString(reason) > MaxLifecycleNoteRunes {
+			reason = string([]rune(reason)[:MaxLifecycleNoteRunes])
+		}
+		ratedUserID := user.User.ID
+		ratedUserName := user.User.DisplayName
+		if existing.Status == "open" && existing.AssignedUserID != nil {
+			ratedUserID = *existing.AssignedUserID
+			if existing.AssignedUserName != nil {
+				ratedUserName = *existing.AssignedUserName
+			}
+		}
+		actorID := user.User.ID
+		assignment := &store.ChatAssignment{
+			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+			Status: "closed", ClosedByID: &actorID, ClosedAt: &now,
+			CloseReason:    reason,
+			CachedTitle:    strings.TrimSpace(opts.CachedTitle),
+			LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
+		}
+		if assignment.CachedTitle == "" {
+			assignment.CachedTitle = existing.CachedTitle
+		}
+		var targetID *int64
+		var targetName string
+		if ratedUserID != actorID {
+			targetID = &ratedUserID
+			targetName = ratedUserName
+		}
+		saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
+			lifecycleEvent(now, "closed", user, targetID, targetName, reason))
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return nil, ErrAlreadyClaimed
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		queued := false
+		if event != nil && isIndividualChat(chatJID) {
+			// PR15: Lite queues only when the close-rating setting is
+			// enabled for the device (queueChatCloseRating reads
+			// close_rating_enabled:<pair>).
+			enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, connID, storageID)
 			if err != nil {
 				return nil, err
 			}
-			if !blocked {
-				ratedID := ratedUserID
-				err := s.st.QueueCloseRating(ctx, tenantID, &store.CloseRating{
-					ClosedEventID:  event.ID,
-					ConnectionID:   connID,
-					DeviceID:       storageID,
-					ChatJID:        chatJID,
-					RatedUserID:    &ratedID,
-					RatedUserName:  ratedUserName,
-					ClosedByUserID: &actorID,
-					ExpiresAtMs:    now.Add(RatingWindow).UnixMilli(),
-				})
+			if enabled {
+				blocked, err := s.st.IsChatBlocked(ctx, tenantID, connID, storageID, chatJID)
 				if err != nil {
 					return nil, err
 				}
-				queued = true
+				if !blocked {
+					ratedID := ratedUserID
+					err := s.st.QueueCloseRating(ctx, tenantID, &store.CloseRating{
+						ClosedEventID:  event.ID,
+						ConnectionID:   connID,
+						DeviceID:       storageID,
+						ChatJID:        chatJID,
+						RatedUserID:    &ratedID,
+						RatedUserName:  ratedUserName,
+						ClosedByUserID: &actorID,
+						ExpiresAtMs:    now.Add(RatingWindow).UnixMilli(),
+					})
+					if err != nil {
+						return nil, err
+					}
+					queued = true
+				}
 			}
 		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		if queued && event != nil {
+			// PR15: send the prompt now (best-effort — a failed send
+			// re-queues with backoff and never fails the close).
+			s.sendQueuedRatingPrompt(ctx, tenantID, event.ID, actorID)
+		}
+		return &CloseResult{Assignment: saved, Event: event, RatingQueued: queued}, nil
 	}
-	s.broadcastLifecycle(tenantID, saved, event)
-	if queued && event != nil {
-		// PR15: send the prompt now (best-effort — a failed send
-		// re-queues with backoff and never fails the close).
-		s.sendQueuedRatingPrompt(ctx, tenantID, event.ID, actorID)
-	}
-	return &CloseResult{Assignment: saved, Event: event, RatingQueued: queued}, nil
 }
 
 // ReopenChat reopens a closed chat (Lite reopenChat). A chat that
@@ -1023,48 +1098,59 @@ func (s *LifecycleService) ReopenChat(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
-	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
-	if err != nil {
-		return nil, err
+	// F-4: CAS on the state just read (see ClaimChat); a concurrent
+	// reopen/claim winner makes the loser re-read and answer the
+	// not-closed no-op instead of overwriting the winner.
+	for attempt := 0; ; attempt++ {
+		existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
+		if err != nil {
+			return nil, err
+		}
+		if existing.Status != "closed" {
+			return &LifecycleResult{Assignment: existing}, nil
+		}
+		if err := s.st.ExpireCloseRatings(ctx, tenantID, connID, storageID, chatJID); err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC()
+		// Assign-to-self honours the account restriction like ClaimChat:
+		// a restricted agent reopens to pending instead of claiming.
+		shouldClaim := opts.AssignToSelf && HasPermission(user, "chats:assign") &&
+			deviceGrantAllows(user, connID, storageID)
+		assignment := &store.ChatAssignment{
+			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+			Status:         "pending",
+			CachedTitle:    strings.TrimSpace(opts.CachedTitle),
+			LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
+		}
+		if assignment.CachedTitle == "" {
+			assignment.CachedTitle = existing.CachedTitle
+		}
+		var targetID *int64
+		var targetName string
+		if shouldClaim {
+			assignment.Status = "open"
+			actorID := user.User.ID
+			assignment.AssignedUserID = &actorID
+			assignment.AssignedAt = &now
+			assignment.ClaimedAt = &now
+			targetID = &actorID
+			targetName = user.User.DisplayName
+		}
+		saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
+			lifecycleEvent(now, "reopened", user, targetID, targetName, opts.Note))
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return nil, ErrAlreadyClaimed
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		return &LifecycleResult{Assignment: saved, Event: event}, nil
 	}
-	if existing.Status != "closed" {
-		return &LifecycleResult{Assignment: existing}, nil
-	}
-	if err := s.st.ExpireCloseRatings(ctx, tenantID, connID, storageID, chatJID); err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	// Assign-to-self honours the account restriction like ClaimChat:
-	// a restricted agent reopens to pending instead of claiming.
-	shouldClaim := opts.AssignToSelf && HasPermission(user, "chats:assign") &&
-		deviceGrantAllows(user, connID, storageID)
-	assignment := &store.ChatAssignment{
-		ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-		Status:         "pending",
-		CachedTitle:    strings.TrimSpace(opts.CachedTitle),
-		LastActivityMs: existing.LastActivityMs, UpdatedAt: now,
-	}
-	if assignment.CachedTitle == "" {
-		assignment.CachedTitle = existing.CachedTitle
-	}
-	var targetID *int64
-	var targetName string
-	if shouldClaim {
-		assignment.Status = "open"
-		actorID := user.User.ID
-		assignment.AssignedUserID = &actorID
-		assignment.AssignedAt = &now
-		assignment.ClaimedAt = &now
-		targetID = &actorID
-		targetName = user.User.DisplayName
-	}
-	saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-		lifecycleEvent(now, "reopened", user, targetID, targetName, opts.Note))
-	if err != nil {
-		return nil, err
-	}
-	s.broadcastLifecycle(tenantID, saved, event)
-	return &LifecycleResult{Assignment: saved, Event: event}, nil
 }
 
 // broadcastLifecycle broadcasts CHAT_LIFECYCLE_UPDATED (Lite

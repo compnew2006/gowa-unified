@@ -119,7 +119,7 @@ func TestListChatsSnippetFallbackPrivacy(t *testing.T) {
 		return &store.SessionUser{User: &cp, TenantID: &env.tenantA.ID, Permissions: []string{"chats:read"}}
 	}
 	assign := func(chatJID, status string, assignee *int64) {
-		_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+		_, _, err := env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, store.AssignmentState{},
 			&store.ChatAssignment{DeviceID: inboxDevA, ChatJID: chatJID, Status: status, AssignedUserID: assignee},
 			&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
 		require.NoError(t, err)

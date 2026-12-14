@@ -293,12 +293,20 @@ WHERE ca.tenant_id = ? AND ca.connection_id = ? AND ca.device_id = ?
 			return err
 		}
 
+		// F-4: per-chat CAS on the exact (open, assignee) state the
+		// SELECT above read, inside the same transaction as its
+		// 'released' event. A chat whose state moved since the read
+		// (transferred, closed, released, deleted) is skipped — no
+		// event, not counted — instead of being bulk-updated under
+		// an event naming the previous assignee.
 		chatJIDs := []string{}
-		for _, t := range targets {
-			chatJIDs = append(chatJIDs, t.chatJID)
-		}
 		if len(targets) > 0 {
-			if _, err := tx.ExecContext(ctx, `
+			note := "إعادة تعيين جماعية للمحادثات المسندة"
+			if trigger == "schedule" {
+				note = "إعادة تعيين يومية تلقائية حسب الجدول"
+			}
+			for _, t := range targets {
+				res, err := tx.ExecContext(ctx, `
 UPDATE chat_assignments
 SET status = 'pending',
     assigned_user_id = NULL,
@@ -308,21 +316,21 @@ SET status = 'pending',
     closed_at = NULL,
     close_reason = '',
     updated_at = ?
-WHERE tenant_id = ? AND connection_id = ? AND device_id = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
   AND status = 'open'
-  AND assigned_user_id IS NOT NULL
-  AND LOWER(chat_jid) <> 'status@broadcast'
-  AND LOWER(chat_jid) NOT LIKE '%@newsletter'
-  AND LOWER(chat_jid) NOT LIKE '%@g.us'`,
-				now.Unix(), tenantID, connectionID, deviceID); err != nil {
-				return err
-			}
-
-			note := "إعادة تعيين جماعية للمحادثات المسندة"
-			if trigger == "schedule" {
-				note = "إعادة تعيين يومية تلقائية حسب الجدول"
-			}
-			for _, t := range targets {
+  AND assigned_user_id IS ?`,
+					now.Unix(), tenantID, connectionID, deviceID, t.chatJID, t.userID)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if n == 0 {
+					continue
+				}
+				chatJIDs = append(chatJIDs, t.chatJID)
 				targetID := t.userID
 				if _, err := insertLifecycleEventTx(ctx, tx, &LifecycleEvent{
 					TenantID: tenantID, ConnectionID: connectionID, DeviceID: deviceID,
@@ -349,7 +357,7 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ?
 UPDATE device_daily_reset_settings
 SET last_run_date = ?, last_run_at = ?, last_reset_count = ?, updated_at = ?
 WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
-				runDate, nowIso, len(targets), now.Unix(),
+				runDate, nowIso, len(chatJIDs), now.Unix(),
 				tenantID, connectionID, deviceID); err != nil {
 				return err
 			}
@@ -364,14 +372,14 @@ ON CONFLICT(tenant_id, connection_id, device_id) DO UPDATE SET
   last_reset_count = excluded.last_reset_count,
   updated_at = excluded.updated_at`,
 				tenantID, connectionID, deviceID, DefaultDailyResetHour,
-				nowIso, len(targets), now.Unix()); err != nil {
+				nowIso, len(chatJIDs), now.Unix()); err != nil {
 				return err
 			}
 		}
 
 		result = &DailyResetResult{
 			DeviceID: deviceID, ConnectionID: connectionID,
-			ResetCount: len(targets), ChatJIDs: chatJIDs,
+			ResetCount: len(chatJIDs), ChatJIDs: chatJIDs,
 			RunAt: nowIso, RunDate: runDate, Trigger: trigger,
 		}
 		return nil

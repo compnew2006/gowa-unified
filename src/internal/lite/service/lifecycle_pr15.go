@@ -278,14 +278,6 @@ func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, use
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()
 
-	existing, err := s.readAssignment(ctx, tenantID, connID, storageID, chatJID)
-	if err != nil {
-		return err
-	}
-	activityMs := existing.LastActivityMs
-	if activityMs < nowMs {
-		activityMs = nowMs
-	}
 	actorID := int64(0)
 	actorName := ""
 	if user != nil && user.User != nil {
@@ -293,76 +285,104 @@ func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, use
 		actorName = user.User.DisplayName
 	}
 
-	switch existing.Status {
-	case "closed":
-		if policy.ClosedReplyPolicy == "block" {
-			return &PolicyError{Code: "CHAT_CLOSED", Status: 409,
-				Msg: "هذه المحادثة مغلقة حاليًا؛ يرجى إعادة فتحها قبل إرسال الرد"}
-		}
-		if !canClose && !supervisor {
-			return &PolicyError{Code: "FORBIDDEN", Status: 403,
-				Msg: "ليس لديك صلاحية إعادة فتح المحادثات المغلقة"}
-		}
-		// reopen_and_claim: reopen, claimed by the sender when
-		// they may assign, else pending.
-		status := "pending"
-		var assignedID *int64
-		var assignedAt, claimedAt *time.Time
-		var targetID *int64
-		targetName := ""
-		if canAssign {
-			status = "open"
-			assignedID = &actorID
-			assignedAt, claimedAt = &now, &now
-			targetID = &actorID
-			targetName = actorName
-		}
-		assignment := &store.ChatAssignment{
-			ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-			Status:         status,
-			AssignedUserID: assignedID,
-			AssignedAt:     assignedAt,
-			ClaimedAt:      claimedAt,
-			CachedTitle:    existing.CachedTitle,
-			LastActivityMs: activityMs,
-			UpdatedAt:      now,
-		}
-		saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-			lifecycleEvent(now, "reopened", user, targetID, targetName, ""))
+	// F-4: the reopen/auto-claim transitions are CAS on the state
+	// just read (see ClaimChat); a concurrent claim/close winner
+	// makes the loser re-read and re-decide the policy against the
+	// winner's state (e.g. CHAT_ASSIGNED_TO_OTHER) instead of
+	// overwriting it and sending anyway.
+	for attempt := 0; ; attempt++ {
+		existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
 		if err != nil {
 			return err
 		}
-		s.broadcastLifecycle(tenantID, saved, event)
-		return nil
-	case "open":
-		if existing.AssignedUserID != nil && *existing.AssignedUserID != actorID && !supervisor {
-			ownerName := "وكيل آخر"
-			if existing.AssignedUserName != nil && *existing.AssignedUserName != "" {
-				ownerName = *existing.AssignedUserName
+		activityMs := existing.LastActivityMs
+		if activityMs < nowMs {
+			activityMs = nowMs
+		}
+
+		switch existing.Status {
+		case "closed":
+			if policy.ClosedReplyPolicy == "block" {
+				return &PolicyError{Code: "CHAT_CLOSED", Status: 409,
+					Msg: "هذه المحادثة مغلقة حاليًا؛ يرجى إعادة فتحها قبل إرسال الرد"}
 			}
-			return &PolicyError{Code: "CHAT_ASSIGNED_TO_OTHER", Status: 403,
-				Msg: fmt.Sprintf("هذه المحادثة مسندة حاليًا إلى %s", ownerName)}
-		}
-		return nil
-	default: // pending
-		if policy.UnassignedReplyPolicy == "require_claim" {
-			return &PolicyError{Code: "CLAIM_REQUIRED", Status: 409,
-				Msg: "سياسة العمل تتطلب استلام المحادثة أولًا قبل الرد عليها"}
-		}
-		if policy.UnassignedReplyPolicy == "auto_claim" && canAssign {
+			if !canClose && !supervisor {
+				return &PolicyError{Code: "FORBIDDEN", Status: 403,
+					Msg: "ليس لديك صلاحية إعادة فتح المحادثات المغلقة"}
+			}
+			// reopen_and_claim: reopen, claimed by the sender when
+			// they may assign, else pending.
+			status := "pending"
+			var assignedID *int64
+			var assignedAt, claimedAt *time.Time
+			var targetID *int64
+			targetName := ""
+			if canAssign {
+				status = "open"
+				assignedID = &actorID
+				assignedAt, claimedAt = &now, &now
+				targetID = &actorID
+				targetName = actorName
+			}
 			assignment := &store.ChatAssignment{
 				ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-				Status: "open", AssignedUserID: &actorID, AssignedAt: &now, ClaimedAt: &now,
-				CachedTitle: existing.CachedTitle, LastActivityMs: activityMs, UpdatedAt: now,
+				Status:         status,
+				AssignedUserID: assignedID,
+				AssignedAt:     assignedAt,
+				ClaimedAt:      claimedAt,
+				CachedTitle:    existing.CachedTitle,
+				LastActivityMs: activityMs,
+				UpdatedAt:      now,
 			}
-			saved, event, err := s.st.SaveAssignmentEvent(ctx, tenantID, assignment,
-				lifecycleEvent(now, "auto_claimed", user, &actorID, actorName, ""))
+			saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
+				lifecycleEvent(now, "reopened", user, targetID, targetName, ""))
+			if errors.Is(err, store.ErrAssignmentConflict) {
+				if attempt == lifecycleCASAttempts-1 {
+					return ErrAlreadyClaimed
+				}
+				continue
+			}
 			if err != nil {
 				return err
 			}
 			s.broadcastLifecycle(tenantID, saved, event)
+			return nil
+		case "open":
+			if existing.AssignedUserID != nil && *existing.AssignedUserID != actorID && !supervisor {
+				ownerName := "وكيل آخر"
+				if existing.AssignedUserName != nil && *existing.AssignedUserName != "" {
+					ownerName = *existing.AssignedUserName
+				}
+				return &PolicyError{Code: "CHAT_ASSIGNED_TO_OTHER", Status: 403,
+					Msg: fmt.Sprintf("هذه المحادثة مسندة حاليًا إلى %s", ownerName)}
+			}
+			return nil
+		default: // pending
+			if policy.UnassignedReplyPolicy == "require_claim" {
+				return &PolicyError{Code: "CLAIM_REQUIRED", Status: 409,
+					Msg: "سياسة العمل تتطلب استلام المحادثة أولًا قبل الرد عليها"}
+			}
+			if policy.UnassignedReplyPolicy == "auto_claim" && canAssign {
+				assignment := &store.ChatAssignment{
+					ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
+					Status: "open", AssignedUserID: &actorID, AssignedAt: &now, ClaimedAt: &now,
+					CachedTitle: existing.CachedTitle, LastActivityMs: activityMs, UpdatedAt: now,
+				}
+				saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
+					lifecycleEvent(now, "auto_claimed", user, &actorID, actorName, ""))
+				if errors.Is(err, store.ErrAssignmentConflict) {
+					if attempt == lifecycleCASAttempts-1 {
+						return ErrAlreadyClaimed
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				s.broadcastLifecycle(tenantID, saved, event)
+			}
+			return nil
 		}
-		return nil
 	}
 }
 

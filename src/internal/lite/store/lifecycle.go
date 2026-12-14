@@ -144,14 +144,61 @@ WHERE ca.tenant_id = ? AND ca.connection_id = ? AND ca.device_id = ?`,
 	return out, rows.Err()
 }
 
-// SaveAssignmentEvent upserts the assignment and inserts one
-// lifecycle event in a single transaction (Lite's
-// withImmediateTransaction around upsertChatAssignmentRow +
-// insertChatLifecycleEventRow). The returned event carries its id.
-func (s *Store) SaveAssignmentEvent(ctx context.Context, tenantID string, a *ChatAssignment, ev *LifecycleEvent) (*ChatAssignment, *LifecycleEvent, error) {
+// ErrAssignmentConflict is returned by SaveAssignmentEventCAS when
+// the assignment row no longer matches the expected state the caller
+// based its transition on: a concurrent lifecycle transition (claim,
+// assign, release, close, reopen, daily reset, delete) landed first.
+// The caller re-reads and re-evaluates instead of silently
+// overwriting that transition (F-4).
+var ErrAssignmentConflict = errors.New("lite store: assignment state changed concurrently")
+
+// ErrChatDeleted is returned by SaveAssignmentEventCAS when the
+// chat's tombstone exists at write time, so a transition racing a
+// delete can never resurrect the purged assignment row.
+var ErrChatDeleted = errors.New("lite store: chat deleted")
+
+// AssignmentState is the compare-and-swap expectation for one
+// assignment row: whether the row exists at all, plus the two fields
+// every lifecycle transition changes — status and assignee. A
+// transition based on a stale read fails the CAS instead of
+// overwriting the winner.
+type AssignmentState struct {
+	Exists         bool
+	Status         string
+	AssignedUserID *int64
+}
+
+// StateOf is the AssignmentState of a row the caller just read
+// (exists=false for the no-row default pending assignment).
+func StateOf(a *ChatAssignment, exists bool) AssignmentState {
+	if !exists {
+		return AssignmentState{}
+	}
+	return AssignmentState{Exists: true, Status: a.Status, AssignedUserID: a.AssignedUserID}
+}
+
+// SaveAssignmentEventCAS applies one lifecycle transition and
+// inserts its event in a single transaction, but only while the
+// assignment still matches expected (F-4: the check used to run in
+// memory and the upsert was unconditional, so two agents claiming
+// one chat both succeeded and the last write silently won). The
+// compare-and-swap is in the SQL itself: an expected-absent row is
+// INSERT ... ON CONFLICT DO NOTHING, an expected-present row is an
+// UPDATE gated on status + assignee; zero rows affected means a
+// concurrent transition won and ErrAssignmentConflict is returned
+// with no event written. The deleted-chat tombstone is re-checked
+// inside the same transaction (ErrChatDeleted), so a transition
+// racing a delete cannot resurrect the row. The returned event
+// carries its id.
+func (s *Store) SaveAssignmentEventCAS(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent) (*ChatAssignment, *LifecycleEvent, error) {
 	var savedEvent *LifecycleEvent
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := upsertChatAssignmentTx(ctx, tx, tenantID, a); err != nil {
+		if _, err := getDeletedChat(ctx, tx, tenantID, a.ConnectionID, a.DeviceID, a.ChatJID); err == nil {
+			return ErrChatDeleted
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if err := casChatAssignmentTx(ctx, tx, tenantID, expected, a); err != nil {
 			return err
 		}
 		if ev != nil {
@@ -192,30 +239,51 @@ func nullableID(id *int64) any {
 	return *id
 }
 
-func upsertChatAssignmentTx(ctx context.Context, tx *sql.Tx, tenantID string, a *ChatAssignment) error {
-	_, err := tx.ExecContext(ctx, `
+// casChatAssignmentTx is the SQL compare-and-swap behind
+// SaveAssignmentEventCAS (see its doc). assigned_user_id IS ? matches
+// both NULL and a concrete id in SQLite, so one predicate covers the
+// unassigned and assigned expectations.
+func casChatAssignmentTx(ctx context.Context, tx *sql.Tx, tenantID string, expected AssignmentState, a *ChatAssignment) error {
+	var res sql.Result
+	var err error
+	if !expected.Exists {
+		res, err = tx.ExecContext(ctx, `
 INSERT INTO chat_assignments
   (tenant_id, connection_id, device_id, chat_jid, status,
    assigned_user_id, assigned_at, claimed_at,
    closed_by_id, closed_at, close_reason, cached_title,
    last_activity_ms, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(tenant_id, connection_id, device_id, chat_jid) DO UPDATE SET
-  status = excluded.status,
-  assigned_user_id = excluded.assigned_user_id,
-  assigned_at = excluded.assigned_at,
-  claimed_at = excluded.claimed_at,
-  closed_by_id = excluded.closed_by_id,
-  closed_at = excluded.closed_at,
-  close_reason = excluded.close_reason,
-  cached_title = excluded.cached_title,
-  last_activity_ms = excluded.last_activity_ms,
-  updated_at = excluded.updated_at`,
-		tenantID, a.ConnectionID, a.DeviceID, a.ChatJID, a.Status,
-		nullableID(a.AssignedUserID), nullableTime(a.AssignedAt), nullableTime(a.ClaimedAt),
-		nullableID(a.ClosedByID), nullableTime(a.ClosedAt), a.CloseReason, a.CachedTitle,
-		a.LastActivityMs, a.UpdatedAt.Unix())
-	return err
+ON CONFLICT(tenant_id, connection_id, device_id, chat_jid) DO NOTHING`,
+			tenantID, a.ConnectionID, a.DeviceID, a.ChatJID, a.Status,
+			nullableID(a.AssignedUserID), nullableTime(a.AssignedAt), nullableTime(a.ClaimedAt),
+			nullableID(a.ClosedByID), nullableTime(a.ClosedAt), a.CloseReason, a.CachedTitle,
+			a.LastActivityMs, a.UpdatedAt.Unix())
+	} else {
+		res, err = tx.ExecContext(ctx, `
+UPDATE chat_assignments SET
+  status = ?, assigned_user_id = ?, assigned_at = ?, claimed_at = ?,
+  closed_by_id = ?, closed_at = ?, close_reason = ?, cached_title = ?,
+  last_activity_ms = ?, updated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND status = ? AND assigned_user_id IS ?`,
+			a.Status, nullableID(a.AssignedUserID), nullableTime(a.AssignedAt), nullableTime(a.ClaimedAt),
+			nullableID(a.ClosedByID), nullableTime(a.ClosedAt), a.CloseReason, a.CachedTitle,
+			a.LastActivityMs, a.UpdatedAt.Unix(),
+			tenantID, a.ConnectionID, a.DeviceID, a.ChatJID,
+			expected.Status, nullableID(expected.AssignedUserID))
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrAssignmentConflict
+	}
+	return nil
 }
 
 // LifecycleEvent is one chat_lifecycle_events row (Lite
@@ -291,7 +359,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 
 // RecordChatActionEvent inserts one system-line event (Lite P2-11
 // recordChatActionEvent: note_added, schedule_created, ...). Unlike
-// SaveAssignmentEvent it does not touch the assignment row.
+// SaveAssignmentEventCAS it does not touch the assignment row.
 func (s *Store) RecordChatActionEvent(ctx context.Context, tenantID string, ev *LifecycleEvent) (*LifecycleEvent, error) {
 	ev.TenantID = tenantID
 	id, err := insertLifecycleEventTx(ctx, s.db, ev)

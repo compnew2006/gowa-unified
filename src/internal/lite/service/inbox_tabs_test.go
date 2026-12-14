@@ -80,7 +80,7 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	adminSess := env.sessionA()                                   // tenant admin (supervisor)
 
 	assign := func(connID, deviceID, chatJID, status string, assignee, closedBy *int64) {
-		_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+		_, _, err := env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, store.AssignmentState{},
 			&store.ChatAssignment{
 				ConnectionID: connID, DeviceID: deviceID, ChatJID: chatJID,
 				Status: status, AssignedUserID: assignee, ClosedByID: closedBy,
@@ -312,7 +312,7 @@ func TestListChatsTabsAndAssignedFilter(t *testing.T) {
 	require.Empty(t, resB.Data, "tenant B assigned_to=<A's agent> leaks nothing")
 
 	// B's own assignment shows in B's me tab and never in A's counts.
-	_, _, err = env.st.SaveAssignmentEvent(ctx, env.tenantB.ID,
+	_, _, err = env.st.SaveAssignmentEventCAS(ctx, env.tenantB.ID, store.AssignmentState{},
 		&store.ChatAssignment{
 			ConnectionID: "", DeviceID: inboxDevB, ChatJID: inboxChatB1,
 			Status: "open", AssignedUserID: &env.userB.ID,
