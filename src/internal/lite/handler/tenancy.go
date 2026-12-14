@@ -206,6 +206,13 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "SEND_ALREADY_IN_PROGRESS", "message": err.Error(),
 		})
+	case errors.Is(err, service.ErrDeviceNotReady):
+		// Unlinked/uninitialized slot: a normal device state (409,
+		// GOWA's own DEVICE_NOT_READY code), localized message, no
+		// raw upstream text — never the generic 500.
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "DEVICE_NOT_READY", "message": "الحساب لسه مش مربوط بواتساب",
+		})
 	case errors.Is(err, service.ErrUnavailable):
 		// S8/D33: a capability with no backend in this build says so
 		// explicitly (501), never a misleading 403 "super-admin only".

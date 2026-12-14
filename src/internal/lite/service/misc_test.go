@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,6 +140,55 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	require.ErrorIs(t, svc.RejectCall(env.ctxB, inboxDevA, "", "x@s.whatsapp.net", "C"), store.ErrNotFound)
 }
 
+// privacyLister is a configurable embedded user usecase for the
+// device-not-ready privacy states.
+type privacyLister struct {
+	err      error
+	panicErr error
+}
+
+func (l privacyLister) MyPrivacySetting(_ context.Context) (domainUser.MyPrivacySettingResponse, error) {
+	if l.panicErr != nil {
+		panic(l.panicErr)
+	}
+	return domainUser.MyPrivacySettingResponse{}, l.err
+}
+
+func (privacyLister) MyListNewsletter(_ context.Context, _ pagination.Request) (domainUser.MyListNewsletterResponse, error) {
+	return domainUser.MyListNewsletterResponse{}, nil
+}
+
+// Unlinked/uninitialized embedded slot → ErrDeviceNotReady (409
+// DEVICE_NOT_READY at the handler), never a 500: GOWA returns
+// ErrWaCLI when the slot has no client and panics
+// ErrNotConnected/ErrNotLoggedIn (utils.MustLogin) when it has one
+// that is not logged in. A genuine failure passes through.
+func TestMiscAccountPrivacyDeviceNotReady(t *testing.T) {
+	env := newInboxEnv(t)
+	mk := func(lister service.LiteUserUsecase) *service.MiscService {
+		return service.NewMiscService(env.st, env.devices, nil, nil, lister, nil, groupTestDeviceCtx)
+	}
+
+	for _, lister := range []privacyLister{
+		{err: pkgError.ErrWaCLI},
+		{panicErr: pkgError.ErrNotConnected},
+		{panicErr: pkgError.ErrNotLoggedIn},
+	} {
+		_, err := mk(lister).AccountPrivacy(env.ctxA, inboxDevA, "")
+		require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	}
+
+	// Genuine internal failure: unchanged (handler 500 generic).
+	boom := errors.New("privacy boom")
+	_, err := mk(privacyLister{err: boom}).AccountPrivacy(env.ctxA, inboxDevA, "")
+	require.ErrorIs(t, err, boom)
+	require.NotErrorIs(t, err, service.ErrDeviceNotReady)
+
+	// Cross-tenant stays 404 even when the device is not ready.
+	_, err = mk(privacyLister{err: pkgError.ErrWaCLI}).AccountPrivacy(env.ctxB, inboxDevA, "")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
 func TestMiscUnavailableWhenNotWired(t *testing.T) {
 	env := newInboxEnv(t)
 	svc := service.NewMiscService(env.st, env.devices, nil, nil, nil, nil, groupTestDeviceCtx)
@@ -210,8 +261,19 @@ func TestMiscRemote(t *testing.T) {
 			"data": []map[string]any{{"id": "120363000000000003@newsletter"}},
 		})
 	})
+	privacyNotReady := false
 	mux.HandleFunc("/user/my/privacy", func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "remote-1", r.Header.Get("X-Device-Id"))
+		if privacyNotReady {
+			// A remote GOWA answers an unlinked slot with its own
+			// 409 DEVICE_NOT_READY (English message).
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "DEVICE_NOT_READY", "message": "WhatsApp is not logged in",
+			})
+			return
+		}
 		writeGowaEnvelope(w, map[string]any{
 			"group_add": "all", "last_seen": "none", "status": "contacts",
 			"profile": "all", "read_receipts": "none",
@@ -274,6 +336,13 @@ func TestMiscRemote(t *testing.T) {
 	// Cross-tenant remote device → 404, gateway never answers for B.
 	_, err = svc.AccountPrivacy(env.ctxB, dev, conn.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Remote unlinked slot: gateway 409 DEVICE_NOT_READY maps to
+	// ErrDeviceNotReady (localized at the handler, no raw English).
+	privacyNotReady = true
+	_, err = svc.AccountPrivacy(ctx, dev, conn.ID)
+	require.ErrorIs(t, err, service.ErrDeviceNotReady)
+	privacyNotReady = false
 
 	list, err := svc.ListNewsletters(ctx, dev, conn.ID)
 	require.NoError(t, err)
