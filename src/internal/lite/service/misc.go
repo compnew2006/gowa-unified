@@ -90,13 +90,33 @@ type LiteUserUsecase interface {
 // Arabic message, shared/business-profile.ts).
 var ErrBusinessProfileNotFound = errors.New("lite service: business profile not found")
 
+type acceptLanguageKey struct{}
+
+// WithAcceptLanguage records the request's preferred language for
+// account-route validation messages: an English first tag
+// ("en", "en-US;q=0.9, ar") selects English; anything else (Arabic,
+// absent, unsupported) keeps Lite's exact Arabic copy.
+func WithAcceptLanguage(ctx context.Context, header string) context.Context {
+	first := strings.TrimSpace(strings.Split(header, ",")[0])
+	first = strings.ToLower(strings.TrimSpace(strings.Split(first, ";")[0]))
+	if first == "en" || strings.HasPrefix(first, "en-") {
+		return context.WithValue(ctx, acceptLanguageKey{}, "en")
+	}
+	return ctx
+}
+
 // accountValidation is a Lite account-route validation refusal: 400
-// VALIDATION_ERROR with Lite's exact Arabic message. It rides
-// PolicyError (which renders Msg verbatim) because ValidationError's
-// Error() prefixes "lite service: ", which would corrupt the exact
-// copy — and changing that rendering globally would rewrite every
-// other route's validation message in the same PR.
-func accountValidation(msg string) error {
+// VALIDATION_ERROR with Lite's exact Arabic message, or its English
+// equivalent when the request asked for English (WithAcceptLanguage).
+// It rides PolicyError (which renders Msg verbatim) because
+// ValidationError's Error() prefixes "lite service: ", which would
+// corrupt the exact copy — and changing that rendering globally would
+// rewrite every other route's validation message in the same PR.
+func accountValidation(ctx context.Context, arabic, english string) error {
+	msg := arabic
+	if ctx != nil && ctx.Value(acceptLanguageKey{}) == "en" {
+		msg = english
+	}
 	return &PolicyError{Code: "VALIDATION_ERROR", Status: http.StatusBadRequest, Msg: msg}
 }
 
@@ -318,7 +338,7 @@ func (s *MiscService) AccountContacts(ctx context.Context, actor *store.SessionU
 func (s *MiscService) ChangeAccountPushName(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, pushName string) error {
 	pushName = strings.TrimSpace(pushName)
 	if pushName == "" {
-		return accountValidation("الاسم مطلوب")
+		return accountValidation(ctx, "الاسم مطلوب", "Name is required")
 	}
 	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
@@ -357,7 +377,7 @@ type AccountAvatarUpload struct {
 // (server/middleware/auth.ts): jpeg/jpg/png/webp/gif only, filename
 // basename sanitized (default upload.png), decoded size 1..5 MiB.
 // The Arabic messages are Lite's exact validation copy.
-func decodeAccountAvatarUpload(up AccountAvatarUpload) (string, []byte, error) {
+func decodeAccountAvatarUpload(ctx context.Context, up AccountAvatarUpload) (string, []byte, error) {
 	mimeType := strings.ToLower(strings.TrimSpace(up.MimeType))
 	dataBase64 := strings.TrimSpace(up.DataBase64)
 	filename := "upload.png"
@@ -376,10 +396,10 @@ func decodeAccountAvatarUpload(up AccountAvatarUpload) (string, []byte, error) {
 	switch mimeType {
 	case "image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif":
 	default:
-		return "", nil, accountValidation("صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)")
+		return "", nil, accountValidation(ctx, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)", "Unsupported image format (PNG / JPG / WEBP only)")
 	}
 	if dataBase64 == "" {
-		return "", nil, accountValidation("صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)")
+		return "", nil, accountValidation(ctx, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)", "Unsupported image format (PNG / JPG / WEBP only)")
 	}
 	// Node's Buffer.from(base64) ignores whitespace; match it.
 	compact := strings.Map(func(r rune) rune {
@@ -393,10 +413,10 @@ func decodeAccountAvatarUpload(up AccountAvatarUpload) (string, []byte, error) {
 	// and falls into the size refusal below, as in Lite).
 	data, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(compact, "="))
 	if err != nil {
-		return "", nil, accountValidation("صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)")
+		return "", nil, accountValidation(ctx, "صيغة الصورة غير مدعومة (PNG / JPG / WEBP فقط)", "Unsupported image format (PNG / JPG / WEBP only)")
 	}
 	if len(data) == 0 || len(data) > 5*1024*1024 {
-		return "", nil, accountValidation("حجم الصورة يجب ألا يتجاوز 5 ميجابايت")
+		return "", nil, accountValidation(ctx, "حجم الصورة يجب ألا يتجاوز 5 ميجابايت", "Image size must not exceed 5 MB")
 	}
 	return filename, data, nil
 }
@@ -413,7 +433,7 @@ func (s *MiscService) ChangeAccountAvatar(ctx context.Context, actor *store.Sess
 	if err != nil {
 		return err
 	}
-	filename, data, err := decodeAccountAvatarUpload(up)
+	filename, data, err := decodeAccountAvatarUpload(ctx, up)
 	if err != nil {
 		return err
 	}
@@ -485,10 +505,10 @@ func normalizeSearchQuery(raw string) string {
 // business-profile) so the embedded usecase sees the same JID the
 // remote gateway's REST handler would build; check does not sanitize
 // in GOWA either.
-func lookupPhone(raw, emptyMsg string, sanitize bool) (string, error) {
+func lookupPhone(ctx context.Context, raw, emptyArabic, emptyEnglish string, sanitize bool) (string, error) {
 	phone := normalizeSearchQuery(raw)
 	if phone == "" {
-		return "", accountValidation(emptyMsg)
+		return "", accountValidation(ctx, emptyArabic, emptyEnglish)
 	}
 	if sanitize {
 		utils.SanitizePhone(&phone)
@@ -499,7 +519,7 @@ func lookupPhone(raw, emptyMsg string, sanitize bool) (string, error) {
 // LookupAccountAvatar returns one number/JID's avatar URL on a
 // device (Lite lookupUserAvatar → GOWA GET /user/avatar).
 func (s *MiscService) LookupAccountAvatar(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string, isPreview, isCommunity bool) (*domainUser.AvatarResponse, error) {
-	phone, err := lookupPhone(rawPhone, "الرقم أو المعرّف مطلوب", true)
+	phone, err := lookupPhone(ctx, rawPhone, "الرقم أو المعرّف مطلوب", "Phone number or ID is required", true)
 	if err != nil {
 		return nil, err
 	}
@@ -543,7 +563,7 @@ func (s *MiscService) LookupAccountAvatar(ctx context.Context, actor *store.Sess
 // (Lite lookupUserInfo → GOWA GET /user/info; results pass through
 // exactly as GOWA/Lite serve them).
 func (s *MiscService) LookupAccountInfo(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string) (*domainUser.InfoResponse, error) {
-	phone, err := lookupPhone(rawPhone, "الرقم أو المعرّف مطلوب", true)
+	phone, err := lookupPhone(ctx, rawPhone, "الرقم أو المعرّف مطلوب", "Phone number or ID is required", true)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +596,7 @@ func (s *MiscService) LookupAccountInfo(ctx context.Context, actor *store.Sessio
 // LookupAccountCheck reports whether one number is on WhatsApp
 // (Lite lookupUserCheck → GOWA GET /user/check).
 func (s *MiscService) LookupAccountCheck(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string) (*domainUser.CheckResponse, error) {
-	phone, err := lookupPhone(rawPhone, "الرقم مطلوب", false)
+	phone, err := lookupPhone(ctx, rawPhone, "الرقم مطلوب", "Phone number is required", false)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +634,7 @@ func (s *MiscService) LookupAccountCheck(ctx context.Context, actor *store.Sessi
 // ErrBusinessProfileNotFound (404) so the UI shows its informative
 // empty state; every other failure stays an error.
 func (s *MiscService) LookupBusinessProfile(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, rawPhone string) (*domainUser.BusinessProfileResponse, error) {
-	phone, err := lookupPhone(rawPhone, "الرقم مطلوب", true)
+	phone, err := lookupPhone(ctx, rawPhone, "الرقم مطلوب", "Phone number is required", true)
 	if err != nil {
 		return nil, err
 	}

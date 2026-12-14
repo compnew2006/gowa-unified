@@ -1,10 +1,13 @@
 package handler_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
@@ -497,6 +500,48 @@ func TestAccountUserRoutes(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, status, "%s %s %v", tc.method, tc.path, body)
 		require.Equal(t, "VALIDATION_ERROR", body["code"], tc.path)
 		require.Equal(t, tc.msg, body["message"], tc.path)
+	}
+
+	// Validation messages localize by Accept-Language: English first
+	// tag → English copy; Arabic/absent → Lite's exact Arabic copy.
+	// Envelope, code and status are unchanged.
+	doReqLang := func(method, path string, reqBody any, lang string) (int, map[string]any) {
+		var buf bytes.Buffer
+		if reqBody != nil {
+			require.NoError(t, json.NewEncoder(&buf).Encode(reqBody))
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		if lang != "" {
+			req.Header.Set("Accept-Language", lang)
+		}
+		resp, err := app.Test(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		var decoded map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&decoded))
+		return resp.StatusCode, decoded
+	}
+	for _, tc := range []struct {
+		method, path, lang, msg string
+		body                    any
+	}{
+		{"POST", base + "/pushname", "en", "Name is required", map[string]any{"push_name": "  "}},
+		{"GET", base + "/info?phone=", "en", "Phone number or ID is required", nil},
+		{"GET", base + "/check", "en-US,ar;q=0.8", "Phone number is required", nil},
+		{"GET", base + "/business-profile", "en", "Phone number is required", nil},
+		{"POST", base + "/avatar", "en", "Unsupported image format (PNG / JPG / WEBP only)", map[string]any{
+			"filename": "a.bmp", "mimeType": "image/bmp", "dataBase64": "aGk=",
+		}},
+		{"POST", base + "/pushname", "ar", "الاسم مطلوب", map[string]any{"push_name": ""}},
+		{"POST", base + "/pushname", "ar,en;q=0.8", "الاسم مطلوب", map[string]any{"push_name": ""}},
+		{"GET", base + "/check", "", "الرقم مطلوب", nil},
+	} {
+		status, body := doReqLang(tc.method, tc.path, tc.body, tc.lang)
+		require.Equal(t, http.StatusBadRequest, status, "%s %s %v", tc.method, tc.path, body)
+		require.Equal(t, "VALIDATION_ERROR", body["code"], tc.path)
+		require.Equal(t, tc.msg, body["message"], "%s lang=%s", tc.path, tc.lang)
 	}
 
 	// Missing accounts:read → 403 on reads; accounts:read alone → 403
