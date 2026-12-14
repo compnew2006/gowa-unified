@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -214,4 +215,71 @@ func TestGatewayRedirectToLoopbackRejected(t *testing.T) {
 	devices, err := client.ListDevices(context.Background())
 	require.NoError(t, err)
 	require.Len(t, devices, 1)
+}
+
+// Same-origin redirect enforcement: ValidateGowaURL alone admits any
+// public target and any allowlisted IP on any port, so without this
+// rule a gateway could redirect to another service on the same host
+// (port-only change — Go keeps Authorization on same-host redirects)
+// or to a different public origin entirely.
+func TestSameGatewayOrigin(t *testing.T) {
+	parse := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		require.NoError(t, err)
+		return u
+	}
+	for _, tc := range []struct {
+		a, b string
+		same bool
+	}{
+		{"https://gw.example/devices", "https://gw.example/real", true},
+		{"https://gw.example/devices", "https://gw.example:443/real", true},
+		{"http://gw.example/devices", "http://gw.example:80/real", true},
+		{"https://GW.example./devices", "https://gw.example/real", true},
+		{"http://127.0.0.1:3000/devices", "http://127.0.0.1:3000/real", true},
+		{"http://[::1]:3000/devices", "http://[::1]:3000/real", true},
+		// Port-only change: a different service on the same host.
+		{"http://127.0.0.1:3000/devices", "http://127.0.0.1:8080/secret", false},
+		{"https://gw.example/devices", "https://gw.example:8443/secret", false},
+		// Scheme downgrade / upgrade is a different origin.
+		{"https://gw.example/devices", "http://gw.example/secret", false},
+		{"http://gw.example/devices", "https://gw.example/secret", false},
+		// Different host or subdomain.
+		{"https://gw.example/devices", "https://other.example/secret", false},
+		{"https://gw.example/devices", "https://sub.gw.example/secret", false},
+	} {
+		require.Equal(t, tc.same, sameGatewayOrigin(parse(tc.a), parse(tc.b)), "%s -> %s", tc.a, tc.b)
+	}
+}
+
+func TestGatewayRedirectPortOnlyChangeRejected(t *testing.T) {
+	t.Setenv("GOWA_URL_ALLOWLIST", "127.0.0.1")
+	t.Setenv("BLOCK_PRIVATE_GOWA_URL", "")
+
+	// Another service on the same allowlisted host, different port:
+	// ValidateGowaURL and the dial guard both admit 127.0.0.1, so
+	// only same-origin enforcement keeps the gateway (and its
+	// Authorization header) away from it.
+	var secretHits int
+	var secretAuth string
+	secret := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHits++
+		secretAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("top-secret"))
+	}))
+	t.Cleanup(secret.Close)
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, secret.URL+"/secret", http.StatusFound)
+	}))
+	t.Cleanup(gateway.Close)
+
+	client, err := NewGowaClient(GowaConfig{
+		URL: gateway.URL, Username: "gw-user", Password: "gw-pass",
+	})
+	require.NoError(t, err)
+	_, err = client.ListDevices(context.Background())
+	require.Error(t, err)
+	require.Equal(t, 0, secretHits, "port-only redirect target must never be fetched")
+	require.Empty(t, secretAuth, "gateway credentials must not reach the other service")
 }
