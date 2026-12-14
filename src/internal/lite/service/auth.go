@@ -470,7 +470,7 @@ func (a *AuthService) RequireAuth(c fiber.Ctx) error {
 			})
 		}
 		if source == tokenCookie {
-			clearSessionCookie(c)
+			ClearSessionCookie(c)
 		}
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 			"code": "SESSION_EXPIRED", "message": "session expired, please log in again",
@@ -545,32 +545,37 @@ func SessionUserFromLocals(c fiber.Ctx) *store.SessionUser {
 // login expects (middleware/auth.ts setSessionCookie): Path=/,
 // 7-day Max-Age, HttpOnly; https adds Secure + SameSite=None +
 // Partitioned, http uses SameSite=Lax.
+//
+// The scheme test must be Ctx.Scheme(), not Ctx.Protocol(): in Fiber
+// v3 Protocol() is the HTTP version ("HTTP/1.1"), so comparing it to
+// "https" never matched and the cookie was never Secure. Scheme() is
+// "https" on a direct TLS connection; behind a proxy it honors
+// X-Forwarded-Proto only when the peer is a trusted proxy (rest.go
+// restFiberConfig: TrustProxy with APP_TRUSTED_PROXIES), so an
+// untrusted client cannot spoof https with that header.
 func SetSessionCookie(c fiber.Ctx, token string) {
-	cookie := &fiber.Cookie{
+	if c.Scheme() == "https" {
+		// Fiber's Cookie has no Partitioned field in v3.7; the
+		// attribute is appended via the raw Set-Cookie header.
+		c.Set("Set-Cookie", sessionCookieHeader(token, true, SessionCookieMaxAgeSec))
+		return
+	}
+	c.Cookie(&fiber.Cookie{
 		Name:     SessionCookieName,
 		Value:    token,
 		Path:     "/",
 		MaxAge:   SessionCookieMaxAgeSec,
 		HTTPOnly: true,
-	}
-	if c.Protocol() == "https" {
-		cookie.Secure = true
-		cookie.SameSite = "None"
-		// Fiber's Cookie has no Partitioned field in v3.7; the
-		// attribute is appended via the raw Set-Cookie header below.
-		c.Set("Set-Cookie", sessionCookieHeader(token, true))
-		return
-	}
-	cookie.SameSite = "Lax"
-	c.Cookie(cookie)
+		SameSite: "Lax",
+	})
 }
 
 // sessionCookieHeader renders the full Set-Cookie line (used for the
 // https variant, which needs the Partitioned attribute Fiber cannot
 // express as a struct field).
-func sessionCookieHeader(token string, secure bool) string {
+func sessionCookieHeader(token string, secure bool, maxAge int) string {
 	h := SessionCookieName + "=" + url.QueryEscape(token) +
-		"; Path=/; Max-Age=" + strconv.Itoa(SessionCookieMaxAgeSec) + "; HttpOnly"
+		"; Path=/; Max-Age=" + strconv.Itoa(maxAge) + "; HttpOnly"
 	if secure {
 		h += "; Secure; SameSite=None; Partitioned"
 	} else {
@@ -579,9 +584,17 @@ func sessionCookieHeader(token string, secure bool) string {
 	return h
 }
 
-// clearSessionCookie expires the gowa_session cookie (logout / expired
-// session, Lite clearSessionCookie).
-func clearSessionCookie(c fiber.Ctx) {
+// ClearSessionCookie expires the gowa_session cookie (logout / expired
+// session, Lite clearSessionCookie). It mirrors SetSessionCookie's
+// scheme split: an https session cookie is Secure + SameSite=None +
+// Partitioned, and only a clear carrying the same attributes deletes
+// that partitioned cookie — a plain SameSite=Lax clear would leave it
+// in the browser (holding a revoked token) until its 7-day expiry.
+func ClearSessionCookie(c fiber.Ctx) {
+	if c.Scheme() == "https" {
+		c.Set("Set-Cookie", sessionCookieHeader("", true, 0))
+		return
+	}
 	c.Cookie(&fiber.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
