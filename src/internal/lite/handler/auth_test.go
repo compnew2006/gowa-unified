@@ -186,6 +186,48 @@ func TestAuthSetupWrongPasscode(t *testing.T) {
 	require.Equal(t, "INVALID_PASSCODE", body["code"])
 }
 
+// Hosted bootstrap race (P0): no ADMIN_PASSCODE configured → the
+// first visitor's POST /api/auth/setup is refused with a clear
+// SETUP_DISABLED error and creates nothing.
+func TestAuthSetupDisabledWithoutPasscode(t *testing.T) {
+	st := openTestStore(t)
+	app := testAuthApp(st)
+	t.Setenv("ADMIN_PASSCODE", "")
+
+	status, body, _ := doReq(t, app, "POST", "/api/auth/setup", map[string]any{
+		"username": "root", "password": "password123", "display_name": "Root",
+	}, "")
+	require.Equal(t, http.StatusForbidden, status)
+	require.Equal(t, "SETUP_DISABLED", body["code"])
+	require.Contains(t, body["message"], "ADMIN_PASSCODE")
+
+	n, err := st.CountSuperAdmins(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, n)
+}
+
+// Inverse race: tenant (trial) users already exist, passcode set →
+// setup still works once; the second attempt is refused.
+func TestAuthSetupAfterTenantUsers(t *testing.T) {
+	st := openTestStore(t)
+	app := testAuthApp(st)
+	mustTenantAdminHTTP(t, st, "Trial Co", "trial-admin", nil)
+	t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
+
+	status, body, _ := doReq(t, app, "POST", "/api/auth/setup", map[string]any{
+		"passcode": "bootstrap-passcode", "username": "root",
+		"password": "password123", "display_name": "Root",
+	}, "")
+	require.Equal(t, http.StatusCreated, status, "setup body: %v", body)
+
+	status, body, _ = doReq(t, app, "POST", "/api/auth/setup", map[string]any{
+		"passcode": "bootstrap-passcode", "username": "root2",
+		"password": "password123", "display_name": "Root 2",
+	}, "")
+	require.Equal(t, http.StatusConflict, status)
+	require.Equal(t, "ALREADY_INITIALIZED", body["code"])
+}
+
 func TestAuthStatusEndpoint(t *testing.T) {
 	st := openTestStore(t)
 	app := testAuthApp(st)
@@ -208,6 +250,7 @@ func TestAuthStatusEndpoint(t *testing.T) {
 	// D34: virgin DB + passcode set → the Setup page must show the
 	// «رمز الإعداد» field.
 	require.Equal(t, true, results["passcode_required"])
+	require.Equal(t, false, results["setup_disabled"])
 
 	// Once the super-admin exists, the status flips to login.
 	setupSuperAdmin(t, app, "bootstrap-passcode")
@@ -216,6 +259,7 @@ func TestAuthStatusEndpoint(t *testing.T) {
 	require.Equal(t, false, results["setup_available"])
 	require.Equal(t, false, results["authenticated"])
 	require.Equal(t, false, results["passcode_required"])
+	require.Equal(t, false, results["setup_disabled"])
 }
 
 func TestAuthExpiredTenantLogin(t *testing.T) {
@@ -358,21 +402,23 @@ func TestAuthStatus(t *testing.T) {
 	status, body, _ := doReq(t, app, "GET", "/api/auth/status", nil, "")
 	require.Equal(t, http.StatusOK, status)
 	results, _ := body["results"].(map[string]any)
-	// Virgin DB, no passcode: setup offered, not initialized (D25).
+	// Virgin DB, no passcode: setup DISABLED (hosted bootstrap
+	// race) — never offered to the first visitor.
 	require.Equal(t, false, results["initialized"])
-	require.Equal(t, true, results["setup_available"])
+	require.Equal(t, false, results["setup_available"])
 	require.Equal(t, false, results["authenticated"])
-	// D34: no passcode configured → no field on the Setup page.
 	require.Equal(t, false, results["passcode_required"])
+	require.Equal(t, true, results["setup_disabled"])
 
 	mustTenantAdminHTTP(t, st, "Status Co", "status-admin", nil)
 	_, body, _ = doReq(t, app, "GET", "/api/auth/status", nil, "")
 	results, _ = body["results"].(map[string]any)
 	// A tenant admin is not a super-admin: still not initialized,
-	// and setup is refused while users exist and no passcode is set.
+	// and setup stays disabled while no passcode is set.
 	require.Equal(t, false, results["initialized"])
 	require.Equal(t, false, results["setup_available"])
 	require.Equal(t, false, results["passcode_required"])
+	require.Equal(t, true, results["setup_disabled"])
 
 	token := loginAs(t, app, "status-admin", "password123")
 	_, body, _ = doReq(t, app, "GET", "/api/auth/status", nil, token)

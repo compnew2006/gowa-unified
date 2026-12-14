@@ -25,8 +25,13 @@ import (
 // and later PRs test them with errors.Is / errors.As.
 var (
 	// ErrInvalidPasscode is returned when the bootstrap passcode does not
-	// match ADMIN_PASSCODE (or ADMIN_PASSCODE is unset).
+	// match ADMIN_PASSCODE.
 	ErrInvalidPasscode = errors.New("lite service: invalid admin passcode")
+	// ErrSetupDisabled is returned when no ADMIN_PASSCODE is configured:
+	// first-admin setup is disabled outright, never granted to the
+	// first visitor (hosted bootstrap race). The operator must set
+	// ADMIN_PASSCODE and restart, then complete setup with it.
+	ErrSetupDisabled = errors.New("lite service: setup is disabled because ADMIN_PASSCODE is not configured")
 	// ErrAlreadyBootstrapped is returned when a super-admin already
 	// exists and another bootstrap is attempted.
 	ErrAlreadyBootstrapped = errors.New("lite service: a super-admin already exists")
@@ -414,7 +419,7 @@ func (s *TenantService) ValidateUserSession(ctx context.Context, userID int64) e
 func (s *TenantService) BootstrapSuperAdmin(ctx context.Context, passcode, username, password string) (*store.User, error) {
 	expected := os.Getenv("ADMIN_PASSCODE")
 	if expected == "" {
-		return nil, fmt.Errorf("lite service: ADMIN_PASSCODE is not set; cannot bootstrap a super-admin")
+		return nil, ErrSetupDisabled
 	}
 	if subtle.ConstantTimeCompare([]byte(passcode), []byte(expected)) != 1 {
 		return nil, ErrInvalidPasscode

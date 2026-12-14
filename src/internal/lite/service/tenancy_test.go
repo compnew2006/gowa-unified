@@ -164,7 +164,7 @@ func TestSuperAdminBootstrapRefusesEmptyPasscodeEnv(t *testing.T) {
 	svc := service.NewTenantService(st)
 	t.Setenv("ADMIN_PASSCODE", "")
 	_, err := svc.BootstrapSuperAdmin(context.Background(), "anything", "super", "s3cret-password")
-	require.Error(t, err)
+	require.ErrorIs(t, err, service.ErrSetupDisabled)
 }
 
 func TestCreateTenantWithAdmin(t *testing.T) {

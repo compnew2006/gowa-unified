@@ -134,7 +134,10 @@ import (
 //     first-admin credential only — dead the moment an active admin
 //     exists. POST /api/auth/setup creates the PLATFORM super-admin
 //     (tenant_id NULL) while no super-admin exists; afterwards the
-//     passcode can neither bootstrap nor log anyone in. Boot logs a
+//     passcode can neither bootstrap nor log anyone in. The passcode
+//     is always required: with no ADMIN_PASSCODE configured setup is
+//     disabled (ErrSetupDisabled), never granted to the first
+//     visitor. Boot logs a
 //     warning when ADMIN_PASSCODE is set but a super-admin already
 //     exists (see registerLiteAPI).
 //

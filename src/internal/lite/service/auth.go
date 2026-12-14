@@ -165,58 +165,65 @@ func (a *AuthService) Me(ctx context.Context, rawToken string) (*store.SessionUs
 	return a.ValidateSession(ctx, rawToken)
 }
 
-// AuthStatus reports three signals (spec D25, PR17; D34, PR19) and, when a valid
-// session token is supplied, the authenticated user. An invalid token
-// is not an error here: it just means "not authenticated".
+// AuthStatus reports the bootstrap signals and, when a valid session
+// token is supplied, the authenticated user. An invalid token is not
+// an error here: it just means "not authenticated".
 //   - initialized: an ACTIVE super-admin exists (the platform has
 //     been bootstrapped). A passcode in the environment does NOT count
 //     (owner defect D2: it used to, so a virgin DB with ADMIN_PASSCODE
 //     set showed login instead of first-admin setup).
 //   - setup_available: Setup would accept a bootstrap attempt — no
-//     active super-admin exists AND (ADMIN_PASSCODE is set OR zero
-//     users exist). This mirrors Setup's own gates exactly.
+//     active super-admin exists AND ADMIN_PASSCODE is set. Tenant
+//     (e.g. trial-signup) users never lock setup: availability is
+//     counted by super-admins only, not by all users.
 //   - passcode_required: Setup would DEMAND the bootstrap passcode —
-//     no active super-admin exists AND ADMIN_PASSCODE is set. This
-//     mirrors Setup's own gate exactly (D34): the Setup page shows
-//     the «رمز الإعداد» field iff this is true.
-func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable, passcodeRequired bool, user *store.SessionUser, err error) {
+//     identical to setup_available now that setup always requires
+//     the passcode (D34 field on the Setup page).
+//   - setup_disabled: no active super-admin exists AND no
+//     ADMIN_PASSCODE is configured, so setup is disabled and the
+//     operator must configure the passcode first. The UI shows an
+//     explanatory screen instead of a login nobody can pass.
+func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable, passcodeRequired, setupDisabled bool, user *store.SessionUser, err error) {
 	nSuper, err := a.store.CountSuperAdmins(ctx)
 	if err != nil {
-		return false, false, false, nil, err
+		return false, false, false, false, nil, err
 	}
 	initialized = nSuper > 0
 	if !initialized {
-		nUsers, err := a.store.CountUsers(ctx)
-		if err != nil {
-			return false, false, false, nil, err
+		if os.Getenv("ADMIN_PASSCODE") != "" {
+			setupAvailable = true
+			passcodeRequired = true
+		} else {
+			setupDisabled = true
 		}
-		setupAvailable = os.Getenv("ADMIN_PASSCODE") != "" || nUsers == 0
-		passcodeRequired = os.Getenv("ADMIN_PASSCODE") != ""
 	}
 	if rawToken == "" {
-		return initialized, setupAvailable, passcodeRequired, nil, nil
+		return initialized, setupAvailable, passcodeRequired, setupDisabled, nil, nil
 	}
 	su, err := a.ValidateSession(ctx, rawToken)
 	if err != nil {
-		return initialized, setupAvailable, passcodeRequired, nil, nil
+		return initialized, setupAvailable, passcodeRequired, setupDisabled, nil, nil
 	}
-	return initialized, setupAvailable, passcodeRequired, su, nil
+	return initialized, setupAvailable, passcodeRequired, setupDisabled, su, nil
 }
 
 // Setup creates the PLATFORM super-admin (tenant_id NULL, spec D13)
-// from the bootstrap passcode. It works only while NO super-admin
-// exists (spec D6, Lite Task 1.4/S7): afterwards the passcode is dead —
-// Setup refuses with ErrAlreadyBootstrapped and Login never accepts
-// the passcode as a password. Two credential modes, mirroring Lite:
-//   - ADMIN_PASSCODE is set: the passcode must match it.
-//   - ADMIN_PASSCODE is unset: setup is allowed only on a virgin
-//     database (no users at all), i.e. Lite's first-admin setup.
+// from the bootstrap passcode. It works only while NO active
+// super-admin exists (spec D6, Lite Task 1.4/S7): afterwards the
+// passcode is dead — Setup refuses with ErrAlreadyBootstrapped and
+// Login never accepts the passcode as a password.
+//
+// The passcode is ALWAYS required. With no ADMIN_PASSCODE configured
+// setup is disabled (ErrSetupDisabled) — the first visitor of a
+// hosted deployment must never become super-admin by racing to
+// POST /api/auth/setup, and a trial signup landing first must not
+// lock the operator out either: availability is counted by
+// super-admins only, so tenant users do not affect it.
 //
 // Passcode guesses are rate-limited like login (audit L-06): a
 // global + per-IP cap, *RateLimitError past it. Only wrong passcodes
 // consume the budget — a correct passcode refunds its reservation
-// whatever happens later. The virgin-database mode has no secret to
-// guess, so it is not limited.
+// whatever happens later.
 func (a *AuthService) Setup(ctx context.Context, passcode, username, password, displayName, clientIP string) (string, *store.SessionUser, error) {
 	if n, err := a.store.CountSuperAdmins(ctx); err != nil {
 		return "", nil, err
@@ -224,27 +231,22 @@ func (a *AuthService) Setup(ctx context.Context, passcode, username, password, d
 		return "", nil, ErrAlreadyBootstrapped
 	}
 	envPasscode := os.Getenv("ADMIN_PASSCODE")
-	if envPasscode != "" {
-		keys := []limitKey{{key: setupGlobalKey, limit: a.setupLimit}}
-		if clientIP != "" {
-			keys = append(keys, limitKey{key: setupIPKey(clientIP), limit: a.setupLimit})
-		}
-		res, err := a.limiter.reserve(keys)
-		if err != nil {
-			return "", nil, err
-		}
-		if subtle.ConstantTimeCompare([]byte(passcode), []byte(envPasscode)) != 1 {
-			return "", nil, ErrInvalidPasscode
-		}
-		for _, k := range keys {
-			a.limiter.refund(res, k.key)
-		}
-	} else {
-		if n, err := a.store.CountUsers(ctx); err != nil {
-			return "", nil, err
-		} else if n > 0 {
-			return "", nil, ErrAlreadyBootstrapped
-		}
+	if envPasscode == "" {
+		return "", nil, ErrSetupDisabled
+	}
+	keys := []limitKey{{key: setupGlobalKey, limit: a.setupLimit}}
+	if clientIP != "" {
+		keys = append(keys, limitKey{key: setupIPKey(clientIP), limit: a.setupLimit})
+	}
+	res, err := a.limiter.reserve(keys)
+	if err != nil {
+		return "", nil, err
+	}
+	if subtle.ConstantTimeCompare([]byte(passcode), []byte(envPasscode)) != 1 {
+		return "", nil, ErrInvalidPasscode
+	}
+	for _, k := range keys {
+		a.limiter.refund(res, k.key)
 	}
 	if strings.TrimSpace(username) == "" {
 		return "", nil, &ValidationError{Msg: "super-admin username is required"}
