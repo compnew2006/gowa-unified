@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -66,6 +67,73 @@ var ErrSendOutcomeUnknown = errors.New("lite send: send outcome unknown, not res
 // (building the embedded device context): definitively not sent,
 // so the claim completes 'failed' and may re-attempt.
 var errSendNotDispatched = errors.New("lite send: not dispatched")
+
+// errSendPanicked marks a send dispatch that panicked with something
+// other than a device state: the message may or may not have gone
+// out, so the outcome is 'unknown' (terminal, never auto-resent).
+var errSendPanicked = errors.New("lite send: dispatch panicked")
+
+// mapSendError maps a not-ready device to ErrDeviceNotReady (409
+// DEVICE_NOT_READY, localized at the handler — the same mapping the
+// privacy/account routes use, PR #121): an embedded DeviceStateError
+// (returned, or panicked by utils.MustLogin and recovered in
+// executeSend) and a remote gateway's 409 DEVICE_NOT_READY. Every
+// other error passes through unchanged.
+func mapSendError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if mapped := deviceNotReadyOr(err); errors.Is(mapped, ErrDeviceNotReady) {
+		return mapped
+	}
+	return gatewayDeviceNotReadyOr(err)
+}
+
+// executeSend runs one send dispatch (embedded usecase or remote
+// gateway call) under a recover, so a panic can never strand the
+// idempotency claim pending or kill the caller: a DeviceStateError
+// panic (utils.MustLogin on an unlinked slot) is ErrDeviceNotReady
+// (definitively not sent, 'failed', may re-attempt); any other panic
+// is errSendPanicked (outcome unconfirmed, 'unknown', never
+// auto-resent). Returned errors go through mapSendError.
+func executeSend(fn func() (string, error)) (messageID string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(pkgError.DeviceStateError); ok {
+				messageID, err = "", ErrDeviceNotReady
+				return
+			}
+			log.Printf("lite send: dispatch panicked, outcome unknown: %v\n%s", r, debug.Stack())
+			messageID, err = "", fmt.Errorf("%w: %v", errSendPanicked, r)
+		}
+	}()
+	messageID, err = fn()
+	return messageID, mapSendError(err)
+}
+
+// completeIdempotency records a claimed key's terminal state on
+// every send branch (sent / failed / unknown). A completion failure
+// is logged loudly: the claim stays pending and later resolves
+// 'unknown' (never auto-resent), which is safe but must be visible.
+func (s *SendService) completeIdempotency(ctx context.Context, tenantID, key, status string, result *store.IdempotencyResult) {
+	if err := s.st.CompleteIdempotencyKey(ctx, tenantID, key, status, result); err != nil {
+		log.Printf("lite send: complete idempotency key %s as %s failed: %v", key, status, err)
+	}
+}
+
+// embeddedSendCtx builds the embedded device context for a dispatch:
+// a not-ready device is ErrDeviceNotReady; any other failure is
+// definitively not dispatched ('failed', may re-attempt).
+func (s *SendService) embeddedSendCtx(ctx context.Context, target *ResolvedDevice) (context.Context, error) {
+	sendCtx, err := s.deviceCtx(ctx, target.StorageID)
+	if err != nil {
+		if mapped := mapSendError(err); errors.Is(mapped, ErrDeviceNotReady) {
+			return nil, mapped
+		}
+		return nil, fmt.Errorf("%w: %v", errSendNotDispatched, err)
+	}
+	return sendCtx, nil
+}
 
 // MaxMediaUploadBytes is Lite's 20 MiB media cap.
 const MaxMediaUploadBytes = 20 * 1024 * 1024
@@ -229,26 +297,23 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrIdempotencyConflict)
 	}
 
-	var messageID string
-	var sendErr error
-	if target.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
-		if err != nil {
-			sendErr = fmt.Errorf("%w: %v", errSendNotDispatched, err)
-		} else {
+	messageID, sendErr := executeSend(func() (string, error) {
+		if target.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, target)
+			if err != nil {
+				return "", err
+			}
 			var reply *string
 			if replyTo != "" {
 				reply = &replyTo
 			}
-			var resp domainSend.GenericResponse
-			resp, sendErr = s.sender.SendText(sendCtx, domainSend.MessageRequest{
+			resp, err := s.sender.SendText(sendCtx, domainSend.MessageRequest{
 				BaseRequest:    domainSend.BaseRequest{Phone: chatJID},
 				Message:        message,
 				ReplyMessageID: reply,
 			})
-			messageID = resp.MessageID
+			return resp.MessageID, err
 		}
-	} else {
 		body := map[string]any{"phone": chatJID, "message": message}
 		if replyTo != "" {
 			body["reply_message_id"] = replyTo
@@ -257,18 +322,18 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 			MessageID string `json:"message_id"`
 			Status    string `json:"status"`
 		}
-		sendErr = target.Client.FetchForDevice(ctx, http.MethodPost, "/send/message", nil, body, &out, target.GatewayID)
-		messageID = out.MessageID
-	}
+		err := target.Client.FetchForDevice(ctx, http.MethodPost, "/send/message", nil, body, &out, target.GatewayID)
+		return out.MessageID, err
+	})
 	if isSendOutcomeUnknown(sendErr) {
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
+		s.completeIdempotency(ctx, tenantID, key, "unknown", nil)
 		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
 	}
 	if sendErr != nil {
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 		return SendResult{}, sendErr
 	}
-	_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+	s.completeIdempotency(ctx, tenantID, key, "sent",
 		&store.IdempotencyResult{MessageID: messageID, Status: "sent"})
 	s.cacheSentText(ctx, tenantID, userID, connectionID, deviceID, chatJID, messageID, message, replyTo)
 	return SendResult{MessageID: messageID, Status: "sent", IdempotencyKey: key}, nil
@@ -319,7 +384,7 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 		// Definitively not dispatched: complete 'failed' so the
 		// same key may re-attempt once quota allows, instead of
 		// stranding the claim pending.
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 		return SendResult{}, err
 	}
 
@@ -328,27 +393,25 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 		mime = upload.File.Header.Get("Content-Type")
 	}
 	kind := mediaKindFor(mime)
-	var messageID string
-	var sendErr error
-	if target.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
-		if err != nil {
-			sendErr = fmt.Errorf("%w: %v", errSendNotDispatched, err)
-		} else {
-			messageID, sendErr = s.sendMediaEmbedded(sendCtx, chatJID, kind, upload)
+	messageID, sendErr := executeSend(func() (string, error) {
+		if target.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, target)
+			if err != nil {
+				return "", err
+			}
+			return s.sendMediaEmbedded(sendCtx, chatJID, kind, upload)
 		}
-	} else {
-		messageID, sendErr = s.sendMediaRemote(ctx, target, chatJID, kind, upload)
-	}
+		return s.sendMediaRemote(ctx, target, chatJID, kind, upload)
+	})
 	if isSendOutcomeUnknown(sendErr) {
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
+		s.completeIdempotency(ctx, tenantID, key, "unknown", nil)
 		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
 	}
 	if sendErr != nil {
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 		return SendResult{}, sendErr
 	}
-	_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+	s.completeIdempotency(ctx, tenantID, key, "sent",
 		&store.IdempotencyResult{MessageID: messageID, Status: "sent"})
 	if err := s.st.AddStorageUsage(ctx, tenantID, size); err != nil {
 		log.Printf("lite send: storage usage update failed for tenant %s: %v", tenantID, err)
@@ -446,23 +509,24 @@ func (s *SendService) ReactToMessage(ctx context.Context, userID int64, deviceID
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot react to a revoked message"}
 	}
-	if target.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
-		if err != nil {
-			return SendResult{}, err
+	if _, err := executeSend(func() (string, error) {
+		if target.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, target)
+			if err != nil {
+				return "", err
+			}
+			_, err = s.messenger.ReactMessage(sendCtx, domainMessage.ReactionRequest{
+				MessageID: messageID, Phone: chatJID, Emoji: emoji,
+			})
+			return "", err
 		}
-		if _, err := s.messenger.ReactMessage(sendCtx, domainMessage.ReactionRequest{
-			MessageID: messageID, Phone: chatJID, Emoji: emoji,
-		}); err != nil {
-			return SendResult{}, err
-		}
-	} else {
 		var out domainMessage.GenericResponse
-		if err := target.Client.FetchForDevice(ctx, http.MethodPost,
+		err := target.Client.FetchForDevice(ctx, http.MethodPost,
 			"/message/"+url.PathEscape(messageID)+"/reaction", nil,
-			map[string]any{"phone": chatJID, "emoji": emoji}, &out, target.GatewayID); err != nil {
-			return SendResult{}, err
-		}
+			map[string]any{"phone": chatJID, "emoji": emoji}, &out, target.GatewayID)
+		return "", err
+	}); err != nil {
+		return SendResult{}, err
 	}
 	now := time.Now().UTC()
 	change := ReactionChange{
@@ -533,23 +597,24 @@ func (s *SendService) RevokeMessage(ctx context.Context, caller *store.SessionUs
 			return SendResult{}, err
 		}
 	}
-	if target.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
-		if err != nil {
-			return SendResult{}, err
+	if _, err := executeSend(func() (string, error) {
+		if target.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, target)
+			if err != nil {
+				return "", err
+			}
+			_, err = s.messenger.RevokeMessage(sendCtx, domainMessage.RevokeRequest{
+				MessageID: messageID, Phone: chatJID,
+			})
+			return "", err
 		}
-		if _, err := s.messenger.RevokeMessage(sendCtx, domainMessage.RevokeRequest{
-			MessageID: messageID, Phone: chatJID,
-		}); err != nil {
-			return SendResult{}, err
-		}
-	} else {
 		var out domainMessage.GenericResponse
-		if err := target.Client.FetchForDevice(ctx, http.MethodPost,
+		err := target.Client.FetchForDevice(ctx, http.MethodPost,
 			"/message/"+url.PathEscape(messageID)+"/revoke", nil,
-			map[string]any{"phone": chatJID}, &out, target.GatewayID); err != nil {
-			return SendResult{}, err
-		}
+			map[string]any{"phone": chatJID}, &out, target.GatewayID)
+		return "", err
+	}); err != nil {
+		return SendResult{}, err
 	}
 	now := time.Now().UTC()
 	// Own delete-for-everyone: retain content, flag + timestamp;
@@ -606,23 +671,24 @@ func (s *SendService) EditMessage(ctx context.Context, caller *store.SessionUser
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot edit a revoked message"}
 	}
-	if target.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
-		if err != nil {
-			return SendResult{}, err
+	if _, err := executeSend(func() (string, error) {
+		if target.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, target)
+			if err != nil {
+				return "", err
+			}
+			_, err = s.messenger.UpdateMessage(sendCtx, domainMessage.UpdateMessageRequest{
+				MessageID: messageID, Message: message, Phone: chatJID,
+			})
+			return "", err
 		}
-		if _, err := s.messenger.UpdateMessage(sendCtx, domainMessage.UpdateMessageRequest{
-			MessageID: messageID, Message: message, Phone: chatJID,
-		}); err != nil {
-			return SendResult{}, err
-		}
-	} else {
 		var out domainMessage.GenericResponse
-		if err := target.Client.FetchForDevice(ctx, http.MethodPost,
+		err := target.Client.FetchForDevice(ctx, http.MethodPost,
 			"/message/"+url.PathEscape(messageID)+"/update", nil,
-			map[string]any{"phone": chatJID, "message": message}, &out, target.GatewayID); err != nil {
-			return SendResult{}, err
-		}
+			map[string]any{"phone": chatJID, "message": message}, &out, target.GatewayID)
+		return "", err
+	}); err != nil {
+		return SendResult{}, err
 	}
 	now := time.Now().UTC()
 	_, _ = s.st.MarkCachedMessageEdited(ctx, tenantID, connectionID, deviceID, chatJID, messageID, message, now)
@@ -683,38 +749,35 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrIdempotencyConflict)
 	}
 
-	var messageIDOut string
-	var sendErr error
-	if src.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, src.StorageID)
-		if err != nil {
-			sendErr = fmt.Errorf("%w: %v", errSendNotDispatched, err)
-		} else {
-			var resp domainSend.GenericResponse
-			resp, sendErr = s.sender.SendForward(sendCtx, domainSend.ForwardRequest{
+	messageIDOut, sendErr := executeSend(func() (string, error) {
+		if src.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, src)
+			if err != nil {
+				return "", err
+			}
+			resp, err := s.sender.SendForward(sendCtx, domainSend.ForwardRequest{
 				MessageID: messageID, Phone: targetChatJID,
 			})
-			messageIDOut = resp.MessageID
+			return resp.MessageID, err
 		}
-	} else {
 		var out struct {
 			MessageID string `json:"message_id"`
 			Status    string `json:"status"`
 		}
-		sendErr = src.Client.FetchForDevice(ctx, http.MethodPost,
+		err := src.Client.FetchForDevice(ctx, http.MethodPost,
 			"/message/"+url.PathEscape(messageID)+"/forward", nil,
 			map[string]any{"phone": targetChatJID}, &out, src.GatewayID)
-		messageIDOut = out.MessageID
-	}
+		return out.MessageID, err
+	})
 	if isSendOutcomeUnknown(sendErr) {
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
+		s.completeIdempotency(ctx, tenantID, key, "unknown", nil)
 		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
 	}
 	if sendErr != nil {
-		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 		return SendResult{}, sendErr
 	}
-	_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+	s.completeIdempotency(ctx, tenantID, key, "sent",
 		&store.IdempotencyResult{MessageID: messageIDOut, Status: "sent"})
 	now := time.Now().UTC()
 	_, _ = s.st.RecordSentMessage(ctx, tenantID, userID, store.CachedMessage{
@@ -740,19 +803,23 @@ func (s *SendService) RequestHistory(ctx context.Context, userID int64, deviceID
 		return domainChat.RequestChatHistoryResponse{}, err
 	}
 	_ = tenantID
-	if target.Embedded {
-		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
-		if err != nil {
-			return domainChat.RequestChatHistoryResponse{}, err
-		}
-		return s.chatter.RequestChatHistory(sendCtx, domainChat.RequestChatHistoryRequest{
-			ChatJID: chatJID, Count: count,
-		})
-	}
 	var resp domainChat.RequestChatHistoryResponse
-	err = target.Client.FetchForDevice(ctx, http.MethodPost,
-		"/chat/"+url.PathEscape(chatJID)+"/history", nil,
-		map[string]any{"count": count}, &resp, target.GatewayID)
+	_, err = executeSend(func() (string, error) {
+		if target.Embedded {
+			sendCtx, err := s.embeddedSendCtx(ctx, target)
+			if err != nil {
+				return "", err
+			}
+			resp, err = s.chatter.RequestChatHistory(sendCtx, domainChat.RequestChatHistoryRequest{
+				ChatJID: chatJID, Count: count,
+			})
+			return "", err
+		}
+		err := target.Client.FetchForDevice(ctx, http.MethodPost,
+			"/chat/"+url.PathEscape(chatJID)+"/history", nil,
+			map[string]any{"count": count}, &resp, target.GatewayID)
+		return "", err
+	})
 	return resp, err
 }
 
@@ -868,7 +935,7 @@ func isSendOutcomeUnknown(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errSendNotDispatched) {
+	if errors.Is(err, errSendNotDispatched) || errors.Is(err, ErrDeviceNotReady) {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || os.IsTimeout(err) {

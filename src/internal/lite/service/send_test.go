@@ -34,6 +34,7 @@ type fakeSender struct {
 	err          error
 	timeout      bool
 	nextID       string
+	panicWith    any // when set, SendText panics with this value
 }
 
 func (f *fakeSender) SendText(_ context.Context, req domainSend.MessageRequest) (domainSend.GenericResponse, error) {
@@ -41,6 +42,9 @@ func (f *fakeSender) SendText(_ context.Context, req domainSend.MessageRequest) 
 	defer f.mu.Unlock()
 	f.textCalls++
 	f.lastText = req
+	if f.panicWith != nil {
+		panic(f.panicWith)
+	}
 	if f.timeout {
 		return domainSend.GenericResponse{}, context.DeadlineExceeded
 	}
