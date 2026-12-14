@@ -605,11 +605,23 @@ func (a *AuthService) RequireAuth(c fiber.Ctx) error {
 			})
 		}
 		if su == nil {
-			if source == tokenCookie {
-				ClearSessionCookie(c)
+			// F-19: only an authoritative refusal (unknown/expired
+			// session, inactive or tenant-less user) is a 401 and
+			// clears the cookie. A store failure must not masquerade
+			// as session expiry or log everyone out during a
+			// transient outage — answer 503 and keep the cookie so
+			// the session survives the outage.
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, ErrSessionInvalid) {
+				if source == tokenCookie {
+					ClearSessionCookie(c)
+				}
+				return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+					"code": "SESSION_EXPIRED", "message": "session expired, please log in again",
+				})
 			}
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"code": "SESSION_EXPIRED", "message": "session expired, please log in again",
+			log.Printf("lite auth: session validation failed (store unavailable?): %v", err)
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"code": "SERVICE_UNAVAILABLE", "message": "service temporarily unavailable, please retry",
 			})
 		}
 	}

@@ -145,9 +145,27 @@ type GowaSettingsInput struct {
 	ClearPassword bool    `json:"clear_password"`
 }
 
+// envGowaConfig is the operator's env GOWA credentials, exposed
+// ONLY in a sole-tenant deployment (F-19): the env fallback is the
+// operator's own gateway, and in a hosted multi-tenant deployment
+// every tenant without its own config was handed the operator's
+// URL/username (and could probe with the operator's password via
+// the test endpoint). With more than one tenant, no tenant gets
+// env values — each configures its own connection. A tenant-count
+// error also withholds them (fail closed).
+func (s *SettingsService) envGowaConfig(ctx context.Context) (url, username, password string) {
+	tenants, err := s.st.ListTenants(ctx)
+	if err != nil || len(tenants) != 1 {
+		return "", "", ""
+	}
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("GOWA_URL")), "/"),
+		strings.TrimSpace(os.Getenv("GOWA_USERNAME")),
+		os.Getenv("GOWA_PASSWORD")
+}
+
 // gowaConfig is Lite's getGowaConfig: the legacy KV keys win when
 // any is present; otherwise the first ENABLED registry connection;
-// otherwise the bootstrap-only env fallback.
+// otherwise the bootstrap-only env fallback (sole-tenant only).
 func (s *SettingsService) gowaConfig(ctx context.Context, tenantID string) (url, username, password string, hasPassword bool, err error) {
 	storedURL, hasURL, err := s.st.GetSetting(ctx, tenantID, "gowa_url")
 	if err != nil {
@@ -162,17 +180,18 @@ func (s *SettingsService) gowaConfig(ctx context.Context, tenantID string) (url,
 		return "", "", "", false, err
 	}
 	if hasURL || hasUsername || hasPasswordKey {
+		envURL, envUsername, envPassword := s.envGowaConfig(ctx)
 		url = storedURL
 		if !hasURL {
-			url = os.Getenv("GOWA_URL")
+			url = envURL
 		}
 		url = strings.TrimRight(strings.TrimSpace(url), "/")
 		username = storedUsername
 		if !hasUsername {
-			username = os.Getenv("GOWA_USERNAME")
+			username = envUsername
 		}
 		username = strings.TrimSpace(username)
-		password = os.Getenv("GOWA_PASSWORD")
+		password = envPassword
 		if hasPasswordKey && storedPassword != "" {
 			// Loud, never an empty password (L-04): a missing/rotated
 			// key must surface, not silently drop the credential.
@@ -198,10 +217,8 @@ func (s *SettingsService) gowaConfig(ctx context.Context, tenantID string) (url,
 		}
 		return conn.URL, conn.Username, savedPassword, savedPassword != "", nil
 	}
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("GOWA_URL")), "/"),
-		strings.TrimSpace(os.Getenv("GOWA_USERNAME")),
-		os.Getenv("GOWA_PASSWORD"),
-		os.Getenv("GOWA_PASSWORD") != "", nil
+	envURL, envUsername, envPassword := s.envGowaConfig(ctx)
+	return envURL, envUsername, envPassword, envPassword != "", nil
 }
 
 // GetGowaSettings returns the legacy single-gateway config (Lite
