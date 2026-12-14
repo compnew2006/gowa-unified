@@ -377,6 +377,13 @@ func validateScheduleInput(input CreateScheduleInput, allowEmptyMessage bool, no
 	if phone == "" {
 		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "phone is required"}
 	}
+	// F-20: a bare number starting with 0 is a local number without
+	// its country code — scheduling to it messages a different
+	// person. Reject before any gateway call (mirrors Lite
+	// normalizeWhatsAppJid).
+	if !strings.Contains(phone, "@") && strings.HasPrefix(digitsOf(phone), "0") {
+		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "phone must include the country code without a leading 0"}
+	}
 	if message == "" && !allowEmptyMessage {
 		return domainSend.ScheduleOptions{}, &ValidationError{Msg: "message is required"}
 	}
@@ -506,7 +513,12 @@ func normalizeWhatsAppJID(raw string) string {
 	if strings.Contains(raw, "@") {
 		return raw
 	}
-	return digitsOf(raw) + "@s.whatsapp.net"
+	digits := digitsOf(raw)
+	if strings.HasPrefix(digits, "0") {
+		// F-20: local number without country code — no honest JID.
+		return ""
+	}
+	return digits + "@s.whatsapp.net"
 }
 
 // recipientMatchesChatJID reports whether a schedule's recipient phone
