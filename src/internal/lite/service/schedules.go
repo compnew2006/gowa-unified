@@ -49,6 +49,18 @@ import (
 //     chat-lifecycle access tables do not exist yet).
 //   - scheduled_at must be RFC3339 (GOWA's rule); Lite accepted more
 //     timestamp shapes.
+//
+// Delivery semantics (F-19): schedules are AT-LEAST-ONCE. The
+// gateway row and the Lite ownership row cannot commit atomically
+// (different stores), and reschedule is recreate-then-cancel, so a
+// crash/failure between steps can leave a duplicate or an
+// admin-only orphan — never a silently lost schedule. Ownership
+// recording is a condition of success: create rolls the gateway
+// schedule back when ownership cannot be recorded, reschedule
+// rolls back when the recreated schedule cannot be re-paused or
+// the old one cannot be cancelled, and every partial failure
+// answers an explicit error naming the ids involved instead of
+// swallowing the ownership error.
 
 // ErrForbidden is returned when the caller may not manage a schedule
 // (ownership rule). The handler maps it to 403 FORBIDDEN.
@@ -218,11 +230,15 @@ func (s *ScheduleService) CancelSchedulesOutsideCreatorGrant(ctx context.Context
 			if scheduleDefinitivelyNotFound(gerr) ||
 				(gerr == nil && cur != nil &&
 					(cur.Status == "cancelled" || cur.Status == "completed" || cur.Status == "failed")) {
-				_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+				if err := s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID); err != nil {
+					log.Printf("[schedules] sweep: ownership delete failed for %s (retried next round): %v", row.ScheduleID, err)
+				}
 			}
 			continue
 		}
-		_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+		if err := s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID); err != nil {
+			log.Printf("[schedules] sweep: ownership delete failed for %s (retried next round): %v", row.ScheduleID, err)
+		}
 		s.broadcastSchedule(t, row.DeviceID, "cancel", row.ChatJID)
 		cancelled++
 	}
@@ -273,7 +289,9 @@ func (s *ScheduleService) cancelExpiredTenantDeviceSchedules(ctx context.Context
 						if err := t.backend.Cancel(ctx, t.backendDeviceID, item.ID); err != nil {
 							continue
 						}
-						_ = s.st.DeleteScheduleOwnership(ctx, tenant.ID, item.ID, t.connectionID)
+						if err := s.st.DeleteScheduleOwnership(ctx, tenant.ID, item.ID, t.connectionID); err != nil {
+							log.Printf("[schedules] sweep: ownership delete failed for %s (retried next round): %v", item.ID, err)
+						}
 						progress = true
 						cancelled++
 					}
@@ -659,25 +677,31 @@ func (s *ScheduleService) annotate(ctx context.Context, t *scheduleTarget, user 
 }
 
 // recordCreatedOwnership stamps the creator row for a just-created
-// schedule. Never fails the creation (Lite: recordCreatedScheduleOwnership
-// never throws): an undeterminable id leaves the schedule admin-only.
-func (s *ScheduleService) recordCreatedOwnership(ctx context.Context, t *scheduleTarget, deviceID string, user *store.SessionUser, phone, message, scheduledAt string, resp domainSend.GenericResponse) {
+// schedule and returns its id. F-19: ownership is a condition of
+// success — an unrecordable row (store error, undeterminable id,
+// no owning tenant) is an error the caller rolls back on, never a
+// silently admin-only orphan. (Lite's recordCreatedScheduleOwnership
+// never threw; that is the gap this closes.)
+func (s *ScheduleService) recordCreatedOwnership(ctx context.Context, t *scheduleTarget, deviceID string, user *store.SessionUser, phone, message, scheduledAt string, resp domainSend.GenericResponse) (string, error) {
 	if user == nil || user.User == nil {
-		return
+		return "", fmt.Errorf("lite service: schedule created without a creator to own it")
 	}
 	ownerTenant := s.ownershipTenant(ctx, t, deviceID)
 	if ownerTenant == "" {
-		return
+		return "", fmt.Errorf("lite service: schedule created on a device with no owning tenant")
 	}
 	scheduleID := strings.TrimSpace(resp.ScheduleID)
 	if scheduleID == "" {
 		scheduleID = s.resolveCreatedScheduleID(ctx, t, phone, message, scheduledAt)
 		if scheduleID == "" {
-			return
+			return "", fmt.Errorf("lite service: created schedule id could not be determined")
 		}
 	}
 	chatJID := normalizeWhatsAppJID(phone)
-	_ = s.st.RecordScheduleOwnership(ctx, ownerTenant, t.connectionID, scheduleID, deviceID, user.User.ID, user.User.DisplayName, chatJID)
+	if err := s.st.RecordScheduleOwnership(ctx, ownerTenant, t.connectionID, scheduleID, deviceID, user.User.ID, user.User.DisplayName, chatJID); err != nil {
+		return scheduleID, err
+	}
+	return scheduleID, nil
 }
 
 // resolveCreatedScheduleID is Lite's findCreatedScheduleByListMatch:
@@ -1148,7 +1172,22 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 	if err != nil {
 		return domainSend.GenericResponse{}, convertGowaError(err)
 	}
-	s.recordCreatedOwnership(ctx, t, deviceID, user, phone, strings.TrimSpace(input.Message), opts.ScheduledAt, resp)
+	if scheduleID, err := s.recordCreatedOwnership(ctx, t, deviceID, user, phone, strings.TrimSpace(input.Message), opts.ScheduledAt, resp); err != nil {
+		// Roll the gateway schedule back so a failed create never
+		// leaves an unowned schedule that still fires. With no id
+		// there is nothing to cancel — say so explicitly
+		// (at-least-once: check the schedule list manually).
+		if scheduleID != "" {
+			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); rerr == nil {
+				return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
+					Msg: fmt.Sprintf("could not record schedule ownership; the schedule was rolled back (id %s): %v", scheduleID, err)}
+			}
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
+				Msg: fmt.Sprintf("could not record schedule ownership and could not roll back — the schedule may still fire; cancel it manually (id %s): %v", scheduleID, err)}
+		}
+		return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
+			Msg: fmt.Sprintf("schedule may have been created without an ownership record; check the schedule list and cancel it manually if present: %v", err)}
+	}
 	if chatJID != "" {
 		s.broadcastSchedule(t, deviceID, "created", chatJID)
 	}
@@ -1230,10 +1269,17 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 	}
 	newID := strings.TrimSpace(created.ScheduleID)
 	if current.Status == "paused" && newID != "" {
-		// Lite re-pauses the recreated schedule; a failure here is
-		// ignored (the new schedule stays active rather than failing
-		// the whole reschedule).
-		_ = t.backend.Pause(ctx, t.backendDeviceID, newID)
+		// Re-pause the recreated schedule. F-19: a failure here
+		// must not silently arm a schedule the user paused — roll
+		// the new one back (the old is still live and paused).
+		if err := t.backend.Pause(ctx, t.backendDeviceID, newID); err != nil {
+			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, newID); rerr != nil {
+				return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_PAUSE_FAILED",
+					Msg: fmt.Sprintf("could not re-pause the recreated schedule and could not roll it back — it may fire; cancel it manually (old %s, new %s)", scheduleID, newID)}
+			}
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_PAUSE_FAILED",
+				Msg: fmt.Sprintf("could not re-pause the recreated schedule; the change was rolled back (old %s, new %s)", scheduleID, newID)}
+		}
 	}
 	if err := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); err != nil {
 		// Roll the new schedule back so the old and the new are never
@@ -1254,8 +1300,13 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 			Msg: fmt.Sprintf("could not cancel the old schedule; the change was rolled back (old %s, new %s)", scheduleID, newID)}
 	}
 	// Ownership follows the recreate (same owner, same chat).
+	// F-19: a transfer failure is explicit — the new schedule is
+	// live but admin-only until ownership is repaired.
 	if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" && newID != "" {
-		_ = s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, scheduleID, newID, t.connectionID)
+		if err := s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, scheduleID, newID, t.connectionID); err != nil {
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
+				Msg: fmt.Sprintf("schedule rescheduled but ownership could not be transferred; it is admin-only until repaired (old %s, new %s): %v", scheduleID, newID, err)}
+		}
 	}
 	broadcastChat := chatJID
 	if broadcastChat == "" {
@@ -1323,7 +1374,13 @@ func (s *ScheduleService) scheduleAction(ctx context.Context, user *store.Sessio
 	}
 	if action == "cancel" {
 		if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" {
-			_ = s.st.DeleteScheduleOwnership(ctx, ownerTenant, scheduleID, t.connectionID)
+			if err := s.st.DeleteScheduleOwnership(ctx, ownerTenant, scheduleID, t.connectionID); err != nil {
+				// The schedule is cancelled; the stale row is
+				// dropped by the fire-guard sweep on its next
+				// round (terminal-status evidence). Say so.
+				return &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
+					Msg: fmt.Sprintf("schedule cancelled but its ownership row could not be deleted; it will be cleaned up by the sweep (id %s): %v", scheduleID, err)}
+			}
 		}
 	}
 	if chatJID != "" {

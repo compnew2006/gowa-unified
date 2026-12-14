@@ -114,7 +114,10 @@ restriction, if any, covers that account).
 
 - ⚡ **Canned responses** — saved replies for the questions you answer
   every day, dropped into any chat in a click.
-- ⏰ **Scheduled messages** — write it now, send it at the right time,
+- ⏰ **Scheduled messages** — write it now, send it at the right time
+  (at-least-once: a failure mid-reschedule can duplicate, never
+  silently lose, a schedule — the API says so explicitly when it
+  happens),
   with ownership tracked per team.
 - 👥 **Groups, handled** — group management with a per-group unread badge,
   kept out of your customer queue.
@@ -648,6 +651,14 @@ where noted:
 - GOWA data lives in `storages/` (`whatsapp.db`, chat storage, downloaded
   media); Lite data in `storages/gowa-lite.db`. Under Docker both are on
   the `./storages` volume.
+- **Backup scope:** the Lite backup covers `gowa-lite.db` only
+  (tenants, users, ownership, settings) — it does **not** include
+  GOWA's `whatsapp.db` (WhatsApp sessions/chat storage) or
+  downloaded media. Restoring only the Lite backup onto a fresh
+  machine brings back accounts and configuration, not linked
+  WhatsApp sessions or chat history. For a full-system restore,
+  back up the whole `storages/` directory (both databases + media)
+  with the server stopped, in addition to the Lite backups.
 - The Lite backup job writes integrity-checked backups to
   `<db dir>/backups/` at boot, then every 6 hours, and before migrations,
   and prunes old files. SQLite runs in WAL mode; use the backup files,

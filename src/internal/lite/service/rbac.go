@@ -371,6 +371,9 @@ func (s *RoleService) UpdateRole(ctx context.Context, caller *store.SessionUser,
 	if patch.Description != nil && len(strings.TrimSpace(*patch.Description)) > 250 {
 		return nil, &ValidationError{Msg: "role description must not exceed 250 characters"}
 	}
+	if err := s.assertMayManageRole(ctx, caller, tenantID, id); err != nil {
+		return nil, err
+	}
 	storePatch := store.RoleUpdate{Name: patch.Name, Description: patch.Description, IsDefault: patch.IsDefault}
 	if patch.Permissions != nil {
 		normalized, err := NormalizePermissions(*patch.Permissions)
@@ -395,6 +398,9 @@ func (s *RoleService) DeleteRole(ctx context.Context, caller *store.SessionUser,
 	if isSuper {
 		return store.ErrNotFound
 	}
+	if err := s.assertMayManageRole(ctx, caller, tenantID, id); err != nil {
+		return err
+	}
 	deleted, err := s.st.DeleteRole(ctx, tenantID, id)
 	if err != nil {
 		return err
@@ -403,6 +409,29 @@ func (s *RoleService) DeleteRole(ctx context.Context, caller *store.SessionUser,
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+// assertMayManageRole refuses editing/deleting a custom role whose
+// CURRENT permissions exceed the caller's (F-19): assertMayGrant
+// only bounded the new list, so a delegated roles:write caller
+// could strip, rename, re-default or delete a stronger role.
+// System roles keep the store's SYSTEM_ROLE_PROTECTED answer; a
+// foreign/unknown id stays ErrNotFound (404, cross-tenant safe).
+func (s *RoleService) assertMayManageRole(ctx context.Context, caller *store.SessionUser, tenantID string, id int64) error {
+	roles, err := s.st.ListRoles(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	for _, role := range roles {
+		if role.ID != id {
+			continue
+		}
+		if role.IsSystem {
+			return nil
+		}
+		return s.assertMayGrant(caller, role.Permissions)
+	}
+	return store.ErrNotFound
 }
 
 // assertMayGrant refuses when the caller would grant permissions it

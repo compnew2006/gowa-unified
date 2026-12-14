@@ -40,6 +40,11 @@ var (
 	// The wrapped *TenantExpiredError carries the tenant and expiry and
 	// renders the TENANT_EXPIRED code + renewal notice.
 	ErrTenantExpired = errors.New("lite service: tenant expired")
+	// ErrSessionInvalid marks authoritative session refusals that
+	// are not store failures (inactive user, tenant-less user) so
+	// RequireAuth can answer 401 for them and 503 for a store
+	// outage instead of masking both as SESSION_EXPIRED (F-19).
+	ErrSessionInvalid = errors.New("lite service: session invalid")
 	// ErrTrialDisabled is returned when the owner has not enabled
 	// free trials (landing spec D-L4). It aliases the store sentinel
 	// so the atomic signup path (store.CreateTrialSignup, which
@@ -504,13 +509,13 @@ func (s *TenantService) ValidateUserSession(ctx context.Context, userID int64) e
 	// IsActive check runs BEFORE the super-admin bypass (fix round 1,
 	// Finding 3 — a deactivated super-admin must not pass validation).
 	if !user.IsActive {
-		return fmt.Errorf("lite service: user %d is inactive", userID)
+		return fmt.Errorf("%w: user %d is inactive", ErrSessionInvalid, userID)
 	}
 	if user.Role == "super_admin" {
 		return nil
 	}
 	if user.TenantID == nil {
-		return fmt.Errorf("lite service: user %d has no tenant", userID)
+		return fmt.Errorf("%w: user %d has no tenant", ErrSessionInvalid, userID)
 	}
 	return s.ValidateTenantSession(ctx, *user.TenantID)
 }
