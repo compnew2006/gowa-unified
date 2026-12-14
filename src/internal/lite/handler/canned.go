@@ -25,6 +25,7 @@ import (
 // /api group (r): GET + POST /canned-responses, PUT + DELETE
 // /canned-responses/:id.
 func RegisterCannedRoutes(r fiber.Router, svc *service.CannedService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/canned-responses", func(c fiber.Ctx) error {
 		list, err := svc.List(c.Context())
 		if err != nil {

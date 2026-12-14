@@ -21,6 +21,7 @@ import (
 // env var is never a fallback; only the connection's stored secret
 // verifies.
 func RegisterWebhookRoutes(r fiber.Router, ingest *service.EventIngest, gateways *service.GatewayService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Post("/webhooks/gowa", func(c fiber.Ctx) error {
 		return handleGowaWebhook(c, ingest, gateways, "")
 	})

@@ -13,6 +13,7 @@ import (
 // PR9 RBAC inventory; the cross-tenant 404 comes from the device
 // resolution, not from a permission check (R-T4).
 func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
+	r = gated(r) // F-14: every route must declare its gate
 	gowa := r.Group("/settings/gowa")
 	gowa.Get("/", service.RequirePermission("settings", "read"), func(c fiber.Ctx) error {
 		got, err := settings.GetGowaSettings(c.Context())

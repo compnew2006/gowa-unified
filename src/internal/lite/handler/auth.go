@@ -113,6 +113,7 @@ func writeAuthError(c fiber.Ctx, err error) error {
 // gowa_session cookie — the UI sends Bearer from its auth store and
 // the cookie via withCredentials.
 func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
+	r = gated(r) // F-14: every route must declare its gate
 	auth := r.Group("/auth")
 	auth.Post("/login", func(c fiber.Ctx) error {
 		var req struct {

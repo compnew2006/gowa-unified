@@ -50,6 +50,7 @@ const bulkLifecycleBodyKey = "liteBulkLifecycleBody"
 
 // RegisterLifecycleRoutes mounts the 21 PR12 routes.
 func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
+	r = gated(r) // F-14: every route must declare its gate
 	// GET /api/unified/assignable-agents?deviceId=…&connection_id=…
 	// (Lite chat-lifecycle.ts:72 — chats:assign).
 	r.Get("/unified/assignable-agents", service.RequirePermission("chats", "assign"), func(c fiber.Ctx) error {

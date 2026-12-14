@@ -512,11 +512,10 @@ func (s *ScheduleService) ownershipTenant(ctx context.Context, t *scheduleTarget
 // --- ownership policy (Lite canManageSchedule) ---
 
 func isScheduleSupervisor(user *store.SessionUser) bool {
-	if user == nil {
+	// F-14 default-deny: the platform super-admin supervises no
+	// tenant's schedules (R20); tenant admins/supervisors only.
+	if user == nil || user.IsSuperAdmin {
 		return false
-	}
-	if user.IsSuperAdmin {
-		return true
 	}
 	if user.RoleSlug == "admin" {
 		return true
@@ -697,10 +696,93 @@ func (s *ScheduleService) ListDeviceSchedules(ctx context.Context, user *store.S
 	if err != nil {
 		return ScheduleList{}, convertGowaError(err)
 	}
+	annotated := s.annotate(ctx, t, user, deviceID, list.Data)
+	// F-14: unify with the chat-scoped list's redaction. The
+	// device list previously returned every schedule's phone +
+	// message summary to any schedules:read holder, including
+	// chats the caller has no content access to (pending /
+	// assigned to another agent / closed) — the chat drawer
+	// redacted those, the device page did not. Now the same
+	// contentAccessDecision predicate filters per item; dropped
+	// items set content_redacted + the first reason, and the
+	// page total is reduced by the dropped count so it never
+	// promises rows the caller cannot see.
+	visible, redacted, reason, err := s.filterSchedulesByContentAccess(ctx, t, user, deviceID, annotated)
+	if err != nil {
+		return ScheduleList{}, err
+	}
+	pagination := list.Pagination
+	if dropped := len(annotated) - len(visible); dropped > 0 {
+		pagination.Total -= dropped
+		if pagination.Total < len(visible) {
+			pagination.Total = len(visible)
+		}
+	}
 	return ScheduleList{
-		Data:       s.annotate(ctx, t, user, deviceID, list.Data),
-		Pagination: list.Pagination,
+		Data:            visible,
+		Pagination:      pagination,
+		ContentRedacted: redacted,
+		RedactionReason: reason,
 	}, nil
+}
+
+// filterSchedulesByContentAccess drops schedules whose chat the
+// caller has no content access to (contentAccessDecision via
+// chatContentAccess — the chat-scoped list's predicate). One
+// deliberate exception: the schedule's creator keeps seeing their
+// own schedule (they wrote the message and entered the phone, and
+// can_manage already lets them manage it); everyone else needs
+// supervisor view or an open assignment to themselves. The
+// super-admin owns no tenant content and is denied like any
+// non-assignee (its own created rows, if any, are the only ones
+// it could see — over HTTP the gate denies it first).
+func (s *ScheduleService) filterSchedulesByContentAccess(ctx context.Context, t *scheduleTarget, user *store.SessionUser, deviceID string, items []AnnotatedSchedule) ([]AnnotatedSchedule, bool, string, error) {
+	if hasSupervisorView(user) {
+		return items, false, "", nil
+	}
+	var owners map[string]int64
+	if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" {
+		owners, _ = s.st.ListScheduleOwnersByDevice(ctx, ownerTenant, t.connectionID, deviceID)
+	}
+	userID := int64(0)
+	if user != nil && user.User != nil {
+		userID = user.User.ID
+	}
+	decisions := map[string]struct {
+		allowed bool
+		reason  string
+	}{}
+	visible := make([]AnnotatedSchedule, 0, len(items))
+	redacted := false
+	reason := ""
+	for _, item := range items {
+		if userID != 0 && owners[item.ID] == userID {
+			visible = append(visible, item)
+			continue
+		}
+		chatJID := normalizeWhatsAppJID(item.Phone)
+		d, seen := decisions[chatJID]
+		if !seen {
+			allowed, r, err := chatContentAccess(ctx, s.st, s.ownershipTenant(ctx, t, deviceID), t.connectionID, t.target.StorageID, chatJID, user, t.isSuperAdmin)
+			if err != nil {
+				return nil, false, "", err
+			}
+			d = struct {
+				allowed bool
+				reason  string
+			}{allowed, r}
+			decisions[chatJID] = d
+		}
+		if d.allowed {
+			visible = append(visible, item)
+			continue
+		}
+		redacted = true
+		if reason == "" {
+			reason = d.reason
+		}
+	}
+	return visible, redacted, reason, nil
 }
 
 // CreateDeviceSchedule creates a schedule on a device (Lite POST

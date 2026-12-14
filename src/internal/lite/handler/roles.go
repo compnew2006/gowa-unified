@@ -20,6 +20,7 @@ import (
 
 // RegisterRoleRoutes mounts the role routes on the Lite /api group (r).
 func RegisterRoleRoutes(r fiber.Router, svc *service.RoleService) {
+	r = gated(r) // F-14: every route must declare its gate
 	// The catalog endpoint and the role list share Lite's
 	// requireAnyPermission(['roles:read', 'users:read',
 	// 'users:write']) gate.

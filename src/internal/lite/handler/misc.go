@@ -17,6 +17,7 @@ import (
 //
 // Envelopes mirror Lite: {code: "SUCCESS", message, results}.
 func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
+	r = gated(r) // F-14: every route must declare its gate
 	statusRead := service.RequirePermission("misc", "status.read")
 	channels := service.RequirePermission("misc", "channels.manage")
 	callsReject := service.RequirePermission("misc", "calls.reject")

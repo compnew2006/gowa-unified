@@ -82,6 +82,7 @@ func toPublicTrialResponse(ts *store.TrialSettings) publicTrialResponse {
 // TRIAL_DISABLED, 409 USERNAME_TAKEN, 429 RATE_LIMITED with
 // Retry-After (all via writeError).
 func RegisterPublicRoutes(r fiber.Router, svc *service.PublicService) {
+	r = gated(r) // F-14: every route must declare its gate
 	public := r.Group("/public")
 
 	public.Get("/plans", func(c fiber.Ctx) error {

@@ -337,28 +337,57 @@ func isIndividualChat(chatJID string) bool {
 // permission-only was wrong; Lite's code checks the admin role
 // explicitly.
 func hasSupervisorView(user *store.SessionUser) bool {
-	if user != nil && (HasPermission(user, "chats:view_all") || holdsAllPermissions(user.Permissions)) {
+	// F-14 default-deny: the platform super-admin is never a tenant
+	// supervisor, even though its session carries all 31 keys.
+	if user == nil || user.IsSuperAdmin {
+		return false
+	}
+	if HasPermission(user, "chats:view_all") || holdsAllPermissions(user.Permissions) {
 		return true
 	}
 	return isScheduleSupervisor(user)
 }
 
 // contentAccessDecision is the single chat-content predicate every
-// surface shares (messages list, schedules list, chat-list snippet):
-// super-admins and non-lifecycle JIDs are always allowed, tenantID
-// == "" (super-admin with no tenant of its own) also allows, and
-// everyone else goes through evaluateContentAccess (supervisor, or
-// open + assigned to the caller). A nil assignment is the default
-// pending one. Callers differ only in how they load the assignment
-// (one row, or the list's batched per-device map) — never in the rule.
+// surface shares (messages list, schedules list, chat-list snippet,
+// WS filter, presence). F-14: it defaults to DENY — no user, the
+// platform super-admin, no tenant, or an empty/malformed JID are
+// all denied (previously super-admin / empty tenant / empty JID
+// were allowed, so any surface that forgot its own gate leaked
+// content). A tenant user on an explicit non-lifecycle JID
+// (group/newsletter/status, governed by their own permission
+// gates) is allowed; everyone else goes through
+// evaluateContentAccess (supervisor, or open + assigned to the
+// caller). A nil assignment is the default pending one. Callers
+// differ only in how they load the assignment (one row, or the
+// list's batched per-device map) — never in the rule. The deny
+// reason stays in the existing vocabulary ("pending") so UI
+// redaction text never sees a new value.
 func contentAccessDecision(user *store.SessionUser, isSuper bool, tenantID, chatJID string, assignment *store.ChatAssignment) (bool, string) {
-	if isSuper || tenantID == "" || !isLifecycleChat(chatJID) {
-		return true, ""
+	if user == nil || isSuper || user.IsSuperAdmin || tenantID == "" {
+		return false, "pending"
+	}
+	if !isLifecycleChat(chatJID) {
+		if isExplicitNonLifecycleJID(chatJID) {
+			return true, ""
+		}
+		return false, "pending"
 	}
 	if assignment == nil {
 		assignment = store.DefaultChatAssignment("", chatJID)
 	}
 	return evaluateContentAccess(user, assignment)
+}
+
+// isExplicitNonLifecycleJID reports whether a JID is recognizably a
+// group, newsletter, or status chat — the only non-lifecycle
+// shapes allowed through contentAccessDecision. Anything else
+// that is not a lifecycle chat (empty, malformed) denies.
+func isExplicitNonLifecycleJID(chatJID string) bool {
+	chatJID = strings.ToLower(strings.TrimSpace(chatJID))
+	return strings.HasSuffix(chatJID, "@g.us") ||
+		strings.HasSuffix(chatJID, "@newsletter") ||
+		chatJID == "status@broadcast"
 }
 
 // chatContentAccess is Lite's getChatContentAccessState for
@@ -367,8 +396,18 @@ func contentAccessDecision(user *store.SessionUser, isSuper bool, tenantID, chat
 // only when the caller is not already allowed without it (a
 // role-admin is never manage-but-blind — hasSupervisorView).
 func chatContentAccess(ctx context.Context, st *store.Store, tenantID, connectionID, storageID, chatJID string, user *store.SessionUser, isSuper bool) (bool, string, error) {
-	if isSuper || tenantID == "" || !isLifecycleChat(chatJID) || hasSupervisorView(user) {
+	// F-14: the fast path only skips the assignment load for a
+	// tenant supervisor or an explicit non-lifecycle JID; the
+	// default-deny cases (super-admin, no tenant, no user,
+	// malformed JID) go through contentAccessDecision, which
+	// denies them.
+	if user != nil && !isSuper && !user.IsSuperAdmin && tenantID != "" &&
+		(isExplicitNonLifecycleJID(chatJID) || hasSupervisorView(user)) {
 		return true, "", nil
+	}
+	if !isLifecycleChat(chatJID) || user == nil || isSuper || user.IsSuperAdmin || tenantID == "" {
+		allowed, reason := contentAccessDecision(user, isSuper, tenantID, chatJID, nil)
+		return allowed, reason, nil
 	}
 	assignment, err := st.GetChatAssignment(ctx, tenantID, connectionID, storageID, chatJID)
 	if errors.Is(err, store.ErrNotFound) {

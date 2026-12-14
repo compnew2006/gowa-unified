@@ -361,24 +361,25 @@ func TestScheduleListAnnotatesCanManage(t *testing.T) {
 	require.Len(t, list.Data, 1)
 	require.True(t, list.Data[0].CanManage, "admin manages all")
 
+	// F-14: the admin's schedule targets a pending chat the agent
+	// has no content access to, so the device list redacts it
+	// entirely (unified with the chat-scoped list) instead of
+	// showing it with can_manage=false.
 	list, err = env.svc.ListDeviceSchedules(env.ctx, agentUser, "dev-c", "", domainSend.ScheduleFilter{Limit: 25})
 	require.NoError(t, err)
-	require.Len(t, list.Data, 1)
-	require.False(t, list.Data[0].CanManage, "another user's schedule is not manageable by an agent")
+	require.Empty(t, list.Data)
+	require.True(t, list.ContentRedacted)
 
-	// The agent creates their own: can_manage is true for it.
+	// The agent creates their own: visible (creator exception),
+	// can_manage is true for it; the admin's stays redacted.
 	own, err := env.svc.CreateDeviceSchedule(env.ctx, agentUser, "dev-c", "", futureInput("628999999999", "mine"), nil)
 	require.NoError(t, err)
 	_ = resp
 	list, err = env.svc.ListDeviceSchedules(env.ctx, agentUser, "dev-c", "", domainSend.ScheduleFilter{Limit: 25})
 	require.NoError(t, err)
-	require.Len(t, list.Data, 2)
-	byID := map[string]service.AnnotatedSchedule{}
-	for _, item := range list.Data {
-		byID[item.ID] = item
-	}
-	require.False(t, byID[resp.ScheduleID].CanManage)
-	require.True(t, byID[own.ScheduleID].CanManage)
+	require.Len(t, list.Data, 1)
+	require.Equal(t, own.ScheduleID, list.Data[0].ID)
+	require.True(t, list.Data[0].CanManage)
 }
 
 // TestScheduleCrossTenantIs404 (L-25): both tenants live in ONE DB

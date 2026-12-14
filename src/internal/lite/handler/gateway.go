@@ -73,6 +73,7 @@ func toProbeResponse(probe service.ProbeResult) fiber.Map {
 // RegisterGatewayRoutes mounts the Lite gateway-connection routes on the
 // Lite /api group (r).
 func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
+	r = gated(r) // F-14: every route must declare its gate
 	r.Get("/settings/gateways", service.RequirePermission("settings", "read"), func(c fiber.Ctx) error {
 		connections, err := svc.ListConnections(c.Context())
 		if err != nil {
