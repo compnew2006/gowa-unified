@@ -426,7 +426,11 @@ func (s *Store) GetRolePermissions(ctx context.Context, roleID int64) ([]string,
 
 // ExecForTest runs an arbitrary statement against the store. Test
 // support only (e.g. forcing a session into the past); production code
-// must not use it.
+// must not use it (grep-verified: callers are _test.go only). It stays
+// in the production package because handler/service/jobs tests import
+// it across packages — a _test.go helper in store would not be
+// importable there, and exposing the raw DB handle instead would be
+// a wider surface than this one method (F-21, reviewed 2026-12-14).
 func (s *Store) ExecForTest(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return s.db.ExecContext(ctx, query, args...)
 }

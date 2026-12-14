@@ -37,6 +37,23 @@ func mustPlan(t *testing.T, st *store.Store, maxDevices, maxUsers int, quota int
 	return p
 }
 
+
+// mustSuperAdmin seeds a platform super-admin directly in the store
+// (the live bootstrap is AuthService.Setup, tested in auth_test.go;
+// the old TenantService.BootstrapSuperAdmin had no production caller
+// and was removed in F-21).
+func mustSuperAdmin(t *testing.T, st *store.Store) *store.User {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte("s3cret-password"), bcrypt.MinCost)
+	require.NoError(t, err)
+	super, err := st.CreateSuperAdmin(context.Background(), &store.User{
+		Username: "super", DisplayName: "super",
+		PasswordHash: string(hash), IsActive: true,
+	})
+	require.NoError(t, err)
+	return super
+}
+
 func TestQuotaZeroMeansUnlimited(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
@@ -99,9 +116,7 @@ func TestInactiveSuperAdminFailsValidation(t *testing.T) {
 	ctx := context.Background()
 	tenants := service.NewTenantService(st)
 
-	t.Setenv("ADMIN_PASSCODE", "correct-horse")
-	super, err := tenants.BootstrapSuperAdmin(ctx, "correct-horse", "super", "s3cret-password")
-	require.NoError(t, err)
+	super := mustSuperAdmin(t, st)
 	// An active super-admin passes (platform scope, no tenant).
 	require.NoError(t, tenants.ValidateUserSession(ctx, super.ID))
 
@@ -111,7 +126,7 @@ func TestInactiveSuperAdminFailsValidation(t *testing.T) {
 	// write: C1(b) (PR9) refuses deactivating the last active
 	// super-admin through SetUserActive, so the inactive state — which
 	// no HTTP route can produce — is simulated out-of-band here.
-	_, err = st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", super.ID)
+	_, err := st.ExecForTest(ctx, "UPDATE users SET is_active = 0 WHERE id = ?", super.ID)
 	require.NoError(t, err)
 	require.Error(t, tenants.ValidateUserSession(ctx, super.ID))
 
@@ -131,40 +146,6 @@ func mustPlanZero(t *testing.T, st *store.Store) *store.Plan {
 	require.Zero(t, p.MaxUsers)
 	require.Zero(t, p.StorageQuotaBytes)
 	return p
-}
-
-func TestSuperAdminBootstrapViaPasscode(t *testing.T) {
-	st := openTestStore(t)
-	ctx := context.Background()
-	svc := service.NewTenantService(st)
-
-	// The bootstrap passcode is the ADMIN_PASSCODE env value; a wrong
-	// passcode must not create anything.
-	t.Setenv("ADMIN_PASSCODE", "correct-horse")
-	_, err := svc.BootstrapSuperAdmin(ctx, "wrong-passcode", "super", "s3cret-password")
-	require.ErrorIs(t, err, service.ErrInvalidPasscode)
-
-	// Correct passcode, no admin yet → platform super-admin is created
-	// with a NULL tenant_id (platform scope, spec D13/R-T1).
-	super, err := svc.BootstrapSuperAdmin(ctx, "correct-horse", "super", "s3cret-password")
-	require.NoError(t, err)
-	require.Equal(t, "super_admin", super.Role)
-	require.Nil(t, super.TenantID)
-	require.NoError(t, bcrypt.CompareHashAndPassword(
-		[]byte(super.PasswordHash), []byte("s3cret-password")))
-
-	// A second bootstrap is refused: the passcode only works while NO
-	// admin exists (spec D6; the HTTP setup route lands in PR3).
-	_, err = svc.BootstrapSuperAdmin(ctx, "correct-horse", "super2", "s3cret-password")
-	require.ErrorIs(t, err, service.ErrAlreadyBootstrapped)
-}
-
-func TestSuperAdminBootstrapRefusesEmptyPasscodeEnv(t *testing.T) {
-	st := openTestStore(t)
-	svc := service.NewTenantService(st)
-	t.Setenv("ADMIN_PASSCODE", "")
-	_, err := svc.BootstrapSuperAdmin(context.Background(), "anything", "super", "s3cret-password")
-	require.ErrorIs(t, err, service.ErrSetupDisabled)
 }
 
 func TestCreateTenantWithAdmin(t *testing.T) {
@@ -224,9 +205,7 @@ func TestExpiredTenantLoginBlock(t *testing.T) {
 	require.NoError(t, tenants.ValidateTenantSession(ctx, noExpiry.ID))
 
 	// The super-admin is platform-scoped: no tenant, no expiry check.
-	t.Setenv("ADMIN_PASSCODE", "correct-horse")
-	super, err := tenants.BootstrapSuperAdmin(ctx, "correct-horse", "super", "s3cret-password")
-	require.NoError(t, err)
+	super := mustSuperAdmin(t, st)
 	require.NoError(t, tenants.ValidateUserSession(ctx, super.ID))
 
 	// The expired tenant's admin is blocked through the user path too,
