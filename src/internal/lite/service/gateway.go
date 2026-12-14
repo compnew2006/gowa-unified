@@ -647,12 +647,42 @@ type GowaClient struct {
 	httpNoRedirect *http.Client
 }
 
+// sameGatewayOrigin reports whether two URLs share scheme, host and
+// effective port. Host comparison is case-insensitive and ignores a
+// trailing dot / IPv6 brackets; an omitted port means the scheme
+// default, so https://gw.example and https://gw.example:443 are the
+// same origin while a port-only change is not.
+func sameGatewayOrigin(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if cleanHost(a.Hostname()) != cleanHost(b.Hostname()) {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return port(a) == port(b)
+}
+
 // NewGowaClient validates the base URL (ValidateGowaURL) and builds a
 // client for it. Both clients dial through the SSRF guard
-// (gatewayTransport); the JSON client additionally re-validates every
-// redirect target against ValidateGowaURL, so a public gateway cannot
-// redirect the probe into loopback/private/metadata space — and the
-// dial guard independently vets what the redirect host resolves to.
+// (gatewayTransport); the JSON client additionally requires every
+// redirect to stay on the original origin (scheme + host + port) and
+// re-validates the target against ValidateGowaURL. Same-origin is
+// the load-bearing rule: ValidateGowaURL alone admits any public
+// target and any allowlisted IP on ANY port, so a gateway could
+// redirect to a different service on the same host (port-only
+// change) or another public origin — and Go keeps the Authorization
+// header on a same-host redirect, leaking the gateway credentials
+// to that other service. The dial guard independently vets what
+// the redirect host resolves to.
 func NewGowaClient(cfg GowaConfig) (*GowaClient, error) {
 	base, err := ValidateGowaURL(cfg.URL)
 	if err != nil {
@@ -669,6 +699,9 @@ func NewGowaClient(cfg GowaConfig) (*GowaClient, error) {
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("lite service: too many gateway redirects")
+				}
+				if req.URL.User != nil || !sameGatewayOrigin(req.URL, via[0].URL) {
+					return errors.New("lite service: gateway redirect to a different origin is not allowed")
 				}
 				if _, err := ValidateGowaURL(req.URL.String()); err != nil {
 					return err
