@@ -217,7 +217,7 @@ func TestRemotePayloadFields(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
-	_, err = env.devices.ListUnifiedAccounts(ctx)
+	_, err = env.devices.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 
 	// Local pin/block state for the remote chat + cached revoked flag
@@ -304,7 +304,7 @@ func TestBareDeviceGrantAssignableAndAssign(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, env.st.MapDevice(ctx, remoteJID, env.tenantA.ID, "Remote 1"))
-	_, err = env.devices.ListUnifiedAccounts(ctx)
+	_, err = env.devices.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 
 	bare := lifeAgent(t, env.st, env.tenantA.ID, "bare-agent")

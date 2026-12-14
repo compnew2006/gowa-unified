@@ -137,14 +137,13 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	})
 
 	r.Put("/unified/chats/:deviceId/:jid/lists", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			ListIDs []int64 `json:"list_ids"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		saved, err := svc.SetChatListMembership(c.Context(), userID,
+		saved, err := svc.SetChatListMembership(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.ListIDs)
 		if err != nil {
 			return writeError(c, err)
@@ -157,8 +156,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	})
 
 	r.Get("/unified/chat-lists", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
-		lists, err := svc.ListChatLists(c.Context(), userID)
+		lists, err := svc.ListChatLists(c.Context(), service.SessionUserFromLocals(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -206,7 +204,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 				"message": "deviceId, messageId and phone are required",
 			})
 		}
-		dl, err := svc.DownloadMedia(c.Context(), deviceID, phone, messageID, requestConnectionID(c))
+		dl, err := svc.DownloadMedia(c.Context(), service.SessionUserFromLocals(c), deviceID, phone, messageID, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -221,7 +219,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 				"message": "deviceId, messageId and phone are required",
 			})
 		}
-		thumb, err := svc.MediaThumbnail(c.Context(), deviceID, phone, messageID, requestConnectionID(c))
+		thumb, err := svc.MediaThumbnail(c.Context(), service.SessionUserFromLocals(c), deviceID, phone, messageID, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -242,7 +240,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 				"message": "deviceId, chatJid and messageId are required",
 			})
 		}
-		ct, filename, data, err := svc.MediaFile(c.Context(), deviceID, chatJID, messageID, requestConnectionID(c))
+		ct, filename, data, err := svc.MediaFile(c.Context(), service.SessionUserFromLocals(c), deviceID, chatJID, messageID, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -261,7 +259,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 				"message": "deviceId and jid are required",
 			})
 		}
-		ct, data, found, err := svc.Avatar(c.Context(), deviceID, jid, requestConnectionID(c),
+		ct, data, found, err := svc.Avatar(c.Context(), service.SessionUserFromLocals(c), deviceID, jid, requestConnectionID(c),
 			c.Query("force") == "true" || c.Query("force") == "1")
 		if err != nil {
 			return writeError(c, err)

@@ -228,7 +228,7 @@ func TestGrantBareRemotePasses(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, env.st.MapDevice(ctx, grantRemote, env.tenantA.ID, "Remote 1"))
-	_, err = env.devices.ListUnifiedAccounts(ctx)
+	_, err = env.devices.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 
 	// Bare grant naming only the remote device: list shows just the

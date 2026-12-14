@@ -23,7 +23,7 @@ func RegisterBusinessHoursRoutes(r fiber.Router, svc *service.BusinessHoursServi
 		if err != nil {
 			return writeError(c, err)
 		}
-		res, err := svc.GetSettings(c.Context(), deviceID, requestConnectionID(c))
+		res, err := svc.GetSettings(c.Context(), service.SessionUserFromLocals(c), deviceID, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -41,7 +41,7 @@ func RegisterBusinessHoursRoutes(r fiber.Router, svc *service.BusinessHoursServi
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		res, err := svc.UpdateSettings(c.Context(), deviceID, requestConnectionID(c), body)
+		res, err := svc.UpdateSettings(c.Context(), service.SessionUserFromLocals(c), deviceID, requestConnectionID(c), body)
 		if err != nil {
 			return writeError(c, err)
 		}

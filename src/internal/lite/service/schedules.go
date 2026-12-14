@@ -819,7 +819,7 @@ func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.Ses
 // device that fails is skipped, never fails the drawer. Remote devices
 // are not scanned (Lite scans the default connection only).
 func (s *ScheduleService) scanChatSchedules(ctx context.Context, user *store.SessionUser, t *scheduleTarget, deviceID, chatJID, searchKey, status string) ([]AnnotatedSchedule, error) {
-	devices, _, err := s.devices.ListDevices(ctx)
+	devices, _, err := s.devices.listDevices(ctx)
 	if err != nil {
 		return nil, err
 	}

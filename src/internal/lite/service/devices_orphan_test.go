@@ -28,7 +28,7 @@ func TestOrphanDeviceMappingVisibleAndDeletable(t *testing.T) {
 	require.Equal(t, 1, count)
 
 	// Visible to its owner, marked disconnected/cached on Embedded.
-	list, _, err := svc.ListDevices(ctxA)
+	list, _, err := svc.ListDevices(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "slot-a1", list[0].ID)
@@ -40,32 +40,32 @@ func TestOrphanDeviceMappingVisibleAndDeletable(t *testing.T) {
 
 	// Cross-tenant: invisible in the list, 404 on status and delete,
 	// and the mapping survives the attempt.
-	listB, _, err := svc.ListDevices(ctxB)
+	listB, _, err := svc.ListDevices(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, listB)
-	_, err = svc.Status(ctxB, "slot-a1", "")
+	_, err = svc.Status(ctxB, &store.SessionUser{}, "slot-a1", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	require.ErrorIs(t, svc.DeleteDevice(ctxB, "slot-a1", ""), store.ErrNotFound)
+	require.ErrorIs(t, svc.DeleteDevice(ctxB, &store.SessionUser{}, "slot-a1", ""), store.ErrNotFound)
 	count, err = st.CountDevicesByTenant(ctxA, tenantA.ID)
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 
 	// While the orphan holds the only quota slot, creating is refused.
-	_, err = svc.CreateDevice(ctxA, "slot-a1", "", "")
+	_, err = svc.CreateDevice(ctxA, &store.SessionUser{}, "slot-a1", "", "")
 	require.Error(t, err)
 
 	// Delete drops the mapping: quota and the id are both freed, so the
 	// same id can be recreated (and re-paired) under the same tenant.
-	require.NoError(t, svc.DeleteDevice(ctxA, "slot-a1", ""))
+	require.NoError(t, svc.DeleteDevice(ctxA, &store.SessionUser{}, "slot-a1", ""))
 	count, err = st.CountDevicesByTenant(ctxA, tenantA.ID)
 	require.NoError(t, err)
 	require.Equal(t, 0, count)
 
-	created, err := svc.CreateDevice(ctxA, "slot-a1", "", "")
+	created, err := svc.CreateDevice(ctxA, &store.SessionUser{}, "slot-a1", "", "")
 	require.NoError(t, err)
 	require.Equal(t, "slot-a1", created.ID)
 	require.Equal(t, "live", created.Source)
-	list, _, err = svc.ListDevices(ctxA)
+	list, _, err = svc.ListDevices(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "live", list[0].Source)
@@ -88,13 +88,13 @@ func TestRemoteKnownMappingIsNotOrphanCleaned(t *testing.T) {
 		State: "disconnected", LastSeenAt: time.Now().UTC(),
 	}))
 
-	list, _, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, list)
 
-	err = svc.DeleteDevice(context.Background(), "remote-1", "")
+	err = svc.DeleteDevice(context.Background(), &store.SessionUser{}, "remote-1", "")
 	require.Error(t, err) // no session: refused before anything else
-	err = svc.DeleteDevice(ctx, "remote-1", "")
+	err = svc.DeleteDevice(ctx, &store.SessionUser{}, "remote-1", "")
 	require.Error(t, err)
 	count, err := st.CountDevicesByTenant(ctx, tenant.ID)
 	require.NoError(t, err)

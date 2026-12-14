@@ -536,6 +536,36 @@ func (s *DeviceService) resolveTarget(ctx context.Context, id, connectionID stri
 	return &deviceTarget{remote: rt}, nil
 }
 
+// targetPair is the resolved (connection, storage id) pair the
+// device grant is asserted on (grant parity PR-C): embedded is the
+// bare-pair form ("", canonical id), remote is (connection,
+// canonical id) — the same pair every other surface asserts.
+func (t *deviceTarget) pair(fallbackID string) (string, string) {
+	if t.embedded {
+		return EmbeddedConnectionID, canonicalID(t.dev)
+	}
+	storageID := fallbackID
+	if t.remote.device != nil {
+		storageID = remoteCanonical(*t.remote.device)
+	}
+	return t.remote.connID, storageID
+}
+
+// assertTargetGrant asserts the actor's device grant on a resolved
+// target. Callers resolve tenancy first (cross-tenant → 404), then
+// this (in-tenant but ungranted → 403 DEVICE_FORBIDDEN, nil actor
+// fails closed, no supervisor bypass).
+func assertTargetGrant(actor *store.SessionUser, target *deviceTarget, fallbackID string) error {
+	connID, storageID := target.pair(fallbackID)
+	ids := []string{storageID, fallbackID}
+	if target.embedded {
+		ids = append(ids, target.dev.ID, target.dev.JID)
+	} else if target.remote.device != nil {
+		ids = append(ids, target.remote.device.ID, target.remote.device.JID)
+	}
+	return assertDeviceGrantAny(actor, connID, ids...)
+}
+
 // remoteConnDevices is one connection's live device list.
 type remoteConnDevices struct {
 	conn    *store.GatewayConnection
@@ -846,7 +876,27 @@ func (s *DeviceService) ResolveDevice(ctx context.Context, id, connectionID stri
 // connection). Remote devices are filtered by the tenant mapping (I1).
 // A down remote connection contributes a connection error, never a
 // failed list.
-func (s *DeviceService) ListDevices(ctx context.Context) ([]DeviceInfo, []ConnectionError, error) {
+func (s *DeviceService) ListDevices(ctx context.Context, actor *store.SessionUser) ([]DeviceInfo, []ConnectionError, error) {
+	devices, connErrs, err := s.listDevices(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !grantRestricted(actor) {
+		return devices, connErrs, nil
+	}
+	// Grant parity PR-C: a restricted caller sees only granted
+	// devices (orphan mappings included — they are keyed by the
+	// bare pair), and a down-gateway error only for a connection
+	// they hold a grant on. A nil actor sees nothing.
+	tenantID, _, _ := TenantFromSession(ctx)
+	return grantFilterDevices(actor, devices),
+		grantScopedConnectionErrors(ctx, s.store, tenantID, actor, connErrs), nil
+}
+
+// listDevices is the unfiltered tenant-scoped list (internal
+// callers that apply their own grant logic, e.g. the schedules
+// all-devices scan, which asserts per device).
+func (s *DeviceService) listDevices(ctx context.Context) ([]DeviceInfo, []ConnectionError, error) {
 	embedded, liveIDs, err := s.listEmbeddedDevices(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -983,9 +1033,14 @@ func (s *DeviceService) listRemoteDeviceInfos(ctx context.Context) ([]DeviceInfo
 // to its cached devices when the live fetch fails — PR5, I2).
 // The same device id on two connections appears twice, tagged per
 // connection (Lite's listDevicesForAllConnections).
-func (s *DeviceService) ListUnifiedAccounts(ctx context.Context) ([]AccountSummary, error) {
+func (s *DeviceService) ListUnifiedAccounts(ctx context.Context, actor *store.SessionUser) ([]AccountSummary, error) {
 	accounts, _, _, err := s.listAccounts(ctx, false)
-	return accounts, err
+	if err != nil {
+		return nil, err
+	}
+	// Grant parity PR-C: only granted accounts (empty grant =
+	// unrestricted, nil actor = none).
+	return grantFilterAccounts(actor, accounts), nil
 }
 
 // ListAssignableAccounts is the /api/users/assignable-accounts catalog:
@@ -993,10 +1048,19 @@ func (s *DeviceService) ListUnifiedAccounts(ctx context.Context) ([]AccountSumma
 // gowa_reachable flag, and per-connection errors. gowa_reachable is
 // true when any connection's fetch succeeded — the embedded manager is
 // live even with zero devices (Lite: perConnection.some(source=='live')).
-func (s *DeviceService) ListAssignableAccounts(ctx context.Context) (*AssignableAccounts, error) {
+func (s *DeviceService) ListAssignableAccounts(ctx context.Context, actor *store.SessionUser) (*AssignableAccounts, error) {
 	accounts, connErrs, reachable, err := s.listAccounts(ctx, true)
 	if err != nil {
 		return nil, err
+	}
+	// Grant parity PR-C: the catalog a restricted granter may pick
+	// from is exactly their own grant (checkDeviceGrant already
+	// refuses granting beyond it); connection errors follow the
+	// same scoping. gowa_reachable stays a bare health flag.
+	if grantRestricted(actor) {
+		tenantID, _, _ := TenantFromSession(ctx)
+		accounts = grantFilterAccounts(actor, accounts)
+		connErrs = grantScopedConnectionErrors(ctx, s.store, tenantID, actor, connErrs)
 	}
 	out := &AssignableAccounts{
 		GowaReachable:    reachable,
@@ -1170,7 +1234,7 @@ func validateDeviceName(name string) error {
 // CreateDevice creates a device on the embedded manager (default) or a
 // remote connection, maps it to the caller's tenant, and enforces
 // plans.max_devices (spec D17/R-T5 — the quota error names the limit).
-func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName, connectionID string) (*DeviceInfo, error) {
+func (s *DeviceService) CreateDevice(ctx context.Context, actor *store.SessionUser, deviceID, displayName, connectionID string) (*DeviceInfo, error) {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return nil, err
@@ -1187,6 +1251,15 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 				return nil, err
 			}
 		}
+	}
+	// Grant parity PR-C: creating a device mints access outside
+	// any existing grant — a stored grant can never name a device
+	// that does not exist yet (S7), so a restricted caller is
+	// refused DEVICE_FORBIDDEN (asserted on the requested pair;
+	// an empty device id matches no grant). Empty grant =
+	// unrestricted; nil actor fails closed.
+	if err := assertDeviceGrant(actor, strings.TrimSpace(connectionID), strings.TrimSpace(deviceID)); err != nil {
+		return nil, err
 	}
 	if err := s.tenants.CheckDeviceQuota(ctx, tenantID); err != nil {
 		return nil, err
@@ -1262,7 +1335,7 @@ func (s *DeviceService) CreateDevice(ctx context.Context, deviceID, displayName,
 // connection; without one the embedded manager is tried first and a
 // remote gateway second (server-side resolution, I2) — and the handler
 // forwards any connection_id the caller sends.
-func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID string) (string, string, error) {
+func (s *DeviceService) SetAlias(ctx context.Context, actor *store.SessionUser, id, alias, connectionID string) (string, string, error) {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return "", "", err
@@ -1274,7 +1347,11 @@ func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID st
 	}
 	alias = strings.TrimSpace(alias)
 	if strings.TrimSpace(connectionID) != "" {
-		if _, err := s.resolveRemote(ctx, id, connectionID); err != nil {
+		rt, err := s.resolveRemote(ctx, id, connectionID)
+		if err != nil {
+			return "", "", err
+		}
+		if err := assertTargetGrant(actor, &deviceTarget{remote: rt}, id); err != nil {
 			return "", "", err
 		}
 		if err := s.store.SetDeviceAlias(ctx, id, tenantID, alias); err != nil {
@@ -1284,6 +1361,9 @@ func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID st
 	}
 	dev, _, err := s.resolveEmbedded(ctx, id)
 	if err == nil {
+		if err := assertDeviceGrantAny(actor, EmbeddedConnectionID, canonicalID(dev), dev.ID, dev.JID); err != nil {
+			return "", "", err
+		}
 		updated := false
 		for _, key := range []string{canonicalID(dev), dev.ID} {
 			if key == "" {
@@ -1310,6 +1390,9 @@ func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID st
 	if err != nil {
 		return "", "", err
 	}
+	if err := assertTargetGrant(actor, &deviceTarget{remote: rt}, id); err != nil {
+		return "", "", err
+	}
 	updated := false
 	for _, key := range dedupeKeys(remoteCanonical(*rt.device), rt.device.ID, rt.device.JID, id) {
 		if key == "" {
@@ -1333,7 +1416,7 @@ func (s *DeviceService) SetAlias(ctx context.Context, id, alias, connectionID st
 // connection; without one the embedded manager is tried first and a
 // remote gateway second (server-side resolution, I2) — and the handler
 // forwards any connection_id the caller sends.
-func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID string) error {
+func (s *DeviceService) DeleteDevice(ctx context.Context, actor *store.SessionUser, id, connectionID string) error {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return err
@@ -1341,6 +1424,9 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 	if strings.TrimSpace(connectionID) != "" {
 		rt, err := s.resolveRemote(ctx, id, connectionID)
 		if err != nil {
+			return err
+		}
+		if err := assertTargetGrant(actor, &deviceTarget{remote: rt}, id); err != nil {
 			return err
 		}
 		if err := rt.client.DeleteDevice(ctx, rt.remoteID); err != nil {
@@ -1353,6 +1439,9 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 	}
 	dev, slotID, err := s.resolveEmbedded(ctx, id)
 	if err == nil {
+		if err := assertDeviceGrantAny(actor, EmbeddedConnectionID, canonicalID(dev), dev.ID, dev.JID); err != nil {
+			return err
+		}
 		if err := s.devices.RemoveDevice(ctx, slotID); err != nil {
 			return s.translateDeviceErr(err)
 		}
@@ -1383,11 +1472,17 @@ func (s *DeviceService) DeleteDevice(ctx context.Context, id, connectionID strin
 		if owner != tenantID {
 			return store.ErrNotFound
 		}
+		if err := assertDeviceGrant(actor, EmbeddedConnectionID, id); err != nil {
+			return err
+		}
 		if err := s.store.UnmapDevice(ctx, id); err != nil {
 			return err
 		}
 		s.pruneRemovedDeviceCache(ctx, tenantID)
 		return nil
+	}
+	if err := assertTargetGrant(actor, &deviceTarget{remote: rt}, id); err != nil {
+		return err
 	}
 	if err := rt.client.DeleteDevice(ctx, rt.remoteID); err != nil {
 		return err
@@ -1444,12 +1539,15 @@ func dedupeKeys(keys ...string) []string {
 // QRImage can serve it. The public qr_link is built by the handler
 // (it needs the request path); QRLink here stays empty for embedded.
 // Without a connectionID the device is resolved server-side (I2).
-func (s *DeviceService) LoginQR(ctx context.Context, id, connectionID string) (*LoginQR, error) {
+func (s *DeviceService) LoginQR(ctx context.Context, actor *store.SessionUser, id, connectionID string) (*LoginQR, error) {
 	if _, err := s.tenantForWrite(ctx); err != nil {
 		return nil, err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := assertTargetGrant(actor, target, id); err != nil {
 		return nil, err
 	}
 	if target.embedded {
@@ -1471,7 +1569,7 @@ func (s *DeviceService) LoginQR(ctx context.Context, id, connectionID string) (*
 
 // LoginCode starts a phone-pairing login and returns the pair code.
 // Without a connectionID the device is resolved server-side (I2).
-func (s *DeviceService) LoginCode(ctx context.Context, id, connectionID, phone string) (*PairCode, error) {
+func (s *DeviceService) LoginCode(ctx context.Context, actor *store.SessionUser, id, connectionID, phone string) (*PairCode, error) {
 	if _, err := s.tenantForWrite(ctx); err != nil {
 		return nil, err
 	}
@@ -1480,6 +1578,9 @@ func (s *DeviceService) LoginCode(ctx context.Context, id, connectionID, phone s
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := assertTargetGrant(actor, target, id); err != nil {
 		return nil, err
 	}
 	if target.embedded {
@@ -1499,12 +1600,15 @@ func (s *DeviceService) LoginCode(ctx context.Context, id, connectionID, phone s
 // Logout logs a device out of WhatsApp, keeping the slot (it stays in
 // the list, disconnected, and can be re-paired under the same id).
 // Without a connectionID the device is resolved server-side (I2).
-func (s *DeviceService) Logout(ctx context.Context, id, connectionID string) error {
+func (s *DeviceService) Logout(ctx context.Context, actor *store.SessionUser, id, connectionID string) error {
 	if _, err := s.tenantForWrite(ctx); err != nil {
 		return err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
 	if err != nil {
+		return err
+	}
+	if err := assertTargetGrant(actor, target, id); err != nil {
 		return err
 	}
 	if target.embedded {
@@ -1518,12 +1622,15 @@ func (s *DeviceService) Logout(ctx context.Context, id, connectionID string) err
 
 // Reconnect asks a logged-in device to reconnect. Without a
 // connectionID the device is resolved server-side (I2).
-func (s *DeviceService) Reconnect(ctx context.Context, id, connectionID string) error {
+func (s *DeviceService) Reconnect(ctx context.Context, actor *store.SessionUser, id, connectionID string) error {
 	if _, err := s.tenantForWrite(ctx); err != nil {
 		return err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
 	if err != nil {
+		return err
+	}
+	if err := assertTargetGrant(actor, target, id); err != nil {
 		return err
 	}
 	if target.embedded {
@@ -1540,12 +1647,15 @@ func (s *DeviceService) Reconnect(ctx context.Context, id, connectionID string) 
 // 1, I4), so this resolves through TenantFromSession, not
 // tenantForWrite. Without a connectionID the device is resolved
 // server-side (I2).
-func (s *DeviceService) Status(ctx context.Context, id, connectionID string) (*DeviceStatus, error) {
+func (s *DeviceService) Status(ctx context.Context, actor *store.SessionUser, id, connectionID string) (*DeviceStatus, error) {
 	if _, _, err := TenantFromSession(ctx); err != nil {
 		return nil, err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := assertTargetGrant(actor, target, id); err != nil {
 		return nil, err
 	}
 	if target.embedded {
@@ -1567,12 +1677,15 @@ func (s *DeviceService) Status(ctx context.Context, id, connectionID string) (*D
 // (fetched through the connection's client, origin-checked). QRImage is
 // a read like Status (I4): the super-admin may fetch any device's QR.
 // Without a connectionID the device is resolved server-side (I2).
-func (s *DeviceService) QRImage(ctx context.Context, id, connectionID string) (string, []byte, error) {
+func (s *DeviceService) QRImage(ctx context.Context, actor *store.SessionUser, id, connectionID string) (string, []byte, error) {
 	if _, _, err := TenantFromSession(ctx); err != nil {
 		return "", nil, err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
 	if err != nil {
+		return "", nil, err
+	}
+	if err := assertTargetGrant(actor, target, id); err != nil {
 		return "", nil, err
 	}
 	if target.embedded {

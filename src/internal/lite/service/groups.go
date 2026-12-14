@@ -935,7 +935,7 @@ func (s *GroupService) ListUnifiedGroups(ctx context.Context, user *store.Sessio
 	}
 	// Accounts surface (Lite listDevicesForAllConnections): the
 	// caller's accounts, filtered to the requested devices.
-	accounts, err := s.devices.ListUnifiedAccounts(ctx)
+	accounts, err := s.devices.ListUnifiedAccounts(ctx, user)
 	if err != nil {
 		return nil, err
 	}
@@ -1150,7 +1150,11 @@ func pairMatchesFilter(req store.DeviceAccessPair, allowed []store.DeviceAccessP
 		if p.DeviceID != req.DeviceID {
 			continue
 		}
-		if req.ConnectionID == "" || req.ConnectionID == p.ConnectionID {
+		// A bare grant (p.ConnectionID == "") covers the device on
+		// any connection, so a scoped request for it still matches
+		// (grant parity PR-C; the per-device pairAllowed filter
+		// below remains the exact check).
+		if req.ConnectionID == "" || p.ConnectionID == "" || req.ConnectionID == p.ConnectionID {
 			return true
 		}
 	}

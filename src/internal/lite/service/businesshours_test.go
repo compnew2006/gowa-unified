@@ -88,7 +88,7 @@ func bhInput() store.BusinessHoursSettingsInput {
 
 func TestBusinessHoursDefaults(t *testing.T) {
 	env := newBHEnv(t)
-	s, err := env.svc.GetSettings(env.ctxA, lifeDevA, "")
+	s, err := env.svc.GetSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "")
 	require.NoError(t, err)
 	require.False(t, s.Enabled)
 	require.Equal(t, 180, s.UTCOffsetMin)
@@ -107,14 +107,14 @@ func TestBusinessHoursDefaults(t *testing.T) {
 
 func TestBusinessHoursCRUDRoundTrip(t *testing.T) {
 	env := newBHEnv(t)
-	saved, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	saved, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	require.True(t, saved.Enabled)
 	require.Equal(t, []string{"Away, back {open_time}"}, saved.AwayMessages)
 	require.Len(t, saved.Windows, 1)
 	require.Equal(t, "08:00", saved.Windows[0].StartTime)
 
-	got, err := env.svc.GetSettings(env.ctxA, lifeDevA, "")
+	got, err := env.svc.GetSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "")
 	require.NoError(t, err)
 	require.Equal(t, saved, got)
 
@@ -125,7 +125,7 @@ func TestBusinessHoursCRUDRoundTrip(t *testing.T) {
 		{Days: []int{1, 2}, StartTime: "09:00", EndTime: "12:00"},
 		{Days: []int{1, 2}, StartTime: "13:00", EndTime: "17:00"},
 	}
-	saved, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
+	saved, err = env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", in)
 	require.NoError(t, err)
 	require.Len(t, saved.Windows, 2)
 	require.Equal(t, []int{1, 2}, saved.Windows[0].Days)
@@ -163,7 +163,7 @@ func TestBusinessHoursValidation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			in := bhInput()
 			mutate(&in)
-			_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
+			_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", in)
 			require.Error(t, err)
 			var valErr *service.ValidationError
 			require.ErrorAs(t, err, &valErr)
@@ -172,28 +172,28 @@ func TestBusinessHoursValidation(t *testing.T) {
 	// A 24:00 end and an overnight window are valid in Lite.
 	in := bhInput()
 	in.Windows = []store.BusinessHourWindow{{Days: []int{1}, StartTime: "16:00", EndTime: "24:00"}}
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", in)
 	require.NoError(t, err)
 	in.Windows = []store.BusinessHourWindow{{Days: []int{1}, StartTime: "22:00", EndTime: "02:00"}}
-	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
+	_, err = env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", in)
 	require.NoError(t, err)
 }
 
 func TestBusinessHoursCrossTenant404(t *testing.T) {
 	env := newBHEnv(t)
 	// Tenant B's device (lifeDevB) through tenant A's session.
-	_, err := env.svc.GetSettings(env.ctxA, lifeDevB, "")
+	_, err := env.svc.GetSettings(env.ctxA, &store.SessionUser{}, lifeDevB, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevB, "", bhInput())
+	_, err = env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevB, "", bhInput())
 	require.ErrorIs(t, err, store.ErrNotFound)
 	// Tenant B's own session sees its own (default) settings.
-	_, err = env.svc.GetSettings(env.ctxB, lifeDevB, "")
+	_, err = env.svc.GetSettings(env.ctxB, &store.SessionUser{}, lifeDevB, "")
 	require.NoError(t, err)
 }
 
 func TestBusinessHoursInHoursAllowed(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	*env.nowMs = bhMondayInHoursMs // Monday 13:00 Riyadh, inside 08:00–15:00.
 	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
@@ -206,7 +206,7 @@ func TestBusinessHoursInHoursAllowed(t *testing.T) {
 
 func TestBusinessHoursOutOfHoursSchedules(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	// Monday 15:30 Riyadh: outside the Monday-only 08:00–15:00 window.
@@ -233,7 +233,7 @@ func TestBusinessHoursOutOfHoursSchedules(t *testing.T) {
 
 func TestBusinessHoursScheduleSkips(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	base := service.InboundAwayReply{
@@ -243,12 +243,12 @@ func TestBusinessHoursScheduleSkips(t *testing.T) {
 	// Disabled settings schedule nothing.
 	off := bhInput()
 	off.Enabled = false
-	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", off)
+	_, err = env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", off)
 	require.NoError(t, err)
 	p, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, base)
 	require.NoError(t, err)
 	require.Nil(t, p)
-	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err = env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 
 	// Group / newsletter / status / from-me never get a reply.
@@ -278,7 +278,7 @@ func TestBusinessHoursScheduleSkips(t *testing.T) {
 	// is scheduled even though the device is enabled.
 	empty := bhInput()
 	empty.Windows = nil
-	_, err = env.svc.UpdateSettings(env.ctxA, lifeDevA, "", empty)
+	_, err = env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", empty)
 	require.NoError(t, err)
 	p, err = env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, base)
 	require.NoError(t, err)
@@ -311,7 +311,7 @@ func TestBusinessHoursHandleIngestEventOwnDevice(t *testing.T) {
 
 func TestBusinessHoursFireSends(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
@@ -351,7 +351,7 @@ func TestBusinessHoursFireSends(t *testing.T) {
 
 func TestBusinessHoursFireCancelledByAgentReply(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
@@ -379,7 +379,7 @@ func TestBusinessHoursFireCancelledByAgentReply(t *testing.T) {
 
 func TestBusinessHoursFireCancelledInsideHours(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
@@ -398,7 +398,7 @@ func TestBusinessHoursFireCancelledInsideHours(t *testing.T) {
 
 func TestBusinessHoursFireSendFailureDropsPending(t *testing.T) {
 	env := newBHEnv(t)
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", bhInput())
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", bhInput())
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	pending, err := env.svc.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
@@ -420,7 +420,7 @@ func TestBusinessHoursVariantRotation(t *testing.T) {
 	env := newBHEnv(t)
 	in := bhInput()
 	in.AwayMessages = []string{"First {open_time}", "Second {open_time}"}
-	_, err := env.svc.UpdateSettings(env.ctxA, lifeDevA, "", in)
+	_, err := env.svc.UpdateSettings(env.ctxA, &store.SessionUser{}, lifeDevA, "", in)
 	require.NoError(t, err)
 	defer env.svc.Stop()
 	schedule := func(nowMs int64) *store.PendingAwayReply {

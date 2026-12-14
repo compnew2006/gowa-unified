@@ -150,7 +150,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	})
 
 	r.Get("/devices/:deviceId/newsletters", channels, func(c fiber.Ctx) error {
-		res, err := svc.ListNewsletters(c.Context(),
+		res, err := svc.ListNewsletters(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
@@ -160,7 +160,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 
 	r.Get("/devices/:deviceId/newsletters/directory", channels, func(c fiber.Ctx) error {
 		limit, _ := strconv.Atoi(strings.TrimSpace(c.Query("limit")))
-		res, err := svc.NewsletterDirectory(c.Context(),
+		res, err := svc.NewsletterDirectory(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c),
 			service.NewsletterDirectoryQuery{
 				View:         c.Query("view"),
@@ -184,7 +184,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		if err := svc.RejectCall(c.Context(),
+		if err := svc.RejectCall(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), body.CallerJID, body.CallID); err != nil {
 			return writeError(c, err)
 		}
@@ -194,7 +194,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	r.Get("/devices/:deviceId/calls", callsReject, func(c fiber.Ctx) error {
 		limit, _ := strconv.Atoi(strings.TrimSpace(c.Query("limit")))
 		offset, _ := strconv.Atoi(strings.TrimSpace(c.Query("offset")))
-		res, err := svc.ListCalls(c.Context(),
+		res, err := svc.ListCalls(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c),
 			limit, offset, c.Query("chat_jid"))
 		if err != nil {
