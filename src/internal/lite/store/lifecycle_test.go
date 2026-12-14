@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -29,7 +30,7 @@ func TestMigration010CreatesLifecycleTables(t *testing.T) {
 	uid := admin.ID
 
 	// Assignment + event round-trip.
-	saved, event, err := st.SaveAssignmentEvent(ctx, tenantID,
+	saved, event, err := st.SaveAssignmentEventCAS(ctx, tenantID, store.AssignmentState{},
 		&store.ChatAssignment{
 			ConnectionID: "", DeviceID: "111@s.whatsapp.net",
 			ChatJID: "222@s.whatsapp.net", Status: "open",
@@ -77,3 +78,111 @@ func TestMigration010CreatesLifecycleTables(t *testing.T) {
 }
 
 func intPtr(i int64) *int64 { return &i }
+
+// F-4: SaveAssignmentEventCAS only applies a transition while the
+// row still matches the expected state; a stale expectation (or a
+// deleted chat) writes neither the assignment nor its event.
+func TestSaveAssignmentEventCAS(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, admin, err := st.CreateTenantWithAdmin(ctx,
+		&store.Tenant{ID: "tnt_cas", Name: "CAS"},
+		&store.User{Username: "cas-admin", DisplayName: "CAS Admin", Role: "admin", IsActive: true})
+	require.NoError(t, err)
+	uid := admin.ID
+	assignment := func(status string, assignee *int64) *store.ChatAssignment {
+		return &store.ChatAssignment{
+			ConnectionID: "", DeviceID: "111@s.whatsapp.net",
+			ChatJID: "222@s.whatsapp.net", Status: status, AssignedUserID: assignee,
+		}
+	}
+	event := func() *store.LifecycleEvent {
+		return &store.LifecycleEvent{EventType: "claimed", ActorName: "A"}
+	}
+
+	// Insert-if-absent wins once; the same expectation then conflicts
+	// and records no second event.
+	_, _, err = st.SaveAssignmentEventCAS(ctx, "tnt_cas", store.AssignmentState{},
+		assignment("open", &uid), event())
+	require.NoError(t, err)
+	_, _, err = st.SaveAssignmentEventCAS(ctx, "tnt_cas", store.AssignmentState{},
+		assignment("open", &uid), event())
+	require.ErrorIs(t, err, store.ErrAssignmentConflict)
+
+	// A stale (status, assignee) expectation conflicts; the exact
+	// current state transitions.
+	_, _, err = st.SaveAssignmentEventCAS(ctx, "tnt_cas",
+		store.AssignmentState{Exists: true, Status: "pending"},
+		assignment("closed", nil), event())
+	require.ErrorIs(t, err, store.ErrAssignmentConflict)
+	other := uid + 100
+	_, _, err = st.SaveAssignmentEventCAS(ctx, "tnt_cas",
+		store.AssignmentState{Exists: true, Status: "open", AssignedUserID: &other},
+		assignment("closed", nil), event())
+	require.ErrorIs(t, err, store.ErrAssignmentConflict)
+	saved, _, err := st.SaveAssignmentEventCAS(ctx, "tnt_cas",
+		store.AssignmentState{Exists: true, Status: "open", AssignedUserID: &uid},
+		assignment("pending", nil), event())
+	require.NoError(t, err)
+	require.Equal(t, "pending", saved.Status)
+	require.Nil(t, saved.AssignedUserID)
+
+	events, err := st.ListLifecycleEvents(ctx, "tnt_cas", "", "111@s.whatsapp.net", "222@s.whatsapp.net", 100)
+	require.NoError(t, err)
+	require.Len(t, events, 2, "conflicting transitions must not record events")
+
+	// After a delete, no expectation resurrects the row.
+	_, err = st.DeleteChatData(ctx, "tnt_cas", "", "111@s.whatsapp.net",
+		"222@s.whatsapp.net", &uid, "Admin", 1_700_000_000_000)
+	require.NoError(t, err)
+	_, _, err = st.SaveAssignmentEventCAS(ctx, "tnt_cas", store.AssignmentState{},
+		assignment("open", &uid), event())
+	require.ErrorIs(t, err, store.ErrChatDeleted)
+	_, err = st.GetChatAssignment(ctx, "tnt_cas", "", "111@s.whatsapp.net", "222@s.whatsapp.net")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// F-4 acceptance at the store layer (the package CI race-tests):
+// 50 goroutines CAS-claim one absent chat, exactly one wins.
+func TestSaveAssignmentEventCASConcurrentOneWinner(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, admin, err := st.CreateTenantWithAdmin(ctx,
+		&store.Tenant{ID: "tnt_cas_race", Name: "CAS Race"},
+		&store.User{Username: "cas-race-admin", DisplayName: "CAS Race Admin", Role: "admin", IsActive: true})
+	require.NoError(t, err)
+	uid := admin.ID
+
+	const goroutines = 50
+	start := make(chan struct{})
+	errs := make([]error, goroutines)
+	var wg sync.WaitGroup
+	for i := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, errs[i] = st.SaveAssignmentEventCAS(ctx, "tnt_cas_race", store.AssignmentState{},
+				&store.ChatAssignment{
+					ConnectionID: "", DeviceID: "111@s.whatsapp.net",
+					ChatJID: "222@s.whatsapp.net", Status: "open", AssignedUserID: &uid,
+				},
+				&store.LifecycleEvent{EventType: "claimed", ActorName: "A"})
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	winners := 0
+	for i, err := range errs {
+		if err == nil {
+			winners++
+			continue
+		}
+		require.ErrorIs(t, err, store.ErrAssignmentConflict, "goroutine %d", i)
+	}
+	require.Equal(t, 1, winners)
+	events, err := st.ListLifecycleEvents(ctx, "tnt_cas_race", "", "111@s.whatsapp.net", "222@s.whatsapp.net", 100)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+}

@@ -131,7 +131,13 @@ func TestPresenceCheckerAgentContentGate(t *testing.T) {
 	agent2 := mkAgent("presence-agent-2")
 
 	assign := func(chatJID, status string, assignee *int64) {
-		_, _, err := env.st.SaveAssignmentEvent(ctx, env.tenantA.ID,
+		// F-4: seed through the CAS on whatever state the chat is in
+		// (the closed re-seed below transitions the open row).
+		expected := store.AssignmentState{}
+		if cur, err := env.st.GetChatAssignment(ctx, env.tenantA.ID, "", inboxDevA, chatJID); err == nil {
+			expected = store.StateOf(cur, true)
+		}
+		_, _, err := env.st.SaveAssignmentEventCAS(ctx, env.tenantA.ID, expected,
 			&store.ChatAssignment{
 				ConnectionID: "", DeviceID: inboxDevA, ChatJID: chatJID,
 				Status: status, AssignedUserID: assignee,

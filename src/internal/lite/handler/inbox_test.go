@@ -473,12 +473,12 @@ func TestInboxChatsTabsHTTP(t *testing.T) {
 	})
 	require.NoError(t, err)
 	agentID := agent.ID
-	_, _, err = st.SaveAssignmentEvent(ctx, tenantA,
+	_, _, err = st.SaveAssignmentEventCAS(ctx, tenantA, store.AssignmentState{},
 		&store.ChatAssignment{DeviceID: hInboxDevA, ChatJID: chatOpen,
 			Status: "open", AssignedUserID: &agentID},
 		&store.LifecycleEvent{EventType: "claimed", ActorName: "test"})
 	require.NoError(t, err)
-	_, _, err = st.SaveAssignmentEvent(ctx, tenantA,
+	_, _, err = st.SaveAssignmentEventCAS(ctx, tenantA, store.AssignmentState{},
 		&store.ChatAssignment{DeviceID: hInboxDevA, ChatJID: chatClosed,
 			Status: "closed", ClosedByID: &agentID},
 		&store.LifecycleEvent{EventType: "closed", ActorName: "test"})
