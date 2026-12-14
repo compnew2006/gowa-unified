@@ -14,6 +14,7 @@ import (
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/require"
 )
 
@@ -309,6 +310,79 @@ func TestScheduleFireGuardCancelsAfterGrantRevoked(t *testing.T) {
 	require.Equal(t, "active", cur.Status)
 	_, err = env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-fire")
 	require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped after cancel")
+}
+
+// Fire guard vs transient backend failure: when Cancel fails and
+// the confirming Get also fails transiently, the ownership row must
+// survive so the next sweep retries — deleting it would disarm the
+// guard while the schedule is still active. Once the backend
+// recovers, the sweep cancels and drops the row.
+func TestScheduleFireGuardKeepsRowOnTransientCancelGetFailure(t *testing.T) {
+	env := newScheduleTestEnv(t, "fire-transient")
+	agent := env.addAgent(t, "fire-transient-agent")
+	agentSU := env.agentUser(t, agent.ID)
+
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-fire-transient", "", futureInput("628123456789", "fire me later"), nil)
+	require.NoError(t, err)
+	require.NoError(t, env.st.SetUserDeviceAccess(context.Background(), env.tenant.ID, agent.ID,
+		[]store.DeviceAccessPair{{DeviceID: "9999999999@s.whatsapp.net"}}))
+
+	// Backend down: Cancel and Get both fail transiently. The sweep
+	// cancels nothing and keeps the ownership row.
+	env.backend.setErrors(errors.New("gateway unreachable"), errors.New("gateway unreachable"))
+	n, err := env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	owner, err := env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-fire-transient")
+	require.NoError(t, err, "ownership row kept on transient Cancel+Get failure")
+	require.Equal(t, agent.ID, owner.CreatedByUserID)
+
+	// Backend recovers: still active, so the next sweep cancels it
+	// and only then drops the row.
+	env.backend.setErrors(nil, nil)
+	cur, err := env.backend.Get(env.ctx, "dev-fire-transient", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "active", cur.Status)
+	n, err = env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	cur, err = env.backend.Get(env.ctx, "dev-fire-transient", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cur.Status)
+	_, err = env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-fire-transient")
+	require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped after recovered sweep cancels")
+}
+
+// Fire guard definitive not-found: Cancel fails but Get proves the
+// schedule is gone (embedded ErrScheduledSendNotFound / remote
+// 404), so the row is dropped instead of retried forever.
+func TestScheduleFireGuardDropsRowOnDefinitiveNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		tag    string
+		getErr error
+	}{
+		{"fire-gone-embedded", pkgError.ErrScheduledSendNotFound},
+		{"fire-gone-remote", &service.GatewayError{Status: http.StatusNotFound, Code: "NOT_FOUND", Msg: "scheduled send not found"}},
+	} {
+		t.Run(tc.tag, func(t *testing.T) {
+			env := newScheduleTestEnv(t, tc.tag)
+			agent := env.addAgent(t, tc.tag+"-agent")
+			agentSU := env.agentUser(t, agent.ID)
+			deviceID := "dev-" + tc.tag
+
+			created, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, deviceID, "", futureInput("628123456789", "already gone"), nil)
+			require.NoError(t, err)
+			require.NoError(t, env.st.SetUserDeviceAccess(context.Background(), env.tenant.ID, agent.ID,
+				[]store.DeviceAccessPair{{DeviceID: "9999999999@s.whatsapp.net"}}))
+
+			env.backend.setErrors(errors.New("cancel failed"), tc.getErr)
+			n, err := env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, 0, n)
+			_, err = env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, deviceID)
+			require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped on definitive not-found")
+		})
+	}
 }
 
 // Lifecycle close/rating: a restricted closer gets 403, the chat

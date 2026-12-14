@@ -189,11 +189,19 @@ func (s *ScheduleService) CancelSchedulesOutsideCreatorGrant(ctx context.Context
 			continue
 		}
 		if err := t.backend.Cancel(ctx, t.backendDeviceID, row.ScheduleID); err != nil {
-			// Already terminal/gone on the backend: drop the row so
-			// the sweep does not retry it forever. Any other error
-			// keeps the row for the next round.
-			if cur, gerr := t.backend.Get(ctx, t.backendDeviceID, row.ScheduleID); gerr != nil || cur == nil ||
-				cur.Status == "cancelled" || cur.Status == "completed" || cur.Status == "failed" {
+			// Drop the row only on definitive evidence the schedule
+			// can no longer fire: Get succeeds and shows a terminal
+			// status, or Get definitively reports not-found
+			// (embedded ErrScheduledSendNotFound, remote 404). Any
+			// other Get outcome — a transient backend/gateway
+			// failure, or a nil schedule with no error — keeps the
+			// row so the next sweep retries the cancel; deleting
+			// here would silently disarm the fire guard while the
+			// schedule may still be active.
+			cur, gerr := t.backend.Get(ctx, t.backendDeviceID, row.ScheduleID)
+			if scheduleDefinitivelyNotFound(gerr) ||
+				(gerr == nil && cur != nil &&
+					(cur.Status == "cancelled" || cur.Status == "completed" || cur.Status == "failed")) {
 				_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
 			}
 			continue
@@ -203,6 +211,19 @@ func (s *ScheduleService) CancelSchedulesOutsideCreatorGrant(ctx context.Context
 		cancelled++
 	}
 	return cancelled, nil
+}
+
+// scheduleDefinitivelyNotFound reports whether a backend Get error
+// proves the schedule no longer exists: the embedded backend's
+// ErrScheduledSendNotFound, or a remote gateway's 404 (surfaced as
+// GatewayError with Status 404). Every other error is treated as
+// transient by the fire-guard sweep.
+func scheduleDefinitivelyNotFound(err error) bool {
+	if errors.Is(err, pkgError.ErrScheduledSendNotFound) {
+		return true
+	}
+	var gwErr *GatewayError
+	return errors.As(err, &gwErr) && gwErr.Status == http.StatusNotFound
 }
 
 // scheduleCreatorStillGranted reports whether the schedule's
