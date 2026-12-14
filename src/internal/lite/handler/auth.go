@@ -146,11 +146,9 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 		if err := svc.Logout(c.Context(), service.RawTokenFromLocals(c)); err != nil {
 			return writeError(c, err)
 		}
-		// Expire the session cookie (Lite clearSessionCookie).
-		c.Cookie(&fiber.Cookie{
-			Name: service.SessionCookieName, Value: "", Path: "/",
-			MaxAge: 0, HTTPOnly: true, SameSite: "Lax",
-		})
+		// Expire the session cookie (Lite clearSessionCookie),
+		// mirroring the https attributes it was set with.
+		service.ClearSessionCookie(c)
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "logged out"})
 	})
 
