@@ -813,6 +813,14 @@ func (s *SendService) resolveSendTarget(ctx context.Context, deviceID, chatJID, 
 	if err != nil {
 		return "", nil, err
 	}
+	// F-9 full stop: every send through this choke point — user
+	// text/media/react/revoke/edit/forward AND the background
+	// system sends (away reply, close-rating prompt) — refuses
+	// once the tenant has expired, even with no session behind it.
+	// Fail closed: an unreadable tenant row must not send either.
+	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
+		return "", nil, err
+	}
 	if isUnsuitableChat(chatJID) {
 		return "", nil, &ValidationError{Msg: "messages cannot be sent to this chat"}
 	}

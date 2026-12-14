@@ -216,7 +216,7 @@ func TestAuthStatus(t *testing.T) {
 	t.Run("virgin no passcode", func(t *testing.T) {
 		_, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "")
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		// No passcode configured → setup disabled, never offered to
@@ -232,7 +232,7 @@ func TestAuthStatus(t *testing.T) {
 		// set), so the UI showed login instead of first-admin setup.
 		_, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "some-passcode")
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.True(t, setupAvailable)
@@ -248,7 +248,7 @@ func TestAuthStatus(t *testing.T) {
 		t.Setenv("ADMIN_PASSCODE", "bootstrap-passcode")
 		token, _, err := auth.Setup(ctx, "bootstrap-passcode", "root", "password123", "Root", "")
 		require.NoError(t, err)
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.True(t, initialized)
 		require.False(t, setupAvailable)
@@ -259,7 +259,7 @@ func TestAuthStatus(t *testing.T) {
 		require.Nil(t, user)
 
 		// An authenticated super-admin session still resolves.
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err = auth.AuthStatus(ctx, token)
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err = auth.AuthStatus(ctx, token)
 		require.NoError(t, err)
 		require.True(t, initialized)
 		require.False(t, setupAvailable)
@@ -273,7 +273,7 @@ func TestAuthStatus(t *testing.T) {
 		st, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "")
 		mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.False(t, setupAvailable)
@@ -284,7 +284,7 @@ func TestAuthStatus(t *testing.T) {
 		// The tenant admin can still log in and resolves.
 		token, _, err := auth.Login(ctx, "status-admin", "password123", "")
 		require.NoError(t, err)
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err = auth.AuthStatus(ctx, token)
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err = auth.AuthStatus(ctx, token)
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.False(t, setupAvailable)
@@ -298,7 +298,7 @@ func TestAuthStatus(t *testing.T) {
 		st, auth := openAuthService(t)
 		t.Setenv("ADMIN_PASSCODE", "some-passcode")
 		mustTenantAdmin(t, st, "Status Co", "status-admin", nil)
-		initialized, setupAvailable, passcodeRequired, setupDisabled, user, err := auth.AuthStatus(ctx, "")
+		initialized, setupAvailable, passcodeRequired, setupDisabled, _, _, user, err := auth.AuthStatus(ctx, "")
 		require.NoError(t, err)
 		require.False(t, initialized)
 		require.True(t, setupAvailable)

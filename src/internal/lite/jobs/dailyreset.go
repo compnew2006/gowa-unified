@@ -86,6 +86,17 @@ func (j *DailyResetJob) Tick(ctx context.Context, now time.Time) []*store.DailyR
 	}
 	var executed []*store.DailyResetResult
 	for _, row := range rows {
+		// F-9 full stop: an expired tenant's chats are not reset
+		// (and nothing broadcasts). A tenant lookup error skips
+		// the row this tick; the next tick retries.
+		tenant, terr := j.st.GetTenant(ctx, row.TenantID)
+		if terr != nil {
+			log.Printf("[daily-reset] tenant lookup for %s failed: %v", row.TenantID, terr)
+			continue
+		}
+		if tenant.ExpiresAt != nil && now.After(*tenant.ExpiresAt) {
+			continue
+		}
 		dateKey, hour := store.ResolveLocalDateHour(now, row.Timezone)
 		if hour < row.ResetHour {
 			continue

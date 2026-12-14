@@ -150,11 +150,25 @@ func (a *AuthService) LogoutEverywhere(ctx context.Context, userID int64, keepRa
 // sessions stop working until the super-admin renews. It is what
 // RequireAuth calls, and what Me delegates to.
 func (a *AuthService) ValidateSession(ctx context.Context, rawToken string) (*store.SessionUser, error) {
+	return a.validateSession(ctx, rawToken, false)
+}
+
+// validateSession is ValidateSession with the F-9 logout exception:
+// allowExpired returns the session user alongside the
+// *TenantExpiredError so the one self-service exit (POST
+// /api/auth/logout) still works for an expired tenant — the expiry
+// screen's logout path must revoke the session, not 403 forever.
+// Every other caller keeps the hard block.
+func (a *AuthService) validateSession(ctx context.Context, rawToken string, allowExpired bool) (*store.SessionUser, error) {
 	su, err := a.store.GetSessionUser(ctx, rawToken)
 	if err != nil {
 		return nil, err
 	}
 	if err := a.tenants.ValidateUserSession(ctx, su.User.ID); err != nil {
+		var expErr *TenantExpiredError
+		if allowExpired && errors.As(err, &expErr) {
+			return su, err
+		}
 		return nil, err
 	}
 	return su, nil
@@ -183,10 +197,15 @@ func (a *AuthService) Me(ctx context.Context, rawToken string) (*store.SessionUs
 //     ADMIN_PASSCODE is configured, so setup is disabled and the
 //     operator must configure the passcode first. The UI shows an
 //     explanatory screen instead of a login nobody can pass.
-func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable, passcodeRequired, setupDisabled bool, user *store.SessionUser, err error) {
+//
+// AuthStatus also reports tenantExpired + tenantExpiresAt (F-9):
+// a session whose tenant has expired is not "authenticated", but
+// the boot gate must show the expiry screen (with logout), not
+// bounce to landing/login as if the session simply vanished.
+func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initialized, setupAvailable, passcodeRequired, setupDisabled, tenantExpired bool, tenantExpiresAt *time.Time, user *store.SessionUser, err error) {
 	nSuper, err := a.store.CountSuperAdmins(ctx)
 	if err != nil {
-		return false, false, false, false, nil, err
+		return false, false, false, false, false, nil, nil, err
 	}
 	initialized = nSuper > 0
 	if !initialized {
@@ -198,13 +217,31 @@ func (a *AuthService) AuthStatus(ctx context.Context, rawToken string) (initiali
 		}
 	}
 	if rawToken == "" {
-		return initialized, setupAvailable, passcodeRequired, setupDisabled, nil, nil
+		return initialized, setupAvailable, passcodeRequired, setupDisabled, false, nil, nil, nil
 	}
-	su, err := a.ValidateSession(ctx, rawToken)
+	su, err := a.validateSession(ctx, rawToken, true)
 	if err != nil {
-		return initialized, setupAvailable, passcodeRequired, setupDisabled, nil, nil
+		var expErr *TenantExpiredError
+		if su != nil && errors.As(err, &expErr) {
+			expiresAt := expErr.ExpiresAt
+			return initialized, setupAvailable, passcodeRequired, setupDisabled, true, &expiresAt, nil, nil
+		}
+		return initialized, setupAvailable, passcodeRequired, setupDisabled, false, nil, nil, nil
 	}
-	return initialized, setupAvailable, passcodeRequired, setupDisabled, su, nil
+	return initialized, setupAvailable, passcodeRequired, setupDisabled, false, nil, su, nil
+}
+
+// TenantExpiresAt returns the session user's tenant expiry (nil =
+// never expires / super-admin), for the UI's 7-day countdown (F-9).
+func (a *AuthService) TenantExpiresAt(ctx context.Context, su *store.SessionUser) *time.Time {
+	if su == nil || su.TenantID == nil {
+		return nil
+	}
+	expiresAt, err := a.tenants.TenantExpiresAt(ctx, *su.TenantID)
+	if err != nil {
+		return nil
+	}
+	return expiresAt
 }
 
 // Setup creates the PLATFORM super-admin (tenant_id NULL, spec D13)
@@ -476,20 +513,27 @@ func (a *AuthService) RequireAuth(c fiber.Ctx) error {
 			}
 		}
 	}
-	su, err := a.ValidateSession(c.Context(), token)
+	// F-9 logout path: POST /api/auth/logout is the one route an
+	// expired tenant may still use, so the expiry screen can
+	// revoke the session instead of stranding it.
+	isLogout := c.Method() == fiber.MethodPost && c.Path() == "/api/auth/logout"
+	su, err := a.validateSession(c.Context(), token, isLogout)
 	if err != nil {
 		var expErr *TenantExpiredError
-		if errors.As(err, &expErr) {
+		if errors.As(err, &expErr) && su == nil {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 				"code": "TENANT_EXPIRED", "message": expErr.Error(),
+				"expires_at": expErr.ExpiresAt.UTC().Format(time.RFC3339),
 			})
 		}
-		if source == tokenCookie {
-			ClearSessionCookie(c)
+		if su == nil {
+			if source == tokenCookie {
+				ClearSessionCookie(c)
+			}
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+				"code": "SESSION_EXPIRED", "message": "session expired, please log in again",
+			})
 		}
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"code": "SESSION_EXPIRED", "message": "session expired, please log in again",
-		})
 	}
 	tenantID := ""
 	if su.TenantID != nil {

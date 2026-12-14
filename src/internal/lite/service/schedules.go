@@ -149,7 +149,7 @@ func (s *ScheduleService) startGrantSweep() {
 		defer ticker.Stop()
 		for {
 			if n, err := s.CancelSchedulesOutsideCreatorGrant(context.Background()); err == nil && n > 0 {
-				log.Printf("[schedules] grant sweep cancelled %d schedule(s) outside creator grant", n)
+				log.Printf("[schedules] sweep cancelled %d schedule(s) outside creator grant or tenant expiry (F-9)", n)
 			}
 			<-ticker.C
 		}
@@ -176,7 +176,21 @@ func (s *ScheduleService) CancelSchedulesOutsideCreatorGrant(ctx context.Context
 	}
 	cancelled := 0
 	for _, row := range rows {
-		if s.scheduleCreatorStillGranted(ctx, row) {
+		// F-9 full stop: a schedule belonging to an expired tenant
+		// is cancelled ahead of firing, same as a revoked grant —
+		// the GOWA worker has no lite fire-time hook (D30), so the
+		// sweep is the gate. A tenant lookup error keeps the row
+		// (never cancel on a transient failure).
+		expired := false
+		if err := checkTenantNotExpired(ctx, s.st, row.TenantID); err != nil {
+			var expErr *TenantExpiredError
+			if errors.As(err, &expErr) {
+				expired = true
+			} else {
+				continue
+			}
+		}
+		if !expired && s.scheduleCreatorStillGranted(ctx, row) {
 			continue
 		}
 		tctx := WithTenant(ctx, row.TenantID, false)
@@ -210,7 +224,65 @@ func (s *ScheduleService) CancelSchedulesOutsideCreatorGrant(ctx context.Context
 		s.broadcastSchedule(t, row.DeviceID, "cancel", row.ChatJID)
 		cancelled++
 	}
+	// F-9: ownership rows only cover Lite-created schedules. An
+	// unowned schedule (created on the GOWA surface before Lite
+	// owned the device) on an expired tenant's embedded device
+	// must not fire either, so sweep the expired tenants' devices
+	// directly and cancel everything still active or paused.
+	cancelled += s.cancelExpiredTenantDeviceSchedules(ctx)
 	return cancelled, nil
+}
+
+// cancelExpiredTenantDeviceSchedules cancels every active/paused
+// schedule on every embedded device of every expired tenant
+// (F-9). One device's failure never stops the sweep; the next
+// round retries. Remote-gateway schedules always carry a Lite
+// ownership row (created through Lite), so the ownership loop
+// above covers them.
+func (s *ScheduleService) cancelExpiredTenantDeviceSchedules(ctx context.Context) int {
+	tenants, err := s.st.ListTenants(ctx)
+	if err != nil {
+		return 0
+	}
+	cancelled := 0
+	for _, tenant := range tenants {
+		if tenant.ExpiresAt == nil || !time.Now().After(*tenant.ExpiresAt) {
+			continue
+		}
+		mappings, err := s.st.ListDevicesByTenant(ctx, tenant.ID)
+		if err != nil {
+			continue
+		}
+		for _, mapping := range mappings {
+			tctx := WithTenant(ctx, tenant.ID, false)
+			t, err := s.resolveTarget(tctx, mapping.DeviceID, "")
+			if err != nil {
+				continue
+			}
+			for _, status := range []string{"active", "paused"} {
+				for {
+					list, err := t.backend.List(ctx, t.backendDeviceID,
+						domainSend.ScheduleFilter{Status: status, Limit: 100})
+					if err != nil || len(list.Data) == 0 {
+						break
+					}
+					progress := false
+					for _, item := range list.Data {
+						if err := t.backend.Cancel(ctx, t.backendDeviceID, item.ID); err != nil {
+							continue
+						}
+						_ = s.st.DeleteScheduleOwnership(ctx, tenant.ID, item.ID, t.connectionID)
+						progress = true
+						cancelled++
+					}
+					if !progress {
+						break // backend refusing: retry next sweep, never spin
+					}
+				}
+			}
+		}
+	}
+	return cancelled
 }
 
 // scheduleDefinitivelyNotFound reports whether a backend Get error
@@ -1035,6 +1107,11 @@ func (s *ScheduleService) ChatScheduleAction(ctx context.Context, user *store.Se
 
 func (s *ScheduleService) createSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID string, input CreateScheduleInput, media *MediaScheduleUpload, chatJID string) (domainSend.GenericResponse, error) {
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err == nil {
+		// F-9: no new schedule for an expired tenant (the owning
+		// tenant, so a super-admin cannot arm one either).
+		err = checkTenantNotExpired(ctx, s.st, s.ownershipTenant(ctx, t, deviceID))
+	}
 	if err != nil {
 		return domainSend.GenericResponse{}, err
 	}
@@ -1078,6 +1155,9 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 
 func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID, scheduleID, scheduledAt, message, chatJID string) (domainSend.GenericResponse, error) {
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
+	if err == nil {
+		err = checkTenantNotExpired(ctx, s.st, s.ownershipTenant(ctx, t, deviceID)) // F-9
+	}
 	if err != nil {
 		return domainSend.GenericResponse{}, err
 	}
@@ -1194,6 +1274,14 @@ func (s *ScheduleService) scheduleAction(ctx context.Context, user *store.Sessio
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
 	if err != nil {
 		return err
+	}
+	// F-9: resume re-arms a send (an overdue once-job fires at
+	// once), so it refuses for an expired tenant; pause/cancel
+	// stay available — stopping must always be possible.
+	if action == "resume" {
+		if err := checkTenantNotExpired(ctx, s.st, s.ownershipTenant(ctx, t, deviceID)); err != nil {
+			return err
+		}
 	}
 	// Grant before the deleted-chat/manage checks: pause, resume
 	// (resuming an overdue once-job fires it immediately) and

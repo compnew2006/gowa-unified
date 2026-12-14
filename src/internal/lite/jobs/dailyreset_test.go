@@ -110,3 +110,44 @@ func TestDailyResetJobStartStop(t *testing.T) {
 	stop()
 	stop() // idempotent
 }
+
+// F-9 full stop: an expired tenant's daily reset does not run —
+// chats stay assigned, nothing broadcasts.
+func TestDailyResetJobSkipsExpiredTenant(t *testing.T) {
+	st, ids := openDedupStore(t, "DR Expired Co")
+	ctx := context.Background()
+	tenantID := ids[0]
+	dev := "1111111111@s.whatsapp.net"
+	riyadh, err := time.LoadLocation("Asia/Riyadh")
+	require.NoError(t, err)
+
+	user, err := st.CreateUser(ctx, &store.User{
+		TenantID: &tenantID, Username: "dr-exp-agent", DisplayName: "DR Agent",
+		Role: "agent", PasswordHash: "x", IsActive: true,
+	})
+	require.NoError(t, err)
+	_, err = st.ExecForTest(ctx, `
+INSERT INTO chat_assignments (tenant_id, connection_id, device_id, chat_jid, status, assigned_user_id, updated_at)
+VALUES (?, '', ?, '3333333333@s.whatsapp.net', 'open', ?, 1700000000)`, tenantID, dev, user.ID)
+	require.NoError(t, err)
+	_, err = st.UpdateDailyResetSettings(ctx, tenantID, "", dev, true, 2, "Asia/Riyadh",
+		time.Date(2026, 12, 13, 1, 0, 0, 0, riyadh))
+	require.NoError(t, err)
+
+	// Expire the tenant before the tick.
+	tenant, err := st.GetTenant(ctx, tenantID)
+	require.NoError(t, err)
+	past := time.Date(2026, 12, 13, 12, 0, 0, 0, riyadh)
+	tenant.ExpiresAt = &past
+	require.NoError(t, st.UpdateTenant(ctx, tenant))
+
+	var broadcasts []string
+	job := jobs.NewDailyResetJob(st, func(tid string, result *store.DailyResetResult) {
+		broadcasts = append(broadcasts, tid)
+	})
+	require.Empty(t, job.Tick(ctx, time.Date(2026, 12, 14, 3, 0, 0, 0, riyadh)))
+	require.Empty(t, broadcasts)
+	a, err := st.GetChatAssignment(ctx, tenantID, "", dev, "3333333333@s.whatsapp.net")
+	require.NoError(t, err)
+	require.Equal(t, "open", a.Status, "expired tenant: no reset")
+}

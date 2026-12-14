@@ -80,9 +80,48 @@ type TenantExpiredError struct {
 }
 
 func (e *TenantExpiredError) Error() string {
-	return fmt.Sprintf("lite service: tenant %s expired on %s (TENANT_EXPIRED): "+
+	// F-9: never render the raw tenant UUID — this message reaches
+	// the login/expiry screen verbatim. The UI translates by the
+	// TENANT_EXPIRED code; the date is the only detail it needs.
+	return fmt.Sprintf("lite service: subscription expired on %s (TENANT_EXPIRED): "+
 		"access is blocked until the plan is renewed — contact the administrator to renew",
-		e.TenantID, e.ExpiresAt.Format("2006-01-02"))
+		e.ExpiresAt.Format("2006-01-02"))
+}
+
+// checkTenantNotExpired is the F-9 full-stop gate shared by every
+// background/operational path (system sends, schedules, away
+// replies, rating prompts, inbound media download, daily reset):
+// an expired tenant's operations stop, not just its login. It
+// returns *TenantExpiredError when the tenant's expires_at has
+// passed, nil when the tenant is live (or has no expiry), and the
+// store error otherwise — callers decide fail-open vs fail-closed
+// per path (sends fail closed; the media guard keeps its
+// documented fail-open on lookup errors).
+func checkTenantNotExpired(ctx context.Context, st *store.Store, tenantID string) error {
+	if tenantID == "" {
+		return nil // platform scope: no tenant to expire
+	}
+	tenant, err := st.GetTenant(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if tenant.ExpiresAt != nil && time.Now().After(*tenant.ExpiresAt) {
+		return &TenantExpiredError{TenantID: tenant.ID, ExpiresAt: *tenant.ExpiresAt}
+	}
+	return nil
+}
+
+// TenantExpiresAt returns a tenant's expiry (nil = never expires),
+// for the expiry countdown the UI shows before the stop (F-9).
+func (s *TenantService) TenantExpiresAt(ctx context.Context, tenantID string) (*time.Time, error) {
+	if tenantID == "" {
+		return nil, nil
+	}
+	tenant, err := s.store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	return tenant.ExpiresAt, nil
 }
 
 // Unwrap lets errors.Is(err, ErrTenantExpired) work.
@@ -315,6 +354,7 @@ func (s *TenantService) CheckDiskQuota(ctx context.Context, tenantID string, byt
 }
 
 // GuardMediaDownload is the Lite decision behind GOWA's media-download
+// guard hook (F-9: expired tenant → skip; spec D22 disk quota below).
 // guard hook (spec D22/R-S3, D30 exception): cmd/rest.go registers it
 // with pkg/utils, which consults it before any download bytes are
 // written. The tenant is resolved from the receiving device and only
@@ -336,6 +376,18 @@ func (s *TenantService) GuardMediaDownload(ctx context.Context, deviceID string,
 	}
 	if err != nil {
 		log.Printf("lite disk quota: device %s tenant lookup failed, allowing download: %v", deviceID, err)
+		return nil
+	}
+	// F-9 full stop: an expired tenant downloads no inbound media.
+	// An authoritative expiry refuses; a lookup error keeps the
+	// guard's fail-open contract (logged, download allowed).
+	if err := checkTenantNotExpired(ctx, s.store, tenantID); err != nil {
+		var expErr *TenantExpiredError
+		if errors.As(err, &expErr) {
+			log.Printf("lite expiry: skipping %d-byte download for expired tenant (device %s)", sizeBytes, deviceID)
+			return expErr
+		}
+		log.Printf("lite expiry: tenant check for device %s failed, allowing download: %v", deviceID, err)
 		return nil
 	}
 	err = s.CheckDiskQuota(ctx, tenantID, sizeBytes)
@@ -375,14 +427,7 @@ func (s *TenantService) RecordMediaDownload(ctx context.Context, deviceID, path 
 // must exist and must not be expired (spec D18/R-T6). It never deletes
 // anything — an expired tenant's data stays until renewed.
 func (s *TenantService) ValidateTenantSession(ctx context.Context, tenantID string) error {
-	tenant, err := s.store.GetTenant(ctx, tenantID)
-	if err != nil {
-		return err
-	}
-	if tenant.ExpiresAt != nil && time.Now().After(*tenant.ExpiresAt) {
-		return &TenantExpiredError{TenantID: tenant.ID, ExpiresAt: *tenant.ExpiresAt}
-	}
-	return nil
+	return checkTenantNotExpired(ctx, s.store, tenantID)
 }
 
 // ValidateUserSession validates the tenant of the user owning a session

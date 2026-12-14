@@ -118,8 +118,11 @@ func writeError(c fiber.Ctx, err error) error {
 			"code": gwErr.Code, "message": gwErr.Msg,
 		})
 	case errors.As(err, &expErr):
+		// F-9: expires_at lets the UI render the translated expiry
+		// screen with the date; the message carries no tenant UUID.
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"code": "TENANT_EXPIRED", "message": expErr.Error(),
+			"expires_at": formatTime(expErr.ExpiresAt),
 		})
 	case errors.Is(err, service.ErrNoPlan):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
