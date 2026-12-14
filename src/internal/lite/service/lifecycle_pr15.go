@@ -129,6 +129,19 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 	}
 	sentAt := time.Now()
 	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt)
+	if errors.Is(err, ErrSendOutcomeUnknown) {
+		// Unconfirmed outcome: the prompt may already have gone
+		// out, so it must never be re-queued for an automatic
+		// resend (that would double-prompt the customer). Mark it
+		// pending with no message id — rating capture matches on
+		// chat + window, not the prompt id — and let the window
+		// expire if no reply comes.
+		log.Printf("[close-rating] prompt for closed event %d outcome unknown; not resending", closedEventID)
+		if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, "", sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
+			log.Printf("[close-rating] mark rating %d sent (unknown outcome) failed: %v", closedEventID, err)
+		}
+		return
+	}
 	if err != nil {
 		failClaimed()
 		return
@@ -214,42 +227,53 @@ func (s *LifecycleService) resumeAllTenants(ctx context.Context) {
 // EnforceInboxPolicyBeforeSend enforces the inbox policy on a send
 // (Lite enforceInboxPolicyBeforeSend, called from
 // sendTextMessage/sendMediaMessage before the gateway call). Groups
-// are exempt (Lite returns the default assignment). It returns nil
-// when the send may proceed, or a *PolicyError when it must not —
-// and, as a side effect, auto-claims / reopens the chat when the
-// policy says so (broadcasting the lifecycle event, like Lite).
+// are exempt from the inbox policy (Lite returns the default
+// assignment) but NOT from the device grant. It returns nil when
+// the send may proceed, or a *PolicyError when it must not — and,
+// as a side effect, auto-claims / reopens the chat when the policy
+// says so (broadcasting the lifecycle event, like Lite).
+//
+// Grant parity PR-B: this is the single gate every user send runs
+// (text/media/reaction/revoke/edit/forward, via EnforceSendPolicy),
+// so the device grant is asserted here — tenancy resolves first
+// (cross-tenant → 404), then assertDeviceGrant (in-tenant but
+// ungranted → 403 DEVICE_FORBIDDEN, nil actor fails closed, no
+// supervisor bypass). A restricted send is refused outright; it is
+// no longer merely left unclaimed. The check runs before any
+// idempotency claim in SendService, so a refused send leaves no
+// idempotency row behind.
 func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) error {
-	// Groups/channels/status skip enforcement entirely (Lite's
-	// isGroupJid early return).
-	lowerJID := strings.ToLower(strings.TrimSpace(chatJID))
-	if strings.HasSuffix(lowerJID, "@g.us") || strings.HasSuffix(lowerJID, "@newsletter") || lowerJID == "status@broadcast" {
-		return nil
-	}
 	tenantID, err := s.tenantForLifecycle(ctx)
 	if err != nil {
 		return err
 	}
-	deviceID, chatJID, err = normalizeLifecycleTarget(deviceID, chatJID)
-	if err != nil {
-		return err
+	deviceID = strings.TrimSpace(deviceID)
+	chatJID = normalizeWhatsAppJID(strings.TrimSpace(chatJID))
+	if deviceID == "" || chatJID == "" {
+		return &ValidationError{Msg: "device id and chat id are required"}
 	}
 	target, err := s.resolveLifecycleDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return err
+	}
+	// Groups/channels/status skip the inbox policy (Lite's
+	// isGroupJid early return) — after the grant check above.
+	lowerJID := strings.ToLower(chatJID)
+	if strings.HasSuffix(lowerJID, "@g.us") || strings.HasSuffix(lowerJID, "@newsletter") || lowerJID == "status@broadcast" {
+		return nil
+	}
 	policy, err := readInboxPolicy(ctx, s.st, tenantID)
 	if err != nil {
 		return err
 	}
 	supervisor := hasSupervisorView(user)
-	// Auto-claim / reopen-claim honour the per-user account
-	// restriction like ClaimChat: a restricted sender is not
-	// claimed onto an account outside their allow-list (the chat
-	// stays/reopens to pending; the send itself is still governed
-	// by the policy below).
-	canAssign := HasPermission(user, "chats:assign") &&
-		deviceGrantAllows(user, connID, storageID)
+	// The grant was asserted above, so auto-claim / reopen-claim
+	// only need the assign permission.
+	canAssign := HasPermission(user, "chats:assign")
 	canClose := HasPermission(user, "chats:close")
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()

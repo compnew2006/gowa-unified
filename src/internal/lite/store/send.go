@@ -19,13 +19,18 @@ import (
 // Timestamps here are unix MILLISECONDS (Lite's ms convention in these
 // two tables; migration 005).
 
-// IdempotencyPendingStaleAfter is how long a 'pending' claim may sit
-// before a crashed process's key may be reclaimed (Lite
-// IDEMPOTENCY_PENDING_STALE_MS = 5 minutes).
+// IdempotencyPendingStaleAfter is how long a 'pending' claim may
+// sit before it is treated as abandoned mid-send (Lite
+// IDEMPOTENCY_PENDING_STALE_MS = 5 minutes). An abandoned claim's
+// outcome is unconfirmed — the process may have crashed after the
+// gateway accepted the send — so it becomes 'unknown' (terminal,
+// never auto-resent), not a reclaimable fresh attempt.
 const IdempotencyPendingStaleAfter = 5 * time.Minute
 
 // IdempotencyResultTTL is how long a completed result is replayable
-// (Lite IDEMPOTENCY_RESULT_TTL_MS = 24 hours).
+// (Lite IDEMPOTENCY_RESULT_TTL_MS = 24 hours). 'unknown' rows are
+// exempt from expiry: an unconfirmed outcome stays blocked until
+// reconciled (ResolveUnknownIdempotencyKey), however old it is.
 const IdempotencyResultTTL = 24 * time.Hour
 
 // GatewayEventRetention is how long a claimed fingerprint is kept
@@ -116,8 +121,10 @@ FROM sent_message_idempotency WHERE tenant_id = ? AND idempotency_key = ?`,
 			outcome = ClaimConflict
 			return nil
 		}
-		// An expired result is a fresh attempt (the 24h TTL lapsed).
-		if expiresAt <= nowMs && status != "pending" {
+		// An expired result is a fresh attempt (the 24h TTL
+		// lapsed) — except 'unknown': an unconfirmed outcome is
+		// never auto-resent, even after the TTL, until reconciled.
+		if expiresAt <= nowMs && status != "pending" && status != "unknown" {
 			if err := s.reclaimIdempotencyTx(ctx, tx, tenantID, key, nowMs); err != nil {
 				return err
 			}
@@ -127,11 +134,21 @@ FROM sent_message_idempotency WHERE tenant_id = ? AND idempotency_key = ?`,
 		switch status {
 		case "pending":
 			if createdAt <= now.Add(-IdempotencyPendingStaleAfter).UnixMilli() {
-				// Stale pending (crashed process): reclaim for a new attempt.
-				if err := s.reclaimIdempotencyTx(ctx, tx, tenantID, key, nowMs); err != nil {
+				// Stale pending: the claiming process died (or hung)
+				// mid-send. Whether the gateway accepted the send is
+				// unconfirmed, so the claim becomes 'unknown' and
+				// replays as such — never a blind resend. Reconcile
+				// via ResolveUnknownIdempotencyKey once the chat
+				// history shows whether the message went out.
+				if _, err := tx.ExecContext(ctx, `
+UPDATE sent_message_idempotency
+SET status = 'unknown', result_json = '{"message_id":"","status":"unknown"}', updated_at = ?
+WHERE tenant_id = ? AND idempotency_key = ? AND status = 'pending'`,
+					nowMs, tenantID, key); err != nil {
 					return err
 				}
-				outcome = ClaimClaimed
+				result = &IdempotencyResult{Status: "unknown"}
+				outcome = ClaimReplay
 				return nil
 			}
 			outcome = ClaimInProgress
@@ -193,18 +210,61 @@ WHERE tenant_id = ? AND idempotency_key = ? AND status = 'pending'`,
 	return err
 }
 
+// ResolveUnknownIdempotencyKey is the reconciliation path for an
+// 'unknown' (unconfirmed-outcome) send: after checking the chat
+// history for whether the message actually went out, an operator
+// records the truth — sent=true with the message id found in the
+// history (the key then replays that result), or sent=false when
+// the message provably never arrived (the key becomes 'failed'
+// and may re-attempt). Until this is called the key stays blocked:
+// no automatic retry/resend ever re-arms it. Only an 'unknown' row
+// can be resolved; anything else is ErrNotFound. There is no HTTP
+// route for this yet — it is the documented manual path (see the
+// PR-B notes), deliberately not a client-callable unblock.
+func (s *Store) ResolveUnknownIdempotencyKey(ctx context.Context, tenantID, key string, sent bool, messageID string) error {
+	status := "failed"
+	result := &IdempotencyResult{Status: status}
+	if sent {
+		status = "sent"
+		result = &IdempotencyResult{MessageID: messageID, Status: status}
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	nowMs := time.Now().UTC().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE sent_message_idempotency
+SET status = ?, result_json = ?, updated_at = ?, expires_at = ?
+WHERE tenant_id = ? AND idempotency_key = ? AND status = 'unknown'`,
+		status, string(raw), nowMs, nowMs+IdempotencyResultTTL.Milliseconds(), tenantID, key)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteExpiredIdempotencyKeys purges rows past their TTL (expires_at
-// <= now), whatever their status. A 'pending' row carries the same
-// 24h expires_at as a completed one, and deleting it then cannot
-// break an in-flight send: pending protection already lapses after
-// IdempotencyPendingStaleAfter (5m), when ClaimIdempotencyKey lets a
-// retry reclaim the key — a send still running 24h later lost its
-// claim long before the purge. Keeping expired pending rows instead
-// would leak one row per crashed send forever. Returns the number of
-// rows removed.
+// <= now) — except 'unknown' rows, whose unconfirmed outcome stays
+// blocked until reconciled (ResolveUnknownIdempotencyKey); purging
+// one would silently re-arm the key for an auto-resend. A 'pending'
+// row carries the same 24h expires_at as a completed one, and
+// deleting it then cannot break an in-flight send: pending
+// protection already lapses after IdempotencyPendingStaleAfter
+// (5m), when ClaimIdempotencyKey turns the claim 'unknown' — a send
+// still running 24h later lost its claim long before the purge.
+// Keeping expired pending rows instead would leak one row per
+// crashed send forever. Returns the number of rows removed.
 func (s *Store) DeleteExpiredIdempotencyKeys(ctx context.Context, tenantID string, now time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
-DELETE FROM sent_message_idempotency WHERE tenant_id = ? AND expires_at <= ?`,
+DELETE FROM sent_message_idempotency WHERE tenant_id = ? AND expires_at <= ? AND status != 'unknown'`,
 		tenantID, now.UnixMilli())
 	if err != nil {
 		return 0, err

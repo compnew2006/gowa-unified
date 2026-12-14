@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -121,7 +122,121 @@ type ScheduleService struct {
 // NewScheduleService builds the service. scheduler is the embedded
 // backend (jobs.Scheduler); hub may be nil (no WS broadcast).
 func NewScheduleService(st *store.Store, devices *DeviceService, scheduler ScheduleBackend, hub ws.Broadcaster) *ScheduleService {
-	return &ScheduleService{st: st, devices: devices, scheduler: scheduler, hub: hub}
+	svc := &ScheduleService{st: st, devices: devices, scheduler: scheduler, hub: hub}
+	svc.startGrantSweep()
+	return svc
+}
+
+// scheduleGrantSweepInterval bounds how long a schedule whose
+// creator lost the device grant may still fire: the sweep cancels
+// it within one interval of the revocation (see
+// CancelSchedulesOutsideCreatorGrant).
+const scheduleGrantSweepInterval = 15 * time.Second
+
+// startGrantSweep runs the fire-guard sweep for the process
+// lifetime. It starts in the constructor because the production
+// wiring (GOWA-owned cmd/rest.go, D30) constructs this service
+// exactly once and offers no lite-owned start hook for schedules;
+// a second lite-owned trigger would need a rest.go exception.
+// Tests construct services against temp stores — the sweep is
+// fail-silent there (a closed store just errors the query).
+func (s *ScheduleService) startGrantSweep() {
+	if s.st == nil || s.devices == nil || s.scheduler == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(scheduleGrantSweepInterval)
+		defer ticker.Stop()
+		for {
+			if n, err := s.CancelSchedulesOutsideCreatorGrant(context.Background()); err == nil && n > 0 {
+				log.Printf("[schedules] grant sweep cancelled %d schedule(s) outside creator grant", n)
+			}
+			<-ticker.C
+		}
+	}()
+}
+
+// CancelSchedulesOutsideCreatorGrant is the schedule fire guard
+// (grant parity PR-B): a schedule created while its creator held
+// the device grant must not fire after that grant is revoked (or
+// the creator is deactivated/deleted). The durable worker is
+// GOWA's and offers no lite hook at fire time (D30), so lite
+// cancels such schedules ahead of firing: every ownership row is
+// re-checked against its creator's CURRENT grant on the resolved
+// (connection, device) pair, and a schedule outside it is
+// cancelled on its backend and its ownership row dropped.
+// Schedules with no ownership row cannot be attributed to a
+// creator and are left alone (admin-only, as before). Returns how
+// many schedules were cancelled. One row's failure never stops
+// the sweep; the row is retried next round.
+func (s *ScheduleService) CancelSchedulesOutsideCreatorGrant(ctx context.Context) (int, error) {
+	rows, err := s.st.ListAllScheduleOwnership(ctx)
+	if err != nil {
+		return 0, err
+	}
+	cancelled := 0
+	for _, row := range rows {
+		if s.scheduleCreatorStillGranted(ctx, row) {
+			continue
+		}
+		tctx := WithTenant(ctx, row.TenantID, false)
+		t, err := s.resolveTarget(tctx, row.DeviceID, row.ConnectionID)
+		if err != nil {
+			// Device gone/unresolvable in its tenant: nothing can
+			// fire from lite's side; keep the row for a later round
+			// (a transient gateway resolution failure must not
+			// silently drop the guard).
+			continue
+		}
+		if err := t.backend.Cancel(ctx, t.backendDeviceID, row.ScheduleID); err != nil {
+			// Already terminal/gone on the backend: drop the row so
+			// the sweep does not retry it forever. Any other error
+			// keeps the row for the next round.
+			if cur, gerr := t.backend.Get(ctx, t.backendDeviceID, row.ScheduleID); gerr != nil || cur == nil ||
+				cur.Status == "cancelled" || cur.Status == "completed" || cur.Status == "failed" {
+				_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+			}
+			continue
+		}
+		_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+		s.broadcastSchedule(t, row.DeviceID, "cancel", row.ChatJID)
+		cancelled++
+	}
+	return cancelled, nil
+}
+
+// scheduleCreatorStillGranted reports whether the schedule's
+// creator may still use its device: the creator must exist, be
+// active, belong to the row's tenant (or be the super-admin), and
+// hold a grant covering the resolved pair. Resolution failure
+// counts as granted (fail-safe: never cancel on a transient
+// lookup error — the next sweep re-checks).
+func (s *ScheduleService) scheduleCreatorStillGranted(ctx context.Context, row store.ScheduleOwnershipRow) bool {
+	creator, err := s.st.GetUserByID(ctx, row.CreatedByUserID)
+	if err != nil {
+		// Deleted creator: no one is authorized for this schedule
+		// any more. A transient lookup error fails safe (keep).
+		return !errors.Is(err, store.ErrNotFound)
+	}
+	if !creator.IsActive {
+		return false
+	}
+	if creator.TenantID != nil && *creator.TenantID != row.TenantID {
+		return false
+	}
+	su, err := s.st.SessionUserForUser(ctx, creator)
+	if err != nil {
+		return true
+	}
+	if len(su.AllowedDevicePairs) == 0 {
+		return true // unrestricted: no resolution needed
+	}
+	tctx := WithTenant(ctx, row.TenantID, false)
+	t, err := s.resolveTarget(tctx, row.DeviceID, row.ConnectionID)
+	if err != nil {
+		return true
+	}
+	return deviceGrantAllows(su, t.target.ConnectionID, t.target.StorageID)
 }
 
 // --- Lite input validation (schedule-service.ts) ---
@@ -340,6 +455,16 @@ func (s *ScheduleService) resolveTarget(ctx context.Context, deviceID, connectio
 	return t, nil
 }
 
+// assertGrant binds the device grant on one resolved schedule
+// target (grant parity PR-B): tenancy already resolved in
+// resolveTarget (cross-tenant → 404), then the grant — empty
+// allow-list unrestricted, scoped grant exact (connection, device),
+// bare grant the device on any connection, nil actor fails closed,
+// no supervisor bypass (assertDeviceGrant semantics).
+func (s *ScheduleService) assertGrant(user *store.SessionUser, t *scheduleTarget) error {
+	return assertDeviceGrant(user, t.target.ConnectionID, t.target.StorageID)
+}
+
 // ownershipTenant is the tenant an ownership row is stamped with: the
 // caller's tenant, or — for the platform super-admin, who has none —
 // the device's owning tenant. "" means "do not record" (fail closed).
@@ -516,6 +641,9 @@ func (s *ScheduleService) ListDeviceSchedules(ctx context.Context, user *store.S
 	if err != nil {
 		return ScheduleList{}, err
 	}
+	if err := s.assertGrant(user, t); err != nil {
+		return ScheduleList{}, err
+	}
 	if filter.Status == "all" {
 		filter.Status = ""
 	}
@@ -604,6 +732,11 @@ func (s *ScheduleService) checkChatNotDeleted(ctx context.Context, t *scheduleTa
 func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID, status string, scanAll bool) (ScheduleList, error) {
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
 	if err != nil {
+		return ScheduleList{}, err
+	}
+	// Grant before content redaction: an ungranted device is 403
+	// DEVICE_FORBIDDEN, never the redacted empty list (PR-A rule).
+	if err := s.assertGrant(user, t); err != nil {
 		return ScheduleList{}, err
 	}
 	// PR12: a caller without chat-content access gets an empty list
@@ -700,6 +833,11 @@ func (s *ScheduleService) scanChatSchedules(ctx context.Context, user *store.Ses
 		if err != nil {
 			continue
 		}
+		// Grant parity: the all-devices scan never surfaces
+		// schedules from a device outside the caller's grant.
+		if err := s.assertGrant(user, dt); err != nil {
+			continue
+		}
 		list, err := dt.backend.List(ctx, dt.backendDeviceID, domainSend.ScheduleFilter{Status: status, Search: searchKey, Limit: 100})
 		if err != nil {
 			continue
@@ -790,6 +928,9 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 	if err != nil {
 		return domainSend.GenericResponse{}, err
 	}
+	if err := s.assertGrant(user, t); err != nil {
+		return domainSend.GenericResponse{}, err
+	}
 	opts, err := validateScheduleInput(input, media != nil, time.Now().UTC())
 	if err != nil {
 		return domainSend.GenericResponse{}, err
@@ -828,6 +969,9 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.SessionUser, deviceID, connectionID, scheduleID, scheduledAt, message, chatJID string) (domainSend.GenericResponse, error) {
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
 	if err != nil {
+		return domainSend.GenericResponse{}, err
+	}
+	if err := s.assertGrant(user, t); err != nil {
 		return domainSend.GenericResponse{}, err
 	}
 	// PR12: a reschedule for a deleted chat 404s (the brief extends
@@ -939,6 +1083,12 @@ func (s *ScheduleService) scheduleAction(ctx context.Context, user *store.Sessio
 	}
 	t, err := s.resolveTarget(ctx, deviceID, connectionID)
 	if err != nil {
+		return err
+	}
+	// Grant before the deleted-chat/manage checks: pause, resume
+	// (resuming an overdue once-job fires it immediately) and
+	// cancel all bind the grant.
+	if err := s.assertGrant(user, t); err != nil {
 		return err
 	}
 	// PR12: a schedule action on a deleted chat 404s before the

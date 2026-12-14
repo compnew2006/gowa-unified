@@ -12,8 +12,10 @@ import (
 // (device allow-list) the same way AssignChat's target check does:
 // a restricted agent may only claim chats on accounts granted to
 // them. An empty allow-list is unrestricted. ClaimChat refuses
-// (ErrForbidden); reopen/auto-claim simply do not claim, leaving
-// the chat pending.
+// (ErrForbidden); reopen assign-to-self simply does not claim,
+// leaving the chat pending. Grant parity PR-B: the send path now
+// refuses a restricted send outright (ErrDeviceForbidden) instead
+// of sending unclaimed.
 
 const lifeDevOther = "9999999999@s.whatsapp.net"
 
@@ -84,9 +86,11 @@ func TestSendPolicyClaimRespectsAccountGrant(t *testing.T) {
 	svc := env.svc
 	restricted := restrictedAgent(t, env, env.tenantA.ID, "policy-restricted", lifeDevOther)
 
-	// Pending + auto_claim (default policy): a restricted sender is
-	// not auto-claimed; the chat stays pending and the send proceeds.
-	require.NoError(t, svc.EnforceInboxPolicyBeforeSend(env.ctxA, restricted, lifeDevA, lifeChat1, ""))
+	// Pending + auto_claim (default policy): grant parity PR-B —
+	// a restricted sender is refused outright (403
+	// DEVICE_FORBIDDEN); the chat stays pending and unclaimed.
+	err := svc.EnforceInboxPolicyBeforeSend(env.ctxA, restricted, lifeDevA, lifeChat1, "")
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	state, err := svc.GetLifecycle(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
 	require.NoError(t, err)
 	require.Equal(t, "pending", state.Assignment.Status)
@@ -100,16 +104,17 @@ func TestSendPolicyClaimRespectsAccountGrant(t *testing.T) {
 	require.Equal(t, "open", state.Assignment.Status)
 	require.Equal(t, granted.User.ID, *state.Assignment.AssignedUserID)
 
-	// Closed + reopen_and_claim: a restricted sender reopens the
-	// chat to pending instead of claiming it; the send proceeds.
+	// Closed + reopen_and_claim: a restricted sender is refused
+	// before any reopen — the chat stays closed.
 	require.NoError(t, env.st.SetSetting(env.ctxA, env.tenantA.ID, "inbox_policy",
 		`{"unassigned_reply_policy":"auto_claim","closed_reply_policy":"reopen_and_claim"}`))
 	_, err = svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
-	require.NoError(t, svc.EnforceInboxPolicyBeforeSend(env.ctxA, restricted, lifeDevA, lifeChat2, ""))
+	err = svc.EnforceInboxPolicyBeforeSend(env.ctxA, restricted, lifeDevA, lifeChat2, "")
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	state, err = svc.GetLifecycle(env.ctxA, env.adminA, lifeDevA, lifeChat2, "")
 	require.NoError(t, err)
-	require.Equal(t, "pending", state.Assignment.Status)
+	require.Equal(t, "closed", state.Assignment.Status)
 	require.Nil(t, state.Assignment.AssignedUserID)
 
 	// A granted sender on a closed chat reopens and claims it.

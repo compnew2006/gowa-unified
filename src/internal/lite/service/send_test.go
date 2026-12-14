@@ -14,6 +14,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/require"
 )
 
@@ -162,6 +163,7 @@ func (f *fakeChatter) RequestChatHistory(_ context.Context, req domainChat.Reque
 }
 
 type sendEnv struct {
+	ienv        *inboxEnv
 	st          *store.Store
 	devices     *service.DeviceService
 	inbox       *service.InboxService
@@ -187,6 +189,7 @@ func newSendEnv(t *testing.T) *sendEnv {
 	messenger := &fakeMessenger{}
 	chatter := &fakeChatter{}
 	env := &sendEnv{
+		ienv: ienv,
 		st: ienv.st, devices: ienv.devices, inbox: ienv.svc,
 		sender: sender, messenger: messenger, chatter: chatter,
 		ctxA: ienv.ctxA, ctxB: ienv.ctxB,
@@ -300,7 +303,10 @@ func TestSendTextTimeoutIsUnknownNotResent(t *testing.T) {
 
 func TestSendTextFailedMayRetry(t *testing.T) {
 	env := newSendEnv(t)
-	env.sender.err = errors.New("gateway exploded")
+	// A definitive rejection (validation) is 'failed' and may
+	// re-attempt. An ambiguous error is 'unknown' instead — see
+	// TestSendAmbiguousErrorIsUnknownNotResent.
+	env.sender.err = pkgError.ValidationError("invalid phone")
 
 	_, err := env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "hello", "", "key-f")
 	require.Error(t, err)
