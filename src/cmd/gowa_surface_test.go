@@ -90,6 +90,15 @@ func buildLiteAppForSurfaceTest(t *testing.T, surfaceEnv string) *fiber.App {
 
 	app, err := buildApp(t.Context(), services{}, withLite())
 	require.NoError(t, err)
+	// The Lite boot backup job writes into the DB's directory on a
+	// startup timer; stop it (Stop waits out a running tick) before
+	// t.TempDir removal, or RemoveAll races the backup file and the
+	// test fails in cleanup. Registered after the TempDir calls
+	// above, so LIFO cleanup runs this first. stopLite is not used:
+	// it is once-only process state shared with other tests.
+	if stop := liteBackupStop; stop != nil {
+		t.Cleanup(stop)
+	}
 	return app
 }
 
