@@ -19,14 +19,19 @@
 //   - every event is tenant-scoped: a client only ever receives events
 //     for its own tenant. The platform super-admin owns no tenant's
 //     devices and receives no tenant events.
-//   - content-bearing frames (audit L-31) are additionally filtered
-//     per recipient through ContentFilter: a plain agent receives a
-//     redacted frame (content fields emptied, metadata kept, so list
-//     refresh/unread still work) for chats that are unassigned,
-//     assigned to someone else, or closed — the same rule the chat
-//     list snippet and the messages endpoint apply. A hub with no
-//     filter wired redacts content frames for everyone (fail closed,
-//     like PresenceChecker).
+//   - every broadcast frame is additionally filtered per recipient
+//     through ContentFilter. Grant parity (full filtering): an event
+//     from a device outside the recipient's device grant is dropped
+//     for that recipient entirely — metadata frames included, never
+//     merely redacted. Content-bearing frames (audit L-31) that pass
+//     the grant are then redacted per recipient: a plain agent
+//     receives a redacted frame (content fields emptied, metadata
+//     kept, so list refresh/unread still work) for chats that are
+//     unassigned, assigned to someone else, or closed — the same
+//     rule the chat list snippet and the messages endpoint apply. A
+//     hub with no filter wired redacts content frames for everyone
+//     and drops every frame for grant-restricted recipients (fail
+//     closed, like PresenceChecker).
 //   - the session behind the ticket is revalidated for the life of
 //     the socket (audit L-11): the ticket consumer returns a
 //     SessionCheck closure and the hub re-runs it every
@@ -71,6 +76,13 @@ type WsUser struct {
 	// session rows, so the socket closes within one
 	// RevalidateInterval and the flag is recomputed on reconnect.
 	SupervisorView bool
+	// AllowedDevicePairs is the user's device grant (scoped keys,
+	// "::device" = bare), resolved once at connect by the
+	// UserResolver for the grant-parity broadcast filter. Empty =
+	// unrestricted. Same L-11 staleness bound as SupervisorView: a
+	// device-access change deletes the session rows, so the socket
+	// closes within one RevalidateInterval.
+	AllowedDevicePairs []string
 }
 
 // BridgeConnection is one upstream connection in a BRIDGE_STATUS frame.
@@ -110,15 +122,17 @@ type StatusProvider func(ctx context.Context, user *WsUser) (BridgeStatus, error
 // on the device and allowed to read the chat.
 type PresenceChecker func(ctx context.Context, user *WsUser, connectionID, deviceID, chatJID string) bool
 
-// ContentFilter decides, once per broadcast of a content-bearing
-// frame, which recipients get a replacement (redacted) frame instead
-// of the original (audit L-31). It receives every recipient of the
-// tenant so the assignment lookup happens once per event, not once
-// per recipient. A user id absent from the returned map receives the
-// original frame; a nil map means nobody is filtered. The service
-// layer implements it over the shared chat-content predicate; the
-// hub only knows frame shapes, never the access rule.
-type ContentFilter func(tenantID string, event WsEvent, recipients []*WsUser) map[int64]WsEvent
+// ContentFilter decides, once per broadcast frame, which recipients
+// get a replacement (redacted) frame instead of the original (audit
+// L-31) and which get nothing at all (grant parity: the event's
+// device is outside their device grant). It receives every
+// recipient of the tenant so the assignment lookup happens once per
+// event, not once per recipient. A user id absent from both maps
+// receives the original frame; nil maps mean nobody is filtered.
+// The service layer implements it over the device-grant predicate
+// plus the shared chat-content predicate; the hub only knows frame
+// shapes, never the access rule.
+type ContentFilter func(tenantID string, event WsEvent, recipients []*WsUser) (replacements map[int64]WsEvent, drops map[int64]bool)
 
 // Broadcaster is what services use to fan events out to WS clients.
 type Broadcaster interface {
@@ -172,8 +186,10 @@ type Hub struct {
 	RevalidateInterval time.Duration
 	// PresenceChecker authorizes presence frames; nil denies all.
 	PresenceChecker PresenceChecker
-	// ContentFilter redacts content-bearing frames per recipient
-	// (L-31); nil redacts them for every recipient (fail closed).
+	// ContentFilter drops ungranted-device frames and redacts
+	// content-bearing frames per recipient (grant parity + L-31);
+	// nil drops for grant-restricted recipients and redacts content
+	// for every recipient (fail closed).
 	ContentFilter ContentFilter
 
 	mu       sync.Mutex
@@ -578,9 +594,13 @@ func blankNoteField(ev any) any {
 // Broadcast delivers an event to every connected client of the owning
 // tenant. MESSAGE_REACTION bypasses the batch queue (Lite: reactions
 // are latency-sensitive); other events accumulate for the flush.
-// Content-bearing frames pass the L-31 ContentFilter once for the
-// whole recipient set; with no filter wired they are redacted for
-// everyone (fail closed).
+// Every frame passes the ContentFilter once for the whole recipient
+// set: grant parity drops ungranted-device events per recipient
+// (metadata frames included), L-31 redacts content per recipient.
+// With no filter wired, content is redacted for everyone and every
+// frame is dropped for grant-restricted recipients — the hub cannot
+// evaluate a grant it was never given the predicate for (fail
+// closed).
 func (h *Hub) Broadcast(tenantID string, event WsEvent) {
 	h.mu.Lock()
 	targets := make([]*client, 0, len(h.clients))
@@ -591,22 +611,34 @@ func (h *Hub) Broadcast(tenantID string, event WsEvent) {
 	}
 	h.mu.Unlock()
 	var replacements map[int64]WsEvent
-	if IsContentEvent(event.Code) && len(targets) > 0 {
+	var drops map[int64]bool
+	if len(targets) > 0 {
 		if h.ContentFilter == nil {
-			redacted := RedactContentEvent(event, "pending")
-			replacements = make(map[int64]WsEvent, len(targets))
+			drops = make(map[int64]bool, len(targets))
 			for _, cl := range targets {
-				replacements[cl.user.ID] = redacted
+				if len(cl.user.AllowedDevicePairs) > 0 {
+					drops[cl.user.ID] = true
+				}
+			}
+			if IsContentEvent(event.Code) {
+				redacted := RedactContentEvent(event, "pending")
+				replacements = make(map[int64]WsEvent, len(targets))
+				for _, cl := range targets {
+					replacements[cl.user.ID] = redacted
+				}
 			}
 		} else {
 			recipients := make([]*WsUser, 0, len(targets))
 			for _, cl := range targets {
 				recipients = append(recipients, cl.user)
 			}
-			replacements = h.ContentFilter(tenantID, event, recipients)
+			replacements, drops = h.ContentFilter(tenantID, event, recipients)
 		}
 	}
 	for _, cl := range targets {
+		if drops[cl.user.ID] {
+			continue
+		}
 		frame := event
 		if r, ok := replacements[cl.user.ID]; ok {
 			frame = r

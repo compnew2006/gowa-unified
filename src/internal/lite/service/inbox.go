@@ -554,6 +554,27 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	if err != nil {
 		return nil, err
 	}
+	// Grant parity (owner chose full filtering): a restricted caller
+	// walks only granted accounts, so rows, total, tab_counts,
+	// search, archived_count, total_unread and accounts[] are all
+	// scoped by construction — an ungranted account contributes
+	// nothing, not even a count. Empty grant = unrestricted; bare
+	// grant covers the device on any connection; no supervisor
+	// bypass over an explicit restriction (the claim rule). A nil
+	// user fails closed (assertDeviceGrant semantics): no devices.
+	if user == nil {
+		scoped = nil
+		connErrs = nil
+	} else if len(user.AllowedDevicePairs) > 0 {
+		granted := scoped[:0]
+		for _, dev := range scoped {
+			if deviceGrantAllows(user, dev.ConnectionID, dev.StorageID) {
+				granted = append(granted, dev)
+			}
+		}
+		scoped = granted
+		connErrs = s.grantScopedConnErrs(ctx, tenantID, user, connErrs)
+	}
 
 	// Enrichment is batched per device so one chat never costs a query.
 	enrich := map[string]*chatEnrichment{}
@@ -962,6 +983,19 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	}
 
 	mutedKeys, _ := s.st.ListMutedChatKeys(ctx, tenantID, userID, time.Now().UnixMilli())
+	// Muted keys name (connection, device, chat): a restricted
+	// caller keeps only keys on granted accounts, so a mute set
+	// before the restriction cannot leak an ungranted chat's JID.
+	if user != nil && len(user.AllowedDevicePairs) > 0 {
+		kept := mutedKeys[:0]
+		for _, key := range mutedKeys {
+			parts := strings.SplitN(key, "::", 3)
+			if len(parts) == 3 && deviceGrantAllows(user, parts[0], parts[1]) {
+				kept = append(kept, key)
+			}
+		}
+		mutedKeys = kept
+	}
 	if mutedKeys == nil {
 		mutedKeys = []string{}
 	}
@@ -1000,6 +1034,44 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 		DeviceErrors:     []ConnectionError{},
 		ConnectionErrors: connErrs,
 	}, nil
+}
+
+// grantScopedConnErrs keeps a down-gateway error only when the
+// restricted caller actually holds a grant on that connection: a
+// scoped pair naming it, or a bare pair whose device the connection
+// cache last saw there. Anything else would name a connection (and
+// flag partial results) for accounts the caller cannot see. Errors
+// appended during the walk need no filtering — that walk already
+// runs over granted devices only.
+func (s *InboxService) grantScopedConnErrs(ctx context.Context, tenantID string, user *store.SessionUser, errs []ConnectionError) []ConnectionError {
+	if len(errs) == 0 {
+		return errs
+	}
+	pairs := store.NormalizeDeviceAccessEntries(user.AllowedDevicePairs)
+	kept := errs[:0]
+	for _, e := range errs {
+		keep := false
+		for _, p := range pairs {
+			if p.ConnectionID == e.ConnectionID {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			if cached, err := s.st.ListConnectionDevices(ctx, tenantID, e.ConnectionID); err == nil {
+				for _, d := range cached {
+					if deviceGrantAllows(user, e.ConnectionID, d.DeviceID) {
+						keep = true
+						break
+					}
+				}
+			}
+		}
+		if keep {
+			kept = append(kept, e)
+		}
+	}
+	return kept
 }
 
 // enrichEmbeddedChat applies the Lite-table enrichment to one
@@ -1188,7 +1260,9 @@ func (s *InboxService) ListMessages(ctx context.Context, userID int64, deviceID,
 	return s.listMessagesForTarget(ctx, target, chatJID, limit, offset, strings.TrimSpace(search), mediaOnly)
 }
 
-// ListMessagesForUser is ListMessages with the chat-content redaction
+// ListMessagesForUser is ListMessages with the device-grant check
+// (ungranted in-tenant device → ErrDeviceForbidden; cross-tenant
+// stays 404) and the chat-content redaction
 // (Lite inbox-message-fetch.ts:57-95): a caller without content
 // access gets an empty page with content_redacted + redaction_reason,
 // never the messages. Non-lifecycle JIDs (groups, channels, status)
@@ -1207,6 +1281,15 @@ func (s *InboxService) ListMessagesForUser(ctx context.Context, user *store.Sess
 	}
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	// Grant parity: tenancy resolved above (cross-tenant → 404),
+	// then the device grant — an in-tenant but ungranted device is
+	// 403 DEVICE_FORBIDDEN, never the redacted page (the chat does
+	// not exist for this caller at all; full filtering). Empty
+	// grant = unrestricted, bare grant = any connection, nil actor
+	// fails closed (assertDeviceGrant).
+	if err := assertDeviceGrant(user, target.ConnectionID, target.StorageID); err != nil {
 		return nil, err
 	}
 	tenantID, isSuper, err := TenantFromSession(ctx)

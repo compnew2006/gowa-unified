@@ -542,10 +542,10 @@ func TestWsNilSessionCheckRejected(t *testing.T) {
 // full content.
 func TestWsBroadcastContentFilterPerRecipient(t *testing.T) {
 	hub, _, issue := testHub(t)
-	hub.ContentFilter = func(tenantID string, event WsEvent, recipients []*WsUser) map[int64]WsEvent {
+	hub.ContentFilter = func(tenantID string, event WsEvent, recipients []*WsUser) (map[int64]WsEvent, map[int64]bool) {
 		require.Equal(t, "tnt_a", tenantID)
 		require.Len(t, recipients, 2, "one filter call for the whole recipient set")
-		return map[int64]WsEvent{4: RedactContentEvent(event, "assigned_other")}
+		return map[int64]WsEvent{4: RedactContentEvent(event, "assigned_other")}, nil
 	}
 	url, _ := testApp(t, hub)
 	connA := dialWS(t, url, "good-a")
@@ -595,4 +595,54 @@ func TestWsBroadcastNilContentFilterRedacts(t *testing.T) {
 	require.Equal(t, "CHAT_UPDATED", frame["code"])
 	_, redacted := frame["result"].(map[string]any)["content_redacted"]
 	require.False(t, redacted, "metadata-only frames are not redacted")
+}
+
+// Grant parity: a recipient the ContentFilter drops receives
+// nothing at all (not a redacted frame), while other tenant
+// recipients still get the frame; with no filter wired, a
+// grant-restricted recipient is dropped fail-closed.
+func TestWsBroadcastGrantDropNotDelivered(t *testing.T) {
+	hub, users, issue := testHub(t)
+	users.users[4].AllowedDevicePairs = []string{"::999@s.whatsapp.net"}
+	hub.ContentFilter = func(_ string, _ WsEvent, recipients []*WsUser) (map[int64]WsEvent, map[int64]bool) {
+		drops := map[int64]bool{}
+		for _, u := range recipients {
+			if len(u.AllowedDevicePairs) > 0 {
+				drops[u.ID] = true
+			}
+		}
+		return nil, drops
+	}
+	url, _ := testApp(t, hub)
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+	connC := dialWS(t, url, issue(4))
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connC).Code)
+
+	hub.Broadcast("tnt_a", WsEvent{Code: "CHAT_UPDATED", Message: "deleted",
+		DeviceID: "111@s.whatsapp.net", Result: map[string]any{"chat_jid": "333@s.whatsapp.net"}})
+	frame := readFrame(t, connA)
+	require.Equal(t, "CHAT_UPDATED", frame.Code)
+	_ = connC.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	_, _, err := connC.ReadMessage()
+	require.Error(t, err, "dropped recipient must receive nothing")
+}
+
+func TestWsBroadcastNilFilterDropsRestricted(t *testing.T) {
+	hub, users, issue := testHub(t)
+	users.users[4].AllowedDevicePairs = []string{"::111@s.whatsapp.net"}
+	require.Nil(t, hub.ContentFilter)
+	url, _ := testApp(t, hub)
+	connA := dialWS(t, url, "good-a")
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connA).Code)
+	connC := dialWS(t, url, issue(4))
+	require.Equal(t, "BRIDGE_STATUS", readFrame(t, connC).Code)
+
+	hub.Broadcast("tnt_a", WsEvent{Code: "CHAT_UPDATED", Message: "deleted",
+		DeviceID: "111@s.whatsapp.net", Result: map[string]any{"chat_jid": "333@s.whatsapp.net"}})
+	require.Equal(t, "CHAT_UPDATED", readFrame(t, connA).Code,
+		"unrestricted recipient still receives metadata frames")
+	_ = connC.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	_, _, err := connC.ReadMessage()
+	require.Error(t, err, "nil filter cannot authorize a restricted recipient")
 }

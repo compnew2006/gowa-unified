@@ -67,7 +67,7 @@ func TestWsContentFilterRedactsByAssignment(t *testing.T) {
 
 	// Unassigned (pending): both agents redacted, supervisor full.
 	frame := messageFrame("MESSAGE_RECEIVED", lifeChat1)
-	got := filter(env.tenantA.ID, frame, recipients)
+	got, _ := filter(env.tenantA.ID, frame, recipients)
 	requireRedacted(t, got[agent1.ID], "pending")
 	requireRedacted(t, got[agent2.ID], "pending")
 	_, adminFiltered := got[admin.ID]
@@ -80,7 +80,7 @@ func TestWsContentFilterRedactsByAssignment(t *testing.T) {
 	_, err := env.svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
 	for _, code := range []string{"MESSAGE_RECEIVED", "MESSAGE_EDITED", "MESSAGE"} {
-		got = filter(env.tenantA.ID, messageFrame(code, lifeChat1), recipients)
+		got, _ = filter(env.tenantA.ID, messageFrame(code, lifeChat1), recipients)
 		_, ownerFiltered := got[agent1.ID]
 		require.False(t, ownerFiltered, "%s: assignee receives the full frame", code)
 		requireRedacted(t, got[agent2.ID], "assigned_other")
@@ -91,14 +91,14 @@ func TestWsContentFilterRedactsByAssignment(t *testing.T) {
 	// Closed: even the former assignee is redacted; supervisor full.
 	_, err = env.svc.CloseChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
-	got = filter(env.tenantA.ID, messageFrame("MESSAGE_RECEIVED", lifeChat1), recipients)
+	got, _ = filter(env.tenantA.ID, messageFrame("MESSAGE_RECEIVED", lifeChat1), recipients)
 	requireRedacted(t, got[agent1.ID], "closed")
 	requireRedacted(t, got[agent2.ID], "closed")
 	_, adminFiltered = got[admin.ID]
 	require.False(t, adminFiltered)
 
 	// Group chats are outside the lifecycle predicate: full for all.
-	got = filter(env.tenantA.ID, messageFrame("MESSAGE_RECEIVED", "120207000000000000@g.us"), recipients)
+	got, _ = filter(env.tenantA.ID, messageFrame("MESSAGE_RECEIVED", "120207000000000000@g.us"), recipients)
 	require.Empty(t, got)
 }
 
@@ -115,7 +115,7 @@ func TestWsContentFilterReactionAndLifecycleNote(t *testing.T) {
 		"sender_jid": lifeChat1, "sender_display_name": "Customer",
 		"is_from_me": false, "timestamp": "2026-12-12T00:00:00Z",
 	}}
-	got := filter(env.tenantA.ID, reaction, recipients)
+	got, _ := filter(env.tenantA.ID, reaction, recipients)
 	redacted := got[agent.ID].Result.(map[string]any)
 	require.Equal(t, "", redacted["emoji"])
 	require.Equal(t, "", redacted["sender_display_name"])
@@ -136,7 +136,7 @@ func TestWsContentFilterReactionAndLifecycleNote(t *testing.T) {
 			"assignment": &store.ChatAssignment{DeviceID: lifeDevA, ChatJID: lifeChat1, Status: "pending"},
 			"event":      &store.LifecycleEvent{ChatJID: lifeChat1, EventType: "note", Note: note},
 		}}
-	got = filter(env.tenantA.ID, lifecycle, recipients)
+	got, _ = filter(env.tenantA.ID, lifecycle, recipients)
 	redacted = got[agent.ID].Result.(map[string]any)
 	ev, ok := redacted["event"].(*store.LifecycleEvent)
 	require.True(t, ok)
@@ -158,7 +158,7 @@ func TestWsContentFilterFailsClosed(t *testing.T) {
 	// redacted for everyone, supervisor included.
 	noChat := ws.WsEvent{Code: "MESSAGE_RECEIVED", DeviceID: lifeDevA,
 		Result: map[string]any{"id": "m1", "content": "secret text"}}
-	got := service.NewWsContentFilter(env.st)(env.tenantA.ID, noChat, recipients)
+	got, _ := service.NewWsContentFilter(env.st)(env.tenantA.ID, noChat, recipients)
 	require.Equal(t, "", got[agent.ID].Result.(map[string]any)["content"])
 	require.Equal(t, "", got[admin.ID].Result.(map[string]any)["content"])
 
@@ -166,7 +166,7 @@ func TestWsContentFilterFailsClosed(t *testing.T) {
 	// pending, the supervisor still gets the full frame.
 	st := openTestStore(t)
 	require.NoError(t, st.Close())
-	got = service.NewWsContentFilter(st)(env.tenantA.ID, messageFrame("MESSAGE_RECEIVED", lifeChat1), recipients)
+	got, _ = service.NewWsContentFilter(st)(env.tenantA.ID, messageFrame("MESSAGE_RECEIVED", lifeChat1), recipients)
 	requireRedacted(t, got[agent.ID], "pending")
 	_, adminFiltered := got[admin.ID]
 	require.False(t, adminFiltered, "lookup error must not blind the supervisor")
