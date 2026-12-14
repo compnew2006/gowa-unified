@@ -119,7 +119,7 @@ func newLifeEnv(t *testing.T) *lifeEnv {
 
 func lifeAgent(t *testing.T, st *store.Store, tenantID, username string) *store.SessionUser {
 	t.Helper()
-	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.MinCost)
 	require.NoError(t, err)
 	u, err := st.CreateUser(context.Background(), &store.User{
 		TenantID: &tenantID, Username: username, DisplayName: username,

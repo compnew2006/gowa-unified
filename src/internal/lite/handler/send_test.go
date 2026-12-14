@@ -371,7 +371,7 @@ func TestSendRevokeHistoryGatesLimitedRole(t *testing.T) {
 func mustAgentTokenForSend(t *testing.T, st *store.Store, app *fiber.App, adminToken string) string {
 	t.Helper()
 	tenantID := tenantIDForToken(t, app, adminToken)
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	_, err = st.CreateUser(context.Background(), &store.User{
 		TenantID: &tenantID, Username: "send-agent", DisplayName: "Send Agent",

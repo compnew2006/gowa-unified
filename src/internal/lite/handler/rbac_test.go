@@ -66,7 +66,7 @@ func mustLimitedToken(t *testing.T, app *fiber.App, st *store.Store, adminToken,
 		Name: roleName, Permissions: keys,
 	})
 	require.NoError(t, err)
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	_, err = st.CreateUser(ctx, &store.User{
 		TenantID: &tenantID, Username: username, DisplayName: username,

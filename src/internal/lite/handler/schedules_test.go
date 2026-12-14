@@ -167,7 +167,7 @@ func mustScheduleTenant(t *testing.T, app *fiber.App, st *store.Store, fake *han
 
 func mustScheduleAgent(t *testing.T, app *fiber.App, st *store.Store, tenantID, username string) string {
 	t.Helper()
-	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.MinCost)
 	require.NoError(t, err)
 	_, err = st.CreateUser(context.Background(), &store.User{
 		TenantID: &tenantID, Username: username, DisplayName: username,

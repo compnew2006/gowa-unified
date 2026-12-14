@@ -103,7 +103,7 @@ func TestF12SuperAdminResetsTenantAdminPassword(t *testing.T) {
 	_ = otherTenant
 
 	// A non-admin agent in the same tenant: out of reset scope.
-	hash, err := bcrypt.GenerateFromPassword([]byte("agentpassword123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("agentpassword123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	agent, err := st.CreateUser(ctx, &store.User{
 		TenantID: &tenant.ID, Username: "reset-agent", DisplayName: "Agent",

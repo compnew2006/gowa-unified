@@ -39,10 +39,10 @@ jobs:
       run:
         working-directory: src
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27.5"
 
@@ -75,7 +75,7 @@ jobs:
       # Missing profile (test step died early) must not fail the job.
       - name: Upload coverage profile
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lite-coverage
           path: src/coverage.out
@@ -90,25 +90,22 @@ jobs:
       run:
         working-directory: src
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27.5"
 
       # Scoped (L-18): full ./... -race is slow and inherits upstream
-      # GOWA flakes. handler+service are excluded for now, measured
-      # locally 2026-12-12: zero data races, but bcrypt DefaultCost in
-      # nearly every test setup makes -race blow Fiber app.Test's 1s
-      # default timeout (78 i/o-timeout failures in handler) and the
-      # service suite past 20m on a small VM — a flaky gate, not a
-      # race signal. Re-add them when test bcrypt cost is lowered or
-      # app.Test gets an explicit timeout. ws (hub), jobs and store
-      # passed locally under -race and carry the concurrency that
-      # can be gated today.
+      # GOWA flakes, so only Lite packages run. handler+service joined
+      # 2026-12-14 (F-18): they were excluded because bcrypt
+      # DefaultCost in nearly every test setup blew Fiber app.Test's
+      # 1s default timeout under -race (78 i/o-timeout failures,
+      # measured 2026-12-12); tests now hash at bcrypt.MinCost via
+      # service.BcryptCost in TestMain (production stays DefaultCost).
       - name: Test with race detector
-        run: go test -race -count=1 ./internal/lite/jobs/... ./internal/lite/store/... ./internal/lite/ui/... ./internal/lite/ws/...
+        run: go test -race -count=1 ./internal/lite/handler/... ./internal/lite/jobs/... ./internal/lite/service/... ./internal/lite/store/... ./internal/lite/ui/... ./internal/lite/ws/...
 
   govulncheck:
     name: govulncheck
@@ -118,10 +115,10 @@ jobs:
       run:
         working-directory: src
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27.5"
 
@@ -141,7 +138,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # L-14: every spot stating the built Lite pin must agree with
       # PINNED_COMMIT in scripts/rebuild-lite-ui.sh.
@@ -151,14 +148,14 @@ jobs:
       # Pinned Lite commit (spec D5) — must match PINNED_COMMIT in
       # scripts/rebuild-lite-ui.sh and the vendored dist/.
       - name: Check out Gowa-Lite at the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: compnew2006/Gowa-Lite
           ref: fd76d0b215d6348fed4b6246610eedea813810d4
           path: lite-src
 
       - name: Set up Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
 
