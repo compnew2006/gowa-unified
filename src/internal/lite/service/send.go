@@ -225,6 +225,20 @@ func (s *SendService) enforceSendPolicy(ctx context.Context, userID int64, devic
 	return s.policyEnforcer(ctx, userID, deviceID, chatJID, connectionID)
 }
 
+// sessionUserForID loads the caller's session user (role, permissions
+// and the device allow-list) for one user id — the same shape the
+// policy enforcer builds (LifecycleService.EnforceSendPolicy,
+// service/lifecycle_policy.go:407). A surface that must assert the
+// device grant but does not run the inbox policy (the history route)
+// needs the allow-list, so it loads it the same way.
+func (s *SendService) sessionUserForID(ctx context.Context, userID int64) (*store.SessionUser, error) {
+	u, err := s.st.GetUserByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return s.st.SessionUserForUser(ctx, u)
+}
+
 // SendSystemText sends one text message as the system (PR15: the
 // close-rating prompt; S4: the business-hours away reply). It skips
 // the inbox-policy enforcement — the prompt goes to a closed chat,
@@ -803,6 +817,20 @@ func (s *SendService) RequestHistory(ctx context.Context, userID int64, deviceID
 		return domainChat.RequestChatHistoryResponse{}, err
 	}
 	_ = tenantID
+	// Grant parity: the history request is a gateway call on that
+	// device, so it carries the same device grant as every other send
+	// surface (Lite requireDeviceParamAccess on the history route,
+	// server/routes/inbox-messages.ts:111). The inbox policy does not
+	// run on this route (Lite does not run it either), so the grant is
+	// asserted here, exactly like RevokeMessage/EditMessage do above.
+	// Tenancy resolved first (404), then the grant (403).
+	su, err := s.sessionUserForID(ctx, userID)
+	if err != nil {
+		return domainChat.RequestChatHistoryResponse{}, err
+	}
+	if err := assertDeviceGrant(su, target.ConnectionID, target.StorageID); err != nil {
+		return domainChat.RequestChatHistoryResponse{}, err
+	}
 	var resp domainChat.RequestChatHistoryResponse
 	_, err = executeSend(func() (string, error) {
 		if target.Embedded {
