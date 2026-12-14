@@ -75,7 +75,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 			}
 		}
 		pushName, _ := body.PushName.(string)
-		if err := svc.ChangeAccountPushName(c.Context(),
+		if err := svc.ChangeAccountPushName(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), pushName); err != nil {
 			return writeError(c, err)
@@ -95,7 +95,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 			}
 		}
 		str := func(v any) string { s, _ := v.(string); return s }
-		if err := svc.ChangeAccountAvatar(c.Context(),
+		if err := svc.ChangeAccountAvatar(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c),
 			service.AccountAvatarUpload{
@@ -109,7 +109,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	})
 
 	r.Get("/devices/:deviceId/user/avatar", accountsRead, func(c fiber.Ctx) error {
-		res, err := svc.LookupAccountAvatar(c.Context(),
+		res, err := svc.LookupAccountAvatar(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c),
 			c.Query("phone"), c.Query("is_preview") == "true", c.Query("is_community") == "true")
@@ -120,7 +120,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	})
 
 	r.Get("/devices/:deviceId/user/info", accountsRead, func(c fiber.Ctx) error {
-		res, err := svc.LookupAccountInfo(c.Context(),
+		res, err := svc.LookupAccountInfo(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), c.Query("phone"))
 		if err != nil {
@@ -130,7 +130,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	})
 
 	r.Get("/devices/:deviceId/user/check", accountsRead, func(c fiber.Ctx) error {
-		res, err := svc.LookupAccountCheck(c.Context(),
+		res, err := svc.LookupAccountCheck(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), c.Query("phone"))
 		if err != nil {
@@ -140,7 +140,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 	})
 
 	r.Get("/devices/:deviceId/user/business-profile", accountsRead, func(c fiber.Ctx) error {
-		res, err := svc.LookupBusinessProfile(c.Context(),
+		res, err := svc.LookupBusinessProfile(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), c.Query("phone"))
 		if err != nil {
