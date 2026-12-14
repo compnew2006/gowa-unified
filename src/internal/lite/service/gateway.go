@@ -747,8 +747,12 @@ func (c *GowaClient) doFetch(ctx context.Context, method, path string, query map
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// TimedOut must read reqCtx (the per-request timeout), not
+		// the parent ctx: the internal deadline firing left
+		// TimedOut false, so a send that may already have reached
+		// the gateway was classified 'failed' and auto-resent.
 		return 0, nil, nil, &GatewayError{Status: 502, Code: "GOWA_UNREACHABLE",
-			Msg: "could not reach the gowa server", TimedOut: ctx.Err() == context.DeadlineExceeded}
+			Msg: "could not reach the gowa server", TimedOut: reqCtx.Err() == context.DeadlineExceeded}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.ContentLength > maxBytes {

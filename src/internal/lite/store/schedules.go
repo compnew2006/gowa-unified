@@ -138,3 +138,36 @@ func (s *Store) TransferScheduleOwnership(ctx context.Context, tenantID, deviceI
 	}
 	return s.RecordScheduleOwnership(ctx, tenantID, connectionID, newScheduleID, deviceID, owner.CreatedByUserID, owner.CreatedByName, chatJID)
 }
+
+// ScheduleOwnershipRow is one ownership row with its full key, for
+// the grant-revocation sweep (grant parity PR-B).
+type ScheduleOwnershipRow struct {
+	TenantID        string
+	ConnectionID    string
+	ScheduleID      string
+	DeviceID        string
+	CreatedByUserID int64
+	ChatJID         string
+}
+
+// ListAllScheduleOwnership returns every ownership row across
+// tenants. System-path only (the fire-guard sweep): callers must
+// re-scope each row to its tenant before acting on it.
+func (s *Store) ListAllScheduleOwnership(ctx context.Context) ([]ScheduleOwnershipRow, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT tenant_id, connection_id, schedule_id, device_id, created_by_user_id, chat_jid
+FROM schedule_ownership`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []ScheduleOwnershipRow{}
+	for rows.Next() {
+		var r ScheduleOwnershipRow
+		if err := rows.Scan(&r.TenantID, &r.ConnectionID, &r.ScheduleID, &r.DeviceID, &r.CreatedByUserID, &r.ChatJID); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

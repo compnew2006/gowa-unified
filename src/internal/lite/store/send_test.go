@@ -150,21 +150,59 @@ func TestIdempotencyFailedMayRetryUnknownIsTerminal(t *testing.T) {
 	require.Equal(t, "", result.MessageID)
 }
 
-func TestIdempotencyStalePendingReclaimed(t *testing.T) {
+func TestIdempotencyStalePendingBecomesUnknown(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 
 	// A 'pending' row older than the stale window (a crashed process
-	// mid-send) may be reclaimed for a fresh attempt.
+	// mid-send) has an unconfirmed outcome: the gateway may already
+	// have accepted it. It becomes 'unknown' and replays as such —
+	// never a blind reclaim/resend.
 	_, _, err := st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
 	require.NoError(t, err)
 	_, err = st.ExecForTest(ctx,
 		"UPDATE sent_message_idempotency SET created_at = ? WHERE tenant_id = ? AND idempotency_key = ?",
 		time.Now().Add(-10*time.Minute).UnixMilli(), "tnt_a", "k-4")
 	require.NoError(t, err)
-	outcome, _, err := st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
+	outcome, result, err := st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
+	require.NoError(t, err)
+	require.Equal(t, store.ClaimReplay, outcome)
+	require.NotNil(t, result)
+	require.Equal(t, "unknown", result.Status)
+
+	// Even past the result TTL an 'unknown' row is not reclaimed
+	// and not purged: blocked until reconciled.
+	_, err = st.ExecForTest(ctx,
+		"UPDATE sent_message_idempotency SET expires_at = ? WHERE tenant_id = ? AND idempotency_key = ?",
+		time.Now().Add(-time.Hour).UnixMilli(), "tnt_a", "k-4")
+	require.NoError(t, err)
+	outcome, result, err = st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
+	require.NoError(t, err)
+	require.Equal(t, store.ClaimReplay, outcome)
+	require.Equal(t, "unknown", result.Status)
+	n, err := st.DeleteExpiredIdempotencyKeys(ctx, "tnt_a", time.Now())
+	require.NoError(t, err)
+	require.Equal(t, int64(0), n, "unknown rows survive the purge")
+	outcome, _, err = st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
+	require.NoError(t, err)
+	require.Equal(t, store.ClaimReplay, outcome)
+
+	// Reconciliation is the only way back: provably-not-sent makes
+	// the key retryable; resolving a non-unknown key is not-found.
+	require.NoError(t, st.ResolveUnknownIdempotencyKey(ctx, "tnt_a", "k-4", false, ""))
+	outcome, _, err = st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
 	require.NoError(t, err)
 	require.Equal(t, store.ClaimClaimed, outcome)
+	require.ErrorIs(t, st.ResolveUnknownIdempotencyKey(ctx, "tnt_a", "k-4", true, "3EB0X"), store.ErrNotFound)
+
+	// Reconciled as sent: the key replays the found message id.
+	require.NoError(t, st.CompleteIdempotencyKey(ctx, "tnt_a", "k-4", "unknown", nil))
+	require.NoError(t, st.ResolveUnknownIdempotencyKey(ctx, "tnt_a", "k-4", true, "3EB0FOUND"))
+	outcome, result, err = st.ClaimIdempotencyKey(ctx, "tnt_a", "k-4", idemMeta())
+	require.NoError(t, err)
+	require.Equal(t, store.ClaimReplay, outcome)
+	require.Equal(t, "sent", result.Status)
+	require.Equal(t, "3EB0FOUND", result.MessageID)
 }
 
 func TestIdempotencyExpiredResultReclaimed(t *testing.T) {

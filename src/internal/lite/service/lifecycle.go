@@ -804,6 +804,16 @@ func (s *LifecycleService) CloseChat(ctx context.Context, user *store.SessionUse
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-B: closing (and the close-rating prompt it
+	// queues/sends) binds the device grant like every other
+	// surface — tenancy resolved above (cross-tenant → 404), then
+	// the grant (ungranted → 403 DEVICE_FORBIDDEN, nil actor fails
+	// closed, no supervisor bypass). Asserted before the
+	// already-closed no-op so a restricted caller learns nothing
+	// about the chat's state, and before any rating is queued.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
 		return nil, err
 	}
@@ -1034,6 +1044,11 @@ func (s *LifecycleService) BulkLifecycle(ctx context.Context, user *store.Sessio
 		if err != nil {
 			code := bulkFailureCode(err)
 			message := err.Error()
+			if code == "DEVICE_FORBIDDEN" {
+				// Same Lite Arabic as writeError's 403, never the
+				// internal error string.
+				message = "غير مصرح لك بالوصول إلى حساب واتساب هذا"
+			}
 			if code == "INTERNAL_ERROR" {
 				// L-07: never render the raw internal error in a
 				// per-item failure (same generic message as
@@ -1067,6 +1082,8 @@ func bulkFailureCode(err error) string {
 		return "ALREADY_CLAIMED"
 	case errors.Is(err, ErrUnsupportedChatType):
 		return "UNSUPPORTED_CHAT_TYPE"
+	case errors.Is(err, ErrDeviceForbidden):
+		return "DEVICE_FORBIDDEN"
 	case errors.Is(err, ErrForbidden):
 		return "FORBIDDEN"
 	case errors.Is(err, store.ErrNotFound):

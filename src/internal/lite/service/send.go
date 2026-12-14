@@ -18,6 +18,7 @@ import (
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/google/uuid"
 )
 
@@ -32,9 +33,14 @@ import (
 //
 // Idempotency contract (Lite): the key is claimed pending BEFORE the
 // gateway call. A retry replays the stored result without a second
-// gateway call. 'failed' may re-attempt; 'unknown' (gateway timeout)
-// is terminal — never resend, replay 'unknown'. A key for a different
-// send is a 409 conflict.
+// gateway call. 'failed' (a definitive rejection: validation, a
+// gateway 4xx, device not ready) may re-attempt; 'unknown' (the
+// outcome is unconfirmed: timeout/cancel, a gateway 5xx or
+// transport failure after dispatch, an embedded send error that is
+// not a definitive rejection, or a claim abandoned mid-send) is
+// terminal — never auto-resend, replay 'unknown' until the send is
+// reconciled (store.ResolveUnknownIdempotencyKey). A key for a
+// different send is a 409 conflict.
 
 // ErrSendInProgress is returned when the idempotency key is already
 // claimed by a send in flight (HTTP 409 SEND_ALREADY_IN_PROGRESS).
@@ -48,6 +54,18 @@ var ErrIdempotencyConflict = errors.New("lite send: idempotency key belongs to a
 // policy enforcer is wired: fail closed, never silently skip the
 // policy (S2). System sends (SendSystemText) do not need one.
 var ErrPolicyEnforcerNotWired = errors.New("lite send: inbox policy enforcer not wired")
+
+// ErrSendOutcomeUnknown marks a system send whose outcome is
+// unconfirmed (status 'unknown'): the message may already have
+// gone out, so callers with a retry queue (close-rating prompt,
+// away reply) must NOT automatically resend it. User sends surface
+// 'unknown' as a result status instead (SEND_STATUS_UNKNOWN).
+var ErrSendOutcomeUnknown = errors.New("lite send: send outcome unknown, not resending")
+
+// errSendNotDispatched wraps a failure before any gateway dispatch
+// (building the embedded device context): definitively not sent,
+// so the claim completes 'failed' and may re-attempt.
+var errSendNotDispatched = errors.New("lite send: not dispatched")
 
 // MaxMediaUploadBytes is Lite's 20 MiB media cap.
 const MaxMediaUploadBytes = 20 * 1024 * 1024
@@ -148,7 +166,16 @@ func (s *SendService) enforceSendPolicy(ctx context.Context, userID int64, devic
 // per attempt (the away reply passes its pending-row key, so a
 // retried fire replays instead of double-sending).
 func (s *SendService) SendSystemText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error) {
-	return s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, "", idempotencyKey, false)
+	res, err := s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, "", idempotencyKey, false)
+	if err == nil && res.Status == "unknown" {
+		// Unconfirmed: signal it as an error so retry queues stop
+		// instead of resending a prompt/reply that may already
+		// have gone out (the rating prompt passes no stable
+		// idempotency key through the rest.go closure, so the
+		// queue itself is the resend risk).
+		return res, ErrSendOutcomeUnknown
+	}
+	return res, err
 }
 
 // NewSendService builds the send service. sender/messenger/chatter are
@@ -207,7 +234,7 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	if target.Embedded {
 		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
 		if err != nil {
-			sendErr = err
+			sendErr = fmt.Errorf("%w: %v", errSendNotDispatched, err)
 		} else {
 			var reply *string
 			if replyTo != "" {
@@ -233,7 +260,7 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 		sendErr = target.Client.FetchForDevice(ctx, http.MethodPost, "/send/message", nil, body, &out, target.GatewayID)
 		messageID = out.MessageID
 	}
-	if isSendTimeout(sendErr) {
+	if isSendOutcomeUnknown(sendErr) {
 		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
 		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
 	}
@@ -269,9 +296,11 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
 		return SendResult{}, err
 	}
-	if err := s.tenants.CheckStorageQuota(ctx, tenantID, size); err != nil {
-		return SendResult{}, err
-	}
+	// Claim BEFORE the storage-quota check: a replay (or an
+	// in-progress/conflict key) must return its stored outcome
+	// even when the tenant is now over quota — quota only gates a
+	// fresh dispatch, never the replay of a send that already
+	// went out.
 	key := normalizeIdempotencyKey(idempotencyKey)
 	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "media"}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
@@ -286,6 +315,13 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	case store.ClaimConflict:
 		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrIdempotencyConflict)
 	}
+	if err := s.tenants.CheckStorageQuota(ctx, tenantID, size); err != nil {
+		// Definitively not dispatched: complete 'failed' so the
+		// same key may re-attempt once quota allows, instead of
+		// stranding the claim pending.
+		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, err
+	}
 
 	mime := strings.TrimSpace(upload.MIMEType)
 	if mime == "" {
@@ -297,14 +333,14 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if target.Embedded {
 		sendCtx, err := s.deviceCtx(ctx, target.StorageID)
 		if err != nil {
-			sendErr = err
+			sendErr = fmt.Errorf("%w: %v", errSendNotDispatched, err)
 		} else {
 			messageID, sendErr = s.sendMediaEmbedded(sendCtx, chatJID, kind, upload)
 		}
 	} else {
 		messageID, sendErr = s.sendMediaRemote(ctx, target, chatJID, kind, upload)
 	}
-	if isSendTimeout(sendErr) {
+	if isSendOutcomeUnknown(sendErr) {
 		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
 		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
 	}
@@ -473,6 +509,13 @@ func (s *SendService) RevokeMessage(ctx context.Context, caller *store.SessionUs
 	if err != nil {
 		return SendResult{}, err
 	}
+	// Grant parity PR-B: tenancy resolved above (404), then the
+	// device grant — a nil caller fails closed as 403
+	// DEVICE_FORBIDDEN, never a validation error. (The policy
+	// enforcer below asserts it again on the loaded user.)
+	if err := assertDeviceGrant(caller, target.ConnectionID, target.StorageID); err != nil {
+		return SendResult{}, err
+	}
 	// Same inbox policy as text/media (S2): the chats:revoke
 	// ownership bypass below must not become a way to act on
 	// another agent's or a closed chat.
@@ -535,6 +578,11 @@ func (s *SendService) EditMessage(ctx context.Context, caller *store.SessionUser
 	}
 	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
 	if err != nil {
+		return SendResult{}, err
+	}
+	// Grant parity PR-B: nil caller fails closed as 403
+	// DEVICE_FORBIDDEN after tenancy (see RevokeMessage).
+	if err := assertDeviceGrant(caller, target.ConnectionID, target.StorageID); err != nil {
 		return SendResult{}, err
 	}
 	if caller == nil || caller.User == nil {
@@ -628,7 +676,7 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 	if src.Embedded {
 		sendCtx, err := s.deviceCtx(ctx, src.StorageID)
 		if err != nil {
-			sendErr = err
+			sendErr = fmt.Errorf("%w: %v", errSendNotDispatched, err)
 		} else {
 			var resp domainSend.GenericResponse
 			resp, sendErr = s.sender.SendForward(sendCtx, domainSend.ForwardRequest{
@@ -646,7 +694,7 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 			map[string]any{"phone": targetChatJID}, &out, src.GatewayID)
 		messageIDOut = out.MessageID
 	}
-	if isSendTimeout(sendErr) {
+	if isSendOutcomeUnknown(sendErr) {
 		_ = s.st.CompleteIdempotencyKey(ctx, tenantID, key, "unknown", nil)
 		return SendResult{Status: "unknown", IdempotencyKey: key}, nil
 	}
@@ -778,20 +826,42 @@ func normalizeIdempotencyKey(key string) string {
 	return key
 }
 
-// isSendTimeout reports whether a send error is a timeout (gateway
-// unreachable/slow): the send is 'unknown', never 'failed'.
-func isSendTimeout(err error) bool {
+// isSendOutcomeUnknown reports whether a send error leaves the
+// outcome unconfirmed — the message may already have gone out, so
+// the send is 'unknown' (terminal, never auto-resent), never
+// 'failed' (retryable). Unconfirmed: timeout/cancel after
+// dispatch; a remote gateway 5xx / transport failure / undecodable
+// success envelope (GatewayError status >= 500, incl. TimedOut);
+// and any embedded error that is not a definitive rejection —
+// whatsmeow dispatch errors cannot prove non-delivery.
+// Definitive ('failed', may re-attempt): validation, invalid JID,
+// device not initialized, media-upload failure (nothing sent yet),
+// reach-out timelock (WhatsApp refused), a gateway 4xx rejection.
+func isSendOutcomeUnknown(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+	if errors.Is(err, errSendNotDispatched) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || os.IsTimeout(err) {
 		return true
 	}
 	var gwErr *GatewayError
-	if errors.As(err, &gwErr) && gwErr.TimedOut {
-		return true
+	if errors.As(err, &gwErr) {
+		return gwErr.TimedOut || gwErr.Status >= 500
 	}
-	return false
+	var validationErr pkgError.ValidationError
+	var invalidJID pkgError.InvalidJID
+	var deviceState pkgError.DeviceStateError
+	var uploadErr pkgError.WaUploadMediaError
+	var timelockErr pkgError.WaReachoutTimelockError
+	if errors.As(err, &validationErr) || errors.As(err, &invalidJID) ||
+		errors.As(err, &deviceState) || errors.As(err, &uploadErr) ||
+		errors.As(err, &timelockErr) {
+		return false
+	}
+	return true
 }
 
 // cacheSentText records a sent text message (from-me) and, for a

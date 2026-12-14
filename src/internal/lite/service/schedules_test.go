@@ -26,6 +26,20 @@ type fakeScheduleBackend struct {
 	seq     int
 	byDev   map[string]map[string]*domainSend.Schedule
 	created []fakeScheduleCreate
+	// cancelErr/getErr, when set, make Cancel/Get fail with that
+	// error (transient-backend injection for the fire-guard sweep).
+	cancelErr error
+	getErr    error
+}
+
+// setErrors arms (or clears, with nils) the injected Cancel/Get
+// failures. Locked: the background grant sweep may call the fake
+// concurrently with the test.
+func (f *fakeScheduleBackend) setErrors(cancelErr, getErr error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelErr = cancelErr
+	f.getErr = getErr
 }
 
 type fakeScheduleCreate struct {
@@ -115,6 +129,9 @@ func (f *fakeScheduleBackend) List(_ context.Context, deviceID string, filter do
 func (f *fakeScheduleBackend) Get(_ context.Context, deviceID, id string) (*domainSend.Schedule, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
 	if s, ok := f.byDev[deviceID][id]; ok {
 		cp := *s
 		return &cp, nil
@@ -153,6 +170,9 @@ func (f *fakeScheduleBackend) Resume(_ context.Context, deviceID, id string) err
 func (f *fakeScheduleBackend) Cancel(_ context.Context, deviceID, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.cancelErr != nil {
+		return f.cancelErr
+	}
 	s, ok := f.byDev[deviceID][id]
 	if !ok {
 		return store.ErrNotFound
