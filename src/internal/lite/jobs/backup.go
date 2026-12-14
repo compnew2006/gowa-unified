@@ -13,7 +13,13 @@
 // silently incomplete. A wal_checkpoint(TRUNCATE) runs first so a
 // busy/locked WAL aborts loudly instead of producing a backup nobody
 // can trust; the source is integrity-checked before the VACUUM and
-// the backup is integrity-checked after. The backup lands in
+// the backup is integrity-checked after. The VACUUM writes a temp
+// file in the backup directory; only after snapshot validation and
+// a restore-verify (VerifyBackup: copy + integrity + row counts)
+// is it published to its final name with an atomic link+remove, so
+// a crash mid-backup never leaves a partial file wearing a backup
+// name (the .backup-tmp-* leftover ages out in PruneBackups). The
+// backup lands in
 // <dbDir>/backups as <base>.<label>-<stamp>.bak.db (label
 // 'periodic' for the 6-hourly backup, 'pre-migration' before a
 // migration) pre-created mode 0600 (L-10: never chmod-after-create)
@@ -207,46 +213,55 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 	if backupTestHook != nil {
 		backupTestHook("after-key-plan")
 	}
-	// L-10: pre-create the backup file 0600 so it is never
-	// world/group-readable between VACUUM INTO creating it (SQLite
-	// default 0644 & ~umask) and the chmod below — the window the
-	// 0700 directory hides except when destDir is a symlink to a
-	// shared directory (never tightened through the link, L-26) or
-	// the process dies mid-backup. VACUUM INTO overwrites the empty
-	// file in place, preserving its mode. O_EXCL also refuses a
-	// planted symlink at the backup path instead of writing the
-	// snapshot through the link.
-	pre, err := os.OpenFile(backupPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// L-10: the temp file is created 0600 (CreateTemp) so the
+	// snapshot is never world/group-readable between VACUUM INTO
+	// writing it (SQLite default 0644 & ~umask) and the chmod below
+	// — the window the 0700 directory hides except when destDir is a
+	// symlink to a shared directory (never tightened through the
+	// link, L-26). VACUUM INTO overwrites the empty temp file in
+	// place, preserving its mode. The final name is only published
+	// (atomic link, never overwriting — a planted symlink or a
+	// same-stamp backup at the final path is refused, not followed
+	// or clobbered) after every validation below passes.
+	tmp, err := os.CreateTemp(destDir, ".backup-tmp-*")
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return BackupResult{}, fmt.Errorf("lite backup: backup already exists: %s", backupPath)
+		return BackupResult{}, fmt.Errorf("lite backup: create temp backup file in %s: %w", destDir, err)
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return BackupResult{}, fmt.Errorf("lite backup: create temp backup file %s: %w", tmpPath, err)
+	}
+	// Any failure below removes the temp file; success publishes it
+	// and clears tmpPath so this cleanup is a no-op.
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
 		}
-		return BackupResult{}, fmt.Errorf("lite backup: create backup file %s: %w", backupPath, err)
-	}
-	if err := pre.Close(); err != nil {
-		_ = os.Remove(backupPath)
-		return BackupResult{}, fmt.Errorf("lite backup: create backup file %s: %w", backupPath, err)
-	}
-	if _, err := conn.ExecContext(context.Background(), "VACUUM INTO ?", backupPath); err != nil {
-		_ = os.Remove(backupPath)
-		return BackupResult{}, fmt.Errorf("lite backup: VACUUM INTO %s: %w", backupPath, err)
+	}()
+	if _, err := conn.ExecContext(context.Background(), "VACUUM INTO ?", tmpPath); err != nil {
+		return BackupResult{}, fmt.Errorf("lite backup: VACUUM INTO %s: %w", tmpPath, err)
 	}
 	if backupTestHook != nil {
 		backupTestHook("after-vacuum")
 	}
-	if err := os.Chmod(backupPath, 0o600); err != nil {
-		_ = os.Remove(backupPath)
-		return BackupResult{}, fmt.Errorf("lite backup: chmod %s: %w", backupPath, err)
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return BackupResult{}, fmt.Errorf("lite backup: chmod %s: %w", tmpPath, err)
 	}
-	sha, err := sha256File(backupPath)
+	sha, err := sha256File(tmpPath)
 	if err != nil {
-		_ = os.Remove(backupPath)
 		return BackupResult{}, err
 	}
-	counts, snapshotHasEnc, err := snapshotInfo(backupPath)
+	counts, snapshotHasEnc, err := snapshotInfo(tmpPath)
 	if err != nil {
-		_ = os.Remove(backupPath)
 		return BackupResult{}, err
+	}
+	// Restore-verify the snapshot before it earns its final name:
+	// VerifyBackup copies it aside, integrity-checks the copy and
+	// compares every table's row count. A backup that cannot prove
+	// it restores is deleted, never published.
+	if !verifyBackupFn(tmpPath, counts) {
+		return BackupResult{}, fmt.Errorf("lite backup: restore-verify failed for %s; backup not published", backupPath)
 	}
 	// L-04 post-VACUUM validation against the snapshot itself: read
 	// the live key material now and judge it by the snapshot's
@@ -256,8 +271,6 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 	// even if a key was created after the snapshot.
 	keyBytes, err := snapshotKeyPlan(snapshotHasEnc, dbPath)
 	if err != nil {
-		_ = os.Remove(backupPath)
-		_ = os.Remove(backupPath + ".key")
 		return BackupResult{}, err
 	}
 	if !snapshotHasEnc && preKeyBytes == nil {
@@ -267,6 +280,25 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 		// sibling is written for it.
 		keyBytes = nil
 	}
+	// Publish atomically: sync the snapshot, then link it to its
+	// final name (fails rather than overwriting an existing file or
+	// following a planted symlink) and drop the temp name. A
+	// filesystem without hard links falls back to rename, which is
+	// still atomic within the directory.
+	if err := syncFile(tmpPath); err != nil {
+		return BackupResult{}, err
+	}
+	if err := os.Link(tmpPath, backupPath); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return BackupResult{}, fmt.Errorf("lite backup: backup already exists: %s", backupPath)
+		}
+		if rerr := os.Rename(tmpPath, backupPath); rerr != nil {
+			return BackupResult{}, fmt.Errorf("lite backup: publish %s: %w", backupPath, err)
+		}
+	} else {
+		_ = os.Remove(tmpPath)
+	}
+	tmpPath = ""
 	result := BackupResult{Path: backupPath, SHA256: sha, RowCounts: counts, Integrity: "ok"}
 	if keyBytes != nil {
 		keyPath, err := writeBackupKey(destDir, backupPath+".key", keyBytes)
@@ -278,6 +310,27 @@ func BackupDatabase(dbPath, destDir string, opts ...BackupOption) (BackupResult,
 		result.KeyPath = keyPath
 	}
 	return result, nil
+}
+
+// verifyBackupFn is VerifyBackup, indirected so tests can force a
+// restore-verify failure deterministically.
+var verifyBackupFn = VerifyBackup
+
+// syncFile fsyncs one file (the snapshot, before it is published
+// under its final name).
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("lite backup: open %s for sync: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("lite backup: sync %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("lite backup: close %s after sync: %w", path, err)
+	}
+	return nil
 }
 
 // backupTestHook, when set by tests, runs at named points inside
@@ -620,8 +673,9 @@ func VerifyBackup(backupPath string, expectedRowCounts map[string]int) bool {
 // A .bak.db.key sibling (L-04) is deleted exactly with its database,
 // whatever the key's own age; an orphan key whose database is gone
 // is pruned by the same label retention. Crash leftovers of the
-// atomic key copy (.key-tmp-*, holding key material) age out on the
-// periodic retention. It returns what was deleted and how many
+// atomic key copy (.key-tmp-*) and the pre-publish snapshot temp
+// (.backup-tmp-*) age out on the periodic retention. It returns
+// what was deleted and how many
 // files were kept.
 func PruneBackups(destDir string, now time.Time) (deleted []string, kept int) {
 	deleted = []string{}
@@ -650,10 +704,12 @@ func PruneBackups(destDir string, now time.Time) (deleted []string, kept int) {
 		}
 		match := backupFileRe.FindStringSubmatch(name)
 		if match == nil {
-			// .key-tmp-* is writeBackupKey's atomic-copy temp: a
-			// crash leftover holds key material, so it ages out on
-			// the periodic retention instead of living forever.
-			if strings.HasPrefix(name, ".key-tmp-") {
+			// .key-tmp-* (writeBackupKey's atomic-copy temp) and
+			// .backup-tmp-* (the pre-publish snapshot temp) are
+			// crash leftovers holding key material / a full DB
+			// copy, so they age out on the periodic retention
+			// instead of living forever.
+			if strings.HasPrefix(name, ".key-tmp-") || strings.HasPrefix(name, ".backup-tmp-") {
 				if info, err := entry.Info(); err == nil &&
 					nowMs-info.ModTime().UnixMilli() > PeriodicBackupRetention.Milliseconds() {
 					if remove(name) {
@@ -710,14 +766,18 @@ func BackupDir(dbPath string) string {
 }
 
 // RunScheduledBackup takes the labelled 'periodic' backup plus
-// rotation (Lite runScheduledBackup).
+// rotation (Lite runScheduledBackup). Prune is decoupled from the
+// backup outcome: rotation runs even when the backup fails (a
+// failure streak must not let old backups fill the disk — often
+// the very reason backups are failing), and a prune problem never
+// fails a good backup (PruneBackups is best-effort by design).
 func RunScheduledBackup(dbPath string, opts ...BackupOption) (BackupResult, []string, error) {
 	all := append([]BackupOption{WithBackupLabel(backupLabelPeriodic)}, opts...)
 	result, err := BackupDatabase(dbPath, BackupDir(dbPath), all...)
-	if err != nil {
-		return BackupResult{}, nil, err
-	}
 	deleted, _ := PruneBackups(BackupDir(dbPath), time.Now())
+	if err != nil {
+		return BackupResult{}, deleted, err
+	}
 	return result, deleted, nil
 }
 
@@ -728,13 +788,16 @@ func RunScheduledBackup(dbPath string, opts ...BackupOption) (BackupResult, []st
 // backup still stands.
 func BackupBeforeMigration(dbPath string, version int, name string) error {
 	result, err := BackupDatabase(dbPath, BackupDir(dbPath), WithBackupLabel(backupLabelPreMigration))
+	// Rotation is decoupled: it runs even when the backup failed
+	// (freeing disk may be what unblocks the next attempt), but a
+	// failed backup still aborts the migration.
+	if deleted, _ := PruneBackups(BackupDir(dbPath), time.Now()); len(deleted) > 0 {
+		log.Printf("[lite-backup] backup rotation pruned %d file(s): %s", len(deleted), strings.Join(deleted, ", "))
+	}
 	if err != nil {
 		return fmt.Errorf("lite backup: pre-migration backup before %d (%s): %w", version, name, err)
 	}
 	log.Printf("[lite-backup] pre-migration backup before %d (%s): %s", version, name, result.Path)
-	if deleted, _ := PruneBackups(BackupDir(dbPath), time.Now()); len(deleted) > 0 {
-		log.Printf("[lite-backup] backup rotation pruned %d file(s): %s", len(deleted), strings.Join(deleted, ", "))
-	}
 	return nil
 }
 
@@ -841,7 +904,7 @@ func (j *BackupJob) stopLocked() {
 func (j *BackupJob) tick(ctx context.Context) {
 	result, pruned, err := j.BackupNow(ctx)
 	if err != nil {
-		log.Printf("[lite-backup] ALERT: scheduled backup FAILED — no new backup was written, the previous backup is still the latest; investigate before the next run: %v", err)
+		log.Printf("[lite-backup] ALERT: scheduled backup FAILED — no new backup was written, the previous backup is still the latest; investigate before the next run (rotation still pruned %d old backup(s)): %v", len(pruned), err)
 		return
 	}
 	log.Printf("[lite-backup] scheduled backup ok: %s (%s…, %d tables) — pruned %d old backup(s)",

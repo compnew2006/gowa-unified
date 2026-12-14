@@ -17,10 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBackupFileIs0600FromCreation observes the backup file at the
-// after-vacuum hook — after VACUUM INTO, before the post-chmod — and
-// requires 0600 already there, plus 0700 dir / 0600 backup / 0600 key
-// in the final state.
+// TestBackupFileIs0600FromCreation observes the snapshot temp file
+// at the after-vacuum hook — after VACUUM INTO, before the
+// post-chmod and before the atomic publish — and requires 0600
+// already there and no final-named backup yet, plus 0700 dir / 0600
+// backup / 0600 key in the final state.
 func TestBackupFileIs0600FromCreation(t *testing.T) {
 	st, _ := openRaceStore(t)
 	dbPath := st.Path()
@@ -32,7 +33,10 @@ func TestBackupFileIs0600FromCreation(t *testing.T) {
 		if stage != "after-vacuum" {
 			return
 		}
-		matches, err := filepath.Glob(filepath.Join(destDir, "*.bak.db"))
+		finals, err := filepath.Glob(filepath.Join(destDir, "*.bak.db"))
+		require.NoError(t, err)
+		require.Empty(t, finals, "final backup name must not exist before verify+publish")
+		matches, err := filepath.Glob(filepath.Join(destDir, ".backup-tmp-*"))
 		require.NoError(t, err)
 		require.Len(t, matches, 1)
 		info, err := os.Stat(matches[0])
