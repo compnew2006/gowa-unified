@@ -280,6 +280,17 @@ func (e *EventIngest) Stop() {
 	e.flushDrops()
 }
 
+// ingestOne ingests one queued event under the background-tick
+// recover: a panicking event must not kill the ingest worker (or
+// the process); the next event still processes.
+func (e *EventIngest) ingestOne(evt IngestEvent) {
+	runBackgroundTick("events-ingest", func() {
+		if err := e.Ingest(context.Background(), evt); err != nil {
+			log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
+		}
+	})
+}
+
 // drainQueue ingests everything currently queued, in order. Only
 // called once Stop has flipped stopped, so no new event can be
 // accepted behind it.
@@ -287,9 +298,7 @@ func (e *EventIngest) drainQueue() {
 	for {
 		select {
 		case evt := <-e.queue:
-			if err := e.Ingest(context.Background(), evt); err != nil {
-				log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
-			}
+			e.ingestOne(evt)
 		default:
 			return
 		}
@@ -308,13 +317,13 @@ func (e *EventIngest) purgeLoop() {
 		return
 	default:
 	}
-	e.purgeDedupState()
+	runBackgroundTick("events-purge", e.purgeDedupState)
 	ticker := time.NewTicker(e.purgeInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			e.purgeDedupState()
+			runBackgroundTick("events-purge", e.purgeDedupState)
 		case <-e.done:
 			return
 		}
@@ -338,9 +347,7 @@ func (e *EventIngest) run() {
 	for {
 		select {
 		case evt := <-e.queue:
-			if err := e.Ingest(context.Background(), evt); err != nil {
-				log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
-			}
+			e.ingestOne(evt)
 		case <-e.done:
 			// Stop: ingest everything accepted before it, then exit.
 			// stopped already flipped under mu, so the queue can

@@ -660,7 +660,9 @@ func (s *BusinessHoursService) armPending(pending *store.PendingAwayReply, delay
 	}
 	id := pending.ID
 	s.timers[id] = time.AfterFunc(time.Duration(delayMs)*time.Millisecond, func() {
-		_, _ = s.FirePendingAwayReply(context.Background(), id)
+		runBackgroundTick("away-reply", func() {
+			_, _ = s.FirePendingAwayReply(context.Background(), id)
+		})
 	})
 }
 

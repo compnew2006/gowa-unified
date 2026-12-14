@@ -87,10 +87,12 @@ func (j *DiskQuotaJob) Start(ctx context.Context) func() {
 
 func (j *DiskQuotaJob) tickLoop(ctx context.Context, gen uint64) {
 	defer j.wg.Done()
-	if diskQuotaTestHook != nil {
-		diskQuotaTestHook()
-	}
-	j.Reconcile(ctx)
+	runJobTick("disk-quota", func() {
+		if diskQuotaTestHook != nil {
+			diskQuotaTestHook()
+		}
+		j.Reconcile(ctx)
+	})
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {

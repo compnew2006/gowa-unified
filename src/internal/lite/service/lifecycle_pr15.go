@@ -207,13 +207,13 @@ func (s *LifecycleService) StartRatingRetry(ctx context.Context) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.resumeAllTenants(ctx)
+		runBackgroundTick("close-rating", func() { s.resumeAllTenants(ctx) })
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				s.resumeAllTenants(ctx)
+				runBackgroundTick("close-rating", func() { s.resumeAllTenants(ctx) })
 			case <-stop:
 				return
 			}

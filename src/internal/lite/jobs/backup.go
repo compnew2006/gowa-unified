@@ -803,7 +803,7 @@ func (j *BackupJob) Start(ctx context.Context) func() {
 // — unless Stop (or a re-Start) invalidated this chain.
 func (j *BackupJob) tickLoop(ctx context.Context, gen uint64) {
 	defer j.wg.Done()
-	j.tick(ctx)
+	runJobTick("backup", func() { j.tick(ctx) })
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.generation == gen && j.timer != nil {
