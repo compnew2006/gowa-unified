@@ -86,7 +86,9 @@ var blockedMetadataHosts = map[string]bool{
 }
 
 func cleanHost(hostname string) string {
-	return strings.ToLower(strings.Trim(hostname, "[]"))
+	// Trailing dot included: "localhost." is the same host as
+	// "localhost" to a resolver and must not slip the textual checks.
+	return strings.TrimSuffix(strings.ToLower(strings.Trim(hostname, "[]")), ".")
 }
 
 func isMetadataOrLinkLocalHost(hostname string) bool {
@@ -113,11 +115,6 @@ func isMetadataOrLinkLocalHost(hostname string) bool {
 	// IP literals can be metadata/link-local; a hostname is judged by
 	// the private-host rules in ValidateGowaURL (fix round 1, C1).
 	return false
-}
-
-func isLoopbackHost(hostname string) bool {
-	clean := cleanHost(hostname)
-	return clean == "127.0.0.1" || clean == "::1"
 }
 
 func isPrivateIPAddress(ipStr string) bool {
@@ -159,6 +156,11 @@ func isPrivateIPAddress(ipStr string) bool {
 	return false
 }
 
+// gowaURLAllowlist is the operator allowlist for private/loopback
+// gateway targets: GOWA_URL_ALLOWLIST holds comma-separated literal
+// IPs (normalized, so ::ffff:127.0.0.1 and 127.0.0.1 are one entry).
+// Hostname entries are reported separately and never admit anything —
+// a name may resolve differently over DNS than when it was written.
 func gowaURLAllowlist() (ips map[string]bool, names []string) {
 	ips = map[string]bool{}
 	for _, part := range strings.Split(os.Getenv("GOWA_URL_ALLOWLIST"), ",") {
@@ -166,8 +168,8 @@ func gowaURLAllowlist() (ips map[string]bool, names []string) {
 		if entry == "" {
 			continue
 		}
-		if net.ParseIP(entry) != nil {
-			ips[entry] = true
+		if ip := net.ParseIP(entry); ip != nil {
+			ips[ip.String()] = true
 		} else {
 			names = append(names, entry)
 		}
@@ -175,12 +177,114 @@ func gowaURLAllowlist() (ips map[string]bool, names []string) {
 	return ips, names
 }
 
-// ValidateGowaURL validates a gateway base URL the way Lite's
-// validateGowaUrl does: http/https only, metadata/link-local hosts
-// always blocked, private hosts blocked by default (loopback is the
-// only built-in exception; BLOCK_PRIVATE_GOWA_URL=false opts out, and a
-// literal IP in GOWA_URL_ALLOWLIST admits one more host). It returns
-// the trimmed URL with trailing slashes removed.
+// gatewayAllowPrivate is the operator's blanket opt-out
+// (BLOCK_PRIVATE_GOWA_URL=false): every private/loopback gateway
+// target is admitted. It never admits metadata/link-local targets.
+func gatewayAllowPrivate() bool {
+	return os.Getenv("BLOCK_PRIVATE_GOWA_URL") == "false"
+}
+
+// isAlwaysBlockedGatewayIP reports addresses no gateway may ever dial,
+// allowlist and blanket opt-out included: metadata, link-local,
+// unspecified and multicast.
+func isAlwaysBlockedGatewayIP(ip net.IP) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		blockedMetadataHosts[ip.String()] {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
+		return true // 0.0.0.0/8 ("this host")
+	}
+	return false
+}
+
+// gatewayIPAllowed is the dial-time SSRF policy for one resolved IP:
+// public addresses pass; private/loopback addresses pass only when
+// the operator allowlisted that literal IP (GOWA_URL_ALLOWLIST) or
+// opted out wholesale (BLOCK_PRIVATE_GOWA_URL=false).
+func gatewayIPAllowed(ip net.IP) bool {
+	if isAlwaysBlockedGatewayIP(ip) {
+		return false
+	}
+	if isPublicIP(ip) && !isPrivateIPAddress(ip.String()) {
+		return true
+	}
+	if gatewayAllowPrivate() {
+		return true
+	}
+	allowIPs, _ := gowaURLAllowlist()
+	return allowIPs[ip.String()]
+}
+
+// gatewayLookupIP resolves a gateway hostname for the dial guard.
+// A var so tests can pin hostname→private/public answers.
+var gatewayLookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// gatewayDialContext is the SSRF dial guard on every gateway HTTP
+// client, mirroring FetchPublicImage (inbox.go): resolve the host,
+// reject when ANY answer is a blocked address (a mixed public+private
+// answer is DNS rebinding round-robin), then dial a validated IP
+// directly so no second lookup can swap the answer. TLS ServerName
+// and the Host header still come from the URL, not the dialed IP.
+func gatewayDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := gatewayLookupIP(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("lite service: gateway host did not resolve")
+	}
+	for _, ip := range ips {
+		if !gatewayIPAllowed(ip) {
+			return nil, fmt.Errorf("lite service: gateway host resolves to a blocked address")
+		}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// gatewayTransport is the shared transport for both gateway clients:
+// direct dials only through the SSRF guard. Proxy is disabled on
+// purpose — through a proxy the guard would vet the proxy's address
+// while the proxy resolved (and could reach) a private target
+// unchecked. Keep-alives are disabled so the guard re-vets every
+// request: a pooled connection would keep reaching an address after
+// its allowlist entry is removed or its DNS answer turns private.
+func gatewayTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = gatewayDialContext
+	transport.ForceAttemptHTTP2 = true
+	transport.DisableKeepAlives = true
+	return transport
+}
+
+// ValidateGowaURL validates a gateway base URL: http/https only,
+// metadata/link-local hosts always blocked, and private/loopback
+// hosts — loopback included, no built-in exception — blocked unless
+// the operator allowlisted the literal IP in GOWA_URL_ALLOWLIST or
+// opted out with BLOCK_PRIVATE_GOWA_URL=false. A public hostname
+// passes textually here; what it resolves to is enforced at dial
+// time by gatewayDialContext. It returns the trimmed URL with
+// trailing slashes removed.
 func ValidateGowaURL(raw string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
@@ -197,16 +301,21 @@ func ValidateGowaURL(raw string) (string, error) {
 	if isMetadataOrLinkLocalHost(hostname) {
 		return "", gatewayError(400, "INVALID_GOWA_URL", "server address is not allowed")
 	}
-	if os.Getenv("BLOCK_PRIVATE_GOWA_URL") != "false" {
+	if !gatewayAllowPrivate() {
 		allowIPs, allowNames := gowaURLAllowlist()
-		if !isLoopbackHost(hostname) && !allowIPs[hostname] {
+		admitted := false
+		if ip := net.ParseIP(hostname); ip != nil && allowIPs[ip.String()] {
+			admitted = true
+		}
+		if !admitted {
 			for _, name := range allowNames {
 				if name == hostname {
 					return "", gatewayError(400, "INVALID_GOWA_URL",
 						"GOWA_URL_ALLOWLIST accepts literal IPs only — hostnames are not allowed because they may resolve differently over DNS")
 				}
 			}
-			if hostname == "localhost" || strings.HasSuffix(hostname, ".local") ||
+			if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") ||
+				strings.HasSuffix(hostname, ".local") ||
 				strings.HasSuffix(hostname, ".internal") ||
 				(net.ParseIP(hostname) != nil && isPrivateIPAddress(hostname)) {
 				return "", gatewayError(400, "INVALID_GOWA_URL", "private network addresses are not allowed in this mode")
@@ -534,26 +643,42 @@ type GowaClient struct {
 	http     *http.Client
 	// httpNoRedirect is the FetchBinary client: Lite's gowaFetchBinary
 	// passes redirect: 'error', so a gateway-controlled redirect to a
-	// metadata/internal URL is never followed (fix round 1, I3). The
-	// JSON client above keeps the default redirect behaviour, like
-	// Lite's gowaFetch.
+	// metadata/internal URL is never followed (fix round 1, I3).
 	httpNoRedirect *http.Client
 }
 
 // NewGowaClient validates the base URL (ValidateGowaURL) and builds a
-// client for it.
+// client for it. Both clients dial through the SSRF guard
+// (gatewayTransport); the JSON client additionally re-validates every
+// redirect target against ValidateGowaURL, so a public gateway cannot
+// redirect the probe into loopback/private/metadata space — and the
+// dial guard independently vets what the redirect host resolves to.
 func NewGowaClient(cfg GowaConfig) (*GowaClient, error) {
 	base, err := ValidateGowaURL(cfg.URL)
 	if err != nil {
 		return nil, err
 	}
+	transport := gatewayTransport()
 	return &GowaClient{
 		baseURL:  base,
 		username: strings.TrimSpace(cfg.Username),
 		password: cfg.Password,
-		http:     &http.Client{Timeout: defaultGowaTimeout},
+		http: &http.Client{
+			Timeout:   defaultGowaTimeout,
+			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("lite service: too many gateway redirects")
+				}
+				if _, err := ValidateGowaURL(req.URL.String()); err != nil {
+					return err
+				}
+				return nil
+			},
+		},
 		httpNoRedirect: &http.Client{
-			Timeout: 20 * time.Second,
+			Timeout:   20 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
