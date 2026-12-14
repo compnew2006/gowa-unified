@@ -46,7 +46,7 @@ func TestStoredDocumentsAreAttachmentsAndUIStillServesHTML(t *testing.T) {
 
 	app := fiber.New()
 	registerStoredStatic(app)
-	registerUIRoute(app, t.Context())
+	registerUIRoute(app, t.Context(), true)
 
 	htmlResp := mustGet(t, app, "/statics/media/note.html")
 	require.Equal(t, fiber.StatusOK, htmlResp.StatusCode)

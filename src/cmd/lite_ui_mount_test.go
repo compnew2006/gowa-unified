@@ -30,7 +30,7 @@ func TestLiteUIMount(t *testing.T) {
 
 	app := fiber.New()
 	registerStoredStatic(app)
-	registerUIRoute(app, t.Context())
+	registerUIRoute(app, t.Context(), true)
 
 	get := func(path string, accept string) (int, string, string) {
 		t.Helper()
@@ -108,7 +108,7 @@ func TestLiteUIMountDisabled(t *testing.T) {
 
 	app := fiber.New()
 	registerStoredStatic(app)
-	registerUIRoute(app, t.Context())
+	registerUIRoute(app, t.Context(), true)
 
 	get := func(path string) (int, string, string) {
 		t.Helper()

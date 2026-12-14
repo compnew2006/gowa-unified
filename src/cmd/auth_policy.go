@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
+	litesurface "github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/surface"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 )
@@ -56,6 +57,15 @@ func ensureWebhookSigningSecret() {
 }
 
 func enforceAuthenticationPolicy() {
+	// F-1: production always runs Lite, and with the GOWA surface
+	// disabled (the default) there is no shared-credential surface
+	// to protect — Lite session auth gates /api. Forcing
+	// APP_BASIC_AUTH here would reintroduce the shared credential
+	// the surface gate removes. With LITE_GOWA_SURFACE=operator the
+	// historical policy applies unchanged.
+	if !litesurface.OperatorEnabled() {
+		return
+	}
 	if basicAuthComplete(config.AppBasicAuthCredential) {
 		return
 	}
