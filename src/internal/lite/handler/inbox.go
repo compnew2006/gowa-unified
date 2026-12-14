@@ -67,8 +67,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	})
 
 	r.Post("/unified/chats/:deviceId/:jid/read", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
-		seq, err := svc.MarkChatRead(c.Context(), userID,
+		seq, err := svc.MarkChatRead(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
@@ -78,7 +77,6 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	})
 
 	r.Post("/unified/chats/:deviceId/:jid/unread", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Unread *bool `json:"unread"`
 		}
@@ -87,21 +85,20 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		}
 		deviceID, jid, connID := decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c)
 		if body.Unread != nil && !*body.Unread {
-			seq, err := svc.MarkChatRead(c.Context(), userID, deviceID, jid, connID)
+			seq, err := svc.MarkChatRead(c.Context(), service.SessionUserFromLocals(c), deviceID, jid, connID)
 			if err != nil {
 				return writeError(c, err)
 			}
 			return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
 				"results": fiber.Map{"last_read_seq": seq}})
 		}
-		if err := svc.MarkChatUnread(c.Context(), userID, deviceID, jid, connID); err != nil {
+		if err := svc.MarkChatUnread(c.Context(), service.SessionUserFromLocals(c), deviceID, jid, connID); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok"})
 	})
 
 	r.Post("/unified/chats/:deviceId/:jid/favourite", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Favourite *bool `json:"favourite"`
 		}
@@ -112,7 +109,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 		if body.Favourite != nil {
 			fav = *body.Favourite
 		}
-		if err := svc.SetChatFavourite(c.Context(), userID,
+		if err := svc.SetChatFavourite(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), fav); err != nil {
 			return writeError(c, err)
 		}
@@ -121,14 +118,13 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 	})
 
 	r.Post("/unified/chats/:deviceId/:jid/mute", service.RequirePermission("chats", "read"), func(c fiber.Ctx) error {
-		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
 			Duration string `json:"duration"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		mutedUntilMs, err := svc.SetChatMute(c.Context(), userID,
+		mutedUntilMs, err := svc.SetChatMute(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.Duration)
 		if err != nil {
 			return writeError(c, err)

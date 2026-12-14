@@ -66,7 +66,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 
 	// Per-device groups.
 	r.Get("/devices/:deviceId/groups", read, func(c fiber.Ctx) error {
-		groups, err := svc.ListGroups(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c))
+		groups, err := svc.ListGroups(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -80,7 +80,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		id, err := svc.CreateGroup(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.Title, body.Participants)
+		id, err := svc.CreateGroup(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.Title, body.Participants)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -96,7 +96,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		id, err := svc.JoinGroupWithLink(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.Link)
+		id, err := svc.JoinGroupWithLink(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.Link)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -106,14 +106,14 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		})
 	})
 	r.Get("/devices/:deviceId/groups/info-from-link", read, func(c fiber.Ctx) error {
-		res, err := svc.GroupInfoFromLink(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("link")))
+		res, err := svc.GroupInfoFromLink(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("link")))
 		if err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
 	})
 	r.Get("/devices/:deviceId/groups/info", read, func(c fiber.Ctx) error {
-		res, err := svc.GroupInfo(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
+		res, err := svc.GroupInfo(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -126,20 +126,20 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		if err := svc.LeaveGroup(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID); err != nil {
+		if err := svc.LeaveGroup(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تمت مغادرة المجموعة"})
 	})
 	r.Get("/devices/:deviceId/groups/participants", read, func(c fiber.Ctx) error {
-		res, err := svc.ListParticipants(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
+		res, err := svc.ListParticipants(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
 		if err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": res})
 	})
 	r.Get("/devices/:deviceId/groups/participants/export", read, func(c fiber.Ctx) error {
-		filename, data, err := svc.ExportParticipants(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
+		filename, data, err := svc.ExportParticipants(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -156,7 +156,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		res, err := svc.ManageParticipants(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c),
+		res, err := svc.ManageParticipants(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c),
 			body.GroupID, decodedParam(c, "action"), body.Participants)
 		if err != nil {
 			return writeError(c, err)
@@ -164,7 +164,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تنفيذ الإجراء", "results": res})
 	})
 	r.Get("/devices/:deviceId/groups/participant-requests", read, func(c fiber.Ctx) error {
-		res, err := svc.ListParticipantRequests(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
+		res, err := svc.ListParticipantRequests(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), strings.TrimSpace(c.Query("group_id")))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -178,7 +178,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		res, err := svc.DecideParticipantRequests(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c),
+		res, err := svc.DecideParticipantRequests(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c),
 			body.GroupID, decodedParam(c, "decision"), body.Participants)
 		if err != nil {
 			return writeError(c, err)
@@ -193,7 +193,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		if err := svc.SetGroupName(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.Name); err != nil {
+		if err := svc.SetGroupName(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.Name); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث اسم المجموعة"})
@@ -206,7 +206,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		if err := svc.SetGroupTopic(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.Topic); err != nil {
+		if err := svc.SetGroupTopic(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.Topic); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث وصف المجموعة"})
@@ -224,7 +224,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 				"code": "VALIDATION_ERROR", "message": "locked is required",
 			})
 		}
-		if err := svc.SetGroupLocked(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, *body.Locked); err != nil {
+		if err := svc.SetGroupLocked(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, *body.Locked); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث إعداد القفل"})
@@ -242,7 +242,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 				"code": "VALIDATION_ERROR", "message": "announce is required",
 			})
 		}
-		if err := svc.SetGroupAnnounce(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, *body.Announce); err != nil {
+		if err := svc.SetGroupAnnounce(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, *body.Announce); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث وضع الإعلانات"})
@@ -256,7 +256,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 				"code": "FORBIDDEN", "message": "you do not have permission to perform this action",
 			})
 		}
-		res, err := svc.GetGroupInviteLink(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c),
+		res, err := svc.GetGroupInviteLink(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c),
 			strings.TrimSpace(c.Query("group_id")), reset)
 		if err != nil {
 			return writeError(c, err)
@@ -268,7 +268,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		if err != nil {
 			return writeError(c, err)
 		}
-		picID, err := svc.SetGroupPhoto(c.Context(), decodedParam(c, "deviceId"), requestConnectionID(c), groupID, upload)
+		picID, err := svc.SetGroupPhoto(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), groupID, upload)
 		if err != nil {
 			return writeError(c, err)
 		}

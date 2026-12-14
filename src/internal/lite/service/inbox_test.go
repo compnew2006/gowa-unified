@@ -322,17 +322,17 @@ func TestInboxReadFavouriteMute(t *testing.T) {
 	env := newInboxEnv(t)
 
 	// Mark read returns a seq; the chat then shows as read (unread 0).
-	seq, err := env.svc.MarkChatRead(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "")
+	seq, err := env.svc.MarkChatRead(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, inboxChatA1, "")
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, seq, int64(0))
 
 	// Mark unread on a chat of another tenant's device → 404.
-	err = env.svc.MarkChatUnread(env.ctxA, env.userA.ID, inboxDevB, inboxChatB1, "")
+	err = env.svc.MarkChatUnread(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevB, inboxChatB1, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Favourite + mute enrich the chat list row.
-	require.NoError(t, env.svc.SetChatFavourite(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", true))
-	mutedUntil, err := env.svc.SetChatMute(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "8h")
+	require.NoError(t, env.svc.SetChatFavourite(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, inboxChatA1, "", true))
+	mutedUntil, err := env.svc.SetChatMute(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, inboxChatA1, "", "8h")
 	require.NoError(t, err)
 	require.Greater(t, mutedUntil, time.Now().UnixMilli())
 
@@ -347,12 +347,12 @@ func TestInboxReadFavouriteMute(t *testing.T) {
 	}
 
 	// Unmute clears it.
-	mutedUntil, err = env.svc.SetChatMute(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "unmute")
+	mutedUntil, err = env.svc.SetChatMute(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, inboxChatA1, "", "unmute")
 	require.NoError(t, err)
 	require.Equal(t, int64(0), mutedUntil)
 
 	// Bad duration → validation error.
-	_, err = env.svc.SetChatMute(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "forever")
+	_, err = env.svc.SetChatMute(env.ctxA, &store.SessionUser{User: env.userA}, inboxDevA, inboxChatA1, "", "forever")
 	require.Error(t, err)
 }
 
