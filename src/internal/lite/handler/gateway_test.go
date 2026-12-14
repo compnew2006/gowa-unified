@@ -7,7 +7,9 @@ import (
 	"os"
 	"testing"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // TestMain operator-allowlists loopback for the whole package: the
@@ -17,6 +19,7 @@ import (
 // gateway in production.
 func TestMain(m *testing.M) {
 	_ = os.Setenv("GOWA_URL_ALLOWLIST", "127.0.0.1,::1")
+	service.BcryptCost = bcrypt.MinCost // F-18: race-gate speed; prod stays DefaultCost
 	os.Exit(m.Run())
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // TestMain operator-allowlists loopback for the whole package: the
@@ -22,6 +23,7 @@ import (
 // t.Setenv to prove the default-deny behaviour.
 func TestMain(m *testing.M) {
 	_ = os.Setenv("GOWA_URL_ALLOWLIST", "127.0.0.1,::1")
+	service.BcryptCost = bcrypt.MinCost // F-18: race-gate speed; prod stays DefaultCost
 	os.Exit(m.Run())
 }
 

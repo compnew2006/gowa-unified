@@ -145,7 +145,7 @@ func (s *PublicService) Signup(ctx context.Context, input SignupInput, clientIP 
 	if _, err := s.limiter.reserve(keys); err != nil {
 		return nil, err
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), BcryptCost)
 	if err != nil {
 		return nil, fmt.Errorf("lite service: hash signup password: %w", err)
 	}

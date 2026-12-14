@@ -205,7 +205,7 @@ func (s *TenantService) CreateTenantWithAdmin(ctx context.Context, name, planID 
 			return nil, nil, fmt.Errorf("lite service: create tenant: %w", err)
 		}
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(adminPassword), BcryptCost)
 	if err != nil {
 		return nil, nil, fmt.Errorf("lite service: hash admin password: %w", err)
 	}
@@ -266,7 +266,7 @@ func (s *TenantService) ResetTenantAdminPassword(ctx context.Context, actorID in
 	if _, err := s.resetLimiter.reserve(keys); err != nil {
 		return 0, err
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), BcryptCost)
 	if err != nil {
 		return 0, fmt.Errorf("lite service: hash reset password: %w", err)
 	}
@@ -538,7 +538,7 @@ func (s *TenantService) BootstrapSuperAdmin(ctx context.Context, passcode, usern
 	if strings.TrimSpace(username) == "" || password == "" {
 		return nil, &ValidationError{Msg: "super-admin username and password are required"}
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
 	if err != nil {
 		return nil, fmt.Errorf("lite service: hash super-admin password: %w", err)
 	}

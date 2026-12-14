@@ -26,7 +26,7 @@ import (
 // its resolved session user (11 permissions, no users:*/roles:*).
 func mustAgentUser(t *testing.T, st *store.Store, tenantID string, username string) *store.SessionUser {
 	t.Helper()
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	u, err := st.CreateUser(context.Background(), &store.User{
 		TenantID: &tenantID, Username: username, DisplayName: username,
@@ -52,7 +52,7 @@ func mustUserWithRole(t *testing.T, st *store.Store, tenantID, username string, 
 	t.Helper()
 	role, err := st.GetRoleByID(context.Background(), roleID)
 	require.NoError(t, err)
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	legacy := "agent"
 	if role.Slug == "admin" {
@@ -105,7 +105,7 @@ func TestRequirePermissionMiddleware(t *testing.T) {
 	// The platform super-admin is denied at the gate even though its
 	// session carries all 31 keys (R20 — fix round 1, I1): passing
 	// the gate on all-keys merits IS implicit tenant permission.
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	superUser, err := st.CreateSuperAdmin(ctx, &store.User{
 		Username: "rbac-root", DisplayName: "Root",
@@ -153,7 +153,7 @@ func TestRequireAnyPermissionMiddleware(t *testing.T) {
 	// The platform super-admin is denied at the gate even though its
 	// session carries all 31 keys (R20 — fix round 1, I1).
 	ctx := context.Background()
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	superUser, err := st.CreateSuperAdmin(ctx, &store.User{
 		Username: "rbac-any-root", DisplayName: "Root",
@@ -360,7 +360,7 @@ func TestRoleServiceTenantScoping(t *testing.T) {
 	listS, err := roles.ListRoles(superCtx)
 	require.NoError(t, err)
 	require.Len(t, listS, 3)
-	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 	require.NoError(t, err)
 	superUser, err := st.CreateSuperAdmin(ctx, &store.User{
 		Username: "roles-root", DisplayName: "Root",

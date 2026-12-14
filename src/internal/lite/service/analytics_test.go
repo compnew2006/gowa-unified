@@ -101,7 +101,7 @@ func analyticsTenants(t *testing.T, st *store.Store, tag string) (ctxA, ctxB con
 
 func analyticsAgent(t *testing.T, st *store.Store, tenantID, username, displayName string, active bool) *store.User {
 	t.Helper()
-	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("agentpass"), bcrypt.MinCost)
 	require.NoError(t, err)
 	u, err := st.CreateUser(context.Background(), &store.User{
 		TenantID: &tenantID, Username: username, DisplayName: displayName,

@@ -453,7 +453,7 @@ func (s *RoleService) assertMayGrant(caller *store.SessionUser, permissions []st
 // hashPassword hashes a user password with bcrypt (Lite
 // db/crypto.ts hashPasswordAsync).
 func hashPassword(password string) (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
 	if err != nil {
 		return "", fmt.Errorf("lite service: hash password: %w", err)
 	}

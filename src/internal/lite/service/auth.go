@@ -29,6 +29,13 @@ import (
 // Session cookie name and lifetime mirror Lite
 // (server/security.ts SESSION_COOKIE_NAME, server/middleware/auth.ts):
 // the cookie is set by the handler on login/setup, read here.
+// BcryptCost is the cost for every Lite password hash. Production
+// keeps bcrypt.DefaultCost; tests lower it to bcrypt.MinCost in
+// TestMain so the handler/service suites can run under -race in CI
+// (F-18: DefaultCost in nearly every test setup blew Fiber's 1s
+// app.Test timeout and pushed the service suite past 20m).
+var BcryptCost = bcrypt.DefaultCost
+
 const (
 	// SessionCookieName is the cookie the vendored Lite UI login expects.
 	SessionCookieName = "gowa_session"
@@ -213,7 +220,7 @@ func (a *AuthService) ChangePassword(ctx context.Context, userID int64, currentP
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(currentPassword)); err != nil {
 		return "", 0, store.ErrInvalidCredentials
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), BcryptCost)
 	if err != nil {
 		return "", 0, err
 	}
@@ -383,7 +390,7 @@ func (a *AuthService) Setup(ctx context.Context, passcode, username, password, d
 	if displayName == "" {
 		displayName = username
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
 	if err != nil {
 		return "", nil, err
 	}
