@@ -301,7 +301,9 @@ func TestScheduleFireGuardCancelsAfterGrantRevoked(t *testing.T) {
 		[]store.DeviceAccessPair{{DeviceID: "9999999999@s.whatsapp.net"}}))
 	n, err = env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 1, n)
+	// The constructor's background 15s sweep may cancel first; the
+	// status + ownership assertions below are the proof either way.
+	require.Contains(t, []int{0, 1}, n)
 	cur, err := env.backend.Get(env.ctx, "dev-fire", created.ScheduleID)
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", cur.Status)
@@ -335,10 +337,17 @@ func TestScheduleFireGuardCancelsOnGrantLoadFailure(t *testing.T) {
 
 	n, err := env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 1, n, "unreadable grant fails closed: schedule cancelled")
+	// The constructor's background 15s sweep may cancel first
+	// (CI flake on PR #145: log showed it cancelling, manual sweep
+	// then counted 0). Either way the schedule must end cancelled
+	// with its ownership row dropped — under the old fail-open code
+	// nothing ever cancels it.
+	require.Contains(t, []int{0, 1}, n)
 	cur, err := env.backend.Get(env.ctx, "dev-fire-grantload", created.ScheduleID)
 	require.NoError(t, err)
-	require.Equal(t, "cancelled", cur.Status)
+	require.Equal(t, "cancelled", cur.Status, "unreadable grant fails closed: schedule cancelled")
+	_, err = env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-fire-grantload")
+	require.ErrorIs(t, err, store.ErrNotFound, "ownership row dropped after cancel")
 }
 
 // Fire guard vs transient backend failure: when Cancel fails and
