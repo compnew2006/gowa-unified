@@ -26,14 +26,14 @@ func TestAdoptDiscoverAndAdoptHappyPath(t *testing.T) {
 
 	// Before adoption the pre-existing device is invisible everywhere
 	// except discovery.
-	list, _, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, list)
-	catalog, err := svc.ListAssignableAccounts(ctx)
+	catalog, err := svc.ListAssignableAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, catalog.Accounts)
 
-	unadopted, connErrs, err := svc.ListUnadoptedDevices(ctx, "")
+	unadopted, connErrs, err := svc.ListUnadoptedDevices(ctx, &store.SessionUser{}, "")
 	require.NoError(t, err)
 	require.Empty(t, connErrs)
 	require.Len(t, unadopted, 1)
@@ -44,7 +44,7 @@ func TestAdoptDiscoverAndAdoptHappyPath(t *testing.T) {
 	require.Equal(t, "966500000001", unadopted[0].PhoneNumber)
 
 	// Adopt by the gateway id the discovery surfaced.
-	adopted, already, err := svc.AdoptDevice(ctx, connID, "remote-1", "Sales line")
+	adopted, already, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "remote-1", "Sales line")
 	require.NoError(t, err)
 	require.False(t, already)
 	require.Equal(t, adoptJID, adopted.ID)
@@ -54,16 +54,16 @@ func TestAdoptDiscoverAndAdoptHappyPath(t *testing.T) {
 	require.Equal(t, "Remote", adopted.ConnectionName)
 
 	// Now it appears in the normal surfaces, and discovery is empty.
-	list, _, err = svc.ListDevices(ctx)
+	list, _, err = svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, adoptJID, list[0].ID)
 	require.Equal(t, "Sales line", list[0].Alias)
-	catalog, err = svc.ListAssignableAccounts(ctx)
+	catalog, err = svc.ListAssignableAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, catalog.Accounts, 1)
 	require.Equal(t, adoptJID, catalog.Accounts[0].ID)
-	unadopted, _, err = svc.ListUnadoptedDevices(ctx, connID)
+	unadopted, _, err = svc.ListUnadoptedDevices(ctx, &store.SessionUser{}, connID)
 	require.NoError(t, err)
 	require.Empty(t, unadopted)
 
@@ -89,7 +89,7 @@ func TestAdoptQuotaFullIs409(t *testing.T) {
 	connID := mustRemoteConnection(t, st, ctx, mock, "Remote")
 	require.NoError(t, st.MapDevice(context.Background(), "existing-slot", tenant.ID, ""))
 
-	_, _, err := svc.AdoptDevice(ctx, connID, "remote-1", "")
+	_, _, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "remote-1", "")
 	require.Error(t, err)
 	var qErr *service.QuotaError
 	require.ErrorAs(t, err, &qErr)
@@ -105,20 +105,20 @@ func TestAdoptNonexistentAndInvalidInput(t *testing.T) {
 	connID := mustRemoteConnection(t, st, ctx, mock, "Remote")
 
 	// A device the gateway does not list cannot be adopted.
-	_, _, err := svc.AdoptDevice(ctx, connID, "no-such-device", "")
+	_, _, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "no-such-device", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// connection_id and device_id are required (embedded adoption is
 	// not a thing: only external-gateway devices can be adopted).
-	_, _, err = svc.AdoptDevice(ctx, "", "remote-1", "")
+	_, _, err = svc.AdoptDevice(ctx, &store.SessionUser{}, "", "remote-1", "")
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
-	_, _, err = svc.AdoptDevice(ctx, connID, "  ", "")
+	_, _, err = svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "  ", "")
 	require.ErrorAs(t, err, &valErr)
 
 	// The local alias obeys the English-only name rule (D21); the
 	// gateway device id itself is pre-existing and never validated.
-	_, _, err = svc.AdoptDevice(ctx, connID, "remote-1", "حساب المبيعات")
+	_, _, err = svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "remote-1", "حساب المبيعات")
 	require.ErrorAs(t, err, &valErr)
 	require.Contains(t, err.Error(), "English")
 }
@@ -132,13 +132,13 @@ func TestAdoptCrossTenantConnectionIs404(t *testing.T) {
 	connA := mustRemoteConnection(t, st, ctxA, mock, "Remote")
 
 	// Tenant B cannot adopt through A's connection…
-	_, _, err := svc.AdoptDevice(ctxB, connA, "remote-1", "")
+	_, _, err := svc.AdoptDevice(ctxB, &store.SessionUser{}, connA, "remote-1", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	// …cannot discover through it…
-	_, _, err = svc.ListUnadoptedDevices(ctxB, connA)
+	_, _, err = svc.ListUnadoptedDevices(ctxB, &store.SessionUser{}, connA)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	// …and B's own discovery sees nothing of A's gateway.
-	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, "")
+	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, &store.SessionUser{}, "")
 	require.NoError(t, err)
 	require.Empty(t, unadopted)
 }
@@ -154,15 +154,15 @@ func TestAdoptDeviceMappedToOtherTenantNoLeak(t *testing.T) {
 	ctxB, _ := testTenantCtx(t, st, 0)
 	svc := testDeviceService(t, st, newFakeDeviceUsecase())
 	connA := mustRemoteConnection(t, st, ctxA, mock, "Remote A")
-	_, _, err := svc.AdoptDevice(ctxA, connA, "remote-1", "Sales line")
+	_, _, err := svc.AdoptDevice(ctxA, &store.SessionUser{}, connA, "remote-1", "Sales line")
 	require.NoError(t, err)
 
 	connB := mustRemoteConnection(t, st, ctxB, mock, "Remote B")
-	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, "")
+	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, &store.SessionUser{}, "")
 	require.NoError(t, err)
 	require.Empty(t, unadopted, "another tenant's device must not surface in discovery")
 
-	_, _, err = svc.AdoptDevice(ctxB, connB, "remote-1", "")
+	_, _, err = svc.AdoptDevice(ctxB, &store.SessionUser{}, connB, "remote-1", "")
 	require.ErrorIs(t, err, store.ErrDeviceIDTaken)
 	require.NotContains(t, err.Error(), tenantA.ID)
 	require.NotContains(t, err.Error(), "Sales line")
@@ -171,7 +171,7 @@ func TestAdoptDeviceMappedToOtherTenantNoLeak(t *testing.T) {
 	owner, err := st.GetDeviceTenant(context.Background(), adoptJID)
 	require.NoError(t, err)
 	require.Equal(t, tenantA.ID, owner)
-	listB, _, err := svc.ListDevices(ctxB)
+	listB, _, err := svc.ListDevices(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, listB)
 }
@@ -185,13 +185,13 @@ func TestAdoptOwnDeviceAgainIsIdempotent(t *testing.T) {
 	svc := testDeviceService(t, st, newFakeDeviceUsecase())
 	connID := mustRemoteConnection(t, st, ctx, mock, "Remote")
 
-	_, already, err := svc.AdoptDevice(ctx, connID, "remote-1", "Sales line")
+	_, already, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "remote-1", "Sales line")
 	require.NoError(t, err)
 	require.False(t, already)
 
 	// Re-adopt by the canonical JID, no alias supplied: existing
 	// device returned, alias preserved, no duplicate mapping.
-	again, already, err := svc.AdoptDevice(ctx, connID, adoptJID, "")
+	again, already, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, adoptJID, "")
 	require.NoError(t, err)
 	require.True(t, already)
 	require.Equal(t, adoptJID, again.ID)
@@ -209,10 +209,10 @@ func TestAdoptSuperAdminRejected(t *testing.T) {
 	connID := mustRemoteConnection(t, st, ctx, mock, "Remote")
 
 	superCtx := service.WithTenant(context.Background(), "", true)
-	_, _, err := svc.AdoptDevice(superCtx, connID, "remote-1", "")
+	_, _, err := svc.AdoptDevice(superCtx, &store.SessionUser{}, connID, "remote-1", "")
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
-	_, _, err = svc.ListUnadoptedDevices(superCtx, "")
+	_, _, err = svc.ListUnadoptedDevices(superCtx, &store.SessionUser{}, "")
 	require.ErrorAs(t, err, &valErr)
 }
 
@@ -237,22 +237,22 @@ func TestAdoptMissingJIDAfterLogoutOtherTenantBlocked(t *testing.T) {
 	ctxB, tenantB := testTenantCtx(t, st, 0)
 	svc := testDeviceService(t, st, newFakeDeviceUsecase())
 	connA := mustRemoteConnection(t, st, ctxA, mock, "Remote A")
-	_, _, err := svc.AdoptDevice(ctxA, connA, "remote-1", "Sales line")
+	_, _, err := svc.AdoptDevice(ctxA, &store.SessionUser{}, connA, "remote-1", "Sales line")
 	require.NoError(t, err)
 
 	logoutMockDevice(mock)
 	// Owner's routine device list after logout must not erase the
 	// gateway-id→JID cache link the claim depends on.
-	listA, _, err := svc.ListDevices(ctxA)
+	listA, _, err := svc.ListDevices(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, listA, 1)
 	connB := mustRemoteConnection(t, st, ctxB, mock, "Remote B")
 
-	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, "")
+	unadopted, _, err := svc.ListUnadoptedDevices(ctxB, &store.SessionUser{}, "")
 	require.NoError(t, err)
 	require.Empty(t, unadopted, "a JID-mapped device listed without its JID must not surface in another tenant's discovery")
 
-	_, _, err = svc.AdoptDevice(ctxB, connB, "remote-1", "")
+	_, _, err = svc.AdoptDevice(ctxB, &store.SessionUser{}, connB, "remote-1", "")
 	require.ErrorIs(t, err, store.ErrDeviceIDTaken)
 	require.NotContains(t, err.Error(), tenantA.ID)
 	require.NotContains(t, err.Error(), "Sales line")
@@ -268,7 +268,7 @@ func TestAdoptMissingJIDAfterLogoutOtherTenantBlocked(t *testing.T) {
 	n, err := st.CountDevicesByTenant(context.Background(), tenantB.ID)
 	require.NoError(t, err)
 	require.Equal(t, 0, n)
-	listB, _, err := svc.ListDevices(ctxB)
+	listB, _, err := svc.ListDevices(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, listB)
 }
@@ -283,18 +283,18 @@ func TestAdoptMissingJIDOwnerReAdoptIsIdempotent(t *testing.T) {
 	svc := testDeviceService(t, st, newFakeDeviceUsecase())
 	connID := mustRemoteConnection(t, st, ctx, mock, "Remote")
 
-	_, already, err := svc.AdoptDevice(ctx, connID, "remote-1", "Sales line")
+	_, already, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "remote-1", "Sales line")
 	require.NoError(t, err)
 	require.False(t, already)
 
 	logoutMockDevice(mock)
 
 	// Own discovery hides it too (already adopted).
-	unadopted, _, err := svc.ListUnadoptedDevices(ctx, connID)
+	unadopted, _, err := svc.ListUnadoptedDevices(ctx, &store.SessionUser{}, connID)
 	require.NoError(t, err)
 	require.Empty(t, unadopted)
 
-	again, already, err := svc.AdoptDevice(ctx, connID, "remote-1", "")
+	again, already, err := svc.AdoptDevice(ctx, &store.SessionUser{}, connID, "remote-1", "")
 	require.NoError(t, err)
 	require.True(t, already)
 	require.Equal(t, adoptJID, again.ID, "existing JID mapping is returned, not a new slot device")

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -57,12 +58,33 @@ VALUES (?, ?, ?, ?, ?)`,
 	return &ChatList{ID: id, TenantID: tenantID, UserID: userID, Name: name, CreatedAt: now, UpdatedAt: now}, nil
 }
 
-// ListChatLists returns one user's lists with each list's chat count.
-func (s *Store) ListChatLists(ctx context.Context, tenantID string, userID int64) ([]ChatList, error) {
+// ListChatLists returns one user's lists with each list's chat
+// count. pairs is the caller's device grant (grant parity PR-C):
+// empty = unrestricted count; otherwise only memberships on a
+// granted (connection, device) count — a bare pair (empty
+// connection) matches the device on any connection, a scoped pair
+// must match exactly.
+func (s *Store) ListChatLists(ctx context.Context, tenantID string, userID int64, pairs []DeviceAccessPair) ([]ChatList, error) {
+	countWhere := ""
+	args := []any{}
+	if len(pairs) > 0 {
+		conds := make([]string, 0, len(pairs))
+		for _, p := range pairs {
+			if p.ConnectionID == "" {
+				conds = append(conds, "i.device_id = ?")
+				args = append(args, p.DeviceID)
+			} else {
+				conds = append(conds, "(i.connection_id = ? AND i.device_id = ?)")
+				args = append(args, p.ConnectionID, p.DeviceID)
+			}
+		}
+		countWhere = " AND (" + strings.Join(conds, " OR ") + ")"
+	}
+	args = append(args, tenantID, userID)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT l.id, l.user_id, l.name, l.created_at, l.updated_at,
-  (SELECT COUNT(*) FROM chat_list_items i WHERE i.list_id = l.id AND i.tenant_id = l.tenant_id)
-FROM chat_lists l WHERE l.tenant_id = ? AND l.user_id = ? ORDER BY l.id`, tenantID, userID)
+  (SELECT COUNT(*) FROM chat_list_items i WHERE i.list_id = l.id AND i.tenant_id = l.tenant_id`+countWhere+`)
+FROM chat_lists l WHERE l.tenant_id = ? AND l.user_id = ? ORDER BY l.id`, args...)
 	if err != nil {
 		return nil, err
 	}

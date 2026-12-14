@@ -1036,42 +1036,12 @@ func (s *InboxService) ListChats(ctx context.Context, user *store.SessionUser, q
 	}, nil
 }
 
-// grantScopedConnErrs keeps a down-gateway error only when the
-// restricted caller actually holds a grant on that connection: a
-// scoped pair naming it, or a bare pair whose device the connection
-// cache last saw there. Anything else would name a connection (and
-// flag partial results) for accounts the caller cannot see. Errors
-// appended during the walk need no filtering — that walk already
-// runs over granted devices only.
+// grantScopedConnErrs is grantScopedConnectionErrors bound to the
+// inbox store (grant parity PR-A; shared with PR-C list surfaces).
+// Errors appended during the chat walk need no filtering — that walk
+// already runs over granted devices only.
 func (s *InboxService) grantScopedConnErrs(ctx context.Context, tenantID string, user *store.SessionUser, errs []ConnectionError) []ConnectionError {
-	if len(errs) == 0 {
-		return errs
-	}
-	pairs := store.NormalizeDeviceAccessEntries(user.AllowedDevicePairs)
-	kept := errs[:0]
-	for _, e := range errs {
-		keep := false
-		for _, p := range pairs {
-			if p.ConnectionID == e.ConnectionID {
-				keep = true
-				break
-			}
-		}
-		if !keep {
-			if cached, err := s.st.ListConnectionDevices(ctx, tenantID, e.ConnectionID); err == nil {
-				for _, d := range cached {
-					if deviceGrantAllows(user, e.ConnectionID, d.DeviceID) {
-						keep = true
-						break
-					}
-				}
-			}
-		}
-		if keep {
-			kept = append(kept, e)
-		}
-	}
-	return kept
+	return grantScopedConnectionErrors(ctx, s.st, tenantID, user, errs)
 }
 
 // enrichEmbeddedChat applies the Lite-table enrichment to one
@@ -1566,13 +1536,20 @@ func mapMessages(deviceID string, rows []*domainChatStorage.Message) []UnifiedMe
 
 // --- Chat lists ---
 
-// ListChatLists returns the caller's own chat lists.
-func (s *InboxService) ListChatLists(ctx context.Context, userID int64) ([]store.ChatList, error) {
+// ListChatLists returns the caller's own chat lists. Grant parity
+// PR-C: each list's chat_count counts only memberships on devices
+// the caller's grant covers (a membership added before the
+// restriction must not leak even a count); a nil actor fails
+// closed. The lists themselves are the caller's own rows.
+func (s *InboxService) ListChatLists(ctx context.Context, actor *store.SessionUser) ([]store.ChatList, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	lists, err := s.st.ListChatLists(ctx, tenantID, userID)
+	if actor == nil || actor.User == nil {
+		return nil, ErrDeviceForbidden
+	}
+	lists, err := s.st.ListChatLists(ctx, tenantID, actor.User.ID, store.NormalizeDeviceAccessEntries(actor.AllowedDevicePairs))
 	if err != nil {
 		return nil, err
 	}
@@ -1608,15 +1585,25 @@ func (s *InboxService) DeleteChatList(ctx context.Context, userID int64, listID 
 // SetChatListMembership replaces the lists one chat belongs to. Only
 // the caller's own lists are assignable; the chat must be one the
 // caller can read (device resolution first → 404 otherwise).
-func (s *InboxService) SetChatListMembership(ctx context.Context, userID int64, deviceID, chatJID, connectionID string, listIDs []int64) ([]int64, error) {
+func (s *InboxService) SetChatListMembership(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, connectionID string, listIDs []int64) ([]int64, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// Grant parity PR-C: tenancy first (404), then the grant
+	// (403 DEVICE_FORBIDDEN, nil actor fails closed) — before the
+	// embedded-chat check, so nothing about the chat leaks.
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return nil, err
+	}
+	if actor.User == nil {
+		return nil, ErrDeviceForbidden
+	}
+	userID := actor.User.ID
 	if target.Embedded {
 		if err := s.requireEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
 			return nil, err
@@ -1747,9 +1734,14 @@ func mediaProxyURL(connectionID, deviceID, chatJID, messageID string) string {
 // DownloadMedia resolves one message's media and returns the proxy
 // URL the UI fetches it through. The file itself is NOT downloaded
 // here (the /file route streams it via MediaFile).
-func (s *InboxService) DownloadMedia(ctx context.Context, deviceID, chatJID, messageID, connectionID string) (*DownloadedMedia, error) {
+func (s *InboxService) DownloadMedia(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, messageID, connectionID string) (*DownloadedMedia, error) {
+	// Grant parity PR-C: tenancy first (404), then grant (403),
+	// before any message lookup.
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return nil, err
 	}
 	if target.Embedded {
@@ -1797,9 +1789,14 @@ func (s *InboxService) DownloadMedia(ctx context.Context, deviceID, chatJID, mes
 
 // MediaFile streams one message's media bytes (the /file route's
 // backend). Returns (contentType, filename, bytes, err).
-func (s *InboxService) MediaFile(ctx context.Context, deviceID, chatJID, messageID, connectionID string) (string, string, []byte, error) {
+func (s *InboxService) MediaFile(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, messageID, connectionID string) (string, string, []byte, error) {
+	// Grant parity PR-C: tenancy first (404), then grant (403) —
+	// the proxy URL DownloadMedia mints re-asserts here per fetch.
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
+		return "", "", nil, err
+	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return "", "", nil, err
 	}
 	if target.Embedded {
@@ -1910,9 +1907,14 @@ type thumbEntry struct {
 // MediaThumbnail returns a JPEG thumbnail (max 320px, fit-inside, no
 // enlargement) for one image message. Non-image media is 415
 // THUMBNAIL_UNSUPPORTED; a text message or an unknown message is 404.
-func (s *InboxService) MediaThumbnail(ctx context.Context, deviceID, chatJID, messageID, connectionID string) (*ImageThumbnail, error) {
+func (s *InboxService) MediaThumbnail(ctx context.Context, actor *store.SessionUser, deviceID, chatJID, messageID, connectionID string) (*ImageThumbnail, error) {
+	// Grant parity PR-C: tenancy first (404), then grant (403),
+	// before the thumbnail cache is consulted.
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return nil, err
 	}
 	key := target.ConnectionID + "::" + target.StorageID + "::" + chatJID + "::" + messageID
@@ -1950,7 +1952,7 @@ func (s *InboxService) MediaThumbnail(ctx context.Context, deviceID, chatJID, me
 		if msg.MediaType != "image" {
 			return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "only image messages have thumbnails")
 		}
-		_, _, data, err = s.MediaFile(ctx, deviceID, chatJID, messageID, connectionID)
+		_, _, data, err = s.MediaFile(ctx, actor, deviceID, chatJID, messageID, connectionID)
 		if err != nil {
 			return nil, err
 		}
@@ -2085,7 +2087,7 @@ const (
 // contact_avatars (24h for a hit, 1h for a miss); force skips the
 // cache read. A missing avatar is (found=false, err=nil) — the route
 // answers 204.
-func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID string, force bool) (ct string, data []byte, found bool, err error) {
+func (s *InboxService) Avatar(ctx context.Context, actor *store.SessionUser, deviceID, jid, connectionID string, force bool) (ct string, data []byte, found bool, err error) {
 	// PR26 (D27, proven live): the embedded avatar fetch reaches
 	// GOWA's MustLogin, which PANICS ErrNotConnected for a
 	// disconnected device; Fiber's recover turned it into an auth
@@ -2115,6 +2117,14 @@ func (s *InboxService) Avatar(ctx context.Context, deviceID, jid, connectionID s
 		// avatar", never an error — a 401 here made the Lite http
 		// interceptor log the operator out of the inbox. Cross-tenant
 		// devices answer the same 204, leaking nothing.
+		return "", nil, false, nil
+	}
+	// Grant parity PR-C: an in-tenant device outside the caller's
+	// grant (or a nil actor) answers the same 204 as cross-tenant
+	// — fail closed with no data and no existence signal, keeping
+	// the D27 never-an-error avatar contract instead of the 403
+	// every other surface returns.
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return "", nil, false, nil
 	}
 	now := time.Now().UTC()

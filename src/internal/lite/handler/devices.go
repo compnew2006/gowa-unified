@@ -72,7 +72,7 @@ func toAccountResponse(a service.AccountSummary) fiber.Map {
 // Lite /api group (r).
 func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	r.Get("/devices", service.RequirePermission("accounts", "read"), func(c fiber.Ctx) error {
-		devices, connErrs, err := svc.ListDevices(c.Context())
+		devices, connErrs, err := svc.ListDevices(c.Context(), service.SessionUserFromLocals(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -97,7 +97,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		created, err := svc.CreateDevice(c.Context(), body.DeviceID, body.DisplayName, requestConnectionID(c))
+		created, err := svc.CreateDevice(c.Context(), service.SessionUserFromLocals(c), body.DeviceID, body.DisplayName, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -114,7 +114,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	// the /devices/:id routes so "unadopted"/"adopt" are never read
 	// as a device id here.
 	r.Get("/devices/unadopted", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
-		devices, connErrs, err := svc.ListUnadoptedDevices(c.Context(), requestConnectionID(c))
+		devices, connErrs, err := svc.ListUnadoptedDevices(c.Context(), service.SessionUserFromLocals(c), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -139,7 +139,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		adopted, already, err := svc.AdoptDevice(c.Context(), requestConnectionID(c), body.DeviceID, body.DisplayName)
+		adopted, already, err := svc.AdoptDevice(c.Context(), service.SessionUserFromLocals(c), requestConnectionID(c), body.DeviceID, body.DisplayName)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -161,7 +161,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		deviceID, alias, err := svc.SetAlias(c.Context(), decodedParam(c, "id"), body.Alias, requestConnectionID(c))
+		deviceID, alias, err := svc.SetAlias(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), body.Alias, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -172,7 +172,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	})
 
 	r.Delete("/devices/:id", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
-		if err := svc.DeleteDevice(c.Context(), decodedParam(c, "id"), requestConnectionID(c)); err != nil {
+		if err := svc.DeleteDevice(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c)); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "device deleted"})
@@ -181,7 +181,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	r.Get("/devices/:id/login", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
 		id := decodedParam(c, "id")
 		connectionID := requestConnectionID(c)
-		qr, err := svc.LoginQR(c.Context(), id, connectionID)
+		qr, err := svc.LoginQR(c.Context(), service.SessionUserFromLocals(c), id, connectionID)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -208,7 +208,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		code, err := svc.LoginCode(c.Context(), decodedParam(c, "id"), requestConnectionID(c), body.Phone)
+		code, err := svc.LoginCode(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c), body.Phone)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -219,21 +219,21 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	})
 
 	r.Post("/devices/:id/logout", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
-		if err := svc.Logout(c.Context(), decodedParam(c, "id"), requestConnectionID(c)); err != nil {
+		if err := svc.Logout(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c)); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "device logged out"})
 	})
 
 	r.Post("/devices/:id/reconnect", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
-		if err := svc.Reconnect(c.Context(), decodedParam(c, "id"), requestConnectionID(c)); err != nil {
+		if err := svc.Reconnect(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c)); err != nil {
 			return writeError(c, err)
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "reconnect requested"})
 	})
 
 	r.Get("/devices/:id/status", service.RequirePermission("accounts", "read"), func(c fiber.Ctx) error {
-		status, err := svc.Status(c.Context(), decodedParam(c, "id"), requestConnectionID(c))
+		status, err := svc.Status(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -247,7 +247,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	})
 
 	r.Get("/devices/:id/qr-image", service.RequirePermission("accounts", "write"), func(c fiber.Ctx) error {
-		contentType, data, err := svc.QRImage(c.Context(), decodedParam(c, "id"), requestConnectionID(c))
+		contentType, data, err := svc.QRImage(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -262,7 +262,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 		"accounts:read", "accounts:assign", "chats:read", "schedules:read", "groups:read",
 		"misc:status.read", "misc:channels.manage", "misc:calls.reject", "users:read", "users:write",
 	), func(c fiber.Ctx) error {
-		accounts, err := svc.ListUnifiedAccounts(c.Context())
+		accounts, err := svc.ListUnifiedAccounts(c.Context(), service.SessionUserFromLocals(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -274,7 +274,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 	})
 
 	r.Get("/users/assignable-accounts", service.RequireAnyPermission("users:read", "users:write", "accounts:assign"), func(c fiber.Ctx) error {
-		catalog, err := svc.ListAssignableAccounts(c.Context())
+		catalog, err := svc.ListAssignableAccounts(c.Context(), service.SessionUserFromLocals(c))
 		if err != nil {
 			return writeError(c, err)
 		}

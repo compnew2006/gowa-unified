@@ -231,7 +231,7 @@ func TestDeviceListReturnsStorageIDs(t *testing.T) {
 	require.NoError(t, st.MapDevice(ctx, "spare", tenant.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	list, _, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, list, 2)
 	byID := map[string]service.DeviceInfo{}
@@ -261,16 +261,16 @@ func TestDeviceListIsTenantScoped(t *testing.T) {
 	require.NoError(t, st.MapDevice(context.Background(), "966561853319@s.whatsapp.net", tenantA.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	listA, _, err := svc.ListDevices(ctxA)
+	listA, _, err := svc.ListDevices(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, listA, 1)
 	// Tenant B must not see tenant A's device at all.
-	listB, _, err := svc.ListDevices(ctxB)
+	listB, _, err := svc.ListDevices(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, listB)
 	// The platform super-admin sees every device (D20).
 	superCtx := service.WithTenant(context.Background(), "", true)
-	listS, _, err := svc.ListDevices(superCtx)
+	listS, _, err := svc.ListDevices(superCtx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, listS, 1)
 }
@@ -288,17 +288,17 @@ func TestDeviceCrossTenantAccessIs404(t *testing.T) {
 	svc := testDeviceService(t, st, fake)
 	// Tenant B asks for tenant A's device by storage ID and by slot
 	// alias: both must be 404 (spec R-T4 — never reveal it exists).
-	_, err = svc.Status(ctxB, "966561853319@s.whatsapp.net", "")
+	_, err = svc.Status(ctxB, &store.SessionUser{}, "966561853319@s.whatsapp.net", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.Status(ctxB, "main", "")
+	_, err = svc.Status(ctxB, &store.SessionUser{}, "main", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	err = svc.Logout(ctxB, "966561853319@s.whatsapp.net", "")
+	err = svc.Logout(ctxB, &store.SessionUser{}, "966561853319@s.whatsapp.net", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	// Tenant A reaches it by either key.
-	st1, err := svc.Status(ctxA, "966561853319@s.whatsapp.net", "")
+	st1, err := svc.Status(ctxA, &store.SessionUser{}, "966561853319@s.whatsapp.net", "")
 	require.NoError(t, err)
 	require.True(t, st1.IsLoggedIn)
-	st2, err := svc.Status(ctxA, "main", "")
+	st2, err := svc.Status(ctxA, &store.SessionUser{}, "main", "")
 	require.NoError(t, err)
 	require.True(t, st2.IsLoggedIn)
 }
@@ -309,11 +309,11 @@ func TestDeviceCreateEnforcesMaxDevicesQuota(t *testing.T) {
 	fake := newFakeDeviceUsecase()
 	svc := testDeviceService(t, st, fake)
 
-	first, err := svc.CreateDevice(ctx, "one", "First", "")
+	first, err := svc.CreateDevice(ctx, &store.SessionUser{}, "one", "First", "")
 	require.NoError(t, err)
 	require.Equal(t, "one", first.ID)
 	// Second device exceeds max_devices=1: the error must name the limit.
-	_, err = svc.CreateDevice(ctx, "two", "Second", "")
+	_, err = svc.CreateDevice(ctx, &store.SessionUser{}, "two", "Second", "")
 	require.Error(t, err)
 	var qErr *service.QuotaError
 	require.ErrorAs(t, err, &qErr)
@@ -327,7 +327,7 @@ func TestDeviceCreateMapsTenantAndAlias(t *testing.T) {
 	fake := newFakeDeviceUsecase()
 	svc := testDeviceService(t, st, fake)
 
-	created, err := svc.CreateDevice(ctx, "", "Display", "")
+	created, err := svc.CreateDevice(ctx, &store.SessionUser{}, "", "Display", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, created.ID)
 	owner, err := st.GetDeviceTenant(context.Background(), created.ID)
@@ -336,11 +336,11 @@ func TestDeviceCreateMapsTenantAndAlias(t *testing.T) {
 	require.Equal(t, "Display", created.Alias)
 
 	// Alias update by slot id, then read back via the list.
-	gotID, gotAlias, err := svc.SetAlias(ctx, created.ID, "Renamed", "")
+	gotID, gotAlias, err := svc.SetAlias(ctx, &store.SessionUser{}, created.ID, "Renamed", "")
 	require.NoError(t, err)
 	require.Equal(t, created.ID, gotID)
 	require.Equal(t, "Renamed", gotAlias)
-	list, _, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "Renamed", list[0].Alias)
@@ -352,9 +352,9 @@ func TestDeviceDeleteUnmaps(t *testing.T) {
 	fake := newFakeDeviceUsecase()
 	svc := testDeviceService(t, st, fake)
 
-	created, err := svc.CreateDevice(ctx, "gone", "", "")
+	created, err := svc.CreateDevice(ctx, &store.SessionUser{}, "gone", "", "")
 	require.NoError(t, err)
-	require.NoError(t, svc.DeleteDevice(ctx, created.ID, ""))
+	require.NoError(t, svc.DeleteDevice(ctx, &store.SessionUser{}, created.ID, ""))
 	_, err = st.GetDeviceTenant(context.Background(), created.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = fake.GetDevice(context.Background(), "gone")
@@ -377,19 +377,19 @@ func TestDeviceLoginQRAndImage(t *testing.T) {
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	qr, err := svc.LoginQR(ctx, "main", "")
+	qr, err := svc.LoginQR(ctx, &store.SessionUser{}, "main", "")
 	require.NoError(t, err)
 	require.Equal(t, "main", qr.DeviceID)
 	require.Equal(t, int64(30), qr.QRDuration)
 
 	// The QR endpoint returns the image for the logged-out device.
-	ct, data, err := svc.QRImage(ctx, "main", "")
+	ct, data, err := svc.QRImage(ctx, &store.SessionUser{}, "main", "")
 	require.NoError(t, err)
 	require.Equal(t, "image/png", ct)
 	require.Equal(t, png, data)
 
 	// No QR issued for another device → 404.
-	_, _, err = svc.QRImage(ctx, "spare", "")
+	_, _, err = svc.QRImage(ctx, &store.SessionUser{}, "spare", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_ = dev
 }
@@ -402,7 +402,7 @@ func TestAssignableAccountsReachableWithZeroDevices(t *testing.T) {
 
 	// gowa_reachable is about the connections answering, not about
 	// having devices: the embedded manager is live with zero devices.
-	catalog, err := svc.ListAssignableAccounts(ctx)
+	catalog, err := svc.ListAssignableAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.True(t, catalog.GowaReachable)
 	require.Empty(t, catalog.Accounts)
@@ -418,7 +418,7 @@ func TestDeviceLoginCode(t *testing.T) {
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	code, err := svc.LoginCode(ctx, "main", "", "966561853319")
+	code, err := svc.LoginCode(ctx, &store.SessionUser{}, "main", "", "966561853319")
 	require.NoError(t, err)
 	require.Equal(t, "1234-5678", code.PairCode)
 	require.Equal(t, "main", code.DeviceID)
@@ -451,7 +451,7 @@ func TestDeviceAliasMigrationDoesNotDoubleCount(t *testing.T) {
 	fake.setLoggedIn(dev.ID, "966561853319@s.whatsapp.net", "966561853319")
 
 	svc := testDeviceService(t, st, fake)
-	list, _, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "966561853319@s.whatsapp.net", list[0].ID)
@@ -461,13 +461,13 @@ func TestDeviceAliasMigrationDoesNotDoubleCount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, n, "one paired device must count once against max_devices")
 
-	catalog, err := svc.ListAssignableAccounts(ctx)
+	catalog, err := svc.ListAssignableAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, catalog.Accounts, 1, "no duplicate account from the stale alias row")
 	require.Equal(t, "966561853319@s.whatsapp.net", catalog.Accounts[0].ID)
 
 	// A second device still fits under max_devices=2.
-	second, err := svc.CreateDevice(ctx, "spare", "Spare", "")
+	second, err := svc.CreateDevice(ctx, &store.SessionUser{}, "spare", "Spare", "")
 	require.NoError(t, err)
 	require.Equal(t, "spare", second.ID)
 	n, err = st.CountDevicesByTenant(context.Background(), tenant.ID)
@@ -490,27 +490,27 @@ func TestRemoteDevicesAreTenantFiltered(t *testing.T) {
 	require.NoError(t, st.MapDevice(context.Background(), jid, tenantA.ID, "Remote line"))
 
 	// Tenant A sees the remote device in every listing…
-	listA, _, err := svc.ListDevices(ctxA)
+	listA, _, err := svc.ListDevices(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, listA, 1)
 	require.Equal(t, jid, listA[0].ID)
 	require.Equal(t, connID, listA[0].ConnectionID)
 	require.Equal(t, "Remote line", listA[0].Alias)
-	accountsA, err := svc.ListUnifiedAccounts(ctxA)
+	accountsA, err := svc.ListUnifiedAccounts(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, accountsA, 1)
-	catalogA, err := svc.ListAssignableAccounts(ctxA)
+	catalogA, err := svc.ListAssignableAccounts(ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, catalogA.Accounts, 1)
 
 	// …tenant B sees it in none of them.
-	listB, _, err := svc.ListDevices(ctxB)
+	listB, _, err := svc.ListDevices(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, listB)
-	accountsB, err := svc.ListUnifiedAccounts(ctxB)
+	accountsB, err := svc.ListUnifiedAccounts(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, accountsB)
-	catalogB, err := svc.ListAssignableAccounts(ctxB)
+	catalogB, err := svc.ListAssignableAccounts(ctxB, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Empty(t, catalogB.Accounts)
 }
@@ -528,30 +528,30 @@ func TestRemoteOpsResolveConnectionServerSide(t *testing.T) {
 	jid := "966500000001@s.whatsapp.net"
 	require.NoError(t, st.MapDevice(context.Background(), jid, tenantA.ID, "Remote line"))
 
-	status, err := svc.Status(ctxA, jid, "")
+	status, err := svc.Status(ctxA, &store.SessionUser{}, jid, "")
 	require.NoError(t, err)
 	require.True(t, status.IsLoggedIn)
 
-	code, err := svc.LoginCode(ctxA, jid, "", "966500000001")
+	code, err := svc.LoginCode(ctxA, &store.SessionUser{}, jid, "", "966500000001")
 	require.NoError(t, err)
 	require.Equal(t, "8765-4321", code.PairCode)
-	require.NoError(t, svc.Logout(ctxA, jid, ""))
-	require.NoError(t, svc.Reconnect(ctxA, jid, ""))
+	require.NoError(t, svc.Logout(ctxA, &store.SessionUser{}, jid, ""))
+	require.NoError(t, svc.Reconnect(ctxA, &store.SessionUser{}, jid, ""))
 
-	gotID, gotAlias, err := svc.SetAlias(ctxA, jid, "Renamed remote", "")
+	gotID, gotAlias, err := svc.SetAlias(ctxA, &store.SessionUser{}, jid, "Renamed remote", "")
 	require.NoError(t, err)
 	require.Equal(t, jid, gotID)
 	require.Equal(t, "Renamed remote", gotAlias)
 
-	qr, err := svc.LoginQR(ctxA, jid, "")
+	qr, err := svc.LoginQR(ctxA, &store.SessionUser{}, jid, "")
 	require.NoError(t, err)
 	require.Equal(t, "remote-1", qr.DeviceID)
-	ct, data, err := svc.QRImage(ctxA, jid, "")
+	ct, data, err := svc.QRImage(ctxA, &store.SessionUser{}, jid, "")
 	require.NoError(t, err)
 	require.Equal(t, "image/png", ct)
 	require.Equal(t, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, data)
 
-	require.NoError(t, svc.DeleteDevice(ctxA, jid, ""))
+	require.NoError(t, svc.DeleteDevice(ctxA, &store.SessionUser{}, jid, ""))
 	_, err = st.GetDeviceTenant(context.Background(), jid)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_ = connID
@@ -571,7 +571,7 @@ func TestRemoteResolutionAmbiguous(t *testing.T) {
 	jid := "966500000001@s.whatsapp.net"
 	require.NoError(t, st.MapDevice(context.Background(), jid, tenantA.ID, ""))
 
-	_, err := svc.Status(ctxA, jid, "")
+	_, err := svc.Status(ctxA, &store.SessionUser{}, jid, "")
 	require.Error(t, err)
 	var gwErr *service.GatewayError
 	require.ErrorAs(t, err, &gwErr)
@@ -595,14 +595,14 @@ func TestDeviceStatusAndQRImageSuperAdmin(t *testing.T) {
 	require.NoError(t, st.MapDevice(context.Background(), "main", tenant.ID, ""))
 
 	svc := testDeviceService(t, st, fake)
-	_, err = svc.LoginQR(ctx, "main", "")
+	_, err = svc.LoginQR(ctx, &store.SessionUser{}, "main", "")
 	require.NoError(t, err)
 
 	superCtx := service.WithTenant(context.Background(), "", true)
-	status, err := svc.Status(superCtx, "main", "")
+	status, err := svc.Status(superCtx, &store.SessionUser{}, "main", "")
 	require.NoError(t, err)
 	require.False(t, status.IsConnected)
-	ct, data, err := svc.QRImage(superCtx, "main", "")
+	ct, data, err := svc.QRImage(superCtx, &store.SessionUser{}, "main", "")
 	require.NoError(t, err)
 	require.Equal(t, "image/png", ct)
 	require.Equal(t, png, data)
@@ -619,7 +619,7 @@ func TestDeviceDeletePrunesCachedMessages(t *testing.T) {
 	bg := context.Background()
 	now := time.Now()
 
-	created, err := svc.CreateDevice(ctx, "gone", "", "")
+	created, err := svc.CreateDevice(ctx, &store.SessionUser{}, "gone", "", "")
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(bg, "kept", tenant.ID, ""))
 
@@ -634,7 +634,7 @@ func TestDeviceDeletePrunesCachedMessages(t *testing.T) {
 	seed(created.ID, "333@s.whatsapp.net", "gone-dm")
 	seed("kept", "111111111111-1111111111@g.us", "kept-group")
 
-	require.NoError(t, svc.DeleteDevice(ctx, created.ID, ""))
+	require.NoError(t, svc.DeleteDevice(ctx, &store.SessionUser{}, created.ID, ""))
 
 	_, err = st.GetCachedMessage(bg, tenant.ID, "", created.ID, "111111111111-1111111111@g.us", "gone-group")
 	require.ErrorIs(t, err, store.ErrNotFound)
@@ -665,7 +665,7 @@ func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
 		{"dot", "Sales.Line"}, // symbol inside
 	}
 	for _, tc := range invalid {
-		_, err := svc.CreateDevice(ctx, tc.deviceID, tc.displayName, "")
+		_, err := svc.CreateDevice(ctx, &store.SessionUser{}, tc.deviceID, tc.displayName, "")
 		require.Error(t, err, "device_id=%q display_name=%q", tc.deviceID, tc.displayName)
 		var valErr *service.ValidationError
 		require.ErrorAs(t, err, &valErr)
@@ -680,16 +680,16 @@ func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
 		{"A", "Z9"},
 	}
 	for _, tc := range valid {
-		_, err := svc.CreateDevice(ctx, tc.deviceID, tc.displayName, "")
+		_, err := svc.CreateDevice(ctx, &store.SessionUser{}, tc.deviceID, tc.displayName, "")
 		require.NoError(t, err, "device_id=%q display_name=%q", tc.deviceID, tc.displayName)
 	}
 
 	// Rename shares the helper and inherits the rule (R-N2).
-	_, _, err := svc.SetAlias(ctx, "main", "اسم عربي", "")
+	_, _, err := svc.SetAlias(ctx, &store.SessionUser{}, "main", "اسم عربي", "")
 	require.Error(t, err)
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
-	_, alias, err := svc.SetAlias(ctx, "main", "Renamed line", "")
+	_, alias, err := svc.SetAlias(ctx, &store.SessionUser{}, "main", "Renamed line", "")
 	require.NoError(t, err)
 	require.Equal(t, "Renamed line", alias)
 
@@ -697,7 +697,7 @@ func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
 	_, err = fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "legacy"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "legacy", tenant.ID, "حساب قديم"))
-	list, _, err := svc.ListDevices(ctx)
+	list, _, err := svc.ListDevices(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	found := false
 	for _, d := range list {
@@ -707,7 +707,7 @@ func TestDeviceCreateEnglishOnlyNames(t *testing.T) {
 		}
 	}
 	require.True(t, found, "grandfathered device must still list: %+v", list)
-	accounts, err := svc.ListUnifiedAccounts(ctx)
+	accounts, err := svc.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	found = false
 	for _, a := range accounts {
@@ -744,20 +744,20 @@ func TestExplicitConnectionMustOwnDevice(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, connA, target.ConnectionID)
 	require.Equal(t, "remote-1", target.GatewayID)
-	status, err := svc.Status(ctxA, jidA, connA)
+	status, err := svc.Status(ctxA, &store.SessionUser{}, jidA, connA)
 	require.NoError(t, err)
 	require.True(t, status.IsLoggedIn)
 
 	// A foreign connection is 404, never gwB's answer.
 	_, err = svc.ResolveDevice(ctxA, jidA, connB)
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.Status(ctxA, jidA, connB)
+	_, err = svc.Status(ctxA, &store.SessionUser{}, jidA, connB)
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// An embedded device named with a remote connection is 404 too.
 	_, err = fake.AddDevice(context.Background(), domainDevice.AddRequest{DeviceID: "embedded-1"})
 	require.NoError(t, err)
 	require.NoError(t, st.MapDevice(context.Background(), "embedded-1", tenantA.ID, ""))
-	_, err = svc.Status(ctxA, "embedded-1", connB)
+	_, err = svc.Status(ctxA, &store.SessionUser{}, "embedded-1", connB)
 	require.ErrorIs(t, err, store.ErrNotFound)
 }

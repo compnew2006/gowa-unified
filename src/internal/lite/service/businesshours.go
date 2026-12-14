@@ -454,9 +454,15 @@ func (s *BusinessHoursService) tenantForBusinessHours(ctx context.Context) (stri
 // resolveBusinessHoursDevice resolves the device for a settings call:
 // tenant-scoped (cross-tenant → 404) and returns the RESOLVED
 // connection id the rows must be keyed by.
-func (s *BusinessHoursService) resolveBusinessHoursDevice(ctx context.Context, deviceID, connectionID string) (connID, storageID string, err error) {
+func (s *BusinessHoursService) resolveBusinessHoursDevice(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (connID, storageID string, err error) {
+	// Grant parity PR-C: tenancy first (cross-tenant → 404), then
+	// the device grant (ungranted → 403 DEVICE_FORBIDDEN, nil
+	// actor fails closed, no supervisor bypass).
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
+		return "", "", err
+	}
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return "", "", err
 	}
 	return target.ConnectionID, target.StorageID, nil
@@ -475,12 +481,12 @@ func defaultBusinessHoursSettings(deviceID string) *store.BusinessHoursSettings 
 // GetSettings returns one device's settings (Lite
 // getBusinessHoursSettings): the library defaults for a device with
 // no saved row.
-func (s *BusinessHoursService) GetSettings(ctx context.Context, deviceID, connectionID string) (*store.BusinessHoursSettings, error) {
+func (s *BusinessHoursService) GetSettings(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*store.BusinessHoursSettings, error) {
 	tenantID, err := s.tenantForBusinessHours(ctx)
 	if err != nil {
 		return nil, err
 	}
-	connID, storageID, err := s.resolveBusinessHoursDevice(ctx, deviceID, connectionID)
+	connID, storageID, err := s.resolveBusinessHoursDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -541,12 +547,12 @@ func validateBusinessHoursInput(in store.BusinessHoursSettingsInput) (store.Busi
 
 // UpdateSettings saves the full settings object (Lite
 // upsertBusinessHoursSettings): the window list is replaced.
-func (s *BusinessHoursService) UpdateSettings(ctx context.Context, deviceID, connectionID string, in store.BusinessHoursSettingsInput) (*store.BusinessHoursSettings, error) {
+func (s *BusinessHoursService) UpdateSettings(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string, in store.BusinessHoursSettingsInput) (*store.BusinessHoursSettings, error) {
 	tenantID, err := s.tenantForBusinessHours(ctx)
 	if err != nil {
 		return nil, err
 	}
-	connID, storageID, err := s.resolveBusinessHoursDevice(ctx, deviceID, connectionID)
+	connID, storageID, err := s.resolveBusinessHoursDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}

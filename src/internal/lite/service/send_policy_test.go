@@ -160,7 +160,7 @@ func TestAwayReplySendsThroughSendService(t *testing.T) {
 	)
 	defer bh.Stop()
 
-	_, err := bh.UpdateSettings(env.ctxA, inboxDevA, "", bhInput())
+	_, err := bh.UpdateSettings(env.ctxA, &store.SessionUser{}, inboxDevA, "", bhInput())
 	require.NoError(t, err)
 	pending, err := bh.MaybeScheduleAwayReply(env.ctxA, env.tenantA.ID, service.InboundAwayReply{
 		DeviceID: inboxDevA, ChatJID: inboxChatA1, SenderJID: "9999999999@s.whatsapp.net",

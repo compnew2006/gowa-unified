@@ -707,6 +707,107 @@ func assertDeviceGrant(actor *store.SessionUser, connectionID, deviceID string) 
 	return nil
 }
 
+// assertDeviceGrantAny is assertDeviceGrant over every id form a
+// resolved device is known by (canonical, slot/gateway id, JID): a
+// stored grant may name any of them (TenantOwnsDeviceGrant
+// validates all three), so any one match passes. Empty grant =
+// unrestricted, nil actor fails closed.
+func assertDeviceGrantAny(actor *store.SessionUser, connectionID string, deviceIDs ...string) error {
+	if actor == nil {
+		return ErrDeviceForbidden
+	}
+	if len(actor.AllowedDevicePairs) == 0 {
+		return nil
+	}
+	for _, id := range deviceIDs {
+		if id != "" && deviceGrantAllows(actor, connectionID, id) {
+			return nil
+		}
+	}
+	return ErrDeviceForbidden
+}
+
+// grantRestricted reports whether the actor carries an explicit
+// device allow-list (grant parity PR-C list surfaces filter to it;
+// a nil actor is restricted to nothing — fail closed).
+func grantRestricted(actor *store.SessionUser) bool {
+	return actor == nil || len(actor.AllowedDevicePairs) > 0
+}
+
+// grantFilterDevices keeps only the device rows the actor's grant
+// covers (empty grant = all rows; nil actor = none).
+func grantFilterDevices(actor *store.SessionUser, in []DeviceInfo) []DeviceInfo {
+	if !grantRestricted(actor) {
+		return in
+	}
+	out := make([]DeviceInfo, 0, len(in))
+	for _, d := range in {
+		// A grant may name any id form the tenant validated it
+		// under (canonical, gateway id, JID — TenantOwnsDeviceGrant).
+		if actor != nil && (deviceGrantAllows(actor, d.ConnectionID, d.ID) ||
+			(d.GatewayDeviceID != "" && deviceGrantAllows(actor, d.ConnectionID, d.GatewayDeviceID)) ||
+			(d.JID != "" && deviceGrantAllows(actor, d.ConnectionID, d.JID))) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// grantFilterAccounts is grantFilterDevices for account summaries.
+func grantFilterAccounts(actor *store.SessionUser, in []AccountSummary) []AccountSummary {
+	if !grantRestricted(actor) {
+		return in
+	}
+	out := make([]AccountSummary, 0, len(in))
+	for _, a := range in {
+		if actor != nil && (deviceGrantAllows(actor, a.ConnectionID, a.ID) ||
+			(a.JID != nil && *a.JID != "" && deviceGrantAllows(actor, a.ConnectionID, *a.JID))) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// grantScopedConnectionErrors keeps a down-gateway error only when
+// the restricted caller actually holds a grant on that connection: a
+// scoped pair naming it, or a bare pair whose device the connection
+// cache last saw there. Anything else would name a connection (and
+// flag partial results) for accounts the caller cannot see. An
+// unrestricted caller keeps every error; a nil actor keeps none.
+func grantScopedConnectionErrors(ctx context.Context, st *store.Store, tenantID string, actor *store.SessionUser, errs []ConnectionError) []ConnectionError {
+	if len(errs) == 0 || !grantRestricted(actor) {
+		return errs
+	}
+	if actor == nil {
+		return []ConnectionError{}
+	}
+	pairs := store.NormalizeDeviceAccessEntries(actor.AllowedDevicePairs)
+	kept := make([]ConnectionError, 0, len(errs))
+	for _, e := range errs {
+		keep := false
+		for _, p := range pairs {
+			if p.ConnectionID == e.ConnectionID && e.ConnectionID != "" {
+				keep = true
+				break
+			}
+		}
+		if !keep && st != nil {
+			if cached, err := st.ListConnectionDevices(ctx, tenantID, e.ConnectionID); err == nil {
+				for _, d := range cached {
+					if deviceGrantAllows(actor, e.ConnectionID, d.DeviceID) {
+						keep = true
+						break
+					}
+				}
+			}
+		}
+		if keep {
+			kept = append(kept, e)
+		}
+	}
+	return kept
+}
+
 // assertTargetCanUseDevice enforces Lite's assign target checks:
 // the target must hold a chat permission (chats:read or
 // chats:write) and, when they carry an explicit device allow-list,
@@ -1178,6 +1279,12 @@ func (s *LifecycleService) ListNotes(ctx context.Context, user *store.SessionUse
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-C: tenancy first (404), then the grant —
+	// an ungranted device is 403 DEVICE_FORBIDDEN, never the
+	// redacted page (PR-A rule); nil actor fails closed.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	access, err := s.accessFor(ctx, tenantID, user, connID, storageID, chatJID)
 	if err != nil {
 		return nil, err
@@ -1236,6 +1343,15 @@ func (s *LifecycleService) CreateNote(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-C: asserted after tenancy, before the
+	// tombstone guard — a restricted caller learns nothing about
+	// the chat's state and writes nothing.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
+	if user.User == nil {
+		return nil, ErrDeviceForbidden
+	}
 	// The tombstone guard runs before any write (Lite re-review
 	// round 3, fix 3) — and before the content validation, so a
 	// deleted chat answers CHAT_DELETED even for a bad body.
@@ -1304,6 +1420,15 @@ func (s *LifecycleService) UpdateNote(ctx context.Context, user *store.SessionUs
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-C: asserted after tenancy, before the
+	// tombstone/note lookup — no probing note ids on an
+	// ungranted device.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
+	if user.User == nil {
+		return nil, ErrDeviceForbidden
+	}
 	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
 		return nil, err
 	}
@@ -1367,6 +1492,13 @@ func (s *LifecycleService) DeleteNote(ctx context.Context, user *store.SessionUs
 		return err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-C: see UpdateNote.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return err
+	}
+	if user.User == nil {
+		return ErrDeviceForbidden
+	}
 	if err := s.assertChatNotDeleted(ctx, tenantID, connID, storageID, chatJID); err != nil {
 		return err
 	}
@@ -1418,6 +1550,10 @@ func (s *LifecycleService) ListNoteHistory(ctx context.Context, user *store.Sess
 		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
+	// Grant parity PR-C: 403 before redaction, like ListNotes.
+	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return nil, err
+	}
 	access, err := s.accessFor(ctx, tenantID, user, connID, storageID, chatJID)
 	if err != nil {
 		return nil, err

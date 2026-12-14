@@ -134,7 +134,7 @@ func sortedOwnerIDs(owners map[string]string) []string {
 // down connection contributes a connection error, never a failed
 // list). Unadopted devices are not written to the connection cache:
 // the cache holds the tenant's known (adopted) devices only.
-func (s *DeviceService) ListUnadoptedDevices(ctx context.Context, connectionID string) ([]DeviceInfo, []ConnectionError, error) {
+func (s *DeviceService) ListUnadoptedDevices(ctx context.Context, actor *store.SessionUser, connectionID string) ([]DeviceInfo, []ConnectionError, error) {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -194,6 +194,16 @@ func (s *DeviceService) ListUnadoptedDevices(ctx context.Context, connectionID s
 			out = append(out, remoteDeviceInfo(d, "", conn.ID, conn.Name))
 		}
 	}
+	// Grant parity PR-C: discovery names unadopted numbers/JIDs, so
+	// a restricted caller only sees candidates their grant covers
+	// (a stored grant cannot name an unadopted device — S7 — so in
+	// practice this is empty until an unrestricted admin adopts and
+	// grants it); connection errors are scoped the same way. A nil
+	// actor sees nothing.
+	if grantRestricted(actor) {
+		out = grantFilterDevices(actor, out)
+		connErrs = grantScopedConnectionErrors(ctx, s.store, tenantID, actor, connErrs)
+	}
 	return out, connErrs, nil
 }
 
@@ -204,7 +214,7 @@ func (s *DeviceService) ListUnadoptedDevices(ctx context.Context, connectionID s
 // device was already the tenant's (idempotent re-adopt: existing row
 // returned, alias updated only when displayName is supplied, quota not
 // charged again).
-func (s *DeviceService) AdoptDevice(ctx context.Context, connectionID, deviceID, displayName string) (*DeviceInfo, bool, error) {
+func (s *DeviceService) AdoptDevice(ctx context.Context, actor *store.SessionUser, connectionID, deviceID, displayName string) (*DeviceInfo, bool, error) {
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return nil, false, err
@@ -259,6 +269,17 @@ func (s *DeviceService) AdoptDevice(ctx context.Context, connectionID, deviceID,
 			return nil, false, store.ErrDeviceIDTaken
 		}
 		already = true
+	}
+	// Grant parity PR-C: tenancy first (cross-tenant connection
+	// 404 above, another tenant's device 409 DEVICE_ID_TAKEN just
+	// above — both unchanged), then the grant on the resolved
+	// (connection, canonical) pair. Adopting a new device mints
+	// access outside any stored grant (S7: a grant cannot name an
+	// unadopted device), and re-adopting/renaming an own device
+	// outside the grant is refused the same way. Empty grant =
+	// unrestricted; nil actor fails closed.
+	if err := assertDeviceGrantAny(actor, connectionID, canonical, found.ID, found.JID); err != nil {
+		return nil, false, err
 	}
 	if !already {
 		if err := s.tenants.CheckDeviceQuota(ctx, tenantID); err != nil {

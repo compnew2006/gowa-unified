@@ -284,12 +284,12 @@ func TestInboxChatLists(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Family", created.Name)
 
-	lists, err := env.svc.ListChatLists(env.ctxA, env.userA.ID)
+	lists, err := env.svc.ListChatLists(env.ctxA, env.sessionA())
 	require.NoError(t, err)
 	require.Len(t, lists, 1)
 
 	// Membership round-trip on a chat the tenant owns.
-	saved, err := env.svc.SetChatListMembership(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", []int64{created.ID})
+	saved, err := env.svc.SetChatListMembership(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "", []int64{created.ID})
 	require.NoError(t, err)
 	require.Equal(t, []int64{created.ID}, saved)
 
@@ -302,7 +302,7 @@ func TestInboxChatLists(t *testing.T) {
 	}
 
 	// Tenant B cannot see or delete tenant A's list.
-	lists, err = env.svc.ListChatLists(env.ctxB, env.userB.ID)
+	lists, err = env.svc.ListChatLists(env.ctxB, env.sessionB())
 	require.NoError(t, err)
 	require.Empty(t, lists)
 	deleted, err := env.svc.DeleteChatList(env.ctxB, env.userB.ID, created.ID)
@@ -310,7 +310,7 @@ func TestInboxChatLists(t *testing.T) {
 	require.False(t, deleted)
 
 	// Membership on a chat the tenant does not own → 404.
-	_, err = env.svc.SetChatListMembership(env.ctxA, env.userA.ID, inboxDevB, inboxChatB1, "", []int64{created.ID})
+	_, err = env.svc.SetChatListMembership(env.ctxA, env.sessionA(), inboxDevB, inboxChatB1, "", []int64{created.ID})
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	deleted, err = env.svc.DeleteChatList(env.ctxA, env.userA.ID, created.ID)
@@ -360,7 +360,7 @@ func TestInboxThumbnail(t *testing.T) {
 	env := newInboxEnv(t)
 
 	// Seeded image message → valid JPEG thumbnail, max 320px.
-	thumb, err := env.svc.MediaThumbnail(env.ctxA, inboxDevA, inboxChatA1, "m3", "")
+	thumb, err := env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m3", "")
 	require.NoError(t, err)
 	require.Equal(t, "image/jpeg", thumb.ContentType)
 	require.LessOrEqual(t, thumb.Width, 320)
@@ -373,11 +373,11 @@ func TestInboxThumbnail(t *testing.T) {
 	require.Equal(t, 240, img.Bounds().Dy())
 
 	// A text message has no media at all → 404.
-	_, err = env.svc.MediaThumbnail(env.ctxA, inboxDevA, inboxChatA1, "m1", "")
+	_, err = env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m1", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// A video message has media but no image thumbnail → 415.
-	_, err = env.svc.MediaThumbnail(env.ctxA, inboxDevA, inboxChatA1, "m6", "")
+	_, err = env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m6", "")
 	require.Error(t, err)
 	var gwErr *service.GatewayError
 	require.ErrorAs(t, err, &gwErr)
@@ -385,14 +385,14 @@ func TestInboxThumbnail(t *testing.T) {
 	require.Equal(t, 415, gwErr.Status)
 
 	// Unknown message → 404.
-	_, err = env.svc.MediaThumbnail(env.ctxA, inboxDevA, inboxChatA1, "nope", "")
+	_, err = env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "nope", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 func TestInboxMediaDownload(t *testing.T) {
 	env := newInboxEnv(t)
 
-	dl, err := env.svc.DownloadMedia(env.ctxA, inboxDevA, inboxChatA1, "m3", "")
+	dl, err := env.svc.DownloadMedia(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m3", "")
 	require.NoError(t, err)
 	require.Equal(t, "m3", dl.MessageID)
 	require.Equal(t, "image", dl.MediaType)
@@ -400,37 +400,37 @@ func TestInboxMediaDownload(t *testing.T) {
 	require.Contains(t, dl.ProxyURL, "m3")
 
 	// Text message → no media available (404).
-	_, err = env.svc.DownloadMedia(env.ctxA, inboxDevA, inboxChatA1, "m1", "")
+	_, err = env.svc.DownloadMedia(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m1", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Cross-tenant media → 404.
-	_, err = env.svc.DownloadMedia(env.ctxA, inboxDevB, inboxChatB1, "m5", "")
+	_, err = env.svc.DownloadMedia(env.ctxA, &store.SessionUser{}, inboxDevB, inboxChatB1, "m5", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 func TestInboxAvatar(t *testing.T) {
 	env := newInboxEnv(t)
 
-	ct, data, found, err := env.svc.Avatar(env.ctxA, inboxDevA, inboxChatA1, "", false)
+	ct, data, found, err := env.svc.Avatar(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "", false)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, "image/jpeg", ct)
 	require.NotEmpty(t, data)
 
 	// status@broadcast never has an avatar.
-	_, _, found, err = env.svc.Avatar(env.ctxA, inboxDevA, "status@broadcast", "", false)
+	_, _, found, err = env.svc.Avatar(env.ctxA, &store.SessionUser{}, inboxDevA, "status@broadcast", "", false)
 	require.NoError(t, err)
 	require.False(t, found)
 
 	// No avatar set for this JID → not found (the route answers 204).
-	_, _, found, err = env.svc.Avatar(env.ctxA, inboxDevA, inboxChatA2, "", false)
+	_, _, found, err = env.svc.Avatar(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA2, "", false)
 	require.NoError(t, err)
 	require.False(t, found)
 
 	// Cross-tenant avatar → no avatar (PR26: never an error to the
 	// caller — a 401/404 here must not read as session expiry; the
 	// 204 leaks nothing about the other tenant's device).
-	_, _, found, err = env.svc.Avatar(env.ctxA, inboxDevB, inboxChatB1, "", false)
+	_, _, found, err = env.svc.Avatar(env.ctxA, &store.SessionUser{}, inboxDevB, inboxChatB1, "", false)
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -499,7 +499,7 @@ func TestRemoteResolutionUsesDeviceCache(t *testing.T) {
 	// The device is mapped to the tenant but has NO cache row: resolution
 	// fans out live, finds nothing → 404.
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
-	_, err = env.devices.Status(ctx, "966500000001@s.whatsapp.net", "")
+	_, err = env.devices.Status(ctx, &store.SessionUser{}, "966500000001@s.whatsapp.net", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Seed the cache row (as a list call would): resolution now comes
@@ -508,7 +508,7 @@ func TestRemoteResolutionUsesDeviceCache(t *testing.T) {
 	require.NoError(t, env.st.UpsertConnectionDevices(ctx, env.tenantA.ID, conn.ID, []store.ConnectionDevice{
 		{TenantID: env.tenantA.ID, ConnectionID: conn.ID, DeviceID: "966500000001@s.whatsapp.net", GatewayDeviceID: "remote-1", LastSeenAt: time.Now().UTC()},
 	}))
-	_, err = env.devices.Status(ctx, "966500000001@s.whatsapp.net", "")
+	_, err = env.devices.Status(ctx, &store.SessionUser{}, "966500000001@s.whatsapp.net", "")
 	require.Error(t, err)
 	require.NotErrorIs(t, err, store.ErrNotFound)
 	var gwErr *service.GatewayError
@@ -531,14 +531,14 @@ func TestAssignableAccountsFallBackToCachedDevices(t *testing.T) {
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
 
 	// While the gateway is up, the device lists live and populates the cache.
-	accounts, err := env.devices.ListUnifiedAccounts(ctx)
+	accounts, err := env.devices.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, accounts, 2, "1 embedded + 1 remote")
 
 	// The gateway goes down: the live list fails, but the cached device
 	// still surfaces (source "cached", connection unreachable).
 	mock.srv.Close()
-	accounts, err = env.devices.ListUnifiedAccounts(ctx)
+	accounts, err = env.devices.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, accounts, 2, "1 embedded live + 1 remote cached")
 	var cached *service.AccountSummary
@@ -612,7 +612,7 @@ func TestInboxRemoteChats(t *testing.T) {
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
 
 	// Listing accounts populates the per-connection device cache (I2).
-	accounts, err := env.devices.ListUnifiedAccounts(ctx)
+	accounts, err := env.devices.ListUnifiedAccounts(ctx, &store.SessionUser{})
 	require.NoError(t, err)
 	require.Len(t, accounts, 2, "1 embedded + 1 remote")
 	n, err := env.st.CountConnectionDevices(ctx, env.tenantA.ID, conn.ID)
@@ -684,7 +684,7 @@ func TestInboxListChatsAccountsAndDeviceName(t *testing.T) {
 // to the caller: resolve/fetch failures answer "no avatar" (204).
 func TestInboxAvatarUnresolvableDeviceIsNoAvatar(t *testing.T) {
 	env := newInboxEnv(t)
-	_, _, found, err := env.svc.Avatar(env.ctxA, "no-such-device", inboxChatA1, "", false)
+	_, _, found, err := env.svc.Avatar(env.ctxA, &store.SessionUser{}, "no-such-device", inboxChatA1, "", false)
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -693,7 +693,7 @@ func TestInboxAvatarUnresolvableDeviceIsNoAvatar(t *testing.T) {
 // 401 that logs the operator out.
 func TestInboxAvatarDisconnectedPanicIsNoAvatar(t *testing.T) {
 	env := newInboxEnv(t)
-	_, _, found, err := env.svc.Avatar(env.ctxA, inboxDevA, "1999999999@s.whatsapp.net", "", false)
+	_, _, found, err := env.svc.Avatar(env.ctxA, &store.SessionUser{}, inboxDevA, "1999999999@s.whatsapp.net", "", false)
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -864,13 +864,13 @@ func TestInboxAvatarRemoteNoAvatarIs204(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, env.st.MapDevice(ctx, "966500000001@s.whatsapp.net", env.tenantA.ID, "Remote 1"))
 
-	_, _, found, err := env.svc.Avatar(ctx, "966500000001@s.whatsapp.net", inboxChatA1, conn.ID, false)
+	_, _, found, err := env.svc.Avatar(ctx, &store.SessionUser{}, "966500000001@s.whatsapp.net", inboxChatA1, conn.ID, false)
 	require.NoError(t, err)
 	require.False(t, found)
 	require.Equal(t, 1, avatarCalls)
 
 	// The miss is cached (1h): a second call does not re-hit the gateway.
-	_, _, found, err = env.svc.Avatar(ctx, "966500000001@s.whatsapp.net", inboxChatA1, conn.ID, false)
+	_, _, found, err = env.svc.Avatar(ctx, &store.SessionUser{}, "966500000001@s.whatsapp.net", inboxChatA1, conn.ID, false)
 	require.NoError(t, err)
 	require.False(t, found)
 	require.Equal(t, 1, avatarCalls)

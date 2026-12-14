@@ -156,8 +156,9 @@ func (s *MiscService) embeddedCtx(ctx context.Context, target *ResolvedDevice) (
 
 // ListNewsletters lists the channels one device follows (Lite
 // listNewsletters → GOWA GET /user/my/newsletters, results = data[]).
-func (s *MiscService) ListNewsletters(ctx context.Context, deviceID, connectionID string) ([]domainNewsletter.Metadata, error) {
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+func (s *MiscService) ListNewsletters(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) ([]domainNewsletter.Metadata, error) {
+	// Grant parity PR-C: tenancy first (404), then grant (403).
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +206,7 @@ func (s *MiscService) resolveAccountDevice(ctx context.Context, actor *store.Ses
 	if err != nil {
 		return nil, err
 	}
-	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+	if err := assertDeviceGrantAny(actor, target.ConnectionID, target.StorageID, target.GatewayID, deviceID); err != nil {
 		return nil, err
 	}
 	return target, nil
@@ -706,7 +707,7 @@ type NewsletterDirectoryResult struct {
 
 // NewsletterDirectory searches the public channel directory for one
 // device (Lite listNewsletterDirectory → GOWA GET /newsletter/directory).
-func (s *MiscService) NewsletterDirectory(ctx context.Context, deviceID, connectionID string, q NewsletterDirectoryQuery) (*NewsletterDirectoryResult, error) {
+func (s *MiscService) NewsletterDirectory(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string, q NewsletterDirectoryQuery) (*NewsletterDirectoryResult, error) {
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 20
@@ -714,7 +715,9 @@ func (s *MiscService) NewsletterDirectory(ctx context.Context, deviceID, connect
 	if limit > 50 {
 		limit = 50
 	}
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	// Grant parity PR-C: tenancy first (404), then grant (403) —
+	// asserted before the directory search runs on the device.
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -775,13 +778,16 @@ func splitComma(raw string) []string {
 
 // RejectCall rejects one incoming call on a device (Lite rejectCall →
 // GOWA POST /call/reject). Both ids are required (Lite 400s otherwise).
-func (s *MiscService) RejectCall(ctx context.Context, deviceID, connectionID, callerJID, callID string) error {
+func (s *MiscService) RejectCall(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, callerJID, callID string) error {
 	callerJID = strings.TrimSpace(callerJID)
 	callID = strings.TrimSpace(callID)
 	if callerJID == "" || callID == "" {
 		return &ValidationError{Msg: "caller_jid and call_id are required"}
 	}
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	// Grant parity PR-C: tenancy first (404), then grant (403) —
+	// a restricted caller cannot reject calls on an ungranted
+	// account.
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return err
 	}
@@ -803,8 +809,9 @@ func (s *MiscService) RejectCall(ctx context.Context, deviceID, connectionID, ca
 // ListCalls lists a device's call logs, newest first (GOWA
 // ListCallLogs / GET /call/logs — the synthetic call records). There
 // is no Lite UI contract for this list; the GOWA shape is served as-is.
-func (s *MiscService) ListCalls(ctx context.Context, deviceID, connectionID string, limit, offset int, chatJID string) (*domainCall.ListCallLogsResponse, error) {
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+func (s *MiscService) ListCalls(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string, limit, offset int, chatJID string) (*domainCall.ListCallLogsResponse, error) {
+	// Grant parity PR-C: tenancy first (404), then grant (403).
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -894,8 +901,14 @@ type StatusesResult struct {
 // backend carries one, else the sender's number (Lite additionally
 // resolved contact names; the embedded repo carries none).
 func (s *MiscService) ListStatuses(ctx context.Context, user *store.SessionUser, deviceIDs []string) (*StatusesResult, error) {
-	if _, _, err := TenantFromSession(ctx); err != nil {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil {
 		return nil, err
+	}
+	// Grant parity PR-C: a nil actor fails closed (it previously
+	// read as unrestricted through userDevicePairs).
+	if user == nil {
+		return nil, ErrDeviceForbidden
 	}
 	pairs := userDevicePairs(user)
 	restricted := len(pairs) > 0
@@ -908,7 +921,7 @@ func (s *MiscService) ListStatuses(ctx context.Context, user *store.SessionUser,
 	if restricted {
 		for raw := range selected {
 			if !pairMatchesFilter(store.ParseDeviceAccessEntry(raw), pairs) {
-				return nil, ErrForbidden
+				return nil, ErrDeviceForbidden
 			}
 		}
 	}
@@ -916,10 +929,13 @@ func (s *MiscService) ListStatuses(ctx context.Context, user *store.SessionUser,
 	if err != nil {
 		return nil, err
 	}
-	accounts, err := s.devices.ListUnifiedAccounts(ctx)
+	accounts, err := s.devices.ListUnifiedAccounts(ctx, user)
 	if err != nil {
 		return nil, err
 	}
+	// Grant parity PR-C: down-gateway errors name only connections
+	// the caller holds a grant on (accounts/items already filter).
+	connErrs = grantScopedConnectionErrors(ctx, s.st, tenantID, user, connErrs)
 
 	counts := map[string]int{}
 	countKey := func(connID, deviceID string) string { return connID + "\x00" + deviceID }

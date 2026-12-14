@@ -189,12 +189,12 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	svc, nl, calls, _ := newMiscService(env)
 	ctx := env.ctxA
 
-	list, err := svc.ListNewsletters(ctx, inboxDevA, "")
+	list, err := svc.ListNewsletters(ctx, &store.SessionUser{}, inboxDevA, "")
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "Followed", list[0].ThreadMeta.Name.Text)
 
-	dir, err := svc.NewsletterDirectory(ctx, inboxDevA, "", service.NewsletterDirectoryQuery{
+	dir, err := svc.NewsletterDirectory(ctx, &store.SessionUser{}, inboxDevA, "", service.NewsletterDirectoryQuery{
 		View: "TRENDING", CountryCodes: "EG,SA", Limit: 500,
 	})
 	require.NoError(t, err)
@@ -205,16 +205,16 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	require.Equal(t, []string{"EG", "SA"}, nl.lastDir.CountryCodes)
 	require.Equal(t, 50, nl.lastDir.Limit) // clamped
 
-	require.NoError(t, svc.RejectCall(ctx, inboxDevA, "", "3333333333@s.whatsapp.net", "CALL1"))
+	require.NoError(t, svc.RejectCall(ctx, &store.SessionUser{}, inboxDevA, "", "3333333333@s.whatsapp.net", "CALL1"))
 	require.Equal(t, "3333333333@s.whatsapp.net", calls.rejectCaller)
 	require.Equal(t, "CALL1", calls.rejectCall)
 
 	// Missing ids → validation, gateway/usecase untouched.
-	err = svc.RejectCall(ctx, inboxDevA, "", "", "")
+	err = svc.RejectCall(ctx, &store.SessionUser{}, inboxDevA, "", "", "")
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
 
-	logs, err := svc.ListCalls(ctx, inboxDevA, "", 10, 0, "")
+	logs, err := svc.ListCalls(ctx, &store.SessionUser{}, inboxDevA, "", 10, 0, "")
 	require.NoError(t, err)
 	require.Len(t, logs.Data, 1)
 	require.Equal(t, "CALL1", logs.Data[0].CallMetadata.CallID)
@@ -234,11 +234,11 @@ func TestMiscEmbeddedNewslettersAndCalls(t *testing.T) {
 	// Cross-tenant device → 404 on every misc route.
 	_, err = svc.AccountPrivacy(env.ctxB, &store.SessionUser{User: env.userB}, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.ListNewsletters(env.ctxB, inboxDevA, "")
+	_, err = svc.ListNewsletters(env.ctxB, &store.SessionUser{}, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.ListCalls(env.ctxB, inboxDevA, "", 10, 0, "")
+	_, err = svc.ListCalls(env.ctxB, &store.SessionUser{}, inboxDevA, "", 10, 0, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	require.ErrorIs(t, svc.RejectCall(env.ctxB, inboxDevA, "", "x@s.whatsapp.net", "C"), store.ErrNotFound)
+	require.ErrorIs(t, svc.RejectCall(env.ctxB, &store.SessionUser{}, inboxDevA, "", "x@s.whatsapp.net", "C"), store.ErrNotFound)
 }
 
 // Unlinked/uninitialized embedded slot → ErrDeviceNotReady (409
@@ -276,12 +276,12 @@ func TestMiscUnavailableWhenNotWired(t *testing.T) {
 	env := newInboxEnv(t)
 	svc := service.NewMiscService(env.st, env.devices, nil, nil, nil, nil, groupTestDeviceCtx)
 	ctx := env.ctxA
-	_, err := svc.ListNewsletters(ctx, inboxDevA, "")
+	_, err := svc.ListNewsletters(ctx, &store.SessionUser{}, inboxDevA, "")
 	require.ErrorIs(t, err, service.ErrUnavailable)
-	_, err = svc.NewsletterDirectory(ctx, inboxDevA, "", service.NewsletterDirectoryQuery{})
+	_, err = svc.NewsletterDirectory(ctx, &store.SessionUser{}, inboxDevA, "", service.NewsletterDirectoryQuery{})
 	require.ErrorIs(t, err, service.ErrUnavailable)
-	require.ErrorIs(t, svc.RejectCall(ctx, inboxDevA, "", "x@s.whatsapp.net", "C"), service.ErrUnavailable)
-	_, err = svc.ListCalls(ctx, inboxDevA, "", 10, 0, "")
+	require.ErrorIs(t, svc.RejectCall(ctx, &store.SessionUser{}, inboxDevA, "", "x@s.whatsapp.net", "C"), service.ErrUnavailable)
+	_, err = svc.ListCalls(ctx, &store.SessionUser{}, inboxDevA, "", 10, 0, "")
 	require.ErrorIs(t, err, service.ErrUnavailable)
 	actor := &store.SessionUser{User: env.userA}
 	_, err = svc.AccountPrivacy(ctx, actor, inboxDevA, "")
@@ -442,21 +442,21 @@ func TestMiscRemote(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrDeviceNotReady)
 	privacyNotReady = false
 
-	list, err := svc.ListNewsletters(ctx, dev, conn.ID)
+	list, err := svc.ListNewsletters(ctx, &store.SessionUser{}, dev, conn.ID)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "120363000000000003@newsletter", list[0].ID)
 
-	dir, err := svc.NewsletterDirectory(ctx, dev, conn.ID,
+	dir, err := svc.NewsletterDirectory(ctx, &store.SessionUser{}, dev, conn.ID,
 		service.NewsletterDirectoryQuery{SearchText: "books"})
 	require.NoError(t, err)
 	require.Len(t, dir.Data, 1)
 	require.Equal(t, "cur-r", dir.PageInfo.EndCursor)
 
-	require.NoError(t, svc.RejectCall(ctx, dev, conn.ID, "3333333333@s.whatsapp.net", "CALLR"))
+	require.NoError(t, svc.RejectCall(ctx, &store.SessionUser{}, dev, conn.ID, "3333333333@s.whatsapp.net", "CALLR"))
 	require.Equal(t, "CALLR", rejectBody["call_id"])
 
-	logs, err := svc.ListCalls(ctx, dev, conn.ID, 10, 0, "")
+	logs, err := svc.ListCalls(ctx, &store.SessionUser{}, dev, conn.ID, 10, 0, "")
 	require.NoError(t, err)
 	require.Len(t, logs.Data, 1)
 	require.Equal(t, "CALLR", logs.Data[0].CallMetadata.CallID)

@@ -184,7 +184,7 @@ func TestSendGrantBareRemote(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, env.st.MapDevice(env.ctxA, grantRemote, env.tenantA.ID, "Remote 1"))
-	_, err = env.devices.ListUnifiedAccounts(env.ctxA)
+	_, err = env.devices.ListUnifiedAccounts(env.ctxA, &store.SessionUser{})
 	require.NoError(t, err)
 
 	bare := grantAgent(t, env.st, env.tenantA.ID, "send-bare-remote",

@@ -64,13 +64,13 @@ func TestChatListsCRUD(t *testing.T) {
 	_, err = st.CreateChatList(ctx, tenantA, 102, "Family")
 	require.NoError(t, err)
 
-	lists, err := st.ListChatLists(ctx, tenantA, 101)
+	lists, err := st.ListChatLists(ctx, tenantA, 101, nil)
 	require.NoError(t, err)
 	require.Len(t, lists, 1)
 	require.Equal(t, 0, lists[0].ChatCount)
 
 	// Tenant B sees none of tenant A's lists.
-	lists, err = st.ListChatLists(ctx, tenantB, 101)
+	lists, err = st.ListChatLists(ctx, tenantB, 101, nil)
 	require.NoError(t, err)
 	require.Empty(t, lists)
 
@@ -109,7 +109,7 @@ func TestChatListMembership(t *testing.T) {
 	require.ElementsMatch(t, []int64{l1.ID, l2.ID}, ids)
 
 	// chat_count follows membership.
-	lists, err := st.ListChatLists(ctx, tenantA, 101)
+	lists, err := st.ListChatLists(ctx, tenantA, 101, nil)
 	require.NoError(t, err)
 	for _, l := range lists {
 		require.Equal(t, 1, l.ChatCount, "list %s", l.Name)
@@ -119,7 +119,7 @@ func TestChatListMembership(t *testing.T) {
 	saved, err = st.SetChatListMembership(ctx, tenantA, 101, "", "dev-a", "111@s.whatsapp.net", []int64{l2.ID})
 	require.NoError(t, err)
 	require.Equal(t, []int64{l2.ID}, saved)
-	lists, err = st.ListChatLists(ctx, tenantA, 101)
+	lists, err = st.ListChatLists(ctx, tenantA, 101, nil)
 	require.NoError(t, err)
 	for _, l := range lists {
 		if l.ID == l1.ID {
