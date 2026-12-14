@@ -17,7 +17,7 @@ See `LICENCE.txt` (Copyright (c) 2022 Aldino Kemal).
 
 The web interface served at `/` is the Gowa-Lite frontend, built from
 [compnew2006/Gowa-Lite](https://github.com/compnew2006/Gowa-Lite) at
-commit `892495c58949325a195bba02f0351ba889a317a3` and vendored under `src/internal/lite/ui/dist/`
+commit `0e178938281f1aa413c9ba7106470d6b7b6d51de` and vendored under `src/internal/lite/ui/dist/`
 (rebuilt by `scripts/rebuild-lite-ui.sh`, spec D5).
 
 It is under the **Proprietary License of Gowa Lite**

@@ -212,6 +212,11 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 				"setup_disabled":    setupDisabled,
 				"authenticated":     su != nil,
 				"tenant_expired":    tenantExpired,
+				// F-13: a token was supplied but no longer
+				// validates (expired/revoked/inactive) and the
+				// tenant is not merely expired — the UI routes
+				// to login with the reason, not the landing.
+				"session_expired":   token != "" && su == nil && !tenantExpired,
 				"tenant_expires_at": formatTimePtr(tenantExpiresAt),
 				"user":              user,
 				// The embedded GOWA device manager is the default
