@@ -15,20 +15,46 @@ project root into `/app/storages` and `/app/statics`.
 | --- | --- |
 | `statics/media/` | Media downloaded for webhook payloads; REST/MCP downloads also use subdirectories by chat and message date. |
 | `storages/<timestamp>-<uuid>-<name>` | Private status and broadcast images, plus any older image copies. |
-| `storages/whatsapp.db` | WhatsApp session and encryption state by default. Preserve it and any separate database configured with `DB_KEYS_URI`. |
-| `storages/chatstorage.db` | Chat/message history and other application records. Deleting media files does not prune this database. |
-| `storages/oauth.db` | MCP OAuth data by default. |
+| `storages/whatsapp.db` | Default SQLite store for WhatsApp sessions and keys. |
+| `storages/chatstorage.db` | Default SQLite store for the device registry, chat history, schedules, Blast and other application records. |
+| `storages/oauth.db` | Default SQLite store for MCP OAuth when enabled. |
 | `storages/scheduled/` | Attachments retained for scheduled sends. Let the scheduler manage these files. |
+| `storages/blasts/` | Reserved for shared Blast attachments. Keep exports, backups and other files outside this directory. |
 | `storages/ui/` | Cached web dashboard. |
 | `storages/history-*.json` | Plaintext history dumps from older versions. The commands below leave them intact. |
+
+On a fresh volume, a PostgreSQL `DB_URI` covers every table by default.
+Upgrades retain each existing default SQLite chat or OAuth store. Explicit
+`DB_KEYS_URI`, `CHAT_STORAGE_URI` and `MCP_OAUTH_DB_URI` settings take precedence. Media and queued
+attachments stay on disk. Preserve both volumes and all configured databases.
+[Check the existing stores](neon.md#existing-installations) before switching databases.
+Startup cleanup can remove uploads that have no matching job in the selected store.
 
 GOWA v10 stores ordinary incoming images once in `statics/media/` and processes
 history sync directly into the database. Review any old dumps separately because
 they can contain private conversations. Upgrading leaves existing files in place.
 Never delete the whole `storages/` directory to reclaim media space. Keep database files,
-their SQLite `-wal`/`-shm` sidecars, and scheduled-send attachments. If you use custom
+their SQLite `-wal`/`-shm` sidecars, and all Scheduled and Blast attachments. If you use custom
 database paths or store your own files in these directories, exclude them before
 running cleanup.
+
+Blast keeps one shared attachment at `storages/blasts/<job-id>/<upload-uuid>/attachment`.
+At startup, GOWA removes orphan uploads only under generated job IDs (UUIDv4 or
+64 lowercase hex digits) and UUIDv4 upload directories. It also recognizes the
+older `file-`, `image-` and `video-` filename prefixes. Startup skips symlinks and
+upload directories containing more than one entry. Restore the chat database and
+its matching uploads together before starting GOWA.
+
+Run only one GOWA server per chat database. Before downgrading to a version
+without Blast, let all Blasts finish or cancel them. Wait until every job
+reports `sending: 0`, then stop GOWA before starting the older version.
+Older versions leave Blast jobs in place even when you delete a device.
+Pending sends can resume on a later upgrade.
+
+To generate a PDF thumbnail, GOWA writes a copy of the document and the
+rendered page to a private directory under the system temporary directory.
+It removes the directory when processing finishes. If you override `TMPDIR`,
+keep it outside the public `statics/` directory.
 
 ## Preview and remove old media
 
@@ -55,7 +81,7 @@ find ./storages -maxdepth 1 -type f -mtime +30 \
 ```
 
 The second command only matches top-level filenames with the generated
-timestamp/UUID shape; it does not descend into `storages/scheduled/` or `storages/ui/`.
+timestamp/UUID shape. It skips `storages/scheduled/`, `storages/blasts/` and `storages/ui/`.
 Neither command filters by extension, so extensionless downloads are included.
 Neither follows symbolic links. Review every selected path before deletion.
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	domainCall "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/call"
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
@@ -31,13 +33,14 @@ import (
 // REST and MCP share the same usecases and device manager.
 type services struct {
 	uimcp.Deps
-	Call         domainCall.ICallUsecase
-	Device       domainDevice.IDeviceUsecase
-	dm           *whatsapp.DeviceManager
-	repo         domainChatStorage.IChatStorageRepository
-	db           *sql.DB
-	scheduleDone <-chan struct{}
-	waitSends    func()
+	Blast           send.IBlastUsecase
+	Call            domainCall.ICallUsecase
+	Device          domainDevice.IDeviceUsecase
+	dm              *whatsapp.DeviceManager
+	repo            domainChatStorage.IChatStorageRepository
+	db              *sql.DB
+	sendWorkersDone <-chan struct{}
+	waitSends       func()
 }
 
 // rootCmd represents the base command when called without any subcommands
@@ -247,6 +250,14 @@ func initEnvConfig() {
 	envString("host", "app_host", &config.AppHost)
 	envBool("debug", "app_debug", &config.AppDebug)
 	envList("basic-auth", "app_basic_auth", &config.AppBasicAuthCredential)
+	if raw := viper.GetString("app_statics_require_auth"); raw != "" && !flags.Changed("statics-require-auth") {
+		// A typo must not silently leave files public.
+		enabled, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			logrus.Fatal("APP_STATICS_REQUIRE_AUTH must be true or false")
+		}
+		config.AppStaticsRequireAuth = enabled
+	}
 	envString("base-path", "app_base_path", &config.AppBasePath)
 	envList("trusted-proxies", "app_trusted_proxies", &config.AppTrustedProxies)
 	envList("cors-allowed-origins", "app_cors_allowed_origins", &config.AppCORSAllowedOrigins)
@@ -260,6 +271,7 @@ func initEnvConfig() {
 
 	envString("db-uri", "db_uri", &config.DBURI)
 	envString("db-keys-uri", "db_keys_uri", &config.DBKeysURI)
+	envString("chat-storage-uri", "chat_storage_uri", &config.ChatStorageURI)
 
 	envString("autoreply", "whatsapp_auto_reply", &config.WhatsappAutoReplyMessage)
 	envBool("auto-mark-read", "whatsapp_auto_mark_read", &config.WhatsappAutoMarkRead)
@@ -275,6 +287,8 @@ func initEnvConfig() {
 	envBool("webhook-device-merge-global", "whatsapp_webhook_device_merge_global", &config.WhatsappWebhookDeviceMergeGlobal)
 	envBool("account-validation", "whatsapp_account_validation", &config.WhatsappAccountValidation)
 	envBool("auto-reject-call", "whatsapp_auto_reject_call", &config.WhatsappAutoRejectCall)
+	envBool("voip-enabled", "whatsapp_voip_enabled", &config.WhatsappVoIPEnabled)
+	envString("voip-plugin-path", "whatsapp_voip_plugin_path", &config.WhatsappVoIPPluginPath)
 	envString("presence-on-connect", "whatsapp_presence_on_connect", &config.WhatsappPresenceOnConnect)
 	envString("whatsapp-proxy", "whatsapp_proxy", &config.WhatsappProxy)
 	envBool("presence-pulse-enabled", "whatsapp_presence_pulse_enabled", &config.WhatsappPresencePulseEnabled)
@@ -379,6 +393,10 @@ func initFlags() {
 		config.AppBasicAuthCredential,
 		"basic auth credential | -b=yourUsername:yourPassword",
 	)
+	rootCmd.PersistentFlags().BoolVar(
+		&config.AppStaticsRequireAuth, "statics-require-auth", config.AppStaticsRequireAuth,
+		"require the API's Basic Auth credentials for QR codes and files under /statics",
+	)
 	rootCmd.PersistentFlags().StringVarP(
 		&config.AppBasePath,
 		"base-path", "",
@@ -447,13 +465,18 @@ func initFlags() {
 		&config.DBURI,
 		"db-uri", "",
 		config.DBURI,
-		`the database uri to store the connection data database uri (by default, we'll use sqlite3 under storages/whatsapp.db). database uri --db-uri <string> | example: --db-uri="file:storages/whatsapp.db?_foreign_keys=on or postgres://user:password@localhost:5432/whatsapp"`,
+		"WhatsApp session URI. A PostgreSQL URI also stores new application and OAuth data unless their SQLite databases already exist.",
 	)
 	rootCmd.PersistentFlags().StringVarP(
 		&config.DBKeysURI,
 		"db-keys-uri", "",
 		config.DBKeysURI,
 		`the database uri to store the optional keys cache (by default, we'll use the same database uri). avoid in-memory storage in production. database uri --db-keys-uri <string> | example: --db-keys-uri="file:storages/whatsapp-keys.db?_foreign_keys=on"`,
+	)
+
+	rootCmd.PersistentFlags().StringVar(
+		&config.ChatStorageURI, "chat-storage-uri", config.ChatStorageURI,
+		"Override storage for chats, devices, schedules and Blast (keeps existing storages/chatstorage.db, otherwise uses PostgreSQL DB_URI or file:storages/chatstorage.db)",
 	)
 
 	// WhatsApp flags
@@ -565,6 +588,8 @@ func initFlags() {
 		config.WhatsappAutoRejectCall,
 		`auto reject incoming calls --auto-reject-call <true/false> | example: --auto-reject-call=true`,
 	)
+	rootCmd.PersistentFlags().BoolVar(&config.WhatsappVoIPEnabled, "voip-enabled", config.WhatsappVoIPEnabled, "enable direct voice calls via the signed VoIP plugin")
+	rootCmd.PersistentFlags().StringVar(&config.WhatsappVoIPPluginPath, "voip-plugin-path", config.WhatsappVoIPPluginPath, "use a signed local VoIP executable instead of downloading")
 	rootCmd.PersistentFlags().StringVarP(
 		&config.WhatsappPresenceOnConnect,
 		"presence-on-connect", "",
@@ -743,13 +768,89 @@ func initFlags() {
 	)
 }
 
-func initChatStorage() (*sql.DB, error) {
-	if err := whatsapp.SecureSQLiteFile(config.ChatStorageURI); err != nil {
-		return nil, fmt.Errorf("prepare chat storage file: %w", err)
-	}
-	connStr := sqlite.FormatChatStorageURI(config.ChatStorageURI, config.ChatStorageEnableWAL, config.ChatStorageEnableForeignKeys)
+const defaultChatStorageURI = "file:storages/chatstorage.db"
 
-	db, err := sql.Open(sqlite.DriverName, connStr)
+func chatStorageURI() (string, error) {
+	if override := strings.Trim(config.ChatStorageURI, `"'`); override != "" {
+		if !whatsapp.IsPostgresURI(override) && !strings.HasPrefix(override, "file:") {
+			return "", fmt.Errorf("CHAT_STORAGE_URI must start with file:, postgres:// or postgresql://")
+		}
+		return override, nil
+	}
+	return defaultStoreURI(defaultChatStorageURI)
+}
+
+// Before PostgreSQL application storage, DB_URI only selected the session
+// store. Keep each existing SQLite file independently on an in-place upgrade.
+// A failed lookup must never be treated as permission to start with empty data.
+func defaultStoreURI(sqliteURI string) (string, error) {
+	if !whatsapp.IsPostgresURI(config.DBURI) {
+		return sqliteURI, nil
+	}
+	existing, err := whatsapp.ExistingSQLiteFileURI(sqliteURI)
+	if err != nil {
+		return "", fmt.Errorf("check previous storage %s: %w", sqliteURI, err)
+	}
+	if existing != "" {
+		logrus.Infof("Keeping existing %s alongside PostgreSQL sessions", sqliteURI)
+		return sqliteURI, nil
+	}
+	return config.DBURI, nil
+}
+
+// A fresh database must not let startup cleanup remove another store's
+// queued uploads, including when switching back to SQLite.
+func checkQueuedUploads(db *sql.DB, postgres bool) error {
+	for dir, table := range map[string]string{"scheduled": "scheduled_sends", "blasts": "blasts"} {
+		path := filepath.Join(config.PathStorages, dir)
+		entries, err := os.ReadDir(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", path, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || (dir == "blasts" && !usecase.IsBlastJobID(entry.Name())) {
+				continue
+			}
+			var exists bool
+			query := `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`
+			if postgres {
+				query = `SELECT to_regclass($1) IS NOT NULL`
+			}
+			if err := db.QueryRow(query, table).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return fmt.Errorf("found uploads under %s without a %s table. Restore the matching database or use a fresh storage volume", path, table)
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func initChatStorage() (*sql.DB, error) {
+	uri, err := chatStorageURI()
+	if err != nil {
+		return nil, err
+	}
+	driver := sqlite.DriverName
+	var connStr string
+	if whatsapp.IsPostgresURI(uri) {
+		driver = "postgres"
+		connStr, err = whatsapp.PostgresDSN(uri)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := whatsapp.SecureSQLiteFile(uri); err != nil {
+			return nil, fmt.Errorf("prepare chat storage file: %w", err)
+		}
+		connStr = sqlite.FormatChatStorageURI(uri, config.ChatStorageEnableWAL, config.ChatStorageEnableForeignKeys)
+	}
+	db, err := sql.Open(driver, connStr)
 	if err != nil {
 		return nil, err
 	}
@@ -768,6 +869,10 @@ func initChatStorage() (*sql.DB, error) {
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
+	if err := checkQueuedUploads(db, driver == "postgres"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -785,7 +890,7 @@ func initApp(ctx context.Context) services {
 	if err != nil {
 		logrus.Fatalf("failed to initialize chat storage: %v", err)
 	}
-	repo := chatstorage.NewStorageRepository(db)
+	repo := chatstorage.NewStorageRepositoryWithMedia(db, usecase.BlastAssetCleanup(config.PathStorages))
 	if err := repo.InitializeSchema(); err != nil {
 		logrus.WithError(err).Fatal("Failed to initialize chat storage schema")
 	}
@@ -805,6 +910,17 @@ func initApp(ctx context.Context) services {
 	send := usecase.NewSendService(repo)
 	scheduler := usecase.NewScheduleService(repo, send, dm, config.PathStorages)
 	scheduler.Start(ctx)
+	blasts := usecase.NewBlastService(repo, send, dm, config.PathStorages)
+	blastDone, err := blasts.Start(ctx)
+	if err != nil {
+		logrus.WithError(err).Fatal("Failed to recover blast queue")
+	}
+	sendWorkersDone := make(chan struct{})
+	go func() {
+		<-scheduler.Done()
+		<-blastDone
+		close(sendWorkersDone)
+	}()
 	return services{
 		Deps: uimcp.Deps{
 			App:        app,
@@ -816,13 +932,14 @@ func initApp(ctx context.Context) services {
 			Group:      usecase.NewGroupService(),
 			Newsletter: usecase.NewNewsletterService(),
 		},
-		Call:         usecase.NewCallService(repo),
-		Device:       usecase.NewDeviceService(dm, app, whatsapp.NotifyDeviceEvent),
-		dm:           dm,
-		repo:         repo,
-		db:           db,
-		scheduleDone: scheduler.Done(),
-		waitSends:    send.Wait,
+		Call:            usecase.NewCallService(repo),
+		Device:          usecase.NewDeviceService(dm, app, whatsapp.NotifyDeviceEvent),
+		dm:              dm,
+		repo:            repo,
+		db:              db,
+		Blast:           blasts,
+		sendWorkersDone: sendWorkersDone,
+		waitSends:       send.Wait,
 	}
 }
 

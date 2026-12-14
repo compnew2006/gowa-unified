@@ -7,7 +7,7 @@ import (
 )
 
 var (
-	AppVersion             = "v0.0.2"
+	AppVersion             = "v0.0.2" // Wasla release version; upstream engine is v10.3.0+
 	AppPort                = "3000"
 	AppHost                = "0.0.0.0"
 	AppDebug               = false
@@ -15,6 +15,7 @@ var (
 	DeviceName             = AppOs + " " + AppVersion
 	AppPlatform            = waCompanionReg.DeviceProps_PlatformType(1)
 	AppBasicAuthCredential []string
+	AppStaticsRequireAuth  = false
 	// AppAllowUnauthenticated exposes device admin, send, logout, and MCP
 	// routes without Basic Auth. It is required when credentials are empty and
 	// AppHost is not a loopback address (the default 0.0.0.0). Loopback binds
@@ -77,6 +78,8 @@ var (
 	WhatsappWebhookTimeout            = 10 * time.Second         // HTTP timeout of one delivery attempt
 	WhatsappWebhookHeaders            map[string]string          // Extra headers sent to the global WHATSAPP_WEBHOOK URLs only
 	WhatsappAutoRejectCall                               = false // Auto-reject incoming calls
+	WhatsappVoIPEnabled                                  = false // Optional direct voice plugin
+	WhatsappVoIPPluginPath                               = ""
 	WhatsappLogLevel                                     = "ERROR"
 	WhatsappSettingMaxImageSize       int64              = 20000000  // 20MB
 	WhatsappSettingMaxFileSize        int64              = 50000000  // 50MB
@@ -100,10 +103,11 @@ var (
 	// to the WhatsApp WebSocket dialer.
 	WhatsappProxy = ""
 
-	ChatStorageURI               = "file:storages/chatstorage.db"
+	// Blank keeps the existing chat file or follows a PostgreSQL DBURI on fresh installs.
+	ChatStorageURI               string
 	ChatStorageEnableForeignKeys = true
 	ChatStorageEnableWAL         = true
-	ChatStorageMaxOpenConns      = 5 // Max concurrent SQLite connections for chat storage (WAL allows concurrent readers + 1 writer)
+	ChatStorageMaxOpenConns      = 5 // Application pool only. WhatsApp and OAuth own their connections.
 
 	ChatwootEnabled   = false
 	ChatwootURL       = ""

@@ -44,7 +44,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.12"
+          go-version: "1.27.5"
 
       - name: Build
         run: go build ./...
@@ -95,7 +95,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.12"
+          go-version: "1.27.5"
 
       # Scoped (L-18): full ./... -race is slow and inherits upstream
       # GOWA flakes. handler+service are excluded for now, measured
@@ -123,14 +123,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.12"
+          go-version: "1.27.5"
 
       # Official scanner, low noise: reports only vulnerabilities
       # reachable from our code. Version pinned; bump deliberately.
-      # Go pin is 1.26.12 in every job (L-18): at 1.26.0 govulncheck
-      # reports 44 reachable stdlib vulnerabilities, all fixed by
-      # 1.26.12, where the scan is clean (verified locally). Keep
-      # the patch pin current or this job goes red on stdlib CVEs.
+      # Go pin is 1.27.5 in every job, matching src/go.mod (upstream
+      # v10.3 raised the module Go version from 1.26.0; a lower pin
+      # cannot build it). Keep the patch pin current or this job goes
+      # red on stdlib CVEs (L-18).
       # staticcheck/gosec deliberately not added (L-18): both flood
       # pre-existing findings on this codebase; go vet is the gate.
       - name: Run govulncheck

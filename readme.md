@@ -16,7 +16,7 @@ helps your team answer; it cannot guarantee that every customer
 gets a reply, or gets one on time.**
 
 [![Release](https://img.shields.io/github/v/release/compnew2006/wasla?label=release&color=25D366)](https://github.com/compnew2006/wasla/releases/tag/v0.0.2)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#download)
 [![Arabic RTL](https://img.shields.io/badge/interface-Arabic%20RTL%20%2B%20English-25D366)](#features)
 [![Stars](https://img.shields.io/github/stars/compnew2006/wasla?style=social)](https://github.com/compnew2006/wasla/stargazers)
@@ -370,7 +370,7 @@ surface above, only with the operator opt-in).
 > evaluate with the official release binaries above. See
 > [Licence & credits](#licence--credits).
 
-Requires Go 1.26+. FFmpeg and libwebp tools are used for media processing
+Requires Go 1.27.5+ (upstream `src/go.mod`). FFmpeg and libwebp tools are used for media processing
 (Debian/Ubuntu: `sudo apt install ffmpeg webp`). Node.js/npm are only
 needed when rebuilding the vendored Lite UI from its source.
 
@@ -652,6 +652,17 @@ where noted:
   Prometheus metrics at `GET /metrics` (Basic Auth), and idempotent sends
   via the `Idempotency-Key` header. An unavailable device returns
   `409 DEVICE_NOT_READY`, and a duplicate device ID returns `409`.
+- Upstream v10.1–v10.3 (merged 2026-12-14, upstream `b19cf40`) adds, on
+  the GOWA surface only (still off by default with Lite — see
+  `LITE_GOWA_SURFACE`): optional Basic Auth for stored files
+  (`APP_STATICS_REQUIRE_AUTH`, requires `APP_BASIC_AUTH`), opt-in
+  experimental voice calls (`WHATSAPP_VOIP_ENABLED`, off by default),
+  device-scoped CSV Blast sends (`/send/blasts`), PostgreSQL storage
+  for GOWA data/queues/MCP OAuth via `DB_URI` (fresh installs; existing
+  SQLite data is kept, switching does not copy it), community group
+  mentions on webhooks (`group_mentions`), and optional participants
+  in joined-group lists. The Lite dashboard and `/api` do not use these
+  routes; Lite data stays in its own SQLite store.
 
 ## Data and backups
 
@@ -738,7 +749,7 @@ scripts/rebuild-lite-ui.sh --check
 ```
 
 CI (`.github/workflows/lite-ci.yml`) runs on every pull request: a Go job
-(build, vet, test with Go 1.26) and a frontend job that checks out
+(build, vet, test with Go 1.27.5, matching `src/go.mod`) and a frontend job that checks out
 Gowa-Lite at the pinned commit, rebuilds the UI, and fails if `dist/`
 differs. One known sandbox-only failure,
 `usecase/TestStickerGIFConversionFailureCleansUp` (ffmpeg permissions),
