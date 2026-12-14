@@ -89,7 +89,7 @@ func (s *CannedService) List(ctx context.Context) ([]*store.CannedResponse, erro
 	if isSuper {
 		return []*store.CannedResponse{}, nil
 	}
-	return s.st.ListCannedResponses(ctx, tenantID)
+	return s.st.ListCannedResponses(ctx, store.TenantID(tenantID))
 }
 
 // Create inserts a canned response owned by the caller's tenant,
@@ -116,7 +116,7 @@ func (s *CannedService) Create(ctx context.Context, user *store.SessionUser, tit
 		createdBy = &user.User.ID
 		createdByName = user.User.DisplayName
 	}
-	return s.st.CreateCannedResponse(ctx, tenantID, title, body, createdBy, createdByName)
+	return s.st.CreateCannedResponse(ctx, store.TenantID(tenantID), title, body, createdBy, createdByName)
 }
 
 // Update applies a partial patch (nil fields keep their value) to one
@@ -133,7 +133,7 @@ func (s *CannedService) Update(ctx context.Context, id int64, title, body *strin
 	if title == nil && body == nil {
 		return nil, &ValidationError{Msg: "nothing to update"}
 	}
-	current, err := s.st.GetCannedResponse(ctx, tenantID, id)
+	current, err := s.st.GetCannedResponse(ctx, store.TenantID(tenantID), id)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +150,7 @@ func (s *CannedService) Update(ctx context.Context, id int64, title, body *strin
 			return nil, err
 		}
 	}
-	return s.st.UpdateCannedResponse(ctx, tenantID, id, nextTitle, nextBody)
+	return s.st.UpdateCannedResponse(ctx, store.TenantID(tenantID), id, nextTitle, nextBody)
 }
 
 // Delete drops one of the caller's tenant's responses. Unknown id or
@@ -163,7 +163,7 @@ func (s *CannedService) Delete(ctx context.Context, id int64) error {
 	if isSuper {
 		return store.ErrNotFound
 	}
-	deleted, err := s.st.DeleteCannedResponse(ctx, tenantID, id)
+	deleted, err := s.st.DeleteCannedResponse(ctx, store.TenantID(tenantID), id)
 	if err != nil {
 		return err
 	}

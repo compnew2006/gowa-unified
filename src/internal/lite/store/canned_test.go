@@ -33,7 +33,7 @@ func TestCannedResponseStoreCRUD(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	created, err := st.CreateCannedResponse(ctx, tenantA.ID, "Hello", "Hello, how can I help?", &admin.ID, admin.DisplayName)
+	created, err := st.CreateCannedResponse(ctx, store.TenantID(tenantA.ID), "Hello", "Hello, how can I help?", &admin.ID, admin.DisplayName)
 	require.NoError(t, err)
 	require.NotZero(t, created.ID)
 	require.Equal(t, "Hello", created.Title)
@@ -44,42 +44,42 @@ func TestCannedResponseStoreCRUD(t *testing.T) {
 	require.False(t, created.CreatedAt.IsZero())
 	require.False(t, created.UpdatedAt.IsZero())
 
-	got, err := st.GetCannedResponse(ctx, tenantA.ID, created.ID)
+	got, err := st.GetCannedResponse(ctx, store.TenantID(tenantA.ID), created.ID)
 	require.NoError(t, err)
 	require.Equal(t, created.ID, got.ID)
 	require.Equal(t, "Hello", got.Title)
 
-	list, err := st.ListCannedResponses(ctx, tenantA.ID)
+	list, err := st.ListCannedResponses(ctx, store.TenantID(tenantA.ID))
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 
 	// Tenant isolation at the store layer (spec D16/R-T4): tenant B
 	// sees nothing of tenant A — Get is ErrNotFound, List is empty,
 	// Delete reports nothing deleted.
-	_, err = st.GetCannedResponse(ctx, tenantB.ID, created.ID)
+	_, err = st.GetCannedResponse(ctx, store.TenantID(tenantB.ID), created.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
-	listB, err := st.ListCannedResponses(ctx, tenantB.ID)
+	listB, err := st.ListCannedResponses(ctx, store.TenantID(tenantB.ID))
 	require.NoError(t, err)
 	require.Empty(t, listB)
-	deleted, err := st.DeleteCannedResponse(ctx, tenantB.ID, created.ID)
+	deleted, err := st.DeleteCannedResponse(ctx, store.TenantID(tenantB.ID), created.ID)
 	require.NoError(t, err)
 	require.False(t, deleted)
 
 	// Update with fully resolved values (the service resolves partial
 	// patches first); body and author survive a title-only change.
-	updated, err := st.UpdateCannedResponse(ctx, tenantA.ID, created.ID, "Hi there", "Hello, how can I help?")
+	updated, err := st.UpdateCannedResponse(ctx, store.TenantID(tenantA.ID), created.ID, "Hi there", "Hello, how can I help?")
 	require.NoError(t, err)
 	require.Equal(t, "Hi there", updated.Title)
 	require.Equal(t, "Hello, how can I help?", updated.Body)
 	require.Equal(t, admin.ID, *updated.CreatedBy)
 	require.True(t, !updated.UpdatedAt.Before(created.UpdatedAt))
 
-	deleted, err = st.DeleteCannedResponse(ctx, tenantA.ID, created.ID)
+	deleted, err = st.DeleteCannedResponse(ctx, store.TenantID(tenantA.ID), created.ID)
 	require.NoError(t, err)
 	require.True(t, deleted)
-	_, err = st.GetCannedResponse(ctx, tenantA.ID, created.ID)
+	_, err = st.GetCannedResponse(ctx, store.TenantID(tenantA.ID), created.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
-	deleted, err = st.DeleteCannedResponse(ctx, tenantA.ID, created.ID)
+	deleted, err = st.DeleteCannedResponse(ctx, store.TenantID(tenantA.ID), created.ID)
 	require.NoError(t, err)
 	require.False(t, deleted)
 }

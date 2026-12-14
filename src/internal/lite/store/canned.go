@@ -52,7 +52,7 @@ func scanCannedResponse(row *sql.Row) (*CannedResponse, error) {
 }
 
 // CreateCannedResponse inserts a tenant-owned canned response.
-func (s *Store) CreateCannedResponse(ctx context.Context, tenantID, title, body string, createdBy *int64, createdByName string) (*CannedResponse, error) {
+func (s *Store) CreateCannedResponse(ctx context.Context, tenantID TenantID, title, body string, createdBy *int64, createdByName string) (*CannedResponse, error) {
 	now := time.Now().UTC().Unix()
 	var createdByValue any
 	if createdBy != nil {
@@ -62,7 +62,7 @@ func (s *Store) CreateCannedResponse(ctx context.Context, tenantID, title, body 
 INSERT INTO canned_responses
   (title, body, created_by, created_by_name, created_at, updated_at, tenant_id)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		title, body, createdByValue, createdByName, now, now, tenantID)
+		title, body, createdByValue, createdByName, now, now, string(tenantID))
 	if err != nil {
 		return nil, err
 	}
@@ -76,18 +76,18 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 // GetCannedResponse returns one response of this tenant, or
 // ErrNotFound — the same answer as "no such response" for another
 // tenant's row (spec R-T4).
-func (s *Store) GetCannedResponse(ctx context.Context, tenantID string, id int64) (*CannedResponse, error) {
+func (s *Store) GetCannedResponse(ctx context.Context, tenantID TenantID, id int64) (*CannedResponse, error) {
 	return scanCannedResponse(s.db.QueryRowContext(ctx, `
 SELECT`+cannedResponseColumns+` FROM canned_responses
-WHERE tenant_id = ? AND id = ?`, tenantID, id))
+WHERE tenant_id = ? AND id = ?`, string(tenantID), id))
 }
 
 // ListCannedResponses returns all of the tenant's responses, oldest
 // first (Lite: ORDER BY id ASC).
-func (s *Store) ListCannedResponses(ctx context.Context, tenantID string) ([]*CannedResponse, error) {
+func (s *Store) ListCannedResponses(ctx context.Context, tenantID TenantID) ([]*CannedResponse, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT`+cannedResponseColumns+` FROM canned_responses
-WHERE tenant_id = ? ORDER BY id ASC`, tenantID)
+WHERE tenant_id = ? ORDER BY id ASC`, string(tenantID))
 	if err != nil {
 		return nil, err
 	}
@@ -113,13 +113,13 @@ WHERE tenant_id = ? ORDER BY id ASC`, tenantID)
 // UpdateCannedResponse replaces title and body (already resolved by
 // the service from a partial patch) and bumps updated_at. It returns
 // ErrNotFound for an unknown id or another tenant's row.
-func (s *Store) UpdateCannedResponse(ctx context.Context, tenantID string, id int64, title, body string) (*CannedResponse, error) {
+func (s *Store) UpdateCannedResponse(ctx context.Context, tenantID TenantID, id int64, title, body string) (*CannedResponse, error) {
 	now := time.Now().UTC().Unix()
 	res, err := s.db.ExecContext(ctx, `
 UPDATE canned_responses
 SET title = ?, body = ?, updated_at = ?
 WHERE tenant_id = ? AND id = ?`,
-		title, body, now, tenantID, id)
+		title, body, now, string(tenantID), id)
 	if err != nil {
 		return nil, err
 	}
@@ -136,10 +136,10 @@ WHERE tenant_id = ? AND id = ?`,
 // DeleteCannedResponse drops one response of this tenant; it reports
 // whether a row was deleted (false = unknown id or another tenant's
 // row — never an error, so callers cannot probe tenant ownership).
-func (s *Store) DeleteCannedResponse(ctx context.Context, tenantID string, id int64) (bool, error) {
+func (s *Store) DeleteCannedResponse(ctx context.Context, tenantID TenantID, id int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		"DELETE FROM canned_responses WHERE tenant_id = ? AND id = ?",
-		tenantID, id)
+		string(tenantID), id)
 	if err != nil {
 		return false, err
 	}
