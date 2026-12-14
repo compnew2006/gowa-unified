@@ -116,3 +116,15 @@ func TestDiskQuotaPlanUpdateRoundTrips(t *testing.T) {
 	_, err = plans.CreatePlan(ctx, &store.Plan{Name: "neg", DiskQuotaBytes: -1})
 	require.Error(t, err)
 }
+
+// F-17: media-guard fail-open on a store error is counted, not
+// just logged.
+func TestMediaGuardFailOpenCounted(t *testing.T) {
+	st := openTestStore(t)
+	tenants := service.NewTenantService(st)
+	require.Equal(t, int64(0), tenants.MediaGuardFailOpenCount())
+	require.NoError(t, st.Close())
+	// Closed store: tenant lookup errors, guard fails open + counts.
+	require.NoError(t, tenants.GuardMediaDownload(context.Background(), "628111@s.whatsapp.net", 10))
+	require.Equal(t, int64(1), tenants.MediaGuardFailOpenCount())
+}

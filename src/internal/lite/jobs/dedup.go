@@ -91,6 +91,10 @@ type DedupJob struct {
 
 	mu         sync.Mutex
 	running    bool // overlap guard: a concurrent sweep is a no-op
+	// pausedReason is the current skip reason ("" = sweeping).
+	// F-17: dedup stopping (e.g. a second tenant appears) must be
+	// an announced state transition, not only a per-tick log line.
+	pausedReason string
 	timer      *time.Timer
 	generation uint64 // invalidates a previous Start's reschedule chain
 	// wg counts armed timer firings: Add(1) when a firing is armed,
@@ -215,13 +219,38 @@ func (j *DedupJob) tick(ctx context.Context) {
 		dedupTestHook("tick")
 	}
 	if _, err := os.Stat(j.dir); err != nil {
+		j.setPaused("media dir missing")
 		log.Printf("[media-dedup] dir missing, skipping")
 		return
 	}
 	if !j.soleTenant(ctx) {
 		return
 	}
+	j.setPaused("")
 	j.Sweep(ctx)
+}
+
+// setPaused records the skip state and logs transitions loudly
+// (F-17): PAUSED when dedup stops sweeping, RESUMED when it starts
+// again. Steady-state ticks keep their existing per-tick log.
+func (j *DedupJob) setPaused(reason string) {
+	j.mu.Lock()
+	prev := j.pausedReason
+	j.pausedReason = reason
+	j.mu.Unlock()
+	switch {
+	case reason != "" && prev == "":
+		log.Printf("[media-dedup] PAUSED: %s — media dedup is not sweeping", reason)
+	case reason == "" && prev != "":
+		log.Printf("[media-dedup] RESUMED (was paused: %s)", prev)
+	}
+}
+
+// PausedReason reports why dedup is not sweeping ("" = active).
+func (j *DedupJob) PausedReason() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.pausedReason
 }
 
 // soleTenant is the wiring precondition, re-checked on every tick:
@@ -234,10 +263,12 @@ func (j *DedupJob) tick(ctx context.Context) {
 func (j *DedupJob) soleTenant(ctx context.Context) bool {
 	tenants, err := j.st.ListTenants(ctx)
 	if err != nil {
+		j.setPaused("tenant check failed")
 		log.Printf("[media-dedup] tenant check failed: %v", err)
 		return false
 	}
 	if len(tenants) != 1 {
+		j.setPaused(fmt.Sprintf("dedup runs only with exactly one tenant (found %d)", len(tenants)))
 		log.Printf("[media-dedup] skipping sweep: dedup runs only with exactly one tenant (found %d)", len(tenants))
 		return false
 	}
@@ -251,6 +282,12 @@ func (j *DedupJob) soleTenant(ctx context.Context) bool {
 		return true
 	}
 	if tenants[0].ID != j.tenantID {
+		// Already under j.mu: set the state directly (setPaused
+		// would deadlock re-locking).
+		if j.pausedReason == "" {
+			log.Printf("[media-dedup] PAUSED: sole tenant is not this job's tenant — media dedup is not sweeping")
+		}
+		j.pausedReason = "sole tenant is not this job's tenant"
 		log.Printf("[media-dedup] skipping sweep: dedup runs only with exactly one tenant (found %d)", len(tenants))
 		return false
 	}

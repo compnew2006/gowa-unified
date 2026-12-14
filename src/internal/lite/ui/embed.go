@@ -32,6 +32,7 @@ package ui
 import (
 	"embed"
 	"io/fs"
+	"log"
 	"mime"
 	"path"
 	"strings"
@@ -85,6 +86,15 @@ var contentTypes = map[string]string{
 // looking a path up in dist/ and before checking the reserved prefixes.
 func Handler(prefix string) fiber.Handler {
 	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), "/")
+	if prefix != "" {
+		// L-21 / F-17: Lite does not support AppBasePath — the UI
+		// calls /api and /ws at the root, so under a base path the
+		// panel silently breaks while the device surface works.
+		// Base-path support itself is an owner decision (D30 seam
+		// in rest.go); until then this must be loud at startup,
+		// never a silent half-working deployment.
+		log.Printf("lite: WARNING AppBasePath %q is set — Wasla (Lite UI/API/WS) does not support a base path (L-21); keep AppBasePath empty in any deployment that includes Wasla, or the panel will not work", prefix)
+	}
 	return func(c fiber.Ctx) error {
 		if c.Method() != fiber.MethodGet && c.Method() != fiber.MethodHead {
 			return c.Next()
@@ -101,6 +111,11 @@ func Handler(prefix string) fiber.Handler {
 		}
 		if isReserved(reqPath) {
 			return c.Next()
+		}
+		// F-17: Lite init failed — say so (503) instead of serving
+		// an app shell whose every /api call 404s.
+		if LiteUnavailableReason() != "" {
+			return serveDegraded(c)
 		}
 		// Exact /chats is shared with GOWA's ListChats API (see package
 		// doc): browser navigation gets the SPA, API clients fall through.
