@@ -4,7 +4,10 @@
 // writes lifecycle events and LifecycleService holds the hub) —
 // zero GOWA-owned file changes, the PR #117 pattern. Permission
 // gates per Lite: GET accounts:read, PUT + run accounts:write;
-// RequirePermission also denies the platform super-admin (R20).
+// RequirePermission also denies the platform super-admin (R20). The
+// session actor is passed through so the service can assert the
+// per-user device allow-list (Lite assertDeviceAccess) on all three
+// routes — permission alone is not device access.
 package handler
 
 import (
@@ -24,7 +27,8 @@ func registerDailyResetRoutes(r fiber.Router, svc *service.LifecycleService) {
 		if err != nil {
 			return writeError(c, err)
 		}
-		res, err := svc.GetDailyResetSettings(c.Context(), deviceID, requestConnectionID(c))
+		res, err := svc.GetDailyResetSettings(c.Context(),
+			service.SessionUserFromLocals(c), deviceID, requestConnectionID(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -41,7 +45,8 @@ func registerDailyResetRoutes(r fiber.Router, svc *service.LifecycleService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return err
 		}
-		res, err := svc.UpdateDailyResetSettings(c.Context(), deviceID, requestConnectionID(c), body)
+		res, err := svc.UpdateDailyResetSettings(c.Context(),
+			service.SessionUserFromLocals(c), deviceID, requestConnectionID(c), body)
 		if err != nil {
 			return writeError(c, err)
 		}

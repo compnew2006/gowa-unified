@@ -147,9 +147,16 @@ func (s *MiscService) ListNewsletters(ctx context.Context, deviceID, connectionI
 // utils.MustLogin when it has one that is not logged in; remote,
 // the gateway answers the same state as 409 DEVICE_NOT_READY.
 // Genuine failures keep their error (handler 500 generic).
-func (s *MiscService) AccountPrivacy(ctx context.Context, deviceID, connectionID string) (*domainUser.MyPrivacySettingResponse, error) {
+func (s *MiscService) AccountPrivacy(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) (*domainUser.MyPrivacySettingResponse, error) {
 	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
 	if err != nil {
+		return nil, err
+	}
+	// Lite account.ts asserts device access on the privacy route too
+	// (assertDeviceAccess before resolveOwnedDeviceConnection):
+	// tenancy first (404 above), then the actor's allow-list (403
+	// DEVICE_FORBIDDEN outside the grant) — see assertDeviceGrant.
+	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
 		return nil, err
 	}
 	if target.Embedded {

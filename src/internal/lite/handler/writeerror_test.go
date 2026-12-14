@@ -104,6 +104,8 @@ func TestWriteErrorMappedErrorsUnchanged(t *testing.T) {
 			http.StatusConflict, "IDEMPOTENCY_KEY_CONFLICT",
 			"send key-1: lite send: idempotency key belongs to a different send"},
 		{"forbidden", service.ErrForbidden, http.StatusForbidden, "FORBIDDEN", "forbidden"},
+		{"device forbidden", service.ErrDeviceForbidden, http.StatusForbidden,
+			"DEVICE_FORBIDDEN", "غير مصرح لك بالوصول إلى حساب واتساب هذا"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
