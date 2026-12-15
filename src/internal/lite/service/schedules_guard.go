@@ -79,13 +79,16 @@ func (s *ScheduleService) RunScheduleGuardOnce(ctx context.Context, now time.Tim
 		return
 	}
 	for _, row := range rows {
-		if row.UserPaused && row.NextRunAt > 0 {
+		if row.UserPaused && row.NextRunAt != 0 {
 			continue
 		}
 		if row.UserPaused {
 			// Legacy unknown (pre-018 default user_paused=1,
-			// next_run_at=0/-1) or a user pause with no due index:
-			// classify against the backend. Legacy ACTIVE
+			// next_run_at=0): classify against the backend once.
+			// Classified paused rows (next_run_at=-1) are skipped
+			// above — no per-second backend Get (Instinct #210
+			// caveat); a user resume through Lite clears
+			// user_paused. Legacy ACTIVE
 			// must be adopted by the guard, not skipped forever
 			// (Instinct #201 retest); legacy paused stays
 			// user-paused (next_run_at=-1 marks classified).

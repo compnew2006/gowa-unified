@@ -38,6 +38,22 @@ func TestPlanLimitsRequiredExplicit(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, status, "update missing %s: %v", field, resp)
 	}
 
+	// Explicit null = absent (Instinct #208 caveat): rejected,
+	// and a rejected update leaves the plan unchanged (asserted,
+	// not just code order).
+	nullBody := map[string]any{
+		"name": "Pro", "max_devices": nil, "max_users": 10,
+		"storage_quota_bytes": 0, "disk_quota_bytes": 0, "duration_days": 30,
+	}
+	status, resp := doJSONAs(t, app, "POST", "/api/admin/plans", nullBody, token)
+	require.Equal(t, http.StatusBadRequest, status, "create null limit: %v", resp)
+	status, resp = doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, nullBody, token)
+	require.Equal(t, http.StatusBadRequest, status, "update null limit: %v", resp)
+	status, got := doJSONAs(t, app, "GET", "/api/admin/plans/"+planID, nil, token)
+	require.Equal(t, http.StatusOK, status, "get plan: %v", got)
+	require.Equal(t, float64(5), got["max_devices"], "rejected update unchanged")
+	require.Equal(t, float64(30), got["duration_days"], "rejected update unchanged")
+
 	// Explicit all-zero (unlimited) update still works.
 	status, updated := doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, map[string]any{
 		"name": "Pro", "max_devices": 0, "max_users": 0,

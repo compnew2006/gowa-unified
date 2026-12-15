@@ -138,6 +138,11 @@ func TestScheduleGuardLegacyAdoption(t *testing.T) {
 	_, err = env.st.ExecForTest(ctx, "UPDATE schedule_ownership SET user_paused = 1, next_run_at = 0 WHERE schedule_id = ?", created.ScheduleID)
 	require.NoError(t, err)
 	require.NoError(t, env.backend.Resume(env.ctx, "dev-glegacy", created.ScheduleID))
+	// Reset provenance after resume: ticker may have classified the
+	// paused row (-1) before resume; legacy-active state at guard
+	// time is user_paused=1/next=0 with backend active.
+	_, err = env.st.ExecForTest(ctx, "UPDATE schedule_ownership SET user_paused = 1, next_run_at = 0 WHERE schedule_id = ?", created.ScheduleID)
+	require.NoError(t, err)
 
 	// The background guard ticker races this setup; poll guard
 	// passes until adoption settles.
@@ -146,7 +151,7 @@ func TestScheduleGuardLegacyAdoption(t *testing.T) {
 		env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC())
 		cur, gerr := env.backend.Get(env.ctx, "dev-glegacy", created.ScheduleID)
 		rows, rerr := env.st.ListAllScheduleOwnership(ctx)
-		if gerr == nil && cur.Status == "paused" && rerr == nil && len(rows) == 1 && !rows[0].UserPaused {
+		if gerr == nil && cur.Status == "paused" && rerr == nil && len(rows) == 1 && !rows[0].UserPaused && rows[0].NextRunAt > time.Now().Unix() {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -164,6 +169,14 @@ func TestScheduleGuardLegacyAdoption(t *testing.T) {
 	cur, err := env.backend.Get(env.ctx, "dev-glegacy", created2.ScheduleID)
 	require.NoError(t, err)
 	require.Equal(t, "paused", cur.Status, "legacy paused never auto-fires")
+	rows, err := env.st.ListAllScheduleOwnership(ctx)
+	require.NoError(t, err)
+	for _, row := range rows {
+		if row.ScheduleID == created2.ScheduleID {
+			require.True(t, row.UserPaused, "legacy paused row stays user-paused")
+			require.Equal(t, int64(-1), row.NextRunAt, "legacy paused row classified")
+		}
+	}
 }
 
 // Recurring cycle: release at slot, worker fires + advances next
@@ -238,4 +251,26 @@ func TestReschedulePauseOldFailureAborts(t *testing.T) {
 	owner, err := env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-gpauseold")
 	require.NoError(t, err)
 	require.Equal(t, env.admin.ID, owner.CreatedByUserID, "ownership back on old")
+}
+
+// Ownership rollback failure (Instinct #211 caveat): cancel-new
+// succeeds but ownership restore fails — response must be honest
+// RESCHEDULE_ROLLBACK_FAILED, not "old intact".
+func TestRescheduleOwnershipRollbackFailureHonest(t *testing.T) {
+	env := newScheduleTestEnv(t, "gownrb")
+	user := env.adminUser()
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-gownrb", "", futureInput("628123456789", "v1"), nil)
+	require.NoError(t, err)
+	require.NoError(t, env.backend.Resume(env.ctx, "dev-gownrb", created.ScheduleID))
+	env.backend.mu.Lock()
+	env.backend.pauseErrFor = map[string]error{created.ScheduleID: context.DeadlineExceeded}
+	env.backend.mu.Unlock()
+	// Fault injection: ownership UPDATE back to old id aborts.
+	_, err = env.st.ExecForTest(context.Background(),
+		"CREATE TRIGGER fail_own_rb BEFORE UPDATE ON schedule_ownership WHEN NEW.schedule_id = '"+created.ScheduleID+"' BEGIN SELECT RAISE(ABORT, 'injected'); END")
+	require.NoError(t, err)
+	_, err = env.svc.RescheduleDeviceSchedule(env.ctx, user, "dev-gownrb", "", created.ScheduleID,
+		time.Now().UTC().Add(3*time.Hour).Format(time.RFC3339), "v2")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ownership")
 }
