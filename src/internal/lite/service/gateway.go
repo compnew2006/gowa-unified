@@ -433,16 +433,29 @@ func settingsEncryptionKey(keyPath string, secretsExist func() (bool, error)) ([
 // chmodded through the link.
 func readSettingsKeyFile(keyPath string) (key []byte, found bool, err error) {
 	raw, err := os.ReadFile(keyPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, false, fmt.Errorf("lite service: read settings key file %s: %w", keyPath, err)
+	if errors.Is(err, os.ErrNotExist) {
+		// Distinguish a dangling symlink from a key published
+		// concurrently between ReadFile and Lstat (the intermittent
+		// TestSettingsEncryptionKeyConcurrentGeneration failure on
+		// main merges 8fbfc4f/0804f57): only a SYMLINK whose target
+		// is missing is the dangling case; a regular file that just
+		// appeared is re-read once.
+		info, lerr := os.Lstat(keyPath)
+		if lerr != nil {
+			return nil, false, nil
 		}
-		if _, lerr := os.Lstat(keyPath); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, false, fmt.Errorf("lite service: settings key file %s is a dangling symlink "+
 				"(its target does not exist); restore the original key file from backup or remove "+
 				"the symlink — stored gateway secrets cannot be decrypted without the original key", keyPath)
 		}
-		return nil, false, nil
+		raw, err = os.ReadFile(keyPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("lite service: read settings key file %s: %w", keyPath, err)
 	}
 	buf, derr := hex.DecodeString(strings.TrimSpace(string(raw)))
 	if derr != nil || len(buf) != 32 {

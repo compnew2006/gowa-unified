@@ -1339,3 +1339,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct fix 8 selector tenancy (2026-12-15):** 404 cross-tenant / 403 ungranted; adopt 409 + avatar 204 documented intentional. Instinct retest owed.
 
 **Instinct fix 9 plan limits (2026-12-15):** absent limit = 400, explicit 0 unlimited. Instinct retest owed.
+
+**CI flake root cause (2026-12-15):** settings-key concurrent publish misclassified dangling symlink; fixed. Instinct retest owed.
