@@ -123,3 +123,77 @@ func TestRescheduleCancelFailureNoDuplicateFire(t *testing.T) {
 		}
 	}
 }
+
+// Legacy (pre-018) rows default user_paused=1/next_run_at=0: a legacy
+// ACTIVE schedule must be adopted by the guard (held), not skipped
+// forever; a legacy PAUSED schedule stays user-paused.
+func TestScheduleGuardLegacyAdoption(t *testing.T) {
+	env := newScheduleTestEnv(t, "glegacy")
+	user := env.adminUser()
+	ctx := context.Background()
+
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-glegacy", "", futureInput("628123456789", "legacy active"), nil)
+	require.NoError(t, err)
+	// Simulate pre-018 provenance + backend active (never held).
+	_, err = env.st.ExecForTest(ctx, "UPDATE schedule_ownership SET user_paused = 1, next_run_at = 0 WHERE schedule_id = ?", created.ScheduleID)
+	require.NoError(t, err)
+	require.NoError(t, env.backend.Resume(env.ctx, "dev-glegacy", created.ScheduleID))
+
+	env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC())
+	cur, err := env.backend.Get(env.ctx, "dev-glegacy", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "paused", cur.Status, "legacy active adopted and held")
+	rows, err := env.st.ListAllScheduleOwnership(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.False(t, rows[0].UserPaused, "adopted row is guard-held, not user-paused")
+
+	// Legacy paused: stays paused + user-paused, never released.
+	created2, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-glegacy", "", futureInput("628123456789", "legacy paused"), nil)
+	require.NoError(t, err)
+	_, err = env.st.ExecForTest(ctx, "UPDATE schedule_ownership SET user_paused = 1, next_run_at = 0 WHERE schedule_id = ?", created2.ScheduleID)
+	require.NoError(t, err)
+	env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC().Add(3*time.Hour))
+	cur, err = env.backend.Get(env.ctx, "dev-glegacy", created2.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "paused", cur.Status, "legacy paused never auto-fires")
+}
+
+// Recurring cycle: release at slot, worker fires + advances next
+// run, guard re-holds, then grant revoked before next slot cancels.
+func TestScheduleGuardRecurringCycle(t *testing.T) {
+	env := newScheduleTestEnv(t, "grecur")
+	agent := env.addAgent(t, "grecur-agent")
+	agentSU := env.agentUser(t, agent.ID)
+	ctx := context.Background()
+	due := time.Now().UTC().Add(2 * time.Hour)
+	input := futureInput("628123456789", "daily")
+	input.Recurrence = "daily"
+	input.OccurrenceLimit = 10
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-grecur", "", input, nil)
+	require.NoError(t, err)
+
+	// At slot: released.
+	env.svc.RunScheduleGuardOnce(ctx, due.Add(-time.Second))
+	cur, err := env.backend.Get(env.ctx, "dev-grecur", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "active", cur.Status, "recurring released at slot")
+
+	// Simulate worker fire: next run advances a day, stays active.
+	next := due.Add(24 * time.Hour)
+	env.backend.mu.Lock()
+	env.backend.byDev["dev-grecur"][created.ScheduleID].NextRunAt = &next
+	env.backend.mu.Unlock()
+
+	// Guard re-holds between occurrences.
+	env.svc.RunScheduleGuardOnce(ctx, due.Add(time.Minute))
+	cur, _ = env.backend.Get(env.ctx, "dev-grecur", created.ScheduleID)
+	require.Equal(t, "paused", cur.Status, "re-held between occurrences")
+
+	// Grant revoked before next slot: cancelled, not released.
+	require.NoError(t, env.st.SetUserDeviceAccess(ctx, env.tenant.ID, agent.ID,
+		[]store.DeviceAccessPair{{DeviceID: "9999999999@s.whatsapp.net"}}))
+	env.svc.RunScheduleGuardOnce(ctx, next.Add(-time.Second))
+	cur, _ = env.backend.Get(env.ctx, "dev-grecur", created.ScheduleID)
+	require.Equal(t, "cancelled", cur.Status, "revoked between cycles: cancelled at next slot")
+}
