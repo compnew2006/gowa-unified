@@ -918,15 +918,12 @@ func (s *MiscService) ListStatuses(ctx context.Context, user *store.SessionUser,
 			selected[raw] = true
 		}
 	}
-	if restricted {
-		for raw := range selected {
-			if !pairMatchesFilter(store.ParseDeviceAccessEntry(raw), pairs) {
-				return nil, ErrDeviceForbidden
-			}
-		}
-	}
 	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
 	if err != nil {
+		return nil, err
+	}
+	// Tenancy first (404 cross-tenant/unknown), then grant (403).
+	if err := validateDeviceSelector(selected, scoped, pairs, restricted); err != nil {
 		return nil, err
 	}
 	accounts, err := s.devices.ListUnifiedAccounts(ctx, user)
