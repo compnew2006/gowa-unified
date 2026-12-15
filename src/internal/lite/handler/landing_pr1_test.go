@@ -21,7 +21,7 @@ func TestAdminPlanDisplayFieldsCRUD(t *testing.T) {
 	token := setupSuperAdmin(t, app, "bootstrap-passcode")
 
 	status, created := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
-		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 30,
+		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 30, "storage_quota_bytes": 0, "disk_quota_bytes": 0,
 		"name_ar": "الاحترافية", "name_en": "Pro",
 		"features_ar": "٥ أجهزة", "features_en": "5 devices",
 		"price_amount": 14900, "price_currency": "sar", "price_period": "Month",
@@ -42,7 +42,7 @@ func TestAdminPlanDisplayFieldsCRUD(t *testing.T) {
 	require.NotEmpty(t, planID)
 
 	status, updated := doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, map[string]any{
-		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 365,
+		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 365, "storage_quota_bytes": 0, "disk_quota_bytes": 0,
 		"name_ar": "الاحترافية", "name_en": "Pro annual",
 		"price_amount": 149000, "price_currency": "SAR", "price_period": "year",
 		"visible_on_landing": false, "sort_order": 1, "is_trial": false,
@@ -217,7 +217,7 @@ func TestAdminPlanPutOldClientPreservesDisplayFields(t *testing.T) {
 	token := setupSuperAdmin(t, app, "bootstrap-passcode")
 
 	status, created := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
-		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 30,
+		"name": "Pro", "max_devices": 5, "max_users": 10, "duration_days": 30, "storage_quota_bytes": 0, "disk_quota_bytes": 0,
 		"name_ar": "الاحترافية", "name_en": "Pro", "features_en": "5 devices",
 		"price_amount": 14900, "price_currency": "SAR", "price_period": "month",
 		"visible_on_landing": true, "sort_order": 2,
@@ -228,7 +228,7 @@ func TestAdminPlanPutOldClientPreservesDisplayFields(t *testing.T) {
 
 	// Old-client PUT: name + limits only.
 	status, updated := doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, map[string]any{
-		"name": "Pro", "max_devices": 6, "max_users": 10, "duration_days": 30,
+		"name": "Pro", "max_devices": 6, "max_users": 10, "duration_days": 30, "storage_quota_bytes": 0, "disk_quota_bytes": 0,
 	}, token)
 	require.Equal(t, http.StatusOK, status, "body: %v", updated)
 	require.Equal(t, float64(6), updated["max_devices"])
@@ -239,7 +239,7 @@ func TestAdminPlanPutOldClientPreservesDisplayFields(t *testing.T) {
 
 	// Explicit zero values clear.
 	status, cleared := doJSONAs(t, app, "PUT", "/api/admin/plans/"+planID, map[string]any{
-		"name": "Pro", "max_devices": 6, "max_users": 10, "duration_days": 30,
+		"name": "Pro", "max_devices": 6, "max_users": 10, "duration_days": 30, "storage_quota_bytes": 0, "disk_quota_bytes": 0,
 		"name_ar": "", "price_amount": 0, "visible_on_landing": false, "sort_order": 0,
 	}, token)
 	require.Equal(t, http.StatusOK, status, "body: %v", cleared)

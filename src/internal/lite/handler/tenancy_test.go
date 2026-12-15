@@ -70,7 +70,7 @@ func TestAdminPlanWithOmittedLimitsIsUnlimited(t *testing.T) {
 	// means UNLIMITED (coordinator ruling, fix round 1, Finding 2), so
 	// the plan must be usable, not silently dead.
 	status, plan := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
-		"name": "Bare",
+		"name": "Bare", "max_devices": 0, "max_users": 0, "storage_quota_bytes": 0, "disk_quota_bytes": 0, "duration_days": 0,
 	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	planID, _ := plan["id"].(string)
@@ -98,7 +98,7 @@ func TestAdminPlanCRUD(t *testing.T) {
 
 	status, created := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Starter", "max_devices": 2, "max_users": 5,
-		"storage_quota_bytes": 1073741824, "duration_days": 365,
+		"storage_quota_bytes": 1073741824, "disk_quota_bytes": 0, "duration_days": 365,
 	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	planID, _ := created["id"].(string)
@@ -127,7 +127,7 @@ func TestAdminTenantCRUDWithAdmin(t *testing.T) {
 	// A plan first, then a tenant + its admin in one call.
 	status, plan := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Pro", "max_devices": 5, "max_users": 10,
-		"storage_quota_bytes": 5368709120, "duration_days": 365,
+		"storage_quota_bytes": 5368709120, "disk_quota_bytes": 0, "duration_days": 365,
 	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	planID, _ := plan["id"].(string)
@@ -153,7 +153,7 @@ func TestAdminTenantCRUDWithAdmin(t *testing.T) {
 	// Assign a different plan + extend expiry through the admin routes.
 	status, plan2 := doJSONAs(t, app, "POST", "/api/admin/plans", map[string]any{
 		"name": "Enterprise", "max_devices": 50, "max_users": 100,
-		"storage_quota_bytes": 107374182400, "duration_days": 730,
+		"storage_quota_bytes": 107374182400, "disk_quota_bytes": 0, "duration_days": 730,
 	}, token)
 	require.Equal(t, http.StatusCreated, status)
 	plan2ID, _ := plan2["id"].(string)

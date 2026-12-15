@@ -2,6 +2,7 @@ package handler
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -20,12 +21,16 @@ import (
 // plus the landing display fields (migration 016, spec D-L3).
 // price_amount is integer minor units (14900 = 149.00).
 type planRequest struct {
-	Name              string `json:"name"`
-	MaxDevices        int    `json:"max_devices"`
-	MaxUsers          int    `json:"max_users"`
-	StorageQuotaBytes int64  `json:"storage_quota_bytes"`
-	DiskQuotaBytes    int64  `json:"disk_quota_bytes"`
-	DurationDays      int    `json:"duration_days"`
+	Name string `json:"name"`
+	// Limit fields are pointers and REQUIRED (Instinct item 9): an
+	// absent limit used to read as 0 = unlimited, so a partial
+	// payload silently un-limited a plan. Explicit 0 still means
+	// unlimited (soft-limit decision); absent is a 400.
+	MaxDevices        *int   `json:"max_devices"`
+	MaxUsers          *int   `json:"max_users"`
+	StorageQuotaBytes *int64 `json:"storage_quota_bytes"`
+	DiskQuotaBytes    *int64 `json:"disk_quota_bytes"`
+	DurationDays      *int   `json:"duration_days"`
 	// Display fields are pointers: on PUT, an absent field preserves
 	// the stored value, so older clients (the shipped admin UI sends
 	// only name+limits) cannot silently wipe landing data. Explicit
@@ -44,11 +49,35 @@ type planRequest struct {
 
 // toPlan builds the plan to store. existing (PUT only, nil on
 // create) supplies display-field values the payload omitted.
+// validateLimits rejects absent limit fields (see planRequest).
+func (req *planRequest) validateLimits() error {
+	missing := []string{}
+	if req.MaxDevices == nil {
+		missing = append(missing, "max_devices")
+	}
+	if req.MaxUsers == nil {
+		missing = append(missing, "max_users")
+	}
+	if req.StorageQuotaBytes == nil {
+		missing = append(missing, "storage_quota_bytes")
+	}
+	if req.DiskQuotaBytes == nil {
+		missing = append(missing, "disk_quota_bytes")
+	}
+	if req.DurationDays == nil {
+		missing = append(missing, "duration_days")
+	}
+	if len(missing) > 0 {
+		return &service.ValidationError{Msg: "plan limit fields are required (explicit 0 = unlimited): " + strings.Join(missing, ", ")}
+	}
+	return nil
+}
+
 func (req *planRequest) toPlan(existing *store.Plan) *store.Plan {
 	p := &store.Plan{
-		Name: req.Name, MaxDevices: req.MaxDevices, MaxUsers: req.MaxUsers,
-		StorageQuotaBytes: req.StorageQuotaBytes, DiskQuotaBytes: req.DiskQuotaBytes,
-		DurationDays: req.DurationDays,
+		Name: req.Name, MaxDevices: *req.MaxDevices, MaxUsers: *req.MaxUsers,
+		StorageQuotaBytes: *req.StorageQuotaBytes, DiskQuotaBytes: *req.DiskQuotaBytes,
+		DurationDays: *req.DurationDays,
 	}
 	if existing != nil {
 		p.NameAR, p.NameEN = existing.NameAR, existing.NameEN
@@ -102,6 +131,9 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		if err := decodeJSON(c, &req); err != nil {
 			return err
 		}
+		if err := req.validateLimits(); err != nil {
+			return writeError(c, err)
+		}
 		created, err := plans.CreatePlan(c.Context(), req.toPlan(nil))
 		if err != nil {
 			return writeError(c, err)
@@ -130,6 +162,9 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		var req planRequest
 		if err := decodeJSON(c, &req); err != nil {
 			return err
+		}
+		if err := req.validateLimits(); err != nil {
+			return writeError(c, err)
 		}
 		existing, err := plans.GetPlan(c.Context(), c.Params("id"))
 		if err != nil {
