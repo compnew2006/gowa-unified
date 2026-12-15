@@ -1337,3 +1337,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct fix 7 rating atomicity (2026-12-15):** same-tx rating queue/expire. Instinct retest owed.
 
 **Instinct fix 8 selector tenancy (2026-12-15):** 404 cross-tenant / 403 ungranted; adopt 409 + avatar 204 documented intentional. Instinct retest owed.
+
+**Instinct fix 9 plan limits (2026-12-15):** absent limit = 400, explicit 0 unlimited. Instinct retest owed.
