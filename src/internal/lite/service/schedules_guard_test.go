@@ -200,3 +200,38 @@ func TestScheduleGuardRecurringCycle(t *testing.T) {
 	cur, _ = env.backend.Get(env.ctx, "dev-grecur", created.ScheduleID)
 	require.Equal(t, "cancelled", cur.Status, "revoked between cycles: cancelled at next slot")
 }
+
+// Reschedule pause-old failure (Instinct #201 retest): abort and
+// roll back the replacement, leaving the old schedule intact —
+// never cancel-old on an unverified pause.
+func TestReschedulePauseOldFailureAborts(t *testing.T) {
+	env := newScheduleTestEnv(t, "gpauseold")
+	user := env.adminUser()
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-gpauseold", "", futureInput("628123456789", "v1"), nil)
+	require.NoError(t, err)
+	// Old is guard-held paused; make it active so pause matters,
+	// then inject pause failure for the old id only.
+	require.NoError(t, env.backend.Resume(env.ctx, "dev-gpauseold", created.ScheduleID))
+	env.backend.mu.Lock()
+	env.backend.pauseErrFor = map[string]error{created.ScheduleID: context.DeadlineExceeded}
+	env.backend.mu.Unlock()
+
+	_, err = env.svc.RescheduleDeviceSchedule(env.ctx, user, "dev-gpauseold", "", created.ScheduleID,
+		time.Now().UTC().Add(3*time.Hour).Format(time.RFC3339), "v2")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), created.ScheduleID)
+
+	old, err := env.backend.Get(env.ctx, "dev-gpauseold", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "active", old.Status, "old intact after abort")
+	list, err := env.backend.List(env.ctx, "dev-gpauseold", domainSend.ScheduleFilter{Limit: 100})
+	require.NoError(t, err)
+	for _, item := range list.Data {
+		if item.ID != created.ScheduleID {
+			require.Equal(t, "cancelled", item.Status, "replacement rolled back")
+		}
+	}
+	owner, err := env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", created.ScheduleID, "dev-gpauseold")
+	require.NoError(t, err)
+	require.Equal(t, env.admin.ID, owner.CreatedByUserID, "ownership back on old")
+}
