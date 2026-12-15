@@ -1327,3 +1327,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct fix 2 schedule execution guard (2026-12-15):** held-paused + release-time grant/expiry re-check, denial cancels; reschedule duplicate-fire closed (old paused on partial failure); migration 018. Residual <=2s race needs GOWA hook (D30 owner decision). Instinct retest owed.
 
 **Instinct fix 3 expiry disconnect (2026-12-15):** embedded device disconnected on expiry (boot pass + 30s sweep, not logout), reconnect/login/create blocked while expired, remote untouched. Instinct retest owed.
+
+**Instinct fix 4 README passcode (2026-12-15):** always-required wording + quick-start env. Instinct retest owed.
