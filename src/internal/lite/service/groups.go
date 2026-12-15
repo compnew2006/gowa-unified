@@ -917,7 +917,11 @@ func userDevicePairs(user *store.SessionUser) []store.DeviceAccessPair {
 // outside the caller's grant is 403 DEVICE_FORBIDDEN. Previously
 // any out-of-grant selection was 403, leaking that a cross-tenant
 // device id exists.
+// validateDeviceSelector: deterministic precedence for mixed
+// selectors — any cross-tenant/unknown id yields 404 even when an
+// in-tenant ungranted id is also present (404 wins over 403).
 func validateDeviceSelector(selected map[string]bool, scoped []ScopedDevice, pairs []store.DeviceAccessPair, restricted bool) error {
+	forbidden := false
 	for raw := range selected {
 		p := store.ParseDeviceAccessEntry(raw)
 		found, granted := false, false
@@ -934,8 +938,11 @@ func validateDeviceSelector(selected map[string]bool, scoped []ScopedDevice, pai
 			return store.ErrNotFound
 		}
 		if !granted {
-			return ErrDeviceForbidden
+			forbidden = true
 		}
+	}
+	if forbidden {
+		return ErrDeviceForbidden
 	}
 	return nil
 }
