@@ -1940,6 +1940,37 @@ func (s *InboxService) assertMediaContentAccess(ctx context.Context, actor *stor
 	return nil
 }
 
+// embeddedMediaMessage resolves media type + filename for an
+// embedded message, falling back to the Lite cache for revoked
+// (deleted-for-everyone) messages whose GOWA row is gone: owner
+// retention keeps them visible to prior authorized viewers, and
+// the content policy was already asserted by the caller, so the
+// fallback follows the same policy. Tenant-scoped cache lookup.
+func (s *InboxService) embeddedMediaMessage(ctx context.Context, target *ResolvedDevice, chatJID, messageID string) (string, string, error) {
+	msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+	if err == nil {
+		if msg.MediaType == "" {
+			return "", "", store.ErrNotFound
+		}
+		return msg.MediaType, msg.Filename, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return "", "", err
+	}
+	tenantID, _, terr := TenantFromSession(ctx)
+	if terr != nil {
+		return "", "", terr
+	}
+	cached, cerr := s.st.GetCachedMessage(ctx, tenantID, target.ConnectionID, target.StorageID, chatJID, messageID)
+	if cerr != nil {
+		return "", "", cerr
+	}
+	if !cached.IsRevoked || cached.MediaType == "" {
+		return "", "", store.ErrNotFound
+	}
+	return cached.MediaType, cached.Filename, nil
+}
+
 // DownloadMedia resolves one message's media and returns the proxy
 // URL the UI fetches it through. The file itself is NOT downloaded
 // here (the /file route streams it via MediaFile).
@@ -1957,19 +1988,16 @@ func (s *InboxService) DownloadMedia(ctx context.Context, actor *store.SessionUs
 		return nil, err
 	}
 	if target.Embedded {
-		msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+		mediaType, _, err := s.embeddedMediaMessage(ctx, target, chatJID, messageID)
 		if err != nil {
 			return nil, err
-		}
-		if msg.MediaType == "" {
-			return nil, store.ErrNotFound
 		}
 		mimeType, filePath, size, err := s.mediaFetch(ctx, target.StorageID, chatJID, messageID)
 		if err != nil {
 			return nil, err
 		}
 		return &DownloadedMedia{
-			MessageID: messageID, MediaType: msg.MediaType, ContentType: mimeType,
+			MessageID: messageID, MediaType: mediaType, ContentType: mimeType,
 			FilePath: filePath, FileSize: size,
 			ProxyURL: mediaProxyURL(target.ConnectionID, target.StorageID, chatJID, messageID),
 		}, nil
@@ -2015,12 +2043,9 @@ func (s *InboxService) MediaFile(ctx context.Context, actor *store.SessionUser, 
 		return "", "", nil, err
 	}
 	if target.Embedded {
-		msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+		_, filename, err := s.embeddedMediaMessage(ctx, target, chatJID, messageID)
 		if err != nil {
 			return "", "", nil, err
-		}
-		if msg.MediaType == "" {
-			return "", "", nil, store.ErrNotFound
 		}
 		mimeType, filePath, _, err := s.mediaFetch(ctx, target.StorageID, chatJID, messageID)
 		if err != nil {
@@ -2030,7 +2055,7 @@ func (s *InboxService) MediaFile(ctx context.Context, actor *store.SessionUser, 
 		if err != nil {
 			return "", "", nil, err
 		}
-		return firstNonEmpty(mimeType, "application/octet-stream"), firstNonEmpty(msg.Filename, messageID), data, nil
+		return firstNonEmpty(mimeType, "application/octet-stream"), firstNonEmpty(filename, messageID), data, nil
 	}
 	msg, err := s.findRemoteMessage(ctx, target, chatJID, messageID)
 	if err != nil {
@@ -2141,14 +2166,11 @@ func (s *InboxService) MediaThumbnail(ctx context.Context, actor *store.SessionU
 	}
 	var data []byte
 	if target.Embedded {
-		msg, err := s.findEmbeddedMessage(ctx, target.StorageID, chatJID, messageID)
+		mediaType, _, err := s.embeddedMediaMessage(ctx, target, chatJID, messageID)
 		if err != nil {
 			return nil, err
 		}
-		if msg.MediaType == "" {
-			return nil, store.ErrNotFound
-		}
-		if msg.MediaType != "image" {
+		if mediaType != "image" {
 			return nil, gatewayError(415, "THUMBNAIL_UNSUPPORTED", "only image messages have thumbnails")
 		}
 		_, filePath, _, err := s.mediaFetch(ctx, target.StorageID, chatJID, messageID)
