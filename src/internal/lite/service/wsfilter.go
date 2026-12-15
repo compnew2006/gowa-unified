@@ -169,3 +169,65 @@ func wsEventChatJID(event ws.WsEvent) string {
 	chatJID, _ := result["chat_jid"].(string)
 	return strings.TrimSpace(chatJID)
 }
+
+// NewBridgeStatusProvider builds the BRIDGE_STATUS payload for one
+// WS user, filtered by that user's device grant (Instinct batch1:
+// the frame previously listed every tenant device + connection
+// status to restricted users). A connection with no granted device
+// is omitted entirely, so its name/status do not leak either.
+// Empty grant = unrestricted; super-admin = idle.
+func NewBridgeStatusProvider(devices *DeviceService) ws.StatusProvider {
+	return func(ctx context.Context, user *ws.WsUser) (ws.BridgeStatus, error) {
+		if user == nil || user.IsSuperAdmin || user.TenantID == nil {
+			return ws.BridgeStatus{Message: "idle"}, nil
+		}
+		tctx := WithTenant(ctx, *user.TenantID, false)
+		scoped, _, err := devices.ListScopedDevices(tctx)
+		if err != nil {
+			return ws.BridgeStatus{}, err
+		}
+		actor := &store.SessionUser{AllowedDevicePairs: user.AllowedDevicePairs}
+		rank := map[string]int{"unknown": 0, "unreachable": 1, "connecting": 2, "connected": 3}
+		byConn := map[string]*ws.BridgeConnection{}
+		var order []string
+		for _, dev := range scoped {
+			if assertDeviceGrantAny(actor, dev.ConnectionID, dev.StorageID, dev.GatewayID, dev.JID) != nil {
+				continue
+			}
+			cn, ok := byConn[dev.ConnectionID]
+			if !ok {
+				cn = &ws.BridgeConnection{
+					ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Status: "unknown",
+				}
+				byConn[dev.ConnectionID] = cn
+				order = append(order, dev.ConnectionID)
+			}
+			cn.UpstreamDevices = append(cn.UpstreamDevices, dev.StorageID)
+			if s := bridgeDeviceStatus(dev.State); rank[s] > rank[cn.Status] {
+				cn.Status = s
+			}
+		}
+		conns := make([]ws.BridgeConnection, 0, len(order))
+		for _, key := range order {
+			conns = append(conns, *byConn[key])
+		}
+		msg := "idle"
+		if len(conns) > 0 {
+			msg = "connected"
+		}
+		return ws.BridgeStatus{Message: msg, Connections: conns}, nil
+	}
+}
+
+func bridgeDeviceStatus(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "connected", "logged_in":
+		return "connected"
+	case "connecting":
+		return "connecting"
+	case "disconnected":
+		return "unreachable"
+	default:
+		return "unknown"
+	}
+}

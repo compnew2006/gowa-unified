@@ -650,7 +650,7 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 		func(ctx context.Context, deviceID, jid string) (string, []byte, error) {
 			return liteEmbeddedAvatarFetcher(ctx, svc.User, deviceID, jid)
 		})
-	hub := litews.NewHub(auth.ConsumeWsTicket, liteservice.NewWsUserResolver(st), liteBridgeStatusProvider(devices))
+	hub := litews.NewHub(auth.ConsumeWsTicket, liteservice.NewWsUserResolver(st), liteservice.NewBridgeStatusProvider(devices))
 	// Fix round 1, I1: presence frames are access-checked (tenant-scoped
 	// device + chat); a hub without a checker denies everything.
 	hub.PresenceChecker = liteservice.NewPresenceChecker(devices, inbox)
@@ -840,63 +840,6 @@ func liteEmbeddedDeviceContext(ctx context.Context, deviceID string) (context.Co
 		return nil, err
 	}
 	return whatsapp.ContextWithDevice(ctx, inst), nil
-}
-
-// liteBridgeStatusProvider builds the BRIDGE_STATUS payload for one WS
-// user from their scoped devices, grouped by connection. The platform
-// super-admin owns no tenant's devices and gets an idle frame.
-func liteBridgeStatusProvider(devices *liteservice.DeviceService) litews.StatusProvider {
-	return func(ctx context.Context, user *litews.WsUser) (litews.BridgeStatus, error) {
-		if user == nil || user.IsSuperAdmin || user.TenantID == nil {
-			return litews.BridgeStatus{Message: "idle"}, nil
-		}
-		tctx := liteservice.WithTenant(ctx, *user.TenantID, false)
-		scoped, _, err := devices.ListScopedDevices(tctx)
-		if err != nil {
-			return litews.BridgeStatus{}, err
-		}
-		rank := map[string]int{"unknown": 0, "unreachable": 1, "connecting": 2, "connected": 3}
-		byConn := map[string]*litews.BridgeConnection{}
-		var order []string
-		for _, dev := range scoped {
-			cn, ok := byConn[dev.ConnectionID]
-			if !ok {
-				cn = &litews.BridgeConnection{
-					ConnectionID: dev.ConnectionID, ConnectionName: dev.ConnectionName, Status: "unknown",
-				}
-				byConn[dev.ConnectionID] = cn
-				order = append(order, dev.ConnectionID)
-			}
-			cn.UpstreamDevices = append(cn.UpstreamDevices, dev.StorageID)
-			if s := liteBridgeDeviceStatus(dev.State); rank[s] > rank[cn.Status] {
-				cn.Status = s
-			}
-		}
-		conns := make([]litews.BridgeConnection, 0, len(order))
-		for _, key := range order {
-			conns = append(conns, *byConn[key])
-		}
-		msg := "idle"
-		if len(conns) > 0 {
-			msg = "connected"
-		}
-		return litews.BridgeStatus{Message: msg, Connections: conns}, nil
-	}
-}
-
-// liteBridgeDeviceStatus maps a GOWA device state onto a Lite bridge
-// status (src/lib/bridge-status.ts).
-func liteBridgeDeviceStatus(state string) string {
-	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "connected", "logged_in":
-		return "connected"
-	case "connecting":
-		return "connecting"
-	case "disconnected":
-		return "unreachable"
-	default:
-		return "unknown"
-	}
 }
 
 // liteEmbeddedMediaFetcher downloads one message's media on the
