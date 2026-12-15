@@ -178,6 +178,12 @@ that serves your team today can serve your customers tomorrow:
   upload is created, so simultaneous creates can overshoot a limit,
   and `0` means unlimited. Treat them as plan shaping for trusted
   tenants, not as a meter you can invoice against.
+- 🗑️ **Deleted-message media** — a deleted-for-everyone message stays
+  visible (marked) to viewers who could already see it, and its media
+  remains downloadable by those authorized viewers on the embedded
+  device. On a **remote gateway** device this retention is
+  gateway-bound: if the gateway drops the message row, its media can
+  no longer be fetched through Wasla (known residual, not hidden).
 - 🚧 **Trial signup: built, not yet released** — plan display fields, trial
   settings, and the public plans/trial/signup API are merged
   (PR #76, PR #78, PR #83), and the public **landing + signup page**
@@ -476,7 +482,7 @@ in `src/.env` first — the example values in `.env.example` are public.
   reject it by design.
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with
   `go:embed`, built from the Gowa-Lite commit pinned in
-  `scripts/rebuild-lite-ui.sh` (currently `9763209`). Edit the Gowa-Lite
+  `scripts/rebuild-lite-ui.sh` (currently `43961a6`). Edit the Gowa-Lite
   source and re-vendor with the script; never patch the built assets.
 - `AppVersion` is `v0.0.2`.
 

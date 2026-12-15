@@ -1355,3 +1355,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Caveats #210/#211/#208 (2026-12-15).** Instinct retest owed.
 
 **Rating tx gate + concurrency/retry tests (2026-12-15).** Instinct retest owed.
+
+**Frontend CI gate + pin 43961a6 + revoked cross-tenant (2026-12-15).** Instinct retest owed.
