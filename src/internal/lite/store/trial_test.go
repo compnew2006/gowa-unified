@@ -58,7 +58,10 @@ CREATE TABLE schedule_ownership (
   device_id TEXT NOT NULL, created_by_user_id INTEGER NOT NULL,
   created_by_name TEXT NOT NULL DEFAULT '', chat_jid TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL, tenant_id TEXT NOT NULL,
-  PRIMARY KEY (connection_id, schedule_id));`)
+  PRIMARY KEY (connection_id, schedule_id));
+INSERT INTO schedule_ownership (connection_id, schedule_id, device_id,
+  created_by_user_id, created_by_name, chat_jid, created_at, tenant_id)
+VALUES ('', 'sch-legacy', 'dev-legacy', 1, 'Root', '628@s.whatsapp.net', 1700000000, 'tnt-legacy');`)
 	require.NoError(t, err)
 	for v := 1; v <= 15; v++ {
 		_, err = raw.Exec(
@@ -99,6 +102,16 @@ CREATE TABLE schedule_ownership (
 	require.Equal(t, 3, ts.MaxUsers)
 	require.Zero(t, ts.StorageQuotaBytes)
 	require.Zero(t, ts.DiskQuotaBytes)
+
+	// Migration 018: legacy ownership row survives with unknown
+	// provenance defaults (user_paused=1, next_run_at=0) for the
+	// guard to classify against the backend.
+	rows, err := st.ListAllScheduleOwnership(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "sch-legacy", rows[0].ScheduleID)
+	require.True(t, rows[0].UserPaused)
+	require.Zero(t, rows[0].NextRunAt)
 
 	// Migration 017: existing user survives, email empty/unverified.
 	root, err := st.GetUserByUsername(ctx, "root")

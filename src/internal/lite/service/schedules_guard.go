@@ -34,8 +34,10 @@ import (
 // User pause is distinct (schedule_ownership.user_paused): a
 // user-paused schedule is never auto-released and reads "paused";
 // a guard-held schedule reads "active". Pre-guard rows default
-// user_paused=1, so a legacy paused schedule never auto-fires;
-// legacy active rows are adopted (held) on the first guard pass.
+// user_paused=1/next_run_at=0 (unknown provenance): the guard
+// classifies them against the backend once — legacy active is
+// adopted and held, legacy paused stays user-paused (classified
+// with next_run_at=-1) and never auto-fires.
 
 const (
 	scheduleGuardInterval  = time.Second
@@ -77,8 +79,21 @@ func (s *ScheduleService) RunScheduleGuardOnce(ctx context.Context, now time.Tim
 		return
 	}
 	for _, row := range rows {
-		if row.UserPaused {
+		if row.UserPaused && row.NextRunAt > 0 {
 			continue
+		}
+		if row.UserPaused {
+			// Legacy unknown (pre-018 default user_paused=1,
+			// next_run_at=0/-1) or a user pause with no due index:
+			// classify against the backend. Legacy ACTIVE
+			// must be adopted by the guard, not skipped forever
+			// (Instinct #201 retest); legacy paused stays
+			// user-paused (next_run_at=-1 marks classified).
+			if !s.classifyLegacyRow(ctx, row, now) {
+				continue
+			}
+			row.UserPaused = false
+			row.NextRunAt = 0
 		}
 		// Cheap due index: known next run far in the future and
 		// already held — nothing to do. Unknown (0) always checks
@@ -88,6 +103,39 @@ func (s *ScheduleService) RunScheduleGuardOnce(ctx context.Context, now time.Tim
 		}
 		s.guardRow(ctx, row, now)
 	}
+}
+
+// classifyLegacyRow inspects a user_paused=1/next_run_at=0 row.
+// Returns true when the row is now guard-owned (backend active or
+// running: user_paused cleared, caller proceeds to guardRow).
+// Backend paused = genuine user/legacy pause: marked classified
+// (next_run_at=-1) and skipped. Terminal rows are dropped.
+// Unresolvable rows stay unclassified and retry next pass.
+func (s *ScheduleService) classifyLegacyRow(ctx context.Context, row store.ScheduleOwnershipRow, now time.Time) bool {
+	tctx := WithTenant(ctx, row.TenantID, false)
+	t, err := s.resolveTarget(tctx, row.DeviceID, row.ConnectionID)
+	if err != nil {
+		return false
+	}
+	cur, err := t.backend.Get(ctx, t.backendDeviceID, row.ScheduleID)
+	if err != nil || cur == nil {
+		if scheduleDefinitivelyNotFound(err) {
+			_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+		}
+		return false
+	}
+	switch cur.Status {
+	case "completed", "failed", "cancelled":
+		_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+		return false
+	case "paused":
+		_ = s.st.SetScheduleGuard(ctx, row.TenantID, row.ConnectionID, row.ScheduleID, true, -1)
+		return false
+	case "active", "running":
+		_ = s.st.SetScheduleGuard(ctx, row.TenantID, row.ConnectionID, row.ScheduleID, false, 0)
+		return true
+	}
+	return false
 }
 
 func (s *ScheduleService) guardRow(ctx context.Context, row store.ScheduleOwnershipRow, now time.Time) {
@@ -121,8 +169,17 @@ func (s *ScheduleService) guardRow(ctx context.Context, row store.ScheduleOwners
 				_ = s.st.SetScheduleGuard(ctx, row.TenantID, row.ConnectionID, row.ScheduleID, false, next.Unix())
 			}
 		}
-		// Due/overdue active: already released (or legacy due now);
-		// the worker owns it. Mark unknown so completion re-holds.
+		// Due/overdue active: released by the guard, or legacy due
+		// now. Re-check the decision: a definitive denial cancels
+		// best-effort before the worker claims it (narrows the
+		// residual release race; the worker may still win).
+		if s.guardDecision(ctx, row, t) == guardDeny {
+			if err := t.backend.Cancel(ctx, t.backendDeviceID, row.ScheduleID); err == nil {
+				_ = s.st.DeleteScheduleOwnership(ctx, row.TenantID, row.ScheduleID, row.ConnectionID)
+				s.broadcastSchedule(t, row.DeviceID, "cancel", row.ChatJID)
+				log.Printf("[schedules] execution guard cancelled due-active %s (creator grant revoked or tenant expired)", row.ScheduleID)
+			}
+		}
 		return
 	}
 	if cur.Status != "paused" {
