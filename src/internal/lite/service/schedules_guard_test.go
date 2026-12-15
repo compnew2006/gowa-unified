@@ -1,0 +1,125 @@
+package service_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/stretchr/testify/require"
+)
+
+// Execution-time guard: created schedules are held paused in the
+// backend (presented active), released only at due after re-checking
+// creator grant + tenant expiry; denial cancels, never fires.
+func TestScheduleExecutionGuard(t *testing.T) {
+	env := newScheduleTestEnv(t, "guard")
+	agent := env.addAgent(t, "guard-agent")
+	agentSU := env.agentUser(t, agent.ID)
+	ctx := context.Background()
+	due := time.Now().UTC().Add(2 * time.Hour)
+
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-guard", "", futureInput("628123456789", "guarded"), nil)
+	require.NoError(t, err)
+	cur, err := env.backend.Get(env.ctx, "dev-guard", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "paused", cur.Status, "held by execution guard")
+	list, err := env.svc.ListDeviceSchedules(env.ctx, agentSU, "dev-guard", "", domainSend.ScheduleFilter{Status: "active"})
+	require.NoError(t, err)
+	require.Len(t, list.Data, 1)
+	require.Equal(t, "active", list.Data[0].Status, "held reads active")
+	list, err = env.svc.ListDeviceSchedules(env.ctx, agentSU, "dev-guard", "", domainSend.ScheduleFilter{Status: "paused"})
+	require.NoError(t, err)
+	require.Empty(t, list.Data, "held is not user-paused")
+
+	// Guard pass before due: still held.
+	env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC())
+	cur, _ = env.backend.Get(env.ctx, "dev-guard", created.ScheduleID)
+	require.Equal(t, "paused", cur.Status)
+
+	// Revoke grant, then due: guard cancels instead of releasing.
+	require.NoError(t, env.st.SetUserDeviceAccess(ctx, env.tenant.ID, agent.ID,
+		[]store.DeviceAccessPair{{DeviceID: "9999999999@s.whatsapp.net"}}))
+	env.svc.RunScheduleGuardOnce(ctx, due.Add(time.Minute))
+	cur, _ = env.backend.Get(env.ctx, "dev-guard", created.ScheduleID)
+	require.Equal(t, "cancelled", cur.Status, "revoked at fire time: cancelled, not fired")
+	_, err = env.st.GetScheduleOwnership(ctx, env.tenant.ID, "", created.ScheduleID, "dev-guard")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// Granted creator at due: released (active) for the worker.
+	require.NoError(t, env.st.SetUserDeviceAccess(ctx, env.tenant.ID, agent.ID, nil))
+	created2, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-guard", "", futureInput("628123456789", "release me"), nil)
+	require.NoError(t, err)
+	env.svc.RunScheduleGuardOnce(ctx, due.Add(time.Minute))
+	cur, _ = env.backend.Get(env.ctx, "dev-guard", created2.ScheduleID)
+	require.Equal(t, "active", cur.Status, "granted at due: released")
+
+	// User pause is never auto-released, even past due.
+	created3, err := env.svc.CreateDeviceSchedule(env.ctx, agentSU, "dev-guard", "", futureInput("628123456789", "user paused"), nil)
+	require.NoError(t, err)
+	require.NoError(t, env.svc.ScheduleAction(env.ctx, agentSU, "dev-guard", "", created3.ScheduleID, "pause"))
+	env.svc.RunScheduleGuardOnce(ctx, due.Add(2*time.Hour))
+	cur, _ = env.backend.Get(env.ctx, "dev-guard", created3.ScheduleID)
+	require.Equal(t, "paused", cur.Status, "user pause survives guard")
+	list, err = env.svc.ListDeviceSchedules(env.ctx, agentSU, "dev-guard", "", domainSend.ScheduleFilter{Status: "paused"})
+	require.NoError(t, err)
+	require.Len(t, list.Data, 1)
+	require.Equal(t, created3.ScheduleID, list.Data[0].ID)
+
+	// User resume re-arms through the guard (due already passed in
+	// guard time, but backend next_run is future: stays held until
+	// the guard releases at due).
+	require.NoError(t, env.svc.ScheduleAction(env.ctx, agentSU, "dev-guard", "", created3.ScheduleID, "resume"))
+	env.svc.RunScheduleGuardOnce(ctx, due.Add(2*time.Hour))
+	cur, _ = env.backend.Get(env.ctx, "dev-guard", created3.ScheduleID)
+	require.Equal(t, "active", cur.Status, "resumed + due + granted: released")
+}
+
+// Expired tenant at due: guard cancels.
+func TestScheduleExecutionGuardTenantExpiry(t *testing.T) {
+	env := newScheduleTestEnv(t, "gexp")
+	user := env.adminUser()
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-gexp", "", futureInput("628123456789", "expire me"), nil)
+	require.NoError(t, err)
+	past := time.Now().UTC().Add(-time.Hour)
+	_, err = env.st.ExecForTest(context.Background(),
+		"UPDATE tenants SET expires_at = ? WHERE id = ?", past.Unix(), env.tenant.ID)
+	require.NoError(t, err)
+	env.svc.RunScheduleGuardOnce(context.Background(), time.Now().UTC().Add(3*time.Hour))
+	cur, err := env.backend.Get(env.ctx, "dev-gexp", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cur.Status)
+}
+
+// Reschedule partial failure (batch3): cancel-old failure leaves the
+// old schedule PAUSED (cannot duplicate-fire) and the new one held,
+// with an explicit error naming both ids.
+func TestRescheduleCancelFailureNoDuplicateFire(t *testing.T) {
+	env := newScheduleTestEnv(t, "gresched")
+	user := env.adminUser()
+	created, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-gresched", "", futureInput("628123456789", "v1"), nil)
+	require.NoError(t, err)
+	env.backend.setErrors(context.DeadlineExceeded, nil)
+	_, err = env.svc.RescheduleDeviceSchedule(env.ctx, user, "dev-gresched", "", created.ScheduleID,
+		time.Now().UTC().Add(3*time.Hour).Format(time.RFC3339), "v2")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), created.ScheduleID)
+	env.backend.setErrors(nil, nil)
+	old, err := env.backend.Get(env.ctx, "dev-gresched", created.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, "paused", old.Status, "old paused: cannot duplicate-fire")
+	// Exactly one other schedule exists and it is held-paused too;
+	// ownership points at it.
+	list, err := env.backend.List(env.ctx, "dev-gresched", domainSend.ScheduleFilter{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, list.Data, 2)
+	for _, item := range list.Data {
+		require.Equal(t, "paused", item.Status)
+		if item.ID != created.ScheduleID {
+			owner, oerr := env.st.GetScheduleOwnership(context.Background(), env.tenant.ID, "", item.ID, "dev-gresched")
+			require.NoError(t, oerr)
+			require.Equal(t, env.admin.ID, owner.CreatedByUserID)
+		}
+	}
+}

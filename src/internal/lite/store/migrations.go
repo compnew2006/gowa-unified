@@ -1218,6 +1218,23 @@ ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0
   CHECK(email_verified IN (0, 1));
 `,
 	},
+	{
+		version: 18,
+		name:    "018_schedule_execution_guard",
+		sql: `
+-- Instinct batches1-4: execution-time schedule guard. Lite holds
+-- owned schedules paused in the backend and releases them only
+-- after re-checking creator grant + tenant expiry at fire time.
+-- user_paused distinguishes a user pause (never auto-release) from
+-- a guard hold; existing rows default to user_paused=1 (unknown
+-- provenance: a pre-guard paused schedule must not auto-fire; the
+-- guard adopts still-active rows by holding them). next_run_at is
+-- the guard due index (unix seconds, 0 = unknown/legacy).
+ALTER TABLE schedule_ownership ADD COLUMN user_paused INTEGER NOT NULL DEFAULT 1
+  CHECK(user_paused IN (0, 1));
+ALTER TABLE schedule_ownership ADD COLUMN next_run_at INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending

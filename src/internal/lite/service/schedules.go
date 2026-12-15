@@ -135,39 +135,8 @@ type ScheduleService struct {
 // backend (jobs.Scheduler); hub may be nil (no WS broadcast).
 func NewScheduleService(st *store.Store, devices *DeviceService, scheduler ScheduleBackend, hub ws.Broadcaster) *ScheduleService {
 	svc := &ScheduleService{st: st, devices: devices, scheduler: scheduler, hub: hub}
-	svc.startGrantSweep()
+	svc.startScheduleGuard()
 	return svc
-}
-
-// scheduleGrantSweepInterval bounds how long a schedule whose
-// creator lost the device grant may still fire: the sweep cancels
-// it within one interval of the revocation (see
-// CancelSchedulesOutsideCreatorGrant).
-const scheduleGrantSweepInterval = 15 * time.Second
-
-// startGrantSweep runs the fire-guard sweep for the process
-// lifetime. It starts in the constructor because the production
-// wiring (GOWA-owned cmd/rest.go, D30) constructs this service
-// exactly once and offers no lite-owned start hook for schedules;
-// a second lite-owned trigger would need a rest.go exception.
-// Tests construct services against temp stores — the sweep is
-// fail-silent there (a closed store just errors the query).
-func (s *ScheduleService) startGrantSweep() {
-	if s.st == nil || s.devices == nil || s.scheduler == nil {
-		return
-	}
-	go func() {
-		ticker := time.NewTicker(scheduleGrantSweepInterval)
-		defer ticker.Stop()
-		for {
-			runBackgroundTick("schedules-grant-sweep", func() {
-				if n, err := s.CancelSchedulesOutsideCreatorGrant(context.Background()); err == nil && n > 0 {
-					log.Printf("[schedules] sweep cancelled %d schedule(s) outside creator grant or tenant expiry (F-9)", n)
-				}
-			})
-			<-ticker.C
-		}
-	}()
 }
 
 // CancelSchedulesOutsideCreatorGrant is the schedule fire guard
@@ -666,9 +635,10 @@ func (s *ScheduleService) annotate(ctx context.Context, t *scheduleTarget, user 
 	}
 	supervisor := isScheduleSupervisor(user)
 	var owners map[string]int64
-	if !supervisor {
-		ownerTenant := s.ownershipTenant(ctx, t, deviceID)
-		if ownerTenant != "" {
+	var guard map[string]bool
+	if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" {
+		guard, _ = s.st.ListScheduleGuardByDevice(ctx, ownerTenant, t.connectionID, deviceID)
+		if !supervisor {
 			owners, _ = s.st.ListScheduleOwnersByDevice(ctx, ownerTenant, t.connectionID, deviceID)
 		}
 	}
@@ -677,6 +647,13 @@ func (s *ScheduleService) annotate(ctx context.Context, t *scheduleTarget, user 
 		userID = user.User.ID
 	}
 	for _, item := range items {
+		// Execution guard: held-paused reads active; only a user
+		// pause reads paused.
+		if item.Status == "paused" {
+			if userPaused, owned := guard[item.ID]; owned && !userPaused {
+				item.Status = "active"
+			}
+		}
 		ann := AnnotatedSchedule{Schedule: item}
 		if supervisor {
 			ann.CanManage = true
@@ -802,11 +779,42 @@ func (s *ScheduleService) ListDeviceSchedules(ctx context.Context, user *store.S
 	if filter.Offset < 0 {
 		filter.Offset = 0
 	}
-	list, err := t.backend.List(ctx, t.backendDeviceID, filter)
+	// Execution guard: status filter matches presented status
+	// (held reads active), so fetch unfiltered and filter after
+	// annotate when the caller asked for active/paused.
+	presentedStatus := ""
+	backendFilter := filter
+	if filter.Status == "active" || filter.Status == "paused" {
+		presentedStatus = filter.Status
+		backendFilter.Status = ""
+		backendFilter.Limit = 100
+		backendFilter.Offset = 0
+	}
+	list, err := t.backend.List(ctx, t.backendDeviceID, backendFilter)
 	if err != nil {
 		return ScheduleList{}, convertGowaError(err)
 	}
 	annotated := s.annotate(ctx, t, user, deviceID, list.Data)
+	if presentedStatus != "" {
+		kept := annotated[:0]
+		for _, item := range annotated {
+			if item.Status == presentedStatus {
+				kept = append(kept, item)
+			}
+		}
+		annotated = kept
+		list.Pagination.Total = len(annotated)
+		if filter.Offset > 0 {
+			if filter.Offset >= len(annotated) {
+				annotated = []AnnotatedSchedule{}
+			} else {
+				annotated = annotated[filter.Offset:]
+			}
+		}
+		if len(annotated) > filter.Limit {
+			annotated = annotated[:filter.Limit]
+		}
+	}
 	// F-14: unify with the chat-scoped list's redaction. The
 	// device list previously returned every schedule's phone +
 	// message summary to any schedules:read holder, including
@@ -986,7 +994,11 @@ func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.Ses
 
 	var items []AnnotatedSchedule
 	if !scanAll {
-		list, err := t.backend.List(ctx, t.backendDeviceID, domainSend.ScheduleFilter{Status: status, Search: searchKey, Limit: 100})
+		backendStatus := status
+		if status == "active" || status == "paused" {
+			backendStatus = ""
+		}
+		list, err := t.backend.List(ctx, t.backendDeviceID, domainSend.ScheduleFilter{Status: backendStatus, Search: searchKey, Limit: 100})
 		if err != nil {
 			return ScheduleList{}, convertGowaError(err)
 		}
@@ -997,6 +1009,15 @@ func (s *ScheduleService) ListChatSchedules(ctx context.Context, user *store.Ses
 			}
 		}
 		items = s.annotate(ctx, t, user, deviceID, matched)
+		if status == "active" || status == "paused" {
+			kept := items[:0]
+			for _, item := range items {
+				if item.Status == status {
+					kept = append(kept, item)
+				}
+			}
+			items = kept
+		}
 		for i := range items {
 			items[i].DeviceID = deviceID
 		}
@@ -1184,7 +1205,8 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 	if err != nil {
 		return domainSend.GenericResponse{}, convertGowaError(err)
 	}
-	if scheduleID, err := s.recordCreatedOwnership(ctx, t, deviceID, user, phone, strings.TrimSpace(input.Message), opts.ScheduledAt, resp); err != nil {
+	scheduleID, err := s.recordCreatedOwnership(ctx, t, deviceID, user, phone, strings.TrimSpace(input.Message), opts.ScheduledAt, resp)
+	if err != nil {
 		// Roll the gateway schedule back so a failed create never
 		// leaves an unowned schedule that still fires. With no id
 		// there is nothing to cancel — say so explicitly
@@ -1199,6 +1221,20 @@ func (s *ScheduleService) createSchedule(ctx context.Context, user *store.Sessio
 		}
 		return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
 			Msg: fmt.Sprintf("schedule may have been created without an ownership record; check the schedule list and cancel it manually if present: %v", err)}
+	}
+	// Execution guard: hold the new schedule paused until the guard
+	// releases it at fire time. A hold failure rolls the create
+	// back — never leave an unguarded armed schedule.
+	if scheduleID != "" {
+		if err := s.holdCreatedSchedule(ctx, t, s.ownershipTenant(ctx, t, deviceID), scheduleID, resp, opts.ScheduledAt); err != nil {
+			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); rerr == nil {
+				_ = s.st.DeleteScheduleOwnership(ctx, s.ownershipTenant(ctx, t, deviceID), scheduleID, t.connectionID)
+				return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_GUARD_FAILED",
+					Msg: fmt.Sprintf("could not hold the schedule for the execution guard; the schedule was rolled back (id %s): %v", scheduleID, err)}
+			}
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_GUARD_FAILED",
+				Msg: fmt.Sprintf("could not hold the schedule for the execution guard and could not roll back — cancel it manually (id %s): %v", scheduleID, err)}
+		}
 	}
 	if chatJID != "" {
 		s.broadcastSchedule(t, deviceID, "created", chatJID)
@@ -1280,45 +1316,60 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 		return domainSend.GenericResponse{}, convertGowaError(err)
 	}
 	newID := strings.TrimSpace(created.ScheduleID)
-	if current.Status == "paused" && newID != "" {
-		// Re-pause the recreated schedule. F-19: a failure here
-		// must not silently arm a schedule the user paused — roll
-		// the new one back (the old is still live and paused).
+	ownerTenant := s.ownershipTenant(ctx, t, deviceID)
+	// Idempotent/atomic reschedule (batch3 duplicate risk): ownership
+	// moves to the new schedule FIRST, the new schedule is held
+	// paused by the execution guard, and only then is the old one
+	// paused+cancelled. Every partial failure therefore leaves at
+	// most one firing schedule, and a retry sees a consistent owner.
+	// A user-paused old schedule stays user-paused (guard state is
+	// preserved by the transfer); a held old schedule's replacement
+	// is held too.
+	if ownerTenant != "" && newID != "" {
+		if err := s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, scheduleID, newID, t.connectionID); err != nil {
+			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, newID); rerr != nil {
+				return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_ROLLBACK_FAILED",
+					Msg: fmt.Sprintf("could not transfer schedule ownership and could not roll back the new schedule — cancel it manually (old %s, new %s): %v", scheduleID, newID, err)}
+			}
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
+				Msg: fmt.Sprintf("could not transfer schedule ownership; the change was rolled back (old %s, new %s): %v", scheduleID, newID, err)}
+		}
+	}
+	if newID != "" {
+		// Hold the replacement (also when user-paused: backend must
+		// be paused either way). Preserve user_paused from transfer.
+		userPaused := false
+		if ownerTenant != "" {
+			if guard, gerr := s.st.ListScheduleGuardByDevice(ctx, ownerTenant, t.connectionID, deviceID); gerr == nil {
+				userPaused = guard[newID]
+			}
+		}
 		if err := t.backend.Pause(ctx, t.backendDeviceID, newID); err != nil {
 			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, newID); rerr != nil {
-				return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_PAUSE_FAILED",
-					Msg: fmt.Sprintf("could not re-pause the recreated schedule and could not roll it back — it may fire; cancel it manually (old %s, new %s)", scheduleID, newID)}
+				return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_ROLLBACK_FAILED",
+					Msg: fmt.Sprintf("could not hold the recreated schedule and could not roll it back — it may fire; cancel it manually (old %s, new %s)", scheduleID, newID)}
+			}
+			// Roll ownership back to the still-live old schedule.
+			if ownerTenant != "" {
+				_ = s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, newID, scheduleID, t.connectionID)
 			}
 			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_PAUSE_FAILED",
-				Msg: fmt.Sprintf("could not re-pause the recreated schedule; the change was rolled back (old %s, new %s)", scheduleID, newID)}
+				Msg: fmt.Sprintf("could not hold the recreated schedule; the change was rolled back (old %s, new %s)", scheduleID, newID)}
 		}
-	}
-	if err := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); err != nil {
-		// Roll the new schedule back so the old and the new are never
-		// both live (Lite RESCHEDULE_CANCEL_FAILED); if the rollback
-		// itself fails, say so with both ids (Lite
-		// RESCHEDULE_ROLLBACK_FAILED).
-		rollbackOK := newID != ""
-		if newID != "" {
-			if rerr := t.backend.Cancel(ctx, t.backendDeviceID, newID); rerr != nil {
-				rollbackOK = false
+		if ownerTenant != "" {
+			next := int64(0)
+			if at, perr := time.Parse(time.RFC3339, opts.ScheduledAt); perr == nil {
+				next = at.Unix()
 			}
+			_ = s.st.SetScheduleGuard(ctx, ownerTenant, t.connectionID, newID, userPaused, next)
 		}
-		if !rollbackOK {
-			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_ROLLBACK_FAILED",
-				Msg: fmt.Sprintf("could not cancel the old schedule and could not roll back the new one — both may be active; cancel one manually (old %s, new %s)", scheduleID, newID)}
-		}
-		return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_CANCEL_FAILED",
-			Msg: fmt.Sprintf("could not cancel the old schedule; the change was rolled back (old %s, new %s)", scheduleID, newID)}
 	}
-	// Ownership follows the recreate (same owner, same chat).
-	// F-19: a transfer failure is explicit — the new schedule is
-	// live but admin-only until ownership is repaired.
-	if ownerTenant := s.ownershipTenant(ctx, t, deviceID); ownerTenant != "" && newID != "" {
-		if err := s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, scheduleID, newID, t.connectionID); err != nil {
-			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "SCHEDULE_OWNERSHIP_FAILED",
-				Msg: fmt.Sprintf("schedule rescheduled but ownership could not be transferred; it is admin-only until repaired (old %s, new %s): %v", scheduleID, newID, err)}
-		}
+	// Pause the old schedule before cancelling: if cancel fails it
+	// stays paused and cannot duplicate-fire alongside the new one.
+	_ = t.backend.Pause(ctx, t.backendDeviceID, scheduleID)
+	if err := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); err != nil {
+		return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_CANCEL_FAILED",
+			Msg: fmt.Sprintf("schedule rescheduled but the old schedule could not be cancelled; it is paused and will not fire — cancel it manually (old %s, new %s)", scheduleID, newID)}
 	}
 	broadcastChat := chatJID
 	if broadcastChat == "" {
@@ -1373,10 +1424,52 @@ func (s *ScheduleService) scheduleAction(ctx context.Context, user *store.Sessio
 		return ErrForbidden
 	}
 	var actionErr error
+	ownerTenant := s.ownershipTenant(ctx, t, deviceID)
 	switch action {
 	case "pause":
+		// User pause: mark it so the guard never auto-releases.
+		// Backend may already be guard-held paused — that is success.
 		actionErr = t.backend.Pause(ctx, t.backendDeviceID, scheduleID)
+		if actionErr != nil {
+			if cur, gerr := t.backend.Get(ctx, t.backendDeviceID, scheduleID); gerr == nil && cur != nil && cur.Status == "paused" {
+				actionErr = nil
+			}
+		}
+		if actionErr == nil && ownerTenant != "" {
+			rows, _ := s.st.ListAllScheduleOwnership(ctx)
+			for _, r := range rows {
+				if r.TenantID == ownerTenant && r.ConnectionID == t.connectionID && r.ScheduleID == scheduleID {
+					_ = s.st.SetScheduleGuard(ctx, ownerTenant, t.connectionID, scheduleID, true, r.NextRunAt)
+				}
+			}
+		}
 	case "resume":
+		// User resume clears the user pause; the execution guard
+		// releases at fire time after re-checking grant+expiry.
+		// Unowned (admin-only legacy) schedules resume directly.
+		if ownerTenant != "" {
+			if _, gerr := s.st.GetScheduleOwnership(ctx, ownerTenant, t.connectionID, scheduleID, deviceID); gerr == nil {
+				rows, _ := s.st.ListAllScheduleOwnership(ctx)
+				next := int64(0)
+				for _, r := range rows {
+					if r.TenantID == ownerTenant && r.ConnectionID == t.connectionID && r.ScheduleID == scheduleID {
+						next = r.NextRunAt
+					}
+				}
+				if next == 0 {
+					if cur, cerr := t.backend.Get(ctx, t.backendDeviceID, scheduleID); cerr == nil && cur != nil {
+						next = scheduleNextRun(cur).Unix()
+					}
+				}
+				actionErr = s.st.SetScheduleGuard(ctx, ownerTenant, t.connectionID, scheduleID, false, next)
+				// Release immediately if already due (guard check
+				// included); otherwise the ticker releases at due.
+				if actionErr == nil {
+					s.RunScheduleGuardOnce(ctx, time.Now().UTC())
+				}
+				break
+			}
+		}
 		actionErr = t.backend.Resume(ctx, t.backendDeviceID, scheduleID)
 	case "cancel":
 		actionErr = t.backend.Cancel(ctx, t.backendDeviceID, scheduleID)

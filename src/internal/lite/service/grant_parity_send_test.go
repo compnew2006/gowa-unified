@@ -246,10 +246,11 @@ func TestScheduleGrantForbidden(t *testing.T) {
 		err = env.svc.ChatScheduleAction(env.ctx, restricted, "dev-ga2", "628123456789@s.whatsapp.net", "", seeded.ScheduleID, action)
 		require.ErrorIs(t, err, service.ErrDeviceForbidden, "chat action %s", action)
 	}
-	// The seeded schedule is untouched.
+	// The seeded schedule is untouched (guard-held paused in the
+	// backend, presented active in lists).
 	cur, err := env.backend.Get(env.ctx, "dev-ga2", seeded.ScheduleID)
 	require.NoError(t, err)
-	require.Equal(t, "active", cur.Status)
+	require.Equal(t, "paused", cur.Status)
 	require.Len(t, env.backend.created, 1, "no restricted create reached the backend")
 
 	// Granted acct A + empty grant + nil + cross-tenant.
@@ -384,7 +385,7 @@ func TestScheduleFireGuardKeepsRowOnTransientCancelGetFailure(t *testing.T) {
 	// the backend recovers (CI flake on PR #147: manual sweep then
 	// counted 0); the cancelled + row-dropped assertions below are
 	// the proof either way.
-	require.Contains(t, []string{"active", "cancelled"}, cur.Status)
+	require.Contains(t, []string{"paused", "cancelled"}, cur.Status) // held-paused until sweep cancels
 	n, err = env.svc.CancelSchedulesOutsideCreatorGrant(context.Background())
 	require.NoError(t, err)
 	require.Contains(t, []int{0, 1}, n)

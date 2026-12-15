@@ -33,8 +33,8 @@ type ScheduleOwner struct {
 func (s *Store) RecordScheduleOwnership(ctx context.Context, tenantID, connectionID, scheduleID, deviceID string, userID int64, userName, chatJID string) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT OR REPLACE INTO schedule_ownership
-  (connection_id, schedule_id, device_id, created_by_user_id, created_by_name, chat_jid, created_at, tenant_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  (connection_id, schedule_id, device_id, created_by_user_id, created_by_name, chat_jid, created_at, tenant_id, user_paused, next_run_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
 		connectionID, scheduleID, deviceID, userID, userName, chatJID, time.Now().UTC().Unix(), tenantID)
 	if err != nil {
 		return err
@@ -133,10 +133,18 @@ func (s *Store) TransferScheduleOwnership(ctx context.Context, tenantID, deviceI
 		return err
 	}
 	chatJID := s.GetScheduleChatJID(ctx, tenantID, connectionID, oldScheduleID, deviceID)
+	var userPaused int
+	var nextRun int64
+	_ = s.db.QueryRowContext(ctx, `SELECT user_paused, next_run_at FROM schedule_ownership
+WHERE tenant_id = ? AND connection_id = ? AND schedule_id = ? AND device_id = ?`,
+		tenantID, connectionID, oldScheduleID, deviceID).Scan(&userPaused, &nextRun)
 	if err := s.DeleteScheduleOwnership(ctx, tenantID, oldScheduleID, connectionID); err != nil {
 		return err
 	}
-	return s.RecordScheduleOwnership(ctx, tenantID, connectionID, newScheduleID, deviceID, owner.CreatedByUserID, owner.CreatedByName, chatJID)
+	if err := s.RecordScheduleOwnership(ctx, tenantID, connectionID, newScheduleID, deviceID, owner.CreatedByUserID, owner.CreatedByName, chatJID); err != nil {
+		return err
+	}
+	return s.SetScheduleGuard(ctx, tenantID, connectionID, newScheduleID, userPaused != 0, nextRun)
 }
 
 // ScheduleOwnershipRow is one ownership row with its full key, for
@@ -148,6 +156,8 @@ type ScheduleOwnershipRow struct {
 	DeviceID        string
 	CreatedByUserID int64
 	ChatJID         string
+	UserPaused      bool
+	NextRunAt       int64
 }
 
 // ListAllScheduleOwnership returns every ownership row across
@@ -155,7 +165,7 @@ type ScheduleOwnershipRow struct {
 // re-scope each row to its tenant before acting on it.
 func (s *Store) ListAllScheduleOwnership(ctx context.Context) ([]ScheduleOwnershipRow, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT tenant_id, connection_id, schedule_id, device_id, created_by_user_id, chat_jid
+SELECT tenant_id, connection_id, schedule_id, device_id, created_by_user_id, chat_jid, user_paused, next_run_at
 FROM schedule_ownership`)
 	if err != nil {
 		return nil, err
@@ -164,10 +174,50 @@ FROM schedule_ownership`)
 	out := []ScheduleOwnershipRow{}
 	for rows.Next() {
 		var r ScheduleOwnershipRow
-		if err := rows.Scan(&r.TenantID, &r.ConnectionID, &r.ScheduleID, &r.DeviceID, &r.CreatedByUserID, &r.ChatJID); err != nil {
+		var userPaused int
+		if err := rows.Scan(&r.TenantID, &r.ConnectionID, &r.ScheduleID, &r.DeviceID, &r.CreatedByUserID, &r.ChatJID, &userPaused, &r.NextRunAt); err != nil {
 			return nil, err
 		}
+		r.UserPaused = userPaused != 0
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetScheduleGuard updates the execution-guard state of one
+// ownership row (user pause flag + due index).
+func (s *Store) SetScheduleGuard(ctx context.Context, tenantID, connectionID, scheduleID string, userPaused bool, nextRunAt int64) error {
+	up := 0
+	if userPaused {
+		up = 1
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE schedule_ownership
+SET user_paused = ?, next_run_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND schedule_id = ?`,
+		up, nextRunAt, tenantID, connectionID, scheduleID)
+	return err
+}
+
+// ListScheduleGuardByDevice returns schedule_id -> user_paused for
+// one device, tenant-scoped (list presentation: a guard-held
+// schedule reads active, a user-paused one reads paused).
+func (s *Store) ListScheduleGuardByDevice(ctx context.Context, tenantID, connectionID, deviceID string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT schedule_id, user_paused FROM schedule_ownership
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
+		tenantID, connectionID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		var up int
+		if err := rows.Scan(&id, &up); err != nil {
+			return nil, err
+		}
+		out[id] = up != 0
 	}
 	return out, rows.Err()
 }
