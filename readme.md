@@ -322,8 +322,11 @@ against `checksums-macos.txt` instead of `checksums.txt`.
 **2. Run it bound to loopback for local evaluation:**
 
 ```bash
-./linux-amd64 rest --host 127.0.0.1
+ADMIN_PASSCODE=choose-a-setup-passcode ./linux-amd64 rest --host 127.0.0.1
 ```
+
+`ADMIN_PASSCODE` is **required** for first-run setup: without it setup
+is disabled (`SETUP_DISABLED`) and no super-admin can be created.
 
 The default bind is `0.0.0.0:3000`. By default only the Lite surface
 is served (inbox, `/api`, ticket `/ws`), gated by Lite session auth —
@@ -347,7 +350,8 @@ proxy). See [Before you expose it](#before-you-expose-it).
 **3. Open [http://localhost:3000](http://localhost:3000)** and do the
 first-run setup:
 
-1. If you set `ADMIN_PASSCODE`, enter the setup passcode.
+1. Enter the setup passcode (the `ADMIN_PASSCODE` you started with —
+   setup is disabled without one).
 2. Create the first **super-admin** (platform owner — it manages plans and
    tenants, and by design cannot open tenant inboxes).
 3. As super-admin, create a **plan**, then a **tenant** with its first
@@ -416,9 +420,10 @@ in `src/.env` first — the example values in `.env.example` are public.
   the request host the CSRF origin guards check, so the proxy **must**
   overwrite any client-supplied copies of both headers. Never `0.0.0.0/0`
   or `::/0` unless the proxy strips the client headers.
-- Set `ADMIN_PASSCODE` to gate the first-run bootstrap with a passcode;
-  the setup screen shows the "Setup Passcode" field when a passcode is
-  required.
+- `ADMIN_PASSCODE` is required for the first-run bootstrap: the setup
+  screen always asks for the "Setup Passcode", and with no passcode
+  configured setup is disabled (`SETUP_DISABLED`). Clear it once a
+  super-admin exists (it is inert after that).
 - `./whatsapp --help` lists all flags.
 
 ## Architecture
@@ -464,7 +469,8 @@ in `src/.env` first — the example values in `.env.example` are public.
   users (not the platform super-admin exclusively), and
   `role_permissions` follow their role.
 - Authentication: session login; first-run bootstrap creates the
-  super-admin, gated by `ADMIN_PASSCODE` when set.
+  super-admin, always gated by `ADMIN_PASSCODE` (setup is disabled
+  when none is configured).
   `GET /api/auth/status` reports `initialized` and `setup_available`
   separately. The super-admin is limited to `/api/admin`; tenant routes
   reject it by design.
@@ -556,7 +562,7 @@ container environment, e.g. Docker `env_file`):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ADMIN_PASSCODE` | (empty) | Passcode required by first-run bootstrap when set. |
+| `ADMIN_PASSCODE` | (empty) | Setup passcode, always required by first-run bootstrap; setup is disabled while empty. |
 | `LITE_DB_PATH` | `storages/gowa-lite.db` | Path of the Lite SQLite database. |
 | `LITE_DEDUP_DIR` | media storage dir | Directory the media dedup job scans. |
 | `LITE_DEDUP_DRY_RUN` | `false` | `true` makes the dedup job report instead of change. |
