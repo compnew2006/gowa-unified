@@ -1333,3 +1333,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct fix 5 media content policy (2026-12-15):** media download/file/thumbnail enforce chat-content redaction. Instinct retest owed.
 
 **Instinct fix 6 draft persistence (2026-12-15):** Lite #42 + pin 9763209. Instinct retest owed.
+
+**Instinct fix 7 rating atomicity (2026-12-15):** same-tx rating queue/expire. Instinct retest owed.

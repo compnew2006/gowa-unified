@@ -190,6 +190,21 @@ func StateOf(a *ChatAssignment, exists bool) AssignmentState {
 // racing a delete cannot resurrect the row. The returned event
 // carries its id.
 func (s *Store) SaveAssignmentEventCAS(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent) (*ChatAssignment, *LifecycleEvent, error) {
+	return s.saveAssignmentEventCAS(ctx, tenantID, expected, a, ev, nil, false)
+}
+
+// SaveAssignmentEventCASWithRating is SaveAssignmentEventCAS plus the
+// close-rating side effect in the SAME transaction (Instinct #147):
+// rating != nil queues it for the inserted event (expiring any live
+// rating first, QueueCloseRating semantics); expireRatings expires
+// the chat's live ratings (reopen). A rating write failure rolls
+// the transition back, and a CAS conflict leaves ratings untouched —
+// no closed-without-rating, no ended-rating-on-still-closed.
+func (s *Store) SaveAssignmentEventCASWithRating(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent, rating *CloseRating, expireRatings bool) (*ChatAssignment, *LifecycleEvent, error) {
+	return s.saveAssignmentEventCAS(ctx, tenantID, expected, a, ev, rating, expireRatings)
+}
+
+func (s *Store) saveAssignmentEventCAS(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent, rating *CloseRating, expireRatings bool) (*ChatAssignment, *LifecycleEvent, error) {
 	var savedEvent *LifecycleEvent
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := getDeletedChat(ctx, tx, tenantID, a.ConnectionID, a.DeviceID, a.ChatJID); err == nil {
@@ -211,6 +226,32 @@ func (s *Store) SaveAssignmentEventCAS(ctx context.Context, tenantID string, exp
 			}
 			ev.ID = id
 			savedEvent = ev
+		}
+		if expireRatings || rating != nil {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE chat_close_ratings SET status = 'expired'
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND status IN ('queued', 'sending', 'pending')`,
+				tenantID, a.ConnectionID, a.DeviceID, a.ChatJID); err != nil {
+				return err
+			}
+		}
+		if rating != nil {
+			if savedEvent == nil {
+				return errors.New("lite store: rating queue needs a lifecycle event")
+			}
+			rating.ClosedEventID = savedEvent.ID
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO chat_close_ratings
+  (closed_event_id, tenant_id, connection_id, device_id, chat_jid,
+   rated_user_id, rated_user_name, closed_by_user_id,
+   status, expires_at, next_retry_at, retry_count)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, 0)`,
+				rating.ClosedEventID, tenantID, rating.ConnectionID, rating.DeviceID, rating.ChatJID,
+				nullableID(rating.RatedUserID), rating.RatedUserName, nullableID(rating.ClosedByUserID),
+				rating.ExpiresAtMs); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
