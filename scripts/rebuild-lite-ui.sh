@@ -31,8 +31,8 @@
 #   LITE_DIR    Same as --lite-dir.
 set -euo pipefail
 
-PINNED_COMMIT="7ac76e31639dbb5faf7ee90352caed36ddf9bf08"
-PINNED_SHORT="7ac76e3"
+PINNED_COMMIT="9763209e46c197410fd3160515d450889ed44041"
+PINNED_SHORT="9763209"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_DIR="$REPO_ROOT/src/internal/lite/ui/dist"
