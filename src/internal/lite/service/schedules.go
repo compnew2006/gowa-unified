@@ -1382,7 +1382,10 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 						Msg: fmt.Sprintf("could not pause the old schedule and could not roll back the new one — cancel it manually (old %s, new %s)", scheduleID, newID)}
 				}
 				if ownerTenant != "" {
-					_ = s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, newID, scheduleID, t.connectionID)
+					if terr := s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, newID, scheduleID, t.connectionID); terr != nil {
+						return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_ROLLBACK_FAILED",
+							Msg: fmt.Sprintf("could not pause the old schedule; replacement cancelled but ownership restore failed — ownership row may still point at the cancelled replacement (old %s, new %s)", scheduleID, newID)}
+					}
 				}
 			}
 			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_PAUSE_FAILED",
