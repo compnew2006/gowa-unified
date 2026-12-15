@@ -1335,3 +1335,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct fix 6 draft persistence (2026-12-15):** Lite #42 + pin 9763209. Instinct retest owed.
 
 **Instinct fix 7 rating atomicity (2026-12-15):** same-tx rating queue/expire. Instinct retest owed.
+
+**Instinct fix 8 selector tenancy (2026-12-15):** 404 cross-tenant / 403 ungranted; adopt 409 + avatar 204 documented intentional. Instinct retest owed.

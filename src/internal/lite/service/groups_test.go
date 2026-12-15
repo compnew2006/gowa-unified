@@ -808,14 +808,13 @@ func TestGroupListUnified(t *testing.T) {
 	require.Empty(t, res.DeviceErrors)
 
 	// deviceIds filter: only Beta's device pair is requested — but the
-	// filter is per DEVICE, so both groups of dev-a still show; ask for
-	// a device that has no groups and the list empties.
+	// filter is per DEVICE, so both groups of dev-a still show. An
+	// unknown/cross-tenant selector is 404 (tenancy contract).
 	res, err = svc.ListUnifiedGroups(ctxA, sessionUserFor(t, adminA), []string{groupDevAJID})
 	require.NoError(t, err)
 	require.Len(t, res.Items, 2)
-	res, err = svc.ListUnifiedGroups(ctxA, sessionUserFor(t, adminA), []string{"no-such-device"})
-	require.NoError(t, err)
-	require.Empty(t, res.Items)
+	_, err = svc.ListUnifiedGroups(ctxA, sessionUserFor(t, adminA), []string{"no-such-device"})
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 func TestGroupListUnifiedDedupeAcrossDevices(t *testing.T) {

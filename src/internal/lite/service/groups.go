@@ -910,13 +910,43 @@ func userDevicePairs(user *store.SessionUser) []store.DeviceAccessPair {
 	return store.NormalizeDeviceAccessEntries(user.AllowedDevicePairs)
 }
 
+// validateDeviceSelector enforces the tenancy contract on an
+// explicit ?deviceIds= selection (Instinct batches 1-4 item 8): a
+// selected device that is not in the caller's tenant (cross-tenant
+// or unknown — indistinguishable) is 404, an in-tenant device
+// outside the caller's grant is 403 DEVICE_FORBIDDEN. Previously
+// any out-of-grant selection was 403, leaking that a cross-tenant
+// device id exists.
+func validateDeviceSelector(selected map[string]bool, scoped []ScopedDevice, pairs []store.DeviceAccessPair, restricted bool) error {
+	for raw := range selected {
+		p := store.ParseDeviceAccessEntry(raw)
+		found, granted := false, false
+		for _, dev := range scoped {
+			if dev.StorageID != p.DeviceID || (p.ConnectionID != "" && p.ConnectionID != dev.ConnectionID) {
+				continue
+			}
+			found = true
+			if !restricted || pairAllowed(pairs, dev.ConnectionID, dev.StorageID) {
+				granted = true
+			}
+		}
+		if !found {
+			return store.ErrNotFound
+		}
+		if !granted {
+			return ErrDeviceForbidden
+		}
+	}
+	return nil
+}
+
 // ListUnifiedGroups returns the unified groups directory (Lite
 // listUnifiedDirectory): one entry per group JID across the caller's
 // devices, deduped by normalized (lowercased) JID, with unread counts
 // from the message cache. deviceIDs is the ?deviceIds= filter (scoped
 // "connection::device" keys or bare ids, Lite matchesSelectedDevice);
-// a requested id outside the caller's allowed pairs is 403
-// DEVICE_FORBIDDEN. A failing device lands in device_errors, never
+// a requested id outside the tenant is 404, in-tenant but outside
+// the caller's allowed pairs is 403 DEVICE_FORBIDDEN. A failing device lands in device_errors, never
 // fails the directory. Devices that are not logged in / connected
 // are skipped (Lite).
 //
@@ -940,17 +970,12 @@ func (s *GroupService) ListUnifiedGroups(ctx context.Context, user *store.Sessio
 		}
 		selected[raw] = true
 	}
-	// A restricted caller may only ask for pairs they hold (Lite
-	// assertInboxDeviceAccess per requested id).
-	if restricted {
-		for raw := range selected {
-			if !pairMatchesFilter(store.ParseDeviceAccessEntry(raw), pairs) {
-				return nil, ErrDeviceForbidden
-			}
-		}
-	}
 	scoped, connErrs, err := s.devices.ListScopedDevices(ctx)
 	if err != nil {
+		return nil, err
+	}
+	// Tenancy first (404 cross-tenant/unknown), then grant (403).
+	if err := validateDeviceSelector(selected, scoped, pairs, restricted); err != nil {
 		return nil, err
 	}
 	if user == nil {
@@ -1164,26 +1189,6 @@ func (s *GroupService) listGroupsForScoped(ctx context.Context, dev ScopedDevice
 		return nil, err
 	}
 	return normalizeGroups(resp.Data), nil
-}
-
-// pairMatchesFilter reports whether a requested (connection, device)
-// entry is within the caller's allowed pairs: a scoped key matches
-// exactly; a bare id matches any pair with that device id (Lite
-// assertInboxDeviceAccess on the pair).
-func pairMatchesFilter(req store.DeviceAccessPair, allowed []store.DeviceAccessPair) bool {
-	for _, p := range allowed {
-		if p.DeviceID != req.DeviceID {
-			continue
-		}
-		// A bare grant (p.ConnectionID == "") covers the device on
-		// any connection, so a scoped request for it still matches
-		// (grant parity PR-C; the per-device pairAllowed filter
-		// below remains the exact check).
-		if req.ConnectionID == "" || p.ConnectionID == "" || req.ConnectionID == p.ConnectionID {
-			return true
-		}
-	}
-	return false
 }
 
 // pairAllowed reports whether a (connection, device) pair is within
