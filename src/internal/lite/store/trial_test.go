@@ -61,7 +61,10 @@ CREATE TABLE schedule_ownership (
   PRIMARY KEY (connection_id, schedule_id));
 INSERT INTO schedule_ownership (connection_id, schedule_id, device_id,
   created_by_user_id, created_by_name, chat_jid, created_at, tenant_id)
-VALUES ('', 'sch-legacy', 'dev-legacy', 1, 'Root', '628@s.whatsapp.net', 1700000000, 'tnt-legacy');`)
+VALUES ('', 'sch-legacy', 'dev-legacy', 1, 'Root', '628@s.whatsapp.net', 1700000000, 'tnt-legacy');
+CREATE TABLE tenant_devices (
+  device_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+  alias TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`)
 	require.NoError(t, err)
 	for v := 1; v <= 15; v++ {
 		_, err = raw.Exec(

@@ -1062,13 +1062,13 @@ func expectOneRow(res sql.Result, what string) error {
 
 // SetDeviceExpiryDisconnected marks/unmarks a mapped device as
 // disconnected by Lite for tenant expiry (renewal reconnect set).
-func (s *Store) SetDeviceExpiryDisconnected(ctx context.Context, deviceID string, disconnected bool) error {
+func (s *Store) SetDeviceExpiryDisconnected(ctx context.Context, tenantID, deviceID string, disconnected bool) error {
 	v := 0
 	if disconnected {
 		v = 1
 	}
 	_, err := s.db.ExecContext(ctx,
-		"UPDATE tenant_devices SET expiry_disconnected = ? WHERE device_id = ?", v, deviceID)
+		"UPDATE tenant_devices SET expiry_disconnected = ? WHERE device_id = ? AND tenant_id = ?", v, deviceID, tenantID)
 	return err
 }
 

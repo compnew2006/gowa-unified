@@ -84,7 +84,7 @@ func (s *DeviceService) DisconnectExpiredTenantDevices(ctx context.Context) int 
 				// Remember for renewal reconnect (migration 019).
 				// Unknown/remote mappings error above and are
 				// never marked.
-				_ = s.store.SetDeviceExpiryDisconnected(ctx, mapping.DeviceID, true)
+				_ = s.store.SetDeviceExpiryDisconnected(ctx, tenant.ID, mapping.DeviceID, true)
 			}
 		}
 	}
@@ -122,7 +122,7 @@ func (s *DeviceService) ReconnectRenewedTenantDevices(ctx context.Context) int {
 		if err := s.devices.ReconnectDevice(ctx, mapping.DeviceID); err != nil {
 			continue
 		}
-		_ = s.store.SetDeviceExpiryDisconnected(ctx, mapping.DeviceID, false)
+		_ = s.store.SetDeviceExpiryDisconnected(ctx, mapping.TenantID, mapping.DeviceID, false)
 		reconnected++
 	}
 	return reconnected
