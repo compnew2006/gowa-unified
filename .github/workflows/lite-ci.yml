@@ -151,7 +151,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: compnew2006/Gowa-Lite
-          ref: 94ec0823cfb873a31587abf1a019365395a374da
+          ref: 1e5824990d07be519af26fe146011b074ec77b69
           path: lite-src
 
       - name: Set up Node
