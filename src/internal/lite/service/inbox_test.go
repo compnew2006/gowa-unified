@@ -360,7 +360,7 @@ func TestInboxThumbnail(t *testing.T) {
 	env := newInboxEnv(t)
 
 	// Seeded image message → valid JPEG thumbnail, max 320px.
-	thumb, err := env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m3", "")
+	thumb, err := env.svc.MediaThumbnail(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "m3", "")
 	require.NoError(t, err)
 	require.Equal(t, "image/jpeg", thumb.ContentType)
 	require.LessOrEqual(t, thumb.Width, 320)
@@ -373,11 +373,11 @@ func TestInboxThumbnail(t *testing.T) {
 	require.Equal(t, 240, img.Bounds().Dy())
 
 	// A text message has no media at all → 404.
-	_, err = env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m1", "")
+	_, err = env.svc.MediaThumbnail(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "m1", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// A video message has media but no image thumbnail → 415.
-	_, err = env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m6", "")
+	_, err = env.svc.MediaThumbnail(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "m6", "")
 	require.Error(t, err)
 	var gwErr *service.GatewayError
 	require.ErrorAs(t, err, &gwErr)
@@ -385,14 +385,14 @@ func TestInboxThumbnail(t *testing.T) {
 	require.Equal(t, 415, gwErr.Status)
 
 	// Unknown message → 404.
-	_, err = env.svc.MediaThumbnail(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "nope", "")
+	_, err = env.svc.MediaThumbnail(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "nope", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 func TestInboxMediaDownload(t *testing.T) {
 	env := newInboxEnv(t)
 
-	dl, err := env.svc.DownloadMedia(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m3", "")
+	dl, err := env.svc.DownloadMedia(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "m3", "")
 	require.NoError(t, err)
 	require.Equal(t, "m3", dl.MessageID)
 	require.Equal(t, "image", dl.MediaType)
@@ -400,11 +400,11 @@ func TestInboxMediaDownload(t *testing.T) {
 	require.Contains(t, dl.ProxyURL, "m3")
 
 	// Text message → no media available (404).
-	_, err = env.svc.DownloadMedia(env.ctxA, &store.SessionUser{}, inboxDevA, inboxChatA1, "m1", "")
+	_, err = env.svc.DownloadMedia(env.ctxA, env.sessionA(), inboxDevA, inboxChatA1, "m1", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Cross-tenant media → 404.
-	_, err = env.svc.DownloadMedia(env.ctxA, &store.SessionUser{}, inboxDevB, inboxChatB1, "m5", "")
+	_, err = env.svc.DownloadMedia(env.ctxA, env.sessionA(), inboxDevB, inboxChatB1, "m5", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 

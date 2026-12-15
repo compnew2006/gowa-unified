@@ -1329,3 +1329,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct fix 3 expiry disconnect (2026-12-15):** embedded device disconnected on expiry (boot pass + 30s sweep, not logout), reconnect/login/create blocked while expired, remote untouched. Instinct retest owed.
 
 **Instinct fix 4 README passcode (2026-12-15):** always-required wording + quick-start env. Instinct retest owed.
+
+**Instinct fix 5 media content policy (2026-12-15):** media download/file/thumbnail enforce chat-content redaction. Instinct retest owed.

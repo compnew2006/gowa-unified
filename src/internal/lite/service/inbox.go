@@ -1917,6 +1917,29 @@ func mediaProxyURL(connectionID, deviceID, chatJID, messageID string) string {
 	return "/api/unified/media/file?" + q.Encode()
 }
 
+// assertMediaContentAccess applies the chat-content policy to media
+// (Instinct batches 1-4): device grant alone is not enough — a caller
+// whose message list is redacted (pending / closed / assigned to
+// another agent, no supervisor view) must not fetch the chat's media
+// bytes, thumbnail, or download descriptor either. Denial is
+// ErrContentRedacted (403 CHAT_CONTENT_REDACTED), consistent with
+// other content-gated writes; group/newsletter/status media keeps
+// the non-lifecycle allowance inside chatContentAccess.
+func (s *InboxService) assertMediaContentAccess(ctx context.Context, actor *store.SessionUser, target *ResolvedDevice, chatJID string) error {
+	tenantID, isSuper, err := TenantFromSession(ctx)
+	if err != nil {
+		return err
+	}
+	allowed, _, err := chatContentAccess(ctx, s.st, tenantID, target.ConnectionID, target.StorageID, chatJID, actor, isSuper)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrContentRedacted
+	}
+	return nil
+}
+
 // DownloadMedia resolves one message's media and returns the proxy
 // URL the UI fetches it through. The file itself is NOT downloaded
 // here (the /file route streams it via MediaFile).
@@ -1928,6 +1951,9 @@ func (s *InboxService) DownloadMedia(ctx context.Context, actor *store.SessionUs
 		return nil, err
 	}
 	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return nil, err
+	}
+	if err := s.assertMediaContentAccess(ctx, actor, target, chatJID); err != nil {
 		return nil, err
 	}
 	if target.Embedded {
@@ -1983,6 +2009,9 @@ func (s *InboxService) MediaFile(ctx context.Context, actor *store.SessionUser, 
 		return "", "", nil, err
 	}
 	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return "", "", nil, err
+	}
+	if err := s.assertMediaContentAccess(ctx, actor, target, chatJID); err != nil {
 		return "", "", nil, err
 	}
 	if target.Embedded {
@@ -2101,6 +2130,9 @@ func (s *InboxService) MediaThumbnail(ctx context.Context, actor *store.SessionU
 		return nil, err
 	}
 	if err := assertDeviceGrant(actor, target.ConnectionID, target.StorageID); err != nil {
+		return nil, err
+	}
+	if err := s.assertMediaContentAccess(ctx, actor, target, chatJID); err != nil {
 		return nil, err
 	}
 	key := target.ConnectionID + "::" + target.StorageID + "::" + chatJID + "::" + messageID
