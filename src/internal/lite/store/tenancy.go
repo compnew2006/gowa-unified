@@ -1059,3 +1059,41 @@ func expectOneRow(res sql.Result, what string) error {
 	}
 	return nil
 }
+
+// SetDeviceExpiryDisconnected marks/unmarks a mapped device as
+// disconnected by Lite for tenant expiry (renewal reconnect set).
+func (s *Store) SetDeviceExpiryDisconnected(ctx context.Context, tenantID, deviceID string, disconnected bool) error {
+	v := 0
+	if disconnected {
+		v = 1
+	}
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE tenant_devices SET expiry_disconnected = ? WHERE device_id = ? AND tenant_id = ?", v, deviceID, tenantID)
+	return err
+}
+
+// ListExpiryDisconnectedDevices returns expiry-disconnected
+// mappings whose tenant is currently live (renewed).
+func (s *Store) ListExpiryDisconnectedDevices(ctx context.Context) ([]DeviceMapping, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT td.device_id, td.tenant_id, td.alias, td.created_at
+FROM tenant_devices td JOIN tenants t ON t.id = td.tenant_id
+WHERE td.expiry_disconnected = 1
+  AND (t.expires_at IS NULL OR t.expires_at > strftime('%s','now'))
+ORDER BY td.device_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeviceMapping
+	for rows.Next() {
+		var m DeviceMapping
+		var created int64
+		if err := rows.Scan(&m.DeviceID, &m.TenantID, &m.Alias, &created); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = fromUnix(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}

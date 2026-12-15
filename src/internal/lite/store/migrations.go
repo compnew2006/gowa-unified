@@ -1235,6 +1235,18 @@ ALTER TABLE schedule_ownership ADD COLUMN user_paused INTEGER NOT NULL DEFAULT 1
 ALTER TABLE schedule_ownership ADD COLUMN next_run_at INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 19,
+		name:    "019_expiry_disconnected_device",
+		sql: `
+-- Instinct #202 caveat: remember which embedded devices Lite
+-- disconnected for tenant expiry, so renewal (even after a
+-- restart) auto-reconnects exactly those — never a user-logged-out
+-- or remote-gateway device.
+ALTER TABLE tenant_devices ADD COLUMN expiry_disconnected INTEGER NOT NULL DEFAULT 0
+  CHECK(expiry_disconnected IN (0, 1));
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending

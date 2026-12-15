@@ -69,9 +69,10 @@ var tenantScopeAllowlist = map[string]string{
 	"ListAllGatewayConnections": "background", "ListAllConnectionDevices": "background",
 	"FindCachedDevicesByGateway": "background", "ListAllScheduleOwnership": "background",
 	"PurgeExpiredDedupState": "background", "ListAllDeviceMappings": "background",
-	"GetConnectionTenant": "background", // resolves tenant FROM the row
-	"GetDeviceTenant":     "background", // resolves tenant FROM the row
-	"UnmapDevice":         "background", // device id is globally unique
+	"GetConnectionTenant":           "background", // resolves tenant FROM the row
+	"GetDeviceTenant":               "background", // resolves tenant FROM the row
+	"UnmapDevice":                   "background", // device id is globally unique
+	"ListExpiryDisconnectedDevices": "background", // renewal sweep, rows carry tenant_id
 
 	// Struct scope: the tenant travels inside the parameter struct
 	// (GatewayConnection.TenantID, User.TenantID, ConnectionDevice.TenantID,

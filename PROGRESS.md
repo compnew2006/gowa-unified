@@ -1349,3 +1349,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Instinct #207 mixed selector precedence (2026-12-15).** Instinct retest owed.
 
 **Media revoked/closed/group/status (2026-12-15).** Instinct retest owed.
+
+**Expiry renewal reconnect + ingest gate (2026-12-15).** Instinct retest owed.
