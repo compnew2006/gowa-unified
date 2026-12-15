@@ -45,6 +45,9 @@ func (s *DeviceService) SetEmbeddedDisconnect(fn func(deviceID string) error) {
 					if n := s.DisconnectExpiredTenantDevices(context.Background()); n > 0 {
 						log.Printf("[expiry] disconnected %d embedded device(s) of expired tenants (full stop)", n)
 					}
+					if n := s.ReconnectRenewedTenantDevices(context.Background()); n > 0 {
+						log.Printf("[expiry] reconnected %d embedded device(s) after tenant renewal", n)
+					}
 				})
 			}
 		}()
@@ -78,6 +81,10 @@ func (s *DeviceService) DisconnectExpiredTenantDevices(ctx context.Context) int 
 		for _, mapping := range mappings {
 			if err := s.embeddedDisconnect(mapping.DeviceID); err == nil {
 				disconnected++
+				// Remember for renewal reconnect (migration 019).
+				// Unknown/remote mappings error above and are
+				// never marked.
+				_ = s.store.SetDeviceExpiryDisconnected(ctx, mapping.DeviceID, true)
 			}
 		}
 	}
@@ -94,4 +101,29 @@ func (s *DeviceService) assertTenantLiveForConnect(ctx context.Context) error {
 		return err
 	}
 	return checkTenantNotExpired(ctx, s.store, tenantID)
+}
+
+// ReconnectRenewedTenantDevices auto-reconnects embedded devices
+// Lite disconnected for expiry once their tenant is live again
+// (Instinct #202 caveat). Only migration-019-marked devices are
+// touched — a user-logged-out or remote device is never brought
+// back. Marker clears only on successful reconnect; failures
+// retry next sweep.
+func (s *DeviceService) ReconnectRenewedTenantDevices(ctx context.Context) int {
+	if s.store == nil || s.devices == nil {
+		return 0
+	}
+	mappings, err := s.store.ListExpiryDisconnectedDevices(ctx)
+	if err != nil {
+		return 0
+	}
+	reconnected := 0
+	for _, mapping := range mappings {
+		if err := s.devices.ReconnectDevice(ctx, mapping.DeviceID); err != nil {
+			continue
+		}
+		_ = s.store.SetDeviceExpiryDisconnected(ctx, mapping.DeviceID, false)
+		reconnected++
+	}
+	return reconnected
 }

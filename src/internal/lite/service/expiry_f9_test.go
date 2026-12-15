@@ -212,3 +212,51 @@ func TestExpiryDisconnectsEmbeddedDevice(t *testing.T) {
 	// Logout (stopping) still allowed.
 	require.NoError(t, env.devices.Logout(env.ctx, admin, "dev-f9disc", ""))
 }
+
+// Renewal (Instinct #202 caveat): expiry-disconnected embedded
+// device auto-reconnects after tenant renewal; remote/unknown
+// mappings never marked, never reconnected.
+func TestExpiryRenewalReconnectsEmbedded(t *testing.T) {
+	env := newScheduleTestEnv(t, "f9renew")
+	var disconnected []string
+	env.devices.SetEmbeddedDisconnect(func(deviceID string) error {
+		disconnected = append(disconnected, deviceID)
+		return nil
+	})
+	expireTenantF9(t, env.st, env.tenant.ID)
+	require.Equal(t, 1, env.devices.DisconnectExpiredTenantDevices(context.Background()))
+	// Still expired: no reconnect.
+	require.Equal(t, 0, env.devices.ReconnectRenewedTenantDevices(context.Background()))
+	require.Empty(t, env.fake.reconnectedIDs())
+	// Renew: reconnect sweep brings it back exactly once.
+	future := time.Now().Add(24 * time.Hour)
+	require.NoError(t, service.NewTenantService(env.st).ExtendExpiry(context.Background(), env.tenant.ID, &future))
+	require.Equal(t, 1, env.devices.ReconnectRenewedTenantDevices(context.Background()))
+	require.Equal(t, []string{"dev-f9renew"}, env.fake.reconnectedIDs())
+	require.Equal(t, 0, env.devices.ReconnectRenewedTenantDevices(context.Background()))
+}
+
+// Ingest expiry gate (Instinct #202 caveat): events for an expired
+// tenant are dropped (full stop), not cached/broadcast; live
+// tenant unaffected.
+func TestIngestExpiredTenantDropped(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	expireTenantF9(t, env.st, env.tenantA.ID)
+	err := env.ingest.Ingest(ctx, service.IngestEvent{
+		DeviceID: inboxDevA, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatA1,
+		Message: inboundMsg(inboxDevA, inboxChatA1, "w-expired", "secret", false),
+	})
+	require.NoError(t, err)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "w-expired")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.Empty(t, env.framesFor(env.tenantA.ID))
+	// Live tenant B still ingests.
+	err = env.ingest.Ingest(ctx, service.IngestEvent{
+		DeviceID: inboxDevB, Code: "MESSAGE_RECEIVED", ChatJID: inboxChatB1,
+		Message: inboundMsg(inboxDevB, inboxChatB1, "w-live", "hi", false),
+	})
+	require.NoError(t, err)
+	_, err = env.st.GetCachedMessage(ctx, env.tenantB.ID, "", inboxDevB, inboxChatB1, "w-live")
+	require.NoError(t, err)
+}

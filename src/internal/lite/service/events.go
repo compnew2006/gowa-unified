@@ -621,6 +621,19 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		// the sender redelivers; the queue worker logs it.
 		return fmt.Errorf("lite events: resolve device tenant: %w", err)
 	}
+	// Expiry full stop (Instinct #202 caveat): drop events for an
+	// expired tenant — not cached, not broadcast, hooks not run.
+	// Dropped, not queued: replaying stale events after renewal
+	// would resurrect a stopped period. Transient expiry-lookup
+	// failure propagates (503/redelivery), never silently drops.
+	if err := checkTenantNotExpired(ctx, e.st, tenantID); err != nil {
+		var expErr *TenantExpiredError
+		if errors.As(err, &expErr) {
+			log.Printf("lite events: dropping %s for expired tenant device %s (full stop)", evt.Code, evt.DeviceID)
+			return nil
+		}
+		return fmt.Errorf("lite events: check tenant expiry: %w", err)
+	}
 	switch evt.Code {
 	case "MESSAGE_RECEIVED", "MESSAGE_EDITED":
 		if evt.Message == nil {

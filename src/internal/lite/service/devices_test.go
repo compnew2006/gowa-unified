@@ -33,6 +33,7 @@ type fakeDeviceUsecase struct {
 	loginErr     error
 	loginCode    string
 	loginCodeErr error
+	reconnected  []string
 }
 
 func newFakeDeviceUsecase() *fakeDeviceUsecase {
@@ -145,7 +146,14 @@ func (f *fakeDeviceUsecase) ReconnectDevice(_ context.Context, deviceID string) 
 	if _, ok := f.devices[deviceID]; !ok {
 		return fmt.Errorf("device %s not found", deviceID)
 	}
+	f.reconnected = append(f.reconnected, deviceID)
 	return nil
+}
+
+func (f *fakeDeviceUsecase) reconnectedIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.reconnected...)
 }
 
 func (f *fakeDeviceUsecase) GetStatus(_ context.Context, deviceID string) (bool, bool, error) {
