@@ -139,6 +139,11 @@ type DeviceService struct {
 
 	mu        sync.Mutex
 	qrTargets map[string]qrTarget
+
+	// embeddedDisconnect disconnects one embedded device without
+	// logout (expiry full stop); injected via SetEmbeddedDisconnect.
+	embeddedDisconnect func(deviceID string) error
+	expirySweepOnce    sync.Once
 }
 
 // NewDeviceService builds the service. devices is GOWA's device usecase
@@ -1237,6 +1242,9 @@ func validateDeviceName(name string) error {
 // remote connection, maps it to the caller's tenant, and enforces
 // plans.max_devices (spec D17/R-T5 — the quota error names the limit).
 func (s *DeviceService) CreateDevice(ctx context.Context, actor *store.SessionUser, deviceID, displayName, connectionID string) (*DeviceInfo, error) {
+	if err := s.assertTenantLiveForConnect(ctx); err != nil {
+		return nil, err
+	}
 	tenantID, err := s.tenantForWrite(ctx)
 	if err != nil {
 		return nil, err
@@ -1542,7 +1550,7 @@ func dedupeKeys(keys ...string) []string {
 // (it needs the request path); QRLink here stays empty for embedded.
 // Without a connectionID the device is resolved server-side (I2).
 func (s *DeviceService) LoginQR(ctx context.Context, actor *store.SessionUser, id, connectionID string) (*LoginQR, error) {
-	if _, err := s.tenantForWrite(ctx); err != nil {
+	if err := s.assertTenantLiveForConnect(ctx); err != nil {
 		return nil, err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)
@@ -1572,7 +1580,7 @@ func (s *DeviceService) LoginQR(ctx context.Context, actor *store.SessionUser, i
 // LoginCode starts a phone-pairing login and returns the pair code.
 // Without a connectionID the device is resolved server-side (I2).
 func (s *DeviceService) LoginCode(ctx context.Context, actor *store.SessionUser, id, connectionID, phone string) (*PairCode, error) {
-	if _, err := s.tenantForWrite(ctx); err != nil {
+	if err := s.assertTenantLiveForConnect(ctx); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(phone) == "" {
@@ -1625,7 +1633,7 @@ func (s *DeviceService) Logout(ctx context.Context, actor *store.SessionUser, id
 // Reconnect asks a logged-in device to reconnect. Without a
 // connectionID the device is resolved server-side (I2).
 func (s *DeviceService) Reconnect(ctx context.Context, actor *store.SessionUser, id, connectionID string) error {
-	if _, err := s.tenantForWrite(ctx); err != nil {
+	if err := s.assertTenantLiveForConnect(ctx); err != nil {
 		return err
 	}
 	target, err := s.resolveTarget(ctx, id, connectionID)

@@ -184,3 +184,31 @@ func TestExpiryMediaDownloadGuard(t *testing.T) {
 	require.NoError(t, tenants.GuardMediaDownload(ctx, "628222@s.whatsapp.net", 10),
 		"other tenant unaffected")
 }
+
+// Expiry disconnects the embedded device (not logout) and blocks
+// reconnect/login while expired; other tenants untouched.
+func TestExpiryDisconnectsEmbeddedDevice(t *testing.T) {
+	env := newScheduleTestEnv(t, "f9disc")
+	var disconnected []string
+	env.devices.SetEmbeddedDisconnect(func(deviceID string) error {
+		disconnected = append(disconnected, deviceID)
+		return nil
+	})
+	// Live tenant: nothing disconnected.
+	require.Equal(t, 0, env.devices.DisconnectExpiredTenantDevices(context.Background()))
+	require.Empty(t, disconnected)
+
+	expireTenantF9(t, env.st, env.tenant.ID)
+	require.Equal(t, 1, env.devices.DisconnectExpiredTenantDevices(context.Background()))
+	require.Equal(t, []string{"dev-f9disc"}, disconnected)
+
+	// Reconnect/login/create refuse while expired.
+	admin := env.adminUser()
+	require.ErrorIs(t, env.devices.Reconnect(env.ctx, admin, "dev-f9disc", ""), service.ErrTenantExpired)
+	_, err := env.devices.LoginQR(env.ctx, admin, "dev-f9disc", "")
+	require.ErrorIs(t, err, service.ErrTenantExpired)
+	_, err = env.devices.CreateDevice(env.ctx, admin, "dev-new", "", "")
+	require.ErrorIs(t, err, service.ErrTenantExpired)
+	// Logout (stopping) still allowed.
+	require.NoError(t, env.devices.Logout(env.ctx, admin, "dev-f9disc", ""))
+}
