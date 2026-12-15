@@ -118,6 +118,13 @@ func TestMediaClosedGroupStatusRevoked(t *testing.T) {
 	thumb, err := env.svc.MediaThumbnail(ctx, env.sessionA(), inboxDevA, inboxChatA1, "m-revoked", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, thumb.Data)
+	// Cross-tenant revoked media: 404, no content (Instinct #213).
+	_, err = env.svc.DownloadMedia(env.ctxB, env.sessionB(), inboxDevA, inboxChatA1, "m-revoked", "")
+	require.ErrorIs(t, err, store.ErrNotFound, "cross-tenant revoked media")
+	_, _, data, err = env.svc.MediaFile(env.ctxB, env.sessionB(), inboxDevA, inboxChatA1, "m-revoked", "")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.Empty(t, data)
+
 	// Unknown revoked id stays 404.
 	_, err = env.svc.DownloadMedia(ctx, env.sessionA(), inboxDevA, inboxChatA1, "m-nope", "")
 	require.ErrorIs(t, err, store.ErrNotFound)

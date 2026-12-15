@@ -151,13 +151,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: compnew2006/Gowa-Lite
-          ref: 9763209e46c197410fd3160515d450889ed44041
+          ref: f2a0f937ff518c24f22578e103c11d2a5f76dc4f
           path: lite-src
 
       - name: Set up Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
+
+      # Instinct #205 caveat: Lite frontend tests gate here (the
+      # pinned Lite checkout is already present; Gowa-Lite itself
+      # has no CI). Full suite, not a subset.
+      - name: Run Lite frontend tests
+        working-directory: lite-src
+        run: |
+          npm ci
+          npm run build
+          npm test
 
       # Rebuilds from lite-src and diffs against the vendored dist/;
       # exits 1 when they differ. Run scripts/rebuild-lite-ui.sh
