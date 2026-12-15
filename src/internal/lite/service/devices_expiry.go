@@ -80,11 +80,16 @@ func (s *DeviceService) DisconnectExpiredTenantDevices(ctx context.Context) int 
 		}
 		for _, mapping := range mappings {
 			if err := s.embeddedDisconnect(mapping.DeviceID); err == nil {
-				disconnected++
 				// Remember for renewal reconnect (migration 019).
 				// Unknown/remote mappings error above and are
-				// never marked.
-				_ = s.store.SetDeviceExpiryDisconnected(ctx, tenant.ID, mapping.DeviceID, true)
+				// never marked. Marker failure is loud and not
+				// counted: next sweep retries disconnect+mark, so
+				// renewal reconnect is never silently lost.
+				if merr := s.store.SetDeviceExpiryDisconnected(ctx, tenant.ID, mapping.DeviceID, true); merr != nil {
+					log.Printf("[expiry] mark expiry-disconnected %s failed (retried next sweep): %v", mapping.DeviceID, merr)
+					continue
+				}
+				disconnected++
 			}
 		}
 	}
@@ -122,7 +127,13 @@ func (s *DeviceService) ReconnectRenewedTenantDevices(ctx context.Context) int {
 		if err := s.devices.ReconnectDevice(ctx, mapping.DeviceID); err != nil {
 			continue
 		}
-		_ = s.store.SetDeviceExpiryDisconnected(ctx, mapping.TenantID, mapping.DeviceID, false)
+		if merr := s.store.SetDeviceExpiryDisconnected(ctx, mapping.TenantID, mapping.DeviceID, false); merr != nil {
+			// Marker retained: next sweep reconnects again
+			// (idempotent at client) and retries the clear —
+			// logged, not silently double-counted.
+			log.Printf("[expiry] clear expiry-disconnected %s failed (retried next sweep): %v", mapping.DeviceID, merr)
+			continue
+		}
 		reconnected++
 	}
 	return reconnected

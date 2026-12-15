@@ -260,3 +260,30 @@ func TestIngestExpiredTenantDropped(t *testing.T) {
 	_, err = env.st.GetCachedMessage(ctx, env.tenantB.ID, "", inboxDevB, inboxChatB1, "w-live")
 	require.NoError(t, err)
 }
+
+// Marker write failures (Instinct #214 caveat) are not silent:
+// disconnect without marker does not count as renewal-tracked;
+// clear failure keeps marker for retry.
+func TestExpiryMarkerFailureHonest(t *testing.T) {
+	env := newScheduleTestEnv(t, "f9mark")
+	env.devices.SetEmbeddedDisconnect(func(string) error { return nil })
+	expireTenantF9(t, env.st, env.tenant.ID)
+	_, err := env.st.ExecForTest(context.Background(),
+		"CREATE TRIGGER fail_mark BEFORE UPDATE ON tenant_devices BEGIN SELECT RAISE(ABORT, 'injected'); END")
+	require.NoError(t, err)
+	require.Equal(t, 0, env.devices.DisconnectExpiredTenantDevices(context.Background()),
+		"unmarked disconnect not counted as tracked")
+	_, err = env.st.ExecForTest(context.Background(), "DROP TRIGGER fail_mark")
+	require.NoError(t, err)
+	require.Equal(t, 1, env.devices.DisconnectExpiredTenantDevices(context.Background()))
+	future := time.Now().Add(24 * time.Hour)
+	require.NoError(t, service.NewTenantService(env.st).ExtendExpiry(context.Background(), env.tenant.ID, &future))
+	_, err = env.st.ExecForTest(context.Background(),
+		"CREATE TRIGGER fail_clear BEFORE UPDATE ON tenant_devices BEGIN SELECT RAISE(ABORT, 'injected'); END")
+	require.NoError(t, err)
+	require.Equal(t, 0, env.devices.ReconnectRenewedTenantDevices(context.Background()),
+		"clear failure not counted; marker retained for retry")
+	_, err = env.st.ExecForTest(context.Background(), "DROP TRIGGER fail_clear")
+	require.NoError(t, err)
+	require.Equal(t, 1, env.devices.ReconnectRenewedTenantDevices(context.Background()))
+}
