@@ -631,3 +631,6 @@ Upstream v10 merged (#64). Scenario testing A/B/C round1 564/602, fixes S1–S9 
 
 ## Unified account menu (2026-12-15, Lite #41 / wasla #198, pin 7ac76e3)
 Username/avatar row is the ONLY account entry point (rail + mobile drawer); theme/change-password/logout live once inside its menu. No standalone logout/theme buttons in rail, drawer, mobile header, or platform-admin header. Language: rail (desktop) / drawer (mobile). Expired screen keeps logout (no shell). Screenshots: ~/workspace/wasla-unify-account-screenshots/.
+
+## 49. Instinct batches 1-4 fixes (2026-12-15)
+- **BRIDGE_STATUS grant filter DONE (this PR):** provider moved from cmd/rest.go seam into `service.NewBridgeStatusProvider` (Lite-owned), filters devices by recipient grant (storage/gateway/JID forms, bare+scoped), omits connections with no granted device (name/status no longer leak), empty grant unrestricted, super-admin idle. rest.go grandfathered seam shrinks (wiring swap + dead code removed), no new GOWA touch. Test `TestBridgeStatusGrantFilter`: restricted sees only granted, unrestricted both, cross-tenant none, super-admin empty. Instinct retest owed. Not production-ready; no deploy/release/real numbers.

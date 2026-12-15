@@ -780,7 +780,9 @@ type ScopedDevice struct {
 	GatewayID string
 	// StorageID is the canonical id (storage JID when logged in, else
 	// the slot alias).
-	StorageID   string
+	StorageID string
+	// JID is the logged-in identity when known (grant may name it).
+	JID         string
 	DisplayName string
 	PhoneNumber string
 	State       string
@@ -802,7 +804,7 @@ func (s *DeviceService) ListScopedDevices(ctx context.Context) ([]ScopedDevice, 
 	for _, d := range embedded {
 		out = append(out, ScopedDevice{
 			Embedded: true, ConnectionID: EmbeddedConnectionID, ConnectionName: EmbeddedConnectionName,
-			StorageID: d.ID, DisplayName: d.ResolvedName, PhoneNumber: d.PhoneNumber, State: d.State,
+			StorageID: d.ID, JID: d.JID, DisplayName: d.ResolvedName, PhoneNumber: d.PhoneNumber, State: d.State,
 		})
 	}
 	remote, connErrs, err := s.listRemoteConnectionDevices(ctx)
@@ -813,7 +815,7 @@ func (s *DeviceService) ListScopedDevices(ctx context.Context) ([]ScopedDevice, 
 		for _, d := range rc.devices {
 			out = append(out, ScopedDevice{
 				Embedded: false, ConnectionID: rc.conn.ID, ConnectionName: rc.conn.Name,
-				GatewayID: d.ID, StorageID: remoteCanonical(d),
+				GatewayID: d.ID, StorageID: remoteCanonical(d), JID: d.JID,
 				DisplayName: firstNonEmpty(d.DisplayName, remoteCanonical(d)),
 				PhoneNumber: d.PhoneNumber, State: d.State,
 				Client: rc.client,
