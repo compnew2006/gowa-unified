@@ -139,14 +139,17 @@ func TestScheduleGuardLegacyAdoption(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, env.backend.Resume(env.ctx, "dev-glegacy", created.ScheduleID))
 
-	env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC())
-	cur, err := env.backend.Get(env.ctx, "dev-glegacy", created.ScheduleID)
-	require.NoError(t, err)
-	require.Equal(t, "paused", cur.Status, "legacy active adopted and held")
-	rows, err := env.st.ListAllScheduleOwnership(ctx)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.False(t, rows[0].UserPaused, "adopted row is guard-held, not user-paused")
+	// The background guard ticker races this setup; poll guard
+	// passes until adoption settles.
+	require.Eventually(t, func() bool {
+		env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC())
+		cur, err := env.backend.Get(env.ctx, "dev-glegacy", created.ScheduleID)
+		if err != nil || cur.Status != "paused" {
+			return false
+		}
+		rows, err := env.st.ListAllScheduleOwnership(ctx)
+		return err == nil && len(rows) == 1 && !rows[0].UserPaused
+	}, 5*time.Second, 50*time.Millisecond, "legacy active adopted and held")
 
 	// Legacy paused: stays paused + user-paused, never released.
 	created2, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-glegacy", "", futureInput("628123456789", "legacy paused"), nil)
@@ -154,7 +157,7 @@ func TestScheduleGuardLegacyAdoption(t *testing.T) {
 	_, err = env.st.ExecForTest(ctx, "UPDATE schedule_ownership SET user_paused = 1, next_run_at = 0 WHERE schedule_id = ?", created2.ScheduleID)
 	require.NoError(t, err)
 	env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC().Add(3*time.Hour))
-	cur, err = env.backend.Get(env.ctx, "dev-glegacy", created2.ScheduleID)
+	cur, err := env.backend.Get(env.ctx, "dev-glegacy", created2.ScheduleID)
 	require.NoError(t, err)
 	require.Equal(t, "paused", cur.Status, "legacy paused never auto-fires")
 }
