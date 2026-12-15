@@ -509,12 +509,12 @@ func (s *LifecycleService) saveAssignmentCAS(ctx context.Context, tenantID strin
 
 // saveAssignmentCASWithRating is saveAssignmentCAS for the
 // rating-atomic transitions (close queues, reopen expires).
-func (s *LifecycleService) saveAssignmentCASWithRating(ctx context.Context, tenantID string, expected store.AssignmentState, assignment *store.ChatAssignment, ev *store.LifecycleEvent, rating *store.CloseRating, expireRatings bool) (*store.ChatAssignment, *store.LifecycleEvent, error) {
-	saved, event, err := s.st.SaveAssignmentEventCASWithRating(ctx, tenantID, expected, assignment, ev, rating, expireRatings)
+func (s *LifecycleService) saveAssignmentCASWithRating(ctx context.Context, tenantID string, expected store.AssignmentState, assignment *store.ChatAssignment, ev *store.LifecycleEvent, rating *store.CloseRating, expireRatings bool) (*store.ChatAssignment, *store.LifecycleEvent, bool, error) {
+	saved, event, queued, err := s.st.SaveAssignmentEventCASWithRating(ctx, tenantID, expected, assignment, ev, rating, expireRatings)
 	if errors.Is(err, store.ErrChatDeleted) {
-		return nil, nil, ErrChatDeleted
+		return nil, nil, false, ErrChatDeleted
 	}
-	return saved, event, err
+	return saved, event, queued, err
 }
 
 // assertChatNotDeleted is the tombstone guard (Lite
@@ -1104,32 +1104,23 @@ func (s *LifecycleService) CloseChat(ctx context.Context, user *store.SessionUse
 		// PR15: Lite queues only when the close-rating setting is
 		// enabled for the device (queueChatCloseRating reads
 		// close_rating_enabled:<pair>).
+		// Rating template always built; enable/block gate is
+		// decided inside the transition tx (GateSettingKey).
 		var rating *store.CloseRating
 		if isIndividualChat(chatJID) {
-			enabled, err := isCloseRatingEnabled(ctx, s.st, tenantID, connID, storageID)
-			if err != nil {
-				return nil, err
-			}
-			if enabled {
-				blocked, err := s.st.IsChatBlocked(ctx, tenantID, connID, storageID, chatJID)
-				if err != nil {
-					return nil, err
-				}
-				if !blocked {
-					ratedID := ratedUserID
-					rating = &store.CloseRating{
-						ConnectionID:   connID,
-						DeviceID:       storageID,
-						ChatJID:        chatJID,
-						RatedUserID:    &ratedID,
-						RatedUserName:  ratedUserName,
-						ClosedByUserID: &actorID,
-						ExpiresAtMs:    now.Add(RatingWindow).UnixMilli(),
-					}
-				}
+			ratedID := ratedUserID
+			rating = &store.CloseRating{
+				ConnectionID:   connID,
+				DeviceID:       storageID,
+				ChatJID:        chatJID,
+				RatedUserID:    &ratedID,
+				RatedUserName:  ratedUserName,
+				ClosedByUserID: &actorID,
+				ExpiresAtMs:    now.Add(RatingWindow).UnixMilli(),
+				GateSettingKey: closeRatingEnabledKey(connID, storageID),
 			}
 		}
-		saved, event, err := s.saveAssignmentCASWithRating(ctx, tenantID, store.StateOf(existing, exists), assignment,
+		saved, event, ratingQueued, err := s.saveAssignmentCASWithRating(ctx, tenantID, store.StateOf(existing, exists), assignment,
 			lifecycleEvent(now, "closed", user, targetID, targetName, reason), rating, false)
 		if errors.Is(err, store.ErrAssignmentConflict) {
 			if attempt == lifecycleCASAttempts-1 {
@@ -1140,7 +1131,7 @@ func (s *LifecycleService) CloseChat(ctx context.Context, user *store.SessionUse
 		if err != nil {
 			return nil, err
 		}
-		queued := rating != nil && event != nil
+		queued := ratingQueued && event != nil
 		s.broadcastLifecycle(tenantID, saved, event)
 		if queued && event != nil {
 			// PR15: send the prompt now (best-effort — a failed send
@@ -1214,7 +1205,7 @@ func (s *LifecycleService) ReopenChat(ctx context.Context, user *store.SessionUs
 			targetID = &actorID
 			targetName = user.User.DisplayName
 		}
-		saved, event, err := s.saveAssignmentCASWithRating(ctx, tenantID, store.StateOf(existing, exists), assignment,
+		saved, event, _, err := s.saveAssignmentCASWithRating(ctx, tenantID, store.StateOf(existing, exists), assignment,
 			lifecycleEvent(now, "reopened", user, targetID, targetName, opts.Note), nil, true)
 		if errors.Is(err, store.ErrAssignmentConflict) {
 			if attempt == lifecycleCASAttempts-1 {

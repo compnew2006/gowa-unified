@@ -190,7 +190,8 @@ func StateOf(a *ChatAssignment, exists bool) AssignmentState {
 // racing a delete cannot resurrect the row. The returned event
 // carries its id.
 func (s *Store) SaveAssignmentEventCAS(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent) (*ChatAssignment, *LifecycleEvent, error) {
-	return s.saveAssignmentEventCAS(ctx, tenantID, expected, a, ev, nil, false)
+	saved, event, _, err := s.saveAssignmentEventCAS(ctx, tenantID, expected, a, ev, nil, false)
+	return saved, event, err
 }
 
 // SaveAssignmentEventCASWithRating is SaveAssignmentEventCAS plus the
@@ -200,12 +201,15 @@ func (s *Store) SaveAssignmentEventCAS(ctx context.Context, tenantID string, exp
 // the chat's live ratings (reopen). A rating write failure rolls
 // the transition back, and a CAS conflict leaves ratings untouched —
 // no closed-without-rating, no ended-rating-on-still-closed.
-func (s *Store) SaveAssignmentEventCASWithRating(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent, rating *CloseRating, expireRatings bool) (*ChatAssignment, *LifecycleEvent, error) {
+// Returns ratingQueued: false when the in-tx gate (setting off /
+// chat blocked) suppressed the queue.
+func (s *Store) SaveAssignmentEventCASWithRating(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent, rating *CloseRating, expireRatings bool) (*ChatAssignment, *LifecycleEvent, bool, error) {
 	return s.saveAssignmentEventCAS(ctx, tenantID, expected, a, ev, rating, expireRatings)
 }
 
-func (s *Store) saveAssignmentEventCAS(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent, rating *CloseRating, expireRatings bool) (*ChatAssignment, *LifecycleEvent, error) {
+func (s *Store) saveAssignmentEventCAS(ctx context.Context, tenantID string, expected AssignmentState, a *ChatAssignment, ev *LifecycleEvent, rating *CloseRating, expireRatings bool) (*ChatAssignment, *LifecycleEvent, bool, error) {
 	var savedEvent *LifecycleEvent
+	ratingQueued := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := getDeletedChat(ctx, tx, tenantID, a.ConnectionID, a.DeviceID, a.ChatJID); err == nil {
 			return ErrChatDeleted
@@ -227,6 +231,29 @@ func (s *Store) saveAssignmentEventCAS(ctx context.Context, tenantID string, exp
 			ev.ID = id
 			savedEvent = ev
 		}
+		// In-tx gate (Instinct #206): enable/block read here, not
+		// pre-transaction, so a toggle/block racing the close is
+		// decided atomically with the transition.
+		if rating != nil && rating.GateSettingKey != "" {
+			var val string
+			err := tx.QueryRowContext(ctx,
+				"SELECT value FROM settings WHERE tenant_id = ? AND key = ?",
+				tenantID, rating.GateSettingKey).Scan(&val)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			var blocked int
+			err = tx.QueryRowContext(ctx, `
+SELECT is_blocked FROM chat_device_states
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
+				tenantID, a.ConnectionID, a.DeviceID, a.ChatJID).Scan(&blocked)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if val != "true" || blocked == 1 {
+				rating = nil
+			}
+		}
 		if expireRatings || rating != nil {
 			if _, err := tx.ExecContext(ctx, `
 UPDATE chat_close_ratings SET status = 'expired'
@@ -241,6 +268,7 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
 				return errors.New("lite store: rating queue needs a lifecycle event")
 			}
 			rating.ClosedEventID = savedEvent.ID
+			ratingQueued = true
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO chat_close_ratings
   (closed_event_id, tenant_id, connection_id, device_id, chat_jid,
@@ -256,13 +284,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, 0)`,
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	saved, err := s.GetChatAssignment(ctx, tenantID, a.ConnectionID, a.DeviceID, a.ChatJID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return saved, savedEvent, nil
+	return saved, savedEvent, ratingQueued, nil
 }
 
 func nullableTime(t *time.Time) any {
@@ -1045,6 +1073,11 @@ type CloseRating struct {
 	ReplyMessageID  *string    `json:"reply_message_id"`
 	Score           *int       `json:"score"`
 	RatedAt         *time.Time `json:"rated_at"`
+	// GateSettingKey, when set, makes the queue decision inside
+	// the transition transaction: the rating queues only if this
+	// setting is "true" and the chat is not blocked, both read in
+	// the same tx (Instinct #206 caveat). Transient, not persisted.
+	GateSettingKey string `json:"-"`
 }
 
 // QueueCloseRating expires any live rating for the chat, then

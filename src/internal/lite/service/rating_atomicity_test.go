@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
@@ -64,4 +65,70 @@ func TestRatingLifecycleAtomicity(t *testing.T) {
 	row, err = env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, closed.Event.ID)
 	require.NoError(t, err)
 	require.Equal(t, "expired", row.Status)
+}
+
+// Concurrency (Instinct #206 caveat): 20 concurrent closes queue
+// exactly one rating; prompt send failure re-queues with backoff
+// and the resume tick delivers (outbox retry, not best-effort loss).
+func TestRatingConcurrentCloseAndPromptRetry(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	ctx := env.ctxA
+	enableCloseRating(t, env)
+	_, err := svc.ClaimChat(ctx, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+
+	attempts := 0
+	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _ string) (string, error) {
+		attempts++
+		if attempts == 1 {
+			return "", context.DeadlineExceeded
+		}
+		return "prompt-1", nil
+	})
+
+	const closers = 20
+	start := make(chan struct{})
+	results := make([]*service.CloseResult, closers)
+	errs := make([]error, closers)
+	var wg sync.WaitGroup
+	for i := range closers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			results[i], errs[i] = svc.CloseChat(ctx, env.adminA, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	queued, transitions := 0, 0
+	var eventID int64
+	for i := range closers {
+		require.NoError(t, errs[i])
+		if results[i].RatingQueued {
+			queued++
+		}
+		if results[i].Event != nil {
+			transitions++
+			eventID = results[i].Event.ID
+		}
+	}
+	require.Equal(t, 1, transitions)
+	require.Equal(t, 1, queued, "exactly one rating queued")
+	require.Equal(t, 1, attempts, "one prompt attempt, failed")
+
+	row, err := env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", row.Status, "failed prompt re-queued")
+	require.Equal(t, 1, row.RetryCount)
+
+	// Make retry due; resume tick delivers.
+	_, err = env.st.ExecForTest(ctx, "UPDATE chat_close_ratings SET next_retry_at = 0 WHERE closed_event_id = ?", eventID)
+	require.NoError(t, err)
+	svc.ResumeQueuedRatings(ctx, env.tenantA.ID)
+	require.Equal(t, 2, attempts)
+	row, err = env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", row.Status, "prompt sent on retry")
 }
