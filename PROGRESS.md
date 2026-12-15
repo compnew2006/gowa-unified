@@ -1323,3 +1323,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - Pin d5029ce -> 7ac76e3, vendored dist rebuilt, all pin spots updated. Screenshots 390/1280 AR/EN dark/light: ~/workspace/wasla-unify-account-screenshots/ (mock API, synthetic user; exactly one menu/one logout each). No rename (name research pending), no release, no deploy, no real numbers.
 
 **Instinct batches1-4 fix 1 BRIDGE_STATUS (2026-12-15):** grant-filtered per recipient in Lite service, connection omitted when no granted device; rest.go seam shrunk. Instinct retest owed.
+
+**Instinct fix 2 schedule execution guard (2026-12-15):** held-paused + release-time grant/expiry re-check, denial cancels; reschedule duplicate-fire closed (old paused on partial failure); migration 018. Residual <=2s race needs GOWA hook (D30 owner decision). Instinct retest owed.

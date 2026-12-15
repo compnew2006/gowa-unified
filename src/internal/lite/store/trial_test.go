@@ -52,7 +52,13 @@ CREATE TABLE users (
   role_id INTEGER
 );
 INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
-VALUES (NULL, 'root', 'Root', 'super_admin', 'hash', 1, 1700000000);`)
+VALUES (NULL, 'root', 'Root', 'super_admin', 'hash', 1, 1700000000);
+CREATE TABLE schedule_ownership (
+  connection_id TEXT NOT NULL DEFAULT '', schedule_id TEXT NOT NULL,
+  device_id TEXT NOT NULL, created_by_user_id INTEGER NOT NULL,
+  created_by_name TEXT NOT NULL DEFAULT '', chat_jid TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, tenant_id TEXT NOT NULL,
+  PRIMARY KEY (connection_id, schedule_id));`)
 	require.NoError(t, err)
 	for v := 1; v <= 15; v++ {
 		_, err = raw.Exec(
@@ -68,7 +74,7 @@ VALUES (NULL, 'root', 'Root', 'super_admin', 'hash', 1, 1700000000);`)
 
 	version, err := st.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 17, version)
+	require.Equal(t, 18, version)
 
 	plan, err := st.GetPlan(ctx, "plan_old")
 	require.NoError(t, err)
