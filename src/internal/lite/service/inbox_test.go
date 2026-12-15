@@ -173,7 +173,9 @@ func (e *inboxEnv) seedChats(t *testing.T) {
 // fakeMedia points at the generated PNG for the seeded image message
 // m3; any other message has no downloadable media.
 func (e *inboxEnv) fakeMedia(deviceID, chatJID, messageID string) (string, string, int64, error) {
-	if deviceID == inboxDevA && chatJID == inboxChatA1 && messageID == "m3" {
+	if deviceID == inboxDevA && ((chatJID == inboxChatA1 && (messageID == "m3" || messageID == "m-revoked")) ||
+		(chatJID == "120363000000000000@g.us" && messageID == "m-group") ||
+		(chatJID == "status@broadcast" && messageID == "m-status")) {
 		return "image/png", e.mediaPNGPath, e.mediaPNGSize, nil
 	}
 	return "", "", 0, fmt.Errorf("no media for message %s", messageID)
