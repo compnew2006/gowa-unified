@@ -37,4 +37,14 @@ func TestDeviceSelectorTenancyContract(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	_, err = misc.ListStatuses(ctx, restricted, []string{grantAcctB})
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+
+	// Mixed selector (cross-tenant + in-tenant ungranted):
+	// deterministic precedence, 404 wins regardless of order
+	// (Instinct #207 caveat).
+	for i := 0; i < 20; i++ {
+		_, err = groups.ListUnifiedGroups(ctx, restricted, []string{grantAcctB, inboxDevB})
+		require.ErrorIs(t, err, store.ErrNotFound, "groups mixed selector")
+		_, err = misc.ListStatuses(ctx, restricted, []string{inboxDevB, grantAcctB})
+		require.ErrorIs(t, err, store.ErrNotFound, "statuses mixed selector")
+	}
 }
