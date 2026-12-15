@@ -141,15 +141,19 @@ func TestScheduleGuardLegacyAdoption(t *testing.T) {
 
 	// The background guard ticker races this setup; poll guard
 	// passes until adoption settles.
-	require.Eventually(t, func() bool {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
 		env.svc.RunScheduleGuardOnce(ctx, time.Now().UTC())
-		cur, err := env.backend.Get(env.ctx, "dev-glegacy", created.ScheduleID)
-		if err != nil || cur.Status != "paused" {
-			return false
+		cur, gerr := env.backend.Get(env.ctx, "dev-glegacy", created.ScheduleID)
+		rows, rerr := env.st.ListAllScheduleOwnership(ctx)
+		if gerr == nil && cur.Status == "paused" && rerr == nil && len(rows) == 1 && !rows[0].UserPaused {
+			break
 		}
-		rows, err := env.st.ListAllScheduleOwnership(ctx)
-		return err == nil && len(rows) == 1 && !rows[0].UserPaused
-	}, 5*time.Second, 50*time.Millisecond, "legacy active adopted and held")
+		if time.Now().After(deadline) {
+			t.Fatalf("legacy active not adopted: backend=%+v gerr=%v rows=%+v rerr=%v", cur, gerr, rows, rerr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 
 	// Legacy paused: stays paused + user-paused, never released.
 	created2, err := env.svc.CreateDeviceSchedule(env.ctx, user, "dev-glegacy", "", futureInput("628123456789", "legacy paused"), nil)
