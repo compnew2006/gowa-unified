@@ -30,6 +30,8 @@ type fakeScheduleBackend struct {
 	// error (transient-backend injection for the fire-guard sweep).
 	cancelErr error
 	getErr    error
+	// pauseErrFor injects a Pause failure for one schedule id.
+	pauseErrFor map[string]error
 }
 
 // setErrors arms (or clears, with nils) the injected Cancel/Get
@@ -142,6 +144,9 @@ func (f *fakeScheduleBackend) Get(_ context.Context, deviceID, id string) (*doma
 func (f *fakeScheduleBackend) Pause(_ context.Context, deviceID, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.pauseErrFor[id]; err != nil {
+		return err
+	}
 	s, ok := f.byDev[deviceID][id]
 	if !ok {
 		return store.ErrNotFound

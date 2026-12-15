@@ -1364,9 +1364,31 @@ func (s *ScheduleService) rescheduleSchedule(ctx context.Context, user *store.Se
 			_ = s.st.SetScheduleGuard(ctx, ownerTenant, t.connectionID, newID, userPaused, next)
 		}
 	}
-	// Pause the old schedule before cancelling: if cancel fails it
-	// stays paused and cannot duplicate-fire alongside the new one.
-	_ = t.backend.Pause(ctx, t.backendDeviceID, scheduleID)
+	// Pause the old schedule before cancelling, and VERIFY it
+	// (Instinct #201 retest): an unverified pause failure followed
+	// by cancel could leave both firing or lose the old schedule.
+	// Already-paused (guard-held/user-paused) counts as paused.
+	// On failure abort: roll back the replacement and ownership,
+	// leaving the old schedule intact.
+	if err := t.backend.Pause(ctx, t.backendDeviceID, scheduleID); err != nil {
+		paused := false
+		if cur, gerr := t.backend.Get(ctx, t.backendDeviceID, scheduleID); gerr == nil && cur != nil && cur.Status == "paused" {
+			paused = true
+		}
+		if !paused {
+			if newID != "" {
+				if rerr := t.backend.Cancel(ctx, t.backendDeviceID, newID); rerr != nil {
+					return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_ROLLBACK_FAILED",
+						Msg: fmt.Sprintf("could not pause the old schedule and could not roll back the new one — cancel it manually (old %s, new %s)", scheduleID, newID)}
+				}
+				if ownerTenant != "" {
+					_ = s.st.TransferScheduleOwnership(ctx, ownerTenant, deviceID, newID, scheduleID, t.connectionID)
+				}
+			}
+			return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_PAUSE_FAILED",
+				Msg: fmt.Sprintf("could not pause the old schedule; reschedule aborted, old schedule intact (old %s, new %s)", scheduleID, newID)}
+		}
+	}
 	if err := t.backend.Cancel(ctx, t.backendDeviceID, scheduleID); err != nil {
 		return domainSend.GenericResponse{}, &GatewayError{Status: 502, Code: "RESCHEDULE_CANCEL_FAILED",
 			Msg: fmt.Sprintf("schedule rescheduled but the old schedule could not be cancelled; it is paused and will not fire — cancel it manually (old %s, new %s)", scheduleID, newID)}
