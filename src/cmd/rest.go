@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatwoot"
@@ -615,6 +616,9 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 	auth := liteservice.NewAuthService(st, tenants)
 	gateways := liteservice.NewGatewayService(st)
 	devices := liteservice.NewDeviceService(st, tenants, svc.Device, gateways)
+	// Expiry full stop (batch2 #157): disconnect (not logout) an
+	// expired tenant's embedded device; pairing survives renewal.
+	devices.SetEmbeddedDisconnect(liteEmbeddedDisconnect)
 	// Boot guard (spec D6, Lite Task 1.4/S7): ADMIN_PASSCODE is a
 	// first-admin bootstrap credential only. Once a super-admin exists
 	// it is dead — it can neither bootstrap nor log anyone in — so a
@@ -840,6 +844,23 @@ func liteEmbeddedDeviceContext(ctx context.Context, deviceID string) (context.Co
 		return nil, err
 	}
 	return whatsapp.ContextWithDevice(ctx, inst), nil
+}
+
+// liteEmbeddedDisconnect disconnects one embedded device's socket
+// without logging out (whatsmeow Disconnect: expected disconnect,
+// no auto-reconnect until an explicit Connect/Reconnect). Unknown
+// device = error, so remote-gateway mappings are skipped by the
+// caller and external gateways stay untouched.
+func liteEmbeddedDisconnect(deviceID string) error {
+	inst, _, err := whatsapp.GetDeviceManager().ResolveDevice(deviceID)
+	if err != nil {
+		return err
+	}
+	if client := inst.GetClient(); client != nil {
+		client.Disconnect()
+	}
+	inst.SetState(domainDevice.DeviceStateDisconnected)
+	return nil
 }
 
 // liteEmbeddedMediaFetcher downloads one message's media on the
