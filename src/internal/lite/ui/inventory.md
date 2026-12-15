@@ -1,6 +1,6 @@
 # Lite endpoint inventory (contract oracle for PR2–PR14)
 
-Vendored UI source: Gowa-Lite @ `a9b2159` (`a9b2159f6650d55dd853c8b5e2ebecaaefcee083`),
+Vendored UI source: Gowa-Lite @ `94ec082` (`94ec0823cfb873a31587abf1a019365395a374da`),
 read-only checkout `~/workspace/Gowa-Lite`. Endpoint scan generated 2026-12-11 by
 scanning `server/routes/*.ts` (Express `router.<method>('<path>', …)`
 registrations + `app.get` health routes) and `src/api/requests/*.ts`
