@@ -2,7 +2,7 @@
 // with an SPA fallback for client-side routes.
 //
 // The frontend is a deliberate vendored build artifact (spec D5): the
-// built output of Lite@ee56edb lives under dist/ and is embedded with
+// built output of Lite@f02ef74 lives under dist/ and is embedded with
 // go:embed. Rebuild it with scripts/rebuild-lite-ui.sh — never edit the
 // vendored files by hand.
 //

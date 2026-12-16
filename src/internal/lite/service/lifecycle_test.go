@@ -787,6 +787,13 @@ func TestChatDeleteLostResponseAndExpiryReconcile(t *testing.T) {
 	require.Equal(t, "confirmed", res.WhatsAppState)
 	require.Equal(t, "deleted", res.LocalState)
 	require.Equal(t, 1, env.chats.deleteCalls) // no blind re-delete
+	// Marker lifecycle: retained after local delete (not cleared
+	// before the reply), still bound to this operation.
+	marker, ok, err := env.st.GetSetting(ctx, env.tenantA.ID,
+		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat1)
+	require.NoError(t, err)
+	require.True(t, ok, "marker must survive local delete")
+	require.Contains(t, marker, "confirmed:op-lost:")
 
 	// Expired marker + tombstone + no new inbound: reconcile,
 	// declare unconfirmed/deleted, zero gateway calls.
