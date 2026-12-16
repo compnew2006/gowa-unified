@@ -960,3 +960,17 @@ Crash-reconcile path keeps the nothing-arrived-since rule.
 Fake-gateway tests: replay after new message (message survives,
 tombstone unchanged, deleteCalls stays 1), local-failed retry
 finishes, concurrent same-key inflight deletes nothing.
+
+### Forward pair-atomic policy (2026-12-16, Instinct #248 note)
+
+Destination-enforce window closed: inbox policy refactored to
+plan (decide transition, no write) + apply. Forward plans BOTH
+ends first (either rejection writes nothing), then applies both
+transitions in one store transaction
+(SaveAssignmentEventsCAS; any tombstone/CAS failure rolls both
+back, bounded re-plan on conflict). SendService builds the pair
+enforcer from its own store/devices/hub in NewSendService (policy
+path never touches the chat usecase) — no GOWA-owned wiring
+change. Single-end enforce/check behavior unchanged. Tests:
+forward rejected either direction leaves the other end closed;
+direct pair-enforce proof; replay/conflict state unchanged.

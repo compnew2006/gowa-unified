@@ -1391,3 +1391,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix: chat-delete local replay + crash-before-save reconcile (Instinct #240).
 - fix: forward TOCTOU re-check, remote MIME part header, alias tests, rating crash test; #244 merge CI flake evidence.
 - fix: chat-delete same-key replay after new message returns stored result, new message survives (Instinct 71016).
+- fix: forward both-ends inbox policy atomic (plan both, one tx) (Instinct #248 note).

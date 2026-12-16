@@ -689,24 +689,29 @@ func TestSendMediaFingerprintBytesAndType(t *testing.T) {
 // policy (no chat reopen/reassign side effects).
 func TestForwardReplaySkipsPolicy(t *testing.T) {
 	env := newSendEnv(t)
-	policyCalls := 0
-	env.svc.SetPolicyEnforcer(func(context.Context, int64, string, string, string) error {
-		policyCalls++
-		return nil
-	})
 	_, err := env.svc.ForwardMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "m1",
 		inboxDevA, inboxChatA2, "", "hello", "", "", "key-fwd")
 	require.NoError(t, err)
-	require.Equal(t, 2, policyCalls) // source + target, fresh claim
+	srcAfter, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA1)
+	require.NoError(t, err)
+	dstAfter, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA2)
+	require.NoError(t, err)
 	_, err = env.svc.ForwardMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "m1",
 		inboxDevA, inboxChatA2, "", "hello", "", "", "key-fwd")
 	require.NoError(t, err) // replay
-	require.Equal(t, 2, policyCalls)
 	_, err = env.svc.ForwardMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "m2",
 		inboxDevA, inboxChatA2, "", "hello", "", "", "key-fwd")
 	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
-	require.Equal(t, 2, policyCalls)
 	require.Equal(t, 1, env.sender.forwardCalls)
+	// Replay/conflict changed no chat state on either end.
+	srcNow, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA1)
+	require.NoError(t, err)
+	dstNow, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA2)
+	require.NoError(t, err)
+	require.Equal(t, srcAfter.Status, srcNow.Status)
+	require.Equal(t, srcAfter.UpdatedAt, srcNow.UpdatedAt)
+	require.Equal(t, dstAfter.Status, dstNow.Status)
+	require.Equal(t, dstAfter.UpdatedAt, dstNow.UpdatedAt)
 }
 
 // Instinct #238: alias/implicit-connection compat — same key via
