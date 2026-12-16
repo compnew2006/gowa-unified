@@ -43,7 +43,7 @@ func RegisterRoleRoutes(r fiber.Router, svc *service.RoleService) {
 	r.Post("/roles", service.RequirePermission("roles", "write"), func(c fiber.Ctx) error {
 		var body roleCreateBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		created, err := svc.CreateRole(c.Context(), service.SessionUserFromLocals(c), service.RoleInput{
 			Name:        strings.TrimSpace(body.Name),
@@ -66,7 +66,7 @@ func RegisterRoleRoutes(r fiber.Router, svc *service.RoleService) {
 		}
 		var body roleUpdateBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		updated, err := svc.UpdateRole(c.Context(), service.SessionUserFromLocals(c), id, service.RolePatch{
 			Name:        body.Name,

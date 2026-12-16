@@ -37,7 +37,7 @@ func RegisterCannedRoutes(r fiber.Router, svc *service.CannedService) {
 	r.Post("/canned-responses", service.RequirePermission("settings", "write"), func(c fiber.Ctx) error {
 		var body cannedBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		title, bodyText := "", ""
 		if body.Title != nil {
@@ -62,7 +62,7 @@ func RegisterCannedRoutes(r fiber.Router, svc *service.CannedService) {
 		}
 		var body cannedBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		updated, err := svc.Update(c.Context(), id, body.Title, body.Body)
 		if err != nil {

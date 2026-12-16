@@ -167,9 +167,17 @@ func (s *GroupService) embeddedCtx(ctx context.Context, target *ResolvedDevice) 
 	return s.deviceCtx(ctx, target.SlotID)
 }
 
+// requireGroupID validates the group JID once, before either
+// backend: embedded and remote reject the same bad input with the
+// same 400 instead of the embedded engine surfacing a raw 500.
 func requireGroupID(groupID string) error {
-	if strings.TrimSpace(groupID) == "" {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
 		return &ValidationError{Msg: "group_id is required"}
+	}
+	jid, err := types.ParseJID(groupID)
+	if err != nil || jid.Server != types.GroupServer || jid.User == "" {
+		return &ValidationError{Msg: "group_id must be a group JID (…@g.us)"}
 	}
 	return nil
 }
@@ -716,7 +724,7 @@ func (s *GroupService) SetGroupName(ctx context.Context, actor *store.SessionUse
 		if err != nil {
 			return err
 		}
-		return s.groups.SetGroupName(devCtx, domainGroup.SetGroupNameRequest{GroupID: groupID, Name: name})
+		return convertGowaError(s.groups.SetGroupName(devCtx, domainGroup.SetGroupNameRequest{GroupID: groupID, Name: name}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/name", nil,
 		map[string]any{"group_id": groupID, "name": name}, nil, target.GatewayID)
@@ -738,7 +746,7 @@ func (s *GroupService) SetGroupTopic(ctx context.Context, actor *store.SessionUs
 		if err != nil {
 			return err
 		}
-		return s.groups.SetGroupTopic(devCtx, domainGroup.SetGroupTopicRequest{GroupID: groupID, Topic: topic})
+		return convertGowaError(s.groups.SetGroupTopic(devCtx, domainGroup.SetGroupTopicRequest{GroupID: groupID, Topic: topic}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/topic", nil,
 		map[string]any{"group_id": groupID, "topic": topic}, nil, target.GatewayID)
@@ -759,7 +767,7 @@ func (s *GroupService) SetGroupLocked(ctx context.Context, actor *store.SessionU
 		if err != nil {
 			return err
 		}
-		return s.groups.SetGroupLocked(devCtx, domainGroup.SetGroupLockedRequest{GroupID: groupID, Locked: locked})
+		return convertGowaError(s.groups.SetGroupLocked(devCtx, domainGroup.SetGroupLockedRequest{GroupID: groupID, Locked: locked}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/locked", nil,
 		map[string]any{"group_id": groupID, "locked": locked}, nil, target.GatewayID)
@@ -780,7 +788,7 @@ func (s *GroupService) SetGroupAnnounce(ctx context.Context, actor *store.Sessio
 		if err != nil {
 			return err
 		}
-		return s.groups.SetGroupAnnounce(devCtx, domainGroup.SetGroupAnnounceRequest{GroupID: groupID, Announce: announce})
+		return convertGowaError(s.groups.SetGroupAnnounce(devCtx, domainGroup.SetGroupAnnounceRequest{GroupID: groupID, Announce: announce}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/announce", nil,
 		map[string]any{"group_id": groupID, "announce": announce}, nil, target.GatewayID)
@@ -807,7 +815,7 @@ func (s *GroupService) SetGroupMemberAddMode(ctx context.Context, actor *store.S
 		if err != nil {
 			return err
 		}
-		return s.groups.SetGroupMemberAddMode(devCtx, domainGroup.SetGroupMemberAddModeRequest{GroupID: groupID, MemberAddMode: mode})
+		return convertGowaError(s.groups.SetGroupMemberAddMode(devCtx, domainGroup.SetGroupMemberAddModeRequest{GroupID: groupID, MemberAddMode: mode}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/member-add-mode", nil,
 		map[string]any{"group_id": groupID, "member_add_mode": mode}, nil, target.GatewayID)
@@ -828,7 +836,7 @@ func (s *GroupService) SetGroupJoinApproval(ctx context.Context, actor *store.Se
 		if err != nil {
 			return err
 		}
-		return s.groups.SetGroupJoinApproval(devCtx, domainGroup.SetGroupJoinApprovalRequest{GroupID: groupID, JoinApproval: &joinApproval})
+		return convertGowaError(s.groups.SetGroupJoinApproval(devCtx, domainGroup.SetGroupJoinApprovalRequest{GroupID: groupID, JoinApproval: &joinApproval}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/join-approval", nil,
 		map[string]any{"group_id": groupID, "join_approval": joinApproval}, nil, target.GatewayID)

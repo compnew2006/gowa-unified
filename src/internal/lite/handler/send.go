@@ -28,7 +28,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			IdempotencyKey string `json:"idempotency_key"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.SendText(c.Context(), userID,
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
@@ -86,7 +86,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			IdempotencyKey      string `json:"idempotency_key"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.SendLink(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
@@ -111,7 +111,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			Emoji string `json:"emoji"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.ReactToMessage(c.Context(), userID,
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
@@ -132,7 +132,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			IdempotencyKey string   `json:"idempotency_key"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.SendPoll(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
@@ -154,7 +154,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			Options []string `json:"options"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.VotePoll(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
@@ -184,7 +184,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			Message string `json:"message"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.EditMessage(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
@@ -209,7 +209,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			IdempotencyKey   string `json:"idempotency_key"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if strings.TrimSpace(body.TargetJID) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -239,7 +239,7 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 			Count int `json:"count"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.RequestHistory(c.Context(), userID,
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.Count)

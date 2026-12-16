@@ -96,7 +96,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 			DisplayName string `json:"display_name"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		created, err := svc.CreateDevice(c.Context(), service.SessionUserFromLocals(c), body.DeviceID, body.DisplayName, requestConnectionID(c))
 		if err != nil {
@@ -138,7 +138,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 			DisplayName string `json:"display_name"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		adopted, already, err := svc.AdoptDevice(c.Context(), service.SessionUserFromLocals(c), requestConnectionID(c), body.DeviceID, body.DisplayName)
 		if err != nil {
@@ -160,7 +160,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 			Alias string `json:"alias"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		deviceID, alias, err := svc.SetAlias(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), body.Alias, requestConnectionID(c))
 		if err != nil {
@@ -207,7 +207,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 			Phone string `json:"phone"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		code, err := svc.LoginCode(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "id"), requestConnectionID(c), body.Phone)
 		if err != nil {

@@ -129,7 +129,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 	admin.Post("/plans", func(c fiber.Ctx) error {
 		var req planRequest
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := req.validateLimits(); err != nil {
 			return writeError(c, err)
@@ -161,7 +161,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 	admin.Put("/plans/:id", func(c fiber.Ctx) error {
 		var req planRequest
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := req.validateLimits(); err != nil {
 			return writeError(c, err)
@@ -207,7 +207,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			DiskQuotaBytes    *int64 `json:"disk_quota_bytes"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		ts, err := plans.GetTrialSettings(c.Context())
 		if err != nil {
@@ -249,7 +249,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			AdminDisplayName string  `json:"admin_display_name"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		expires, err := parseTimePtr(req.ExpiresAt)
 		if err != nil {
@@ -305,7 +305,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			PlanID string `json:"plan_id"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := tenants.AssignPlan(c.Context(), c.Params("id"), req.PlanID); err != nil {
 			return writeError(c, err)
@@ -321,7 +321,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			ExpiresAt *string `json:"expires_at"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		expires, err := parseTimePtr(req.ExpiresAt)
 		if err != nil {
@@ -357,7 +357,7 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 			NewPassword string `json:"new_password"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		userID, err := strconv.ParseInt(c.Params("userId"), 10, 64)
 		if err != nil {

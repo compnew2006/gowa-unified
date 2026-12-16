@@ -302,9 +302,10 @@ func decodeJSON(c fiber.Ctx, dst any) error {
 		return nil
 	}
 	if err := json.Unmarshal(c.Body(), dst); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"code": "VALIDATION_ERROR", "message": "invalid JSON body",
-		})
+		// Return a real error (never write-then-nil): callers halt
+		// via writeError, so a rejected body can never fall through
+		// into a mutation with a zero-value request.
+		return &service.ValidationError{Msg: "invalid JSON body"}
 	}
 	return nil
 }

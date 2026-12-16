@@ -96,7 +96,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 			Enabled       *bool  `json:"enabled"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		enabled := true
 		if body.Enabled != nil {
@@ -124,7 +124,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 			Password string `json:"password"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		probe, err := svc.TestCandidate(c.Context(), service.GatewayConnectionInput{
 			URL: body.URL, Username: body.Username, Password: body.Password,
@@ -145,7 +145,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 			Enabled       *bool   `json:"enabled"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		updated, err := svc.UpdateConnection(c.Context(), c.Params("id"), service.GatewayConnectionPatch{
 			Name: body.Name, URL: body.URL, Username: body.Username,
@@ -176,7 +176,7 @@ func RegisterGatewayRoutes(r fiber.Router, svc *service.GatewayService) {
 			Password *string `json:"password"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		probe, err := svc.TestConnection(c.Context(), c.Params("id"), body.URL, body.Username, body.Password)
 		if err != nil {

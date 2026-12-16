@@ -43,7 +43,7 @@ func registerDailyResetRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		var body service.DailyResetInput
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.UpdateDailyResetSettings(c.Context(),
 			service.SessionUserFromLocals(c), deviceID, requestConnectionID(c), body)

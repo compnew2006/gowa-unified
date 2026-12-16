@@ -3,7 +3,9 @@ package handler_test
 import (
 	"context"
 	"encoding/base64"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -151,8 +153,9 @@ func (f *fakeGroupDeviceUsecase) GetDeviceWebhookConfig(_ context.Context, _ str
 // fakeGroupHandlerUsecase is a compact in-memory group usecase +
 // lister for the handler tests.
 type fakeGroupHandlerUsecase struct {
-	mu     sync.Mutex
-	groups map[string]map[string]*fakeGroupHandlerState
+	mu        sync.Mutex
+	groups    map[string]map[string]*fakeGroupHandlerState
+	mutations int
 }
 
 type fakeGroupHandlerState struct {
@@ -352,18 +355,30 @@ func (f *fakeGroupHandlerUsecase) SetGroupName(ctx context.Context, req domainGr
 }
 
 func (f *fakeGroupHandlerUsecase) SetGroupLocked(_ context.Context, _ domainGroup.SetGroupLockedRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mutations++
 	return nil
 }
 
 func (f *fakeGroupHandlerUsecase) SetGroupAnnounce(_ context.Context, _ domainGroup.SetGroupAnnounceRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mutations++
 	return nil
 }
 
 func (f *fakeGroupHandlerUsecase) SetGroupMemberAddMode(_ context.Context, _ domainGroup.SetGroupMemberAddModeRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mutations++
 	return nil
 }
 
 func (f *fakeGroupHandlerUsecase) SetGroupJoinApproval(_ context.Context, _ domainGroup.SetGroupJoinApprovalRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mutations++
 	return nil
 }
 
@@ -376,6 +391,11 @@ func (f *fakeGroupHandlerUsecase) SetGroupTopic(ctx context.Context, req domainG
 
 // testGroupsApp mounts auth + group routes like registerLiteAPI does.
 func testGroupsApp(st *store.Store) *fiber.App {
+	app, _ := testGroupsAppWithFake(st)
+	return app
+}
+
+func testGroupsAppWithFake(st *store.Store) (*fiber.App, *fakeGroupHandlerUsecase) {
 	auth := service.NewAuthService(st, service.NewTenantService(st))
 	tenants := service.NewTenantService(st)
 	gateways := service.NewGatewayService(st)
@@ -387,7 +407,7 @@ func testGroupsApp(st *store.Store) *fiber.App {
 	handler.RegisterAuthRoutes(api, auth)
 	authed := api.Group("", auth.RequireAuth)
 	handler.RegisterGroupRoutes(authed, groups)
-	return app
+	return app, fake
 }
 
 const groupAlphaHTTPJID = "111111111111-1111111111@g.us"
@@ -705,4 +725,44 @@ func TestGroupEncodedDeviceAndMarkReadHTTP(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, "encoded deviceId list body: %v", body)
 	list, _ := body["results"].([]any)
 	require.Len(t, list, 1)
+}
+
+// Instinct #219 partial: a malformed JSON body must halt the handler
+// with 400 and invoke NO mutation (decodeJSON used to write 400 then
+// return nil, letting the zero-value request proceed).
+func TestGroupSettingsInvalidJSONNoMutation(t *testing.T) {
+	st := openTestStore(t)
+	app, fake := testGroupsAppWithFake(st)
+	mustTenantAdminHTTP(t, st, "Groups JSON Co", "groups-json-admin", nil)
+	token := loginAs(t, app, "groups-json-admin", "password123")
+	admin, err := st.GetUserByUsername(context.Background(), "groups-json-admin")
+	require.NoError(t, err)
+	require.NotNil(t, admin.TenantID)
+	require.NoError(t, st.MapDevice(context.Background(), "dev-a", *admin.TenantID, ""))
+
+	for _, path := range []string{
+		"/api/devices/dev-a/groups/locked",
+		"/api/devices/dev-a/groups/announce",
+		"/api/devices/dev-a/groups/member-add-mode",
+		"/api/devices/dev-a/groups/join-approval",
+	} {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"group_id":`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := app.Test(req)
+		require.NoError(t, err)
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s body: %s", path, raw)
+		require.Contains(t, string(raw), "VALIDATION_ERROR", path)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Zero(t, fake.mutations, "rejected JSON must not reach the usecase")
+
+	// Bad group JID is the same 400 on the embedded path, no mutation.
+	status, body, _ := doReq(t, app, "POST", "/api/devices/dev-a/groups/member-add-mode",
+		map[string]any{"group_id": "111@s.whatsapp.net", "member_add_mode": "admin_add"}, token)
+	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+	require.Zero(t, fake.mutations)
 }
