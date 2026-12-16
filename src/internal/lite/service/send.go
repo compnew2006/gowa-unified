@@ -11,6 +11,7 @@ import (
 	"log"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"runtime/debug"
@@ -466,6 +467,10 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 		actualMIME = sniffedMIME
 	}
 	upload.MIMEType = actualMIME // final gateway MIME, bound below
+	if upload.File.Header == nil {
+		upload.File.Header = make(textproto.MIMEHeader)
+	}
+	upload.File.Header.Set("Content-Type", actualMIME)
 	meta := store.IdempotencyMeta{UserID: userID, DeviceID: target.StorageID, ChatJID: chatJID, ConnectionID: target.ConnectionID, Kind: "media",
 		ContentHash: pollContentHash(upload.Filename, actualMIME, mediaKindFor(actualMIME), upload.Caption, fmt.Sprint(size), fileHash)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
@@ -859,17 +864,28 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 	case store.ClaimConflict:
 		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrIdempotencyConflict)
 	}
-	// Fresh claim accepted: now the policy state changes may run,
-	// on both ends (source exfiltration + target landing).
-	if err := s.enforceSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+	// Fresh claim accepted. TOCTOU guard: re-check both ends
+	// (no state change) immediately before transitions, then
+	// enforce destination FIRST — a destination state change
+	// since the pre-claim check rejects before the source is
+	// reopened/reassigned.
+	if err := s.checkSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
 		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 		return SendResult{}, err
 	}
 	if targetDeviceID != srcDeviceID || targetChatJID != srcChatJID || targetConnectionID != srcConnectionID {
+		if err := s.checkSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
+			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+			return SendResult{}, err
+		}
 		if err := s.enforceSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
 			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 			return SendResult{}, err
 		}
+	}
+	if err := s.enforceSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, err
 	}
 
 	messageIDOut, sendErr := executeSend(func() (string, error) {

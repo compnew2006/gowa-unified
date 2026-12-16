@@ -16,6 +16,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -942,7 +943,15 @@ func (c *GowaClient) PostMultipartMultiForDevice(ctx context.Context, path, fiel
 			}
 		}
 	}
-	fw, err := mw.CreateFormFile(field, file.Filename)
+	// Preserve the final MIME (bound in the idempotency
+	// fingerprint) instead of CreateFormFile's octet-stream.
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition",
+		fmt.Sprintf(`form-data; name=%q; filename=%q`, field, file.Filename))
+	if ct := file.Header.Get("Content-Type"); ct != "" {
+		partHeader.Set("Content-Type", ct)
+	}
+	fw, err := mw.CreatePart(partHeader)
 	if err != nil {
 		return gatewayError(400, "INVALID_UPLOAD", "could not encode the uploaded file")
 	}

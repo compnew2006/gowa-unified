@@ -932,3 +932,17 @@ re-running local deletion when nothing arrived since. Inflight
 marker lease is 2m (final marker 24h); expired inflight =
 crash-before-save: declare unconfirmed, finish locally, zero
 gateway re-delete, marker refreshed unconfirmed. Tests both.
+
+### #244/#245 residuals (2026-12-16)
+
+Forward TOCTOU: post-claim re-check both ends, destination
+enforced before source. Rating reservation crash-before-save
+test (expired inflight + sent idempotency = replay, no duplicate).
+Remote media: multipart part now carries final MIME instead of
+octet-stream; bound: a remote gateway may still re-sniff bytes —
+fingerprint binds the MIME Lite sends, not gateway-internal
+classification. Alias compat tests extended media/poll/link.
+CI evidence: #244 merge commit 46d3f6fb Go job FAILED
+(TestScheduleRescheduleRecreatesText, known schedule flake;
+standalone -count=3 green, same failure seen on #240 head) —
+that merge was NOT green; PR-head checks were green.
