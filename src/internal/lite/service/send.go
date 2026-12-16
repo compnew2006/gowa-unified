@@ -294,7 +294,14 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 		return SendResult{}, err
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text",
+	// System sends (rating prompt) retry under a possibly different
+	// user id (closer vs rated agent): identity must not include
+	// the user or the retry conflicts instead of replaying.
+	metaUserID := userID
+	if !enforcePolicy {
+		metaUserID = 0
+	}
+	meta := store.IdempotencyMeta{UserID: metaUserID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text",
 		ContentHash: pollContentHash(message, replyTo)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
