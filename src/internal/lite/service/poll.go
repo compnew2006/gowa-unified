@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,6 +19,14 @@ import (
 // routes ride the send family rules: tenancy 404 first, then the
 // device grant (nil caller fails closed), then the inbox send policy
 // — a poll is a message in the chat, a vote acts on one.
+
+// pollContentHash binds an idempotency key to the exact poll/vote
+// content first claimed (Instinct #221): same key + different content
+// conflicts instead of replaying another send.
+func pollContentHash(parts ...string) string {
+	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(h[:])
+}
 
 // cleanPollOptions trims options and rejects blanks/duplicates
 // (upstream ValidateSendPoll uniqueness).
@@ -84,30 +95,32 @@ func (s *SendService) sendPoll(ctx context.Context, caller *store.SessionUser, d
 	if caller == nil || caller.User == nil {
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
-	if enforce {
-		if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
-			return SendResult{}, err
-		}
-	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll"}
+	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll",
+		ContentHash: pollContentHash(question, strings.Join(clean, "\x00"), fmt.Sprint(maxAnswer))}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
 		return SendResult{}, err
 	}
 	switch outcome {
 	case store.ClaimReplay:
-		res := SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}
-		if replay.Status == "sent" && replay.MessageID != "" {
-			s.cacheSentText(ctx, tenantID, caller.User.ID, connectionID, deviceID, chatJID, replay.MessageID, question, "")
-		}
-		return res, nil
+		// Replay has no side effects: no dispatch, no policy
+		// re-trigger, no re-cache. Tenancy + grant above still ran.
+		return SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}, nil
 	case store.ClaimInProgress:
 		return SendResult{}, ErrSendInProgress
 	case store.ClaimConflict:
 		return SendResult{}, ErrIdempotencyConflict
 	}
 
+	// Policy runs only for a fresh claim, never on replay
+	// (system polls skip it, SendSystemText parity).
+	if enforce {
+		if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
+			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+			return SendResult{}, err
+		}
+	}
 	messageID, sendErr := executeSend(func() (string, error) {
 		if target.Embedded {
 			sendCtx, err := s.embeddedSendCtx(ctx, target)
@@ -146,13 +159,17 @@ func (s *SendService) sendPoll(ctx context.Context, caller *store.SessionUser, d
 }
 
 // VotePoll votes in a poll message (upstream v10.5
-// POST /message/:id/poll-vote). An empty options list retracts the
-// vote (upstream validation allows it: NotNil + each-required).
-// Blank entries are rejected. A revoked poll message cannot be
-// voted on (reaction parity).
-func (s *SendService) VotePoll(ctx context.Context, caller *store.SessionUser, deviceID, chatJID, connectionID, messageID string, options []string) (SendResult, error) {
-	clean := make([]string, 0, len(options))
-	for _, o := range options {
+// POST /message/:id/poll-vote). Retract happens ONLY on an explicit
+// empty options list; a missing/null options field (nil) is a 400,
+// never a silent retract. Idempotency mirrors SendPoll: key bound to
+// message+options hash, replay dispatches nothing, tenancy+grant
+// still run on replay, policy only on a fresh claim.
+func (s *SendService) VotePoll(ctx context.Context, caller *store.SessionUser, deviceID, chatJID, connectionID, messageID string, options *[]string, idempotencyKey string) (SendResult, error) {
+	if options == nil {
+		return SendResult{}, &ValidationError{Msg: "options is required (send [] to retract)"}
+	}
+	clean := make([]string, 0, len(*options))
+	for _, o := range *options {
 		o = strings.TrimSpace(o)
 		if o == "" {
 			return SendResult{}, &ValidationError{Msg: "poll vote options must not be blank"}
@@ -169,13 +186,29 @@ func (s *SendService) VotePoll(ctx context.Context, caller *store.SessionUser, d
 	if caller == nil || caller.User == nil {
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
-	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
-		return SendResult{}, err
-	}
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot vote in a revoked poll"}
 	}
-	if _, err := executeSend(func() (string, error) {
+	key := normalizeIdempotencyKey(idempotencyKey)
+	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll-vote",
+		ContentHash: pollContentHash(messageID, strings.Join(clean, "\x00"))}
+	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
+	if err != nil {
+		return SendResult{}, err
+	}
+	switch outcome {
+	case store.ClaimReplay:
+		return SendResult{MessageID: messageID, Status: replay.Status, IdempotencyKey: key}, nil
+	case store.ClaimInProgress:
+		return SendResult{}, ErrSendInProgress
+	case store.ClaimConflict:
+		return SendResult{}, ErrIdempotencyConflict
+	}
+	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, err
+	}
+	_, voteErr := executeSend(func() (string, error) {
 		if target.Embedded {
 			sendCtx, err := s.embeddedSendCtx(ctx, target)
 			if err != nil {
@@ -191,8 +224,16 @@ func (s *SendService) VotePoll(ctx context.Context, caller *store.SessionUser, d
 			"/message/"+url.PathEscape(messageID)+"/poll-vote", nil,
 			map[string]any{"phone": chatJID, "options": clean}, &out, target.GatewayID)
 		return "", err
-	}); err != nil {
-		return SendResult{}, err
+	})
+	if isSendOutcomeUnknown(voteErr) {
+		s.completeIdempotency(ctx, tenantID, key, "unknown", nil)
+		return SendResult{MessageID: messageID, Status: "unknown", IdempotencyKey: key}, nil
 	}
-	return SendResult{MessageID: messageID, Status: "ok"}, nil
+	if voteErr != nil {
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, voteErr
+	}
+	s.completeIdempotency(ctx, tenantID, key, "sent",
+		&store.IdempotencyResult{MessageID: messageID, Status: "ok"})
+	return SendResult{MessageID: messageID, Status: "ok", IdempotencyKey: key}, nil
 }

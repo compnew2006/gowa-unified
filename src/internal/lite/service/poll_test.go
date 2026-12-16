@@ -40,12 +40,12 @@ func TestSendPollAndVote(t *testing.T) {
 	require.Equal(t, "أفضل وقت؟", got.Content)
 
 	// Vote, then retract with an empty list.
-	vote, err := env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, []string{" صباحًا "})
+	vote, err := env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, &[]string{" صباحًا "}, "")
 	require.NoError(t, err)
 	require.Equal(t, "ok", vote.Status)
 	require.Equal(t, 1, env.messenger.pollVoteCalls)
 	require.Equal(t, []string{"صباحًا"}, env.messenger.lastPollVote.Options)
-	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, []string{})
+	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, &[]string{}, "")
 	require.NoError(t, err)
 	require.Equal(t, 2, env.messenger.pollVoteCalls)
 	require.Empty(t, env.messenger.lastPollVote.Options)
@@ -74,7 +74,7 @@ func TestSendPollValidationAndTenancy(t *testing.T) {
 	}
 	require.Equal(t, 0, env.sender.pollCalls)
 
-	_, err := env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", "3EB0POLL", []string{" "})
+	_, err := env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", "3EB0POLL", &[]string{" "}, "")
 	require.Error(t, err)
 	require.IsType(t, &service.ValidationError{}, err)
 	require.Equal(t, 0, env.messenger.pollVoteCalls)
@@ -83,14 +83,53 @@ func TestSendPollValidationAndTenancy(t *testing.T) {
 	callerB := env.ienv.sessionB()
 	_, err = env.svc.SendPoll(env.ctxB, callerB, inboxDevA, inboxChatA1, "", "q", []string{"a", "b"}, 1, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = env.svc.VotePoll(env.ctxB, callerB, inboxDevA, inboxChatA1, "", "3EB0POLL", []string{"a"})
+	_, err = env.svc.VotePoll(env.ctxB, callerB, inboxDevA, inboxChatA1, "", "3EB0POLL", &[]string{"a"}, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Nil caller fails closed on the grant, never dispatches.
 	_, err = env.svc.SendPoll(env.ctxA, nil, inboxDevA, inboxChatA1, "", "q", []string{"a", "b"}, 1, "")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
-	_, err = env.svc.VotePoll(env.ctxA, nil, inboxDevA, inboxChatA1, "", "3EB0POLL", []string{"a"})
+	_, err = env.svc.VotePoll(env.ctxA, nil, inboxDevA, inboxChatA1, "", "3EB0POLL", &[]string{"a"}, "")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	require.Equal(t, 0, env.sender.pollCalls)
 	require.Equal(t, 0, env.messenger.pollVoteCalls)
+}
+
+// Instinct #221: missing options never retracts; key bound to content;
+// vote idempotent; replay side-effect free.
+func TestPollVoteRetractAndIdempotency(t *testing.T) {
+	env := newSendEnv(t)
+	caller := env.ienv.sessionA()
+	res, err := env.svc.SendPoll(env.ctxA, caller, inboxDevA, inboxChatA1, "",
+		"q?", []string{"a", "b"}, 1, "poll-key-bind")
+	require.NoError(t, err)
+
+	// Same key, different content -> conflict, no dispatch.
+	_, err = env.svc.SendPoll(env.ctxA, caller, inboxDevA, inboxChatA1, "",
+		"other?", []string{"a", "b"}, 1, "poll-key-bind")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	require.Equal(t, 1, env.sender.pollCalls)
+
+	// Missing options (nil) is validation, never a retract dispatch.
+	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, nil, "")
+	require.IsType(t, &service.ValidationError{}, err)
+	require.Equal(t, 0, env.messenger.pollVoteCalls)
+
+	// Vote with key, replay same key+content: one dispatch.
+	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, &[]string{"a"}, "vote-key-1")
+	require.NoError(t, err)
+	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, &[]string{"a"}, "vote-key-1")
+	require.NoError(t, err)
+	require.Equal(t, 1, env.messenger.pollVoteCalls)
+
+	// Same vote key, different options -> conflict.
+	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, &[]string{"b"}, "vote-key-1")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	require.Equal(t, 1, env.messenger.pollVoteCalls)
+
+	// Explicit empty list retracts.
+	_, err = env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", res.MessageID, &[]string{}, "vote-key-2")
+	require.NoError(t, err)
+	require.Equal(t, 2, env.messenger.pollVoteCalls)
+	require.Empty(t, env.messenger.lastPollVote.Options)
 }

@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ type handlerFakeSender struct {
 	videoCalls int
 	audioCalls int
 	fileCalls  int
+	pollCalls  int
 	nextID     string
 	timeout    bool
 }
@@ -70,6 +72,7 @@ func (f *handlerFakeSender) SendAudio(_ context.Context, _ domainSend.AudioReque
 }
 
 func (f *handlerFakeSender) SendPoll(_ context.Context, _ domainSend.PollRequest) (domainSend.GenericResponse, error) {
+	f.pollCalls++
 	return domainSend.GenericResponse{MessageID: f.nextID, Status: "Message sent"}, nil
 }
 
@@ -403,4 +406,30 @@ func TestSendHistoryEncodedJID(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	results, _ := body["results"].(map[string]any)
 	require.Equal(t, hInboxChatA1, results["chat_jid"])
+}
+
+// Instinct #221 (1)+(2): malformed JSON on poll create/vote halts with
+// 400 and sends nothing; missing options never retracts.
+func TestPollInvalidJSONAndMissingOptionsHTTP(t *testing.T) {
+	_, _, _, sender, app, tokenA, _ := seedSendEnv(t)
+	base := "/api/unified/chats/" + hInboxDevA + "/" + hInboxChatA1
+	for _, path := range []string{base + "/poll", base + "/messages/m1/poll-vote"} {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"question":`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tokenA)
+		resp, err := app.Test(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+	}
+	require.Zero(t, sender.pollCalls, "rejected JSON must send nothing")
+
+	// Missing options field: 400, not a retract.
+	status, body, _ := doReq(t, app, "POST", base+"/messages/m1/poll-vote",
+		map[string]any{}, tokenA)
+	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+	// Explicit empty list retracts: 200.
+	status, body, _ = doReq(t, app, "POST", base+"/messages/m1/poll-vote",
+		map[string]any{"options": []string{}, "idempotency_key": "retract-1"}, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
 }
