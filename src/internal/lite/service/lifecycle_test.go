@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"bytes"
+	"errors"
 	"context"
 	"log"
 	"testing"
@@ -15,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 )
+
+var errHardDelete = errors.New("hard delete failure")
 
 // PR12 (lifecycle) service tests — RED first: LifecycleService,
 // the migration-010 tables and the store methods do not exist yet.
@@ -35,11 +38,13 @@ const (
 type fakeChatUsecase struct {
 	archived          map[string]bool
 	pinned            map[string]bool
+	deleted           map[string]bool
+	deleteErr         error
 	panicNotConnected bool
 }
 
 func newFakeChatUsecase() *fakeChatUsecase {
-	return &fakeChatUsecase{archived: map[string]bool{}, pinned: map[string]bool{}}
+	return &fakeChatUsecase{archived: map[string]bool{}, pinned: map[string]bool{}, deleted: map[string]bool{}}
 }
 
 func (f *fakeChatUsecase) ArchiveChat(_ context.Context, req domainChat.ArchiveChatRequest) (domainChat.ArchiveChatResponse, error) {
@@ -58,6 +63,17 @@ func (f *fakeChatUsecase) PinChat(_ context.Context, req domainChat.PinChatReque
 	}
 	f.pinned[req.ChatJID] = req.Pinned
 	return domainChat.PinChatResponse{Status: "success", ChatJID: req.ChatJID, Pinned: req.Pinned}, nil
+}
+
+func (f *fakeChatUsecase) DeleteChat(_ context.Context, req domainChat.DeleteChatRequest) error {
+	if f.panicNotConnected {
+		panic(pkgError.ErrNotConnected)
+	}
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.deleted[req.ChatJID] = true
+	return nil
 }
 
 type lifeEnv struct {
@@ -426,6 +442,8 @@ func TestChatDeletedTombstone(t *testing.T) {
 	deletedMs, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
 	require.NoError(t, err)
 	require.NotZero(t, deletedMs)
+	// Upstream v10.5: the delete also synced to WhatsApp.
+	require.True(t, env.chats.deleted[lifeChat1])
 
 	// The chat's rows are gone: notes, assignment, events.
 	state, err := svc.GetLifecycle(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
@@ -639,4 +657,30 @@ func TestAnalyticsDG1Wiring(t *testing.T) {
 	require.Equal(t, 1, byID[env.agentA1.User.ID].AssignedNow)
 	require.Equal(t, 0, byID[env.agentA1.User.ID].ClosedToday)
 	require.Equal(t, 0, byID[env.agentA2.User.ID].AssignedNow)
+}
+
+// Upstream v10.5 chat-delete sync: not-connected device still
+// applies the local delete (archive/pin transient rule); a hard
+// gateway error aborts before the tombstone.
+func TestChatDeleteSyncTransientAndHardError(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+
+	env.chats.panicNotConnected = true
+	deletedMs, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "")
+	require.NoError(t, err)
+	require.NotZero(t, deletedMs)
+	env.chats.panicNotConnected = false
+	require.False(t, env.chats.deleted[lifeChat2])
+
+	env.chats.deleteErr = pkgError.ErrNotLoggedIn
+	_, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "")
+	require.NoError(t, err) // not-logged-in = not-synced, local applies
+
+	env.chats.deleteErr = errHardDelete
+	_, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
+	require.ErrorIs(t, err, errHardDelete)
+	// No tombstone was written: writes still work.
+	_, err = svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
 }

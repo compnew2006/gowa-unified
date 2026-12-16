@@ -31,6 +31,9 @@ type DevicePort interface {
 	// transient transport failure returns (false, nil) — the local
 	// write still applies; any other error aborts before it.
 	SyncChatState(ctx context.Context, kind, remotePath, chatJID string, value bool) (bool, error)
+	// SyncChatDelete attempts the upstream v10.5 WhatsApp chat
+	// deletion with the same transient/hard rules as SyncChatState.
+	SyncChatDelete(ctx context.Context, chatJID string) (bool, error)
 }
 
 // chatStatePort picks the transport for a resolved device. This
@@ -54,6 +57,41 @@ type embeddedChatStatePort struct {
 	chats     LiteChatStateUsecase
 	deviceCtx EmbeddedDeviceContext
 	slotID    string
+}
+
+func (p *embeddedChatStatePort) SyncChatDelete(ctx context.Context, chatJID string) (bool, error) {
+	if p.deviceCtx == nil || p.chats == nil {
+		return false, fmt.Errorf("lite service: no embedded chat usecase configured")
+	}
+	devCtx, err := p.deviceCtx(ctx, p.slotID)
+	if err != nil {
+		return false, err
+	}
+	return p.callDelete(devCtx, chatJID)
+}
+
+// callDelete mirrors call()'s not-connected recovery: a device with
+// no live client reports not-synced and the local delete applies.
+func (p *embeddedChatStatePort) callDelete(ctx context.Context, chatJID string) (synced bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if authErr, ok := r.(pkgError.DeviceStateError); ok &&
+				(authErr == pkgError.ErrNotConnected || authErr == pkgError.ErrNotLoggedIn) {
+				synced, err = false, nil
+				return
+			}
+			panic(r)
+		}
+	}()
+	if err := p.chats.DeleteChat(ctx, domainChat.DeleteChatRequest{ChatJID: chatJID}); err != nil {
+		// Upstream returns ErrNotLoggedIn (not panic) when the
+		// device cannot begin a send; same not-synced semantics.
+		if err == pkgError.ErrNotLoggedIn || err == pkgError.ErrNotConnected {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (p *embeddedChatStatePort) SyncChatState(ctx context.Context, kind, _ string, chatJID string, value bool) (bool, error) {
@@ -120,6 +158,22 @@ func (p *remoteChatStatePort) SyncChatState(ctx context.Context, kind, remotePat
 		body["pinned"] = value
 	}
 	err := p.client.FetchForDevice(ctx, http.MethodPost, remotePath, nil, body, &out, p.gatewayID)
+	if err != nil {
+		if isTransientGatewayError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (p *remoteChatStatePort) SyncChatDelete(ctx context.Context, chatJID string) (bool, error) {
+	if p.client == nil {
+		return false, nil
+	}
+	var out any
+	err := p.client.FetchForDevice(ctx, http.MethodPost, "/chat/"+chatJID+"/delete", nil,
+		map[string]any{"chat_jid": chatJID}, &out, p.gatewayID)
 	if err != nil {
 		if isTransientGatewayError(err) {
 			return false, nil

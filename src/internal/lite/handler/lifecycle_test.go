@@ -30,6 +30,7 @@ const (
 type handlerFakeChatUsecase struct {
 	archived map[string]bool
 	pinned   map[string]bool
+	deleted  map[string]bool
 }
 
 func (f *handlerFakeChatUsecase) ArchiveChat(_ context.Context, req domainChat.ArchiveChatRequest) (domainChat.ArchiveChatResponse, error) {
@@ -46,6 +47,14 @@ func (f *handlerFakeChatUsecase) PinChat(_ context.Context, req domainChat.PinCh
 	}
 	f.pinned[req.ChatJID] = req.Pinned
 	return domainChat.PinChatResponse{}, nil
+}
+
+func (f *handlerFakeChatUsecase) DeleteChat(_ context.Context, req domainChat.DeleteChatRequest) error {
+	if f.deleted == nil {
+		f.deleted = map[string]bool{}
+	}
+	f.deleted[req.ChatJID] = true
+	return nil
 }
 
 func testLifecycleApp(t *testing.T, st *store.Store, fake *handlerFakeDevices, chats *handlerFakeChatUsecase) *fiber.App {
