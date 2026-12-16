@@ -2038,7 +2038,10 @@ type DeleteChatResult struct {
 // re-declares unconfirmed WITHOUT a blind WhatsApp re-delete; an
 // expired marker is stale — it never counts as confirmation for a
 // new delete, which syncs fresh and declares its own outcome.
-const chatDeleteMarkerTTL = 15 * time.Minute
+// Retained 24h (aligned with idempotency results) so a lost
+// response can be retried with the same opID and re-declared
+// instead of blindly re-deleting (Instinct #236).
+const chatDeleteMarkerTTL = 24 * time.Hour
 
 func chatDeleteMarkerKey(connectionID, deviceID, chatJID string) string {
 	return "chat_delete_wa_confirmed:" + connectionID + ":" + deviceID + ":" + chatJID
@@ -2148,6 +2151,33 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 		}
 		state, markerOp, valid := parseChatDeleteMarker(value, nowMs0)
 		if !valid {
+			// Expired marker: reconcile before allowing any fresh
+			// WhatsApp delete. If the chat is tombstoned and no
+			// inbound arrived after the tombstone, the previous
+			// delete already completed locally — declare that
+			// (WhatsApp state unconfirmed after expiry) with NO
+			// gateway call, and refresh the marker. New inbound
+			// after the tombstone means the chat is active again:
+			// fresh sync is legitimate.
+			if expState, _, wellFormed := parseChatDeleteMarker(value, 0); wellFormed && expState != "inflight" {
+				if tomb, terr := s.st.GetDeletedChat(ctx, tenantID, connID, storageID, chatJID); terr == nil {
+					lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
+					if lerr != nil {
+						return res, lerr
+					}
+					if lastInbound <= tomb.DeletedAtMs {
+						res.WhatsAppState = "unconfirmed"
+						res.LocalState = "deleted"
+						res.DeletedAtMs = tomb.DeletedAtMs
+						fresh := fmt.Sprintf("unconfirmed:%s:%d", opID,
+							nowMs0+chatDeleteMarkerTTL.Milliseconds())
+						if _, err := s.st.ReplaceSettingCAS(ctx, tenantID, markerKey, value, fresh); err != nil {
+							return res, err
+						}
+						return res, nil
+					}
+				}
+			}
 			// Stale/legacy marker: remove only that exact value.
 			_, _ = s.st.DeleteSettingCAS(ctx, tenantID, markerKey, value)
 			continue
@@ -2191,15 +2221,9 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	}
 	res.DeletedAtMs = deletedMs
 	res.LocalState = "deleted"
-	if res.WhatsAppState == "confirmed" {
-		if value, ok, _ := s.st.GetSetting(ctx, tenantID, markerKey); ok {
-			if _, markerOp, valid := parseChatDeleteMarker(value, time.Now().UTC().UnixMilli()); valid && markerOp == opID {
-				_, _ = s.st.DeleteSettingCAS(ctx, tenantID, markerKey, value)
-			}
-		}
-	}
-	// Unconfirmed marker stays until expiry so an immediate retry
-	// re-declares unconfirmed instead of resending blindly.
+	// Marker RETAINED until expiry (confirmed too): if this
+	// response is lost, the same-opID retry re-declares the
+	// outcome instead of blindly re-deleting on WhatsApp.
 	s.broadcastChatUpdated(tenantID, connID, storageID, chatJID, "deleted")
 	return res, nil
 }

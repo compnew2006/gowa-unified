@@ -1384,3 +1384,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix: media fingerprint bytes+type, forward policy after claim, replay grant re-check (Instinct #234).
 - fix: rating mode-switch duplicate guard (Instinct #237 residual).
 - chore: pin Lite ee56edb (delete Idempotency-Key UI).
+- fix: chat-delete marker retained 24h + expiry reconciliation (Instinct #236); UI key Gowa-Lite #51.

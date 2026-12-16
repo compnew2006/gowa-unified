@@ -879,3 +879,14 @@ still replays via its own key. Test: poll dispatched + save fail
 Gowa-Lite #51 (chat-delete stable Idempotency-Key) vendored;
 pin 1173498 -> ee56edb in all six pin spots, dist rebuilt from
 clean clone at pin, check-lite-pin OK.
+### Chat-delete marker retention + expiry reconciliation (2026-12-16, Instinct #236)
+
+Marker retained 24h including confirmed (was cleared before the
+reply, so a lost response could blindly re-delete). UI sends a
+stable Idempotency-Key kept in sessionStorage until the reply
+(Gowa-Lite PR #51 + pin). Expired marker reconciles: tombstone +
+no inbound after it → declare deleted/unconfirmed with zero
+gateway calls and refresh marker; inbound after tombstone → chat
+active, fresh sync legitimate. Tests: lost-response same-op
+retry, expiry reconcile, expiry+new-inbound fresh sync, concurrent
+holder (existing).
