@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/mediastore"
 )
 
 // Disk-quota reconciliation job (PR23, spec D22/R-S2 + R-S3 secondary
@@ -146,20 +147,31 @@ func (j *DiskQuotaJob) Reconcile(ctx context.Context) int {
 		return 0
 	}
 	pruned := 0
-	for _, f := range files {
-		if _, err := os.Stat(f.Path); err == nil {
-			continue
-		} else if !os.IsNotExist(err) {
-			// Unreadable for another reason (permissions, transient
-			// FS error): keep the row rather than under-counting.
-			log.Printf("[disk-quota] stat %s failed, keeping inventory row: %v", f.Path, err)
-			continue
+	// S3 media storage (Instinct #218 blocker): bucket-resident
+	// files are not on local disk, so os.Stat would treat every
+	// one as missing and delete its inventory record — data loss
+	// in the quota ledger. With remote storage configured, never
+	// prune; usage may overcount files deleted from the bucket
+	// out-of-band (fail-safe side) until bucket-aware
+	// reconciliation exists.
+	if mediastore.Remote != nil {
+		log.Printf("[disk-quota] remote media storage configured: skipping inventory prune (bucket files are not on local disk)")
+	} else {
+		for _, f := range files {
+			if _, err := os.Stat(f.Path); err == nil {
+				continue
+			} else if !os.IsNotExist(err) {
+				// Unreadable for another reason (permissions, transient
+				// FS error): keep the row rather than under-counting.
+				log.Printf("[disk-quota] stat %s failed, keeping inventory row: %v", f.Path, err)
+				continue
+			}
+			if err := j.st.DeleteTenantMedia(ctx, f.TenantID, f.Path); err != nil {
+				log.Printf("[disk-quota] prune %s failed: %v", f.Path, err)
+				continue
+			}
+			pruned++
 		}
-		if err := j.st.DeleteTenantMedia(ctx, f.TenantID, f.Path); err != nil {
-			log.Printf("[disk-quota] prune %s failed: %v", f.Path, err)
-			continue
-		}
-		pruned++
 	}
 
 	rows, err := j.st.ListTenantDiskQuotas(ctx)
