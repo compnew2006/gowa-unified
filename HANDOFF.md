@@ -853,3 +853,14 @@ newsletter subroutes actually answer 404 at runtime. Live tests
 still owed (owner deferred trial): About/group-settings save on a
 paired device, and the "WhatsApp delete unconfirmed" notice in a
 real browser. Not claimed done.
+### Send replay hardening (2026-12-16, Instinct #234 partial)
+
+Media fingerprint: unreadable upload rejected (no name+size weak
+fallback); actual resolved MIME + routing kind bound in the hash.
+Forward: grant re-check both ends before claim; inbox policy
+(reopen/reassign state changes) only after a fresh claim, so
+replay/conflict never changes chat state. Text/media/forward
+replay re-checks device grant before returning the stored result.
+Upgrade note: an old idempotency key recorded without the new
+fingerprint may return 409 instead of the stored result — this
+prevents a resend; clients must handle the 409.
