@@ -1377,3 +1377,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix(rating): deterministic idempotency key per closed event, save-failure retry replays (Instinct #224).
 - fix(delete): marker bound to operation + 15m expiry, stale never confirms, unconfirmed retry no resend (Instinct #229).
 - fix(send): text/media/forward content-bound idempotency, revoked-poll bound documented (Instinct #228 residuals).
+- docs: route-inventory rescan at pin 1173498, no drift; live UI check owed (About/group/delete notice).
