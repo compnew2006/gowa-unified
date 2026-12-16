@@ -242,7 +242,7 @@ func RegisterDeviceRoutes(r fiber.Router, svc *service.DeviceService) {
 			"code": "SUCCESS", "message": "ok",
 			"results": fiber.Map{
 				"device_id": status.DeviceID, "is_connected": status.IsConnected,
-				"is_logged_in": status.IsLoggedIn,
+				"is_logged_in": status.IsLoggedIn, "is_business": status.IsBusiness,
 			},
 		})
 	})

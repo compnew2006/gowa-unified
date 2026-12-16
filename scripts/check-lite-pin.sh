@@ -25,7 +25,7 @@ case "$PIN" in "$SHORT"*) ;; *) echo "check-lite-pin: PINNED_SHORT $SHORT is not
 
 check .github/workflows/lite-ci.yml "ref: $PIN"
 check NOTICE.md "commit \`$PIN\`"
-check readme.md "(currently \`$SHORT\`)"
+check README.md "(currently \`$SHORT\`)"
 check src/internal/lite/ui/embed.go "Lite@$SHORT"
 check src/internal/lite/ui/inventory.md "Gowa-Lite @ \`$SHORT\` (\`$PIN\`)"
 

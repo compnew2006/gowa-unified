@@ -2,6 +2,31 @@
 
 GOWA v10 changes 17 list operations. Check client and SDK compatibility before upgrading the server.
 
+## Account and messaging updates
+
+**GOWA v10.5.0** adds five routes, new fields on two send routes and an account indicator on device status. For mixed deployments, read the flags under `results` in `GET /app/info`. Treat a missing flag as unavailable. The dashboard and n8n node ship separately.
+
+| Task | REST request | Server flag | MCP tool and argument |
+| --- | --- | --- | --- |
+| Change profile About | `POST /user/about` with `about` | `profile_about` | `whatsapp_user` with `action: "set_about"` |
+| Vote or withdraw | `POST /message/{message_id}/poll-vote` with `phone` and `options` | `poll_vote` | `whatsapp_message` with `action: "poll_vote"` |
+| Delete a chat | `POST /chat/{chat_jid}/delete` without a body | `delete_chat` | `whatsapp_chat` with `action: "delete"` |
+| Choose who can add members | `POST /group/member-add-mode` with `group_id` and `member_add_mode` | `group_membership_settings` | `whatsapp_group` with `action: "set_settings"` |
+| Require admin approval | `POST /group/join-approval` with `group_id` and `join_approval` | `group_membership_settings` | `whatsapp_group` with `action: "set_settings"` |
+| Style a text status | `POST /send/message` to `status@broadcast` with `background_color`, `text_color` or `font` | `status_styling` | `whatsapp_send` with `type: "text"` |
+| Customize a link preview | `POST /send/link` with `phone`, `link`, `caption` and custom preview fields | `custom_link_preview` | `whatsapp_send` with `type: "link"` |
+| Check for a Business account | `GET /devices/{device_id}/status` | Read `results.is_business` directly | REST only |
+
+Send the original slot ID in `X-Device-Id` for the seven POST requests. Encode spaces as `%20` and literal plus signs as `%2B`. In n8n version 2, enter the raw ID and let the node encode it. For device status, the URL selects the slot.
+
+- **Polls** use the creation message ID and exact option names from the [poll event](webhook-payload.md#poll-messages). Send `"options":[]` to withdraw. GOWA needs the original message, its option list and the account's encryption secret. For an older group poll created with a phone JID, GOWA checks the current group mode before encrypting a vote. Keep the same group JID and poll ID after a switch to LID addressing.
+- **Chat deletion** removes the conversation for this account across linked devices. After WhatsApp accepts the request, GOWA removes the corresponding local history. Other participants, downloaded files, call logs and scheduled sends are unaffected. To let an MCP OAuth client delete chats, authorize it again and select `whatsapp:delete_chat`. Existing permissions stay unchanged.
+- **Group settings** accept `admin_add` or `all_member_add`. Pass an explicit boolean for `join_approval`. Changing it leaves pending requests alone. Read `member_add_mode` and `is_join_approval_required` from `GET /group/info` after a partial failure.
+- **Status colors** use `#RRGGBB`. For links, any nonempty `preview_title`, `preview_description` or `preview_thumbnail_url` replaces automatic metadata. Omit all three to keep automatic previews.
+- **Business status** is true when a logged-in account has a recognized Business platform or a nonblank business name. False can mean no login or missing metadata. The incoming webhook's `is_business` describes the message sender separately.
+
+See the [SDK method names](sdk/readme.md#account-and-messaging-methods) and [MCP permissions](mcp-oauth.md#permissions-and-devices).
+
 ## What changes for v9 users
 
 **Upgrade to [gowa-ui v1.14.0](https://github.com/aldinokemal/gowa-ui/releases/tag/v1.14.0) or later first.** The server downloads the latest dashboard at runtime. Older dashboards expect an array from `/devices` and read group details from `Name` and `Participants`. On a v10 server they show an empty device picker and unnamed groups. Dashboard v1.14.0 reads both formats.
@@ -57,7 +82,7 @@ For message history, use the same full chat JID on both transports (for example,
 
 All three return every row if you omit `limit` or set it to `0`. Set `limit` to 1 through 100 to request a page. For groups, `search` matches part of a name or JID regardless of case. Keep the device and `search` unchanged across pages. For members and join requests, keep the same `group_id` and device.
 
-The [REST option](https://github.com/aldinokemal/go-whatsapp-web-multidevice/pull/1052) and its MCP equivalent are unreleased. Use `GET /user/my/groups?participants=true` or pass `{"action":"my_groups","participants":true}` to `whatsapp_user`. Each returned group includes a `participants` array without `display_name`. Pagination applies to groups, not members. An empty array means WhatsApp returned no members for that group.
+Starting in v10.4.0, use `GET /user/my/groups?participants=true` or pass `{"action":"my_groups","participants":true}` to `whatsapp_user`. Each returned group includes a `participants` array without `display_name`. Pagination applies to groups, not members. An empty array means WhatsApp returned no members for that group. See the [SDK upgrade guide](sdk/readme.md#joined-groups) if you pass optional arguments by position.
 
 For earlier v10 builds, display names or member pagination, use the group `jid` to request its members. For a group with 26 members, `GET /group/participants?group_id=120363000000000000@g.us` returns all 26. With `limit=25`, the first page contains 25 members and `limit=25&offset=25` returns the last one. The equivalent MCP request for page two uses these arguments.
 
@@ -171,9 +196,9 @@ Every webhook now includes a top-level `timestamp`, including `message`, `messag
 
 ## MCP OAuth permissions
 
-OAuth tokens for `/mcp` carry explicit permissions for `whatsapp:read`, `whatsapp:send`, `whatsapp:manage`, `whatsapp:delete` and `whatsapp:session`. Users first sign in with their `APP_BASIC_AUTH` username and password. Only then does the consent page show the registered devices and let users deselect individual permissions.
+OAuth tokens for `/mcp` carry explicit permissions for `whatsapp:read`, `whatsapp:send`, `whatsapp:manage`, `whatsapp:delete`, `whatsapp:delete_chat` and `whatsapp:session`. Users first sign in with their `APP_BASIC_AUTH` username and password. Only then does the consent page show the registered devices and let users deselect individual permissions.
 
-The page leaves `whatsapp:delete` and `whatsapp:session` unchecked even when the client requests them. Users must select devices individually or explicitly check **All devices**, which starts unchecked. Tools with no permitted actions disappear from `tools/list`. An unauthorized action or device returns a tool error. Basic Auth retains full access.
+The page leaves `whatsapp:delete`, `whatsapp:delete_chat` and `whatsapp:session` unchecked even when the client requests them. Users must select devices individually or explicitly check **All devices**, which starts unchecked. Tools with no permitted actions disappear from `tools/list`. An unauthorized action or device returns a tool error. Basic Auth retains full access.
 
 When GOWA opens the OAuth store, it revokes old grants with the `mcp` scope. Clients such as the Claude connector must authorize again after the upgrade. See [MCP OAuth](mcp-oauth.md#permissions-and-devices).
 
@@ -182,7 +207,8 @@ When GOWA opens the OAuth store, it revokes old grants with the `mcp` scope. Cli
 ## Webhook delivery and device settings
 
 - A device `webhook_url` (`POST /devices` or `PATCH /devices/{device_id}/webhook`) accepts one or more comma-separated `http` or `https` URLs. Other values return `VALIDATION_ERROR`. GOWA sends `webhook_headers` only to device URLs and `WHATSAPP_WEBHOOK_HEADERS` only to global URLs. Responses expose only `webhook_secret_set` and `webhook_headers_set` for credentials. `PATCH` preserves omitted fields unless the URL list changes. When it changes, GOWA clears the old credentials, so resend any you need. To clear a setting, send `"webhook_secret":""` or `"webhook_headers":{}`.
-- GOWA delivers to each URL in parallel. `WHATSAPP_WEBHOOK_MAX_ATTEMPTS`, `WHATSAPP_WEBHOOK_RETRY_DELAY` and `WHATSAPP_WEBHOOK_TIMEOUT` replace the old 30-second cutoff. By default, GOWA makes five attempts, doubles the initial one-second delay between retries and allows ten seconds per attempt. Receivers get `X-Webhook-Request-Id`, `X-Webhook-Attempt`, `X-Webhook-Timestamp` and `X-Webhook-Signature-256` alongside the unchanged `X-Hub-Signature-256`.
+- GOWA delivers to each URL in parallel. `WHATSAPP_WEBHOOK_MAX_ATTEMPTS` and `WHATSAPP_WEBHOOK_TIMEOUT` replace the old 30-second cutoff. The defaults allow five attempts of ten seconds each. Retries use exponential backoff with equal jitter, starting at 0.5–1 second and doubling up to 30–60 seconds. Receivers get `X-Webhook-Request-Id`, `X-Webhook-Attempt`, `X-Webhook-Timestamp` and `X-Webhook-Signature-256` alongside the unchanged `X-Hub-Signature-256`.
+- **v10.4.0** — Remove `--webhook-retry-delay` from startup commands before upgrading. GOWA rejects this flag and ignores the old `WHATSAPP_WEBHOOK_RETRY_DELAY` environment variable.
 - A device proxy (`PUT /devices/{device_id}/proxy`) overrides `WHATSAPP_PROXY`. After a downgrade to v9, the device uses `WHATSAPP_PROXY` again.
 - The `Idempotency-Key` header prevents duplicate sends on REST retries. For scheduled sends, reusing the same key on the same slot returns the original schedule. Wait until the server runs v10 before relying on this header because v9 ignores it.
 

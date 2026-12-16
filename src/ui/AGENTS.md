@@ -44,6 +44,8 @@ usecases. REST and MCP share the `rest` process and device manager.
 - Keep `/statics` public by default. With `APP_STATICS_REQUIRE_AUTH`, apply Basic
   Auth after CORS and before serving files. Keep `results.statics_require_auth`
   in `/app/info` in sync and disable the file shortcut in `pkg/utils/safe_http.go`.
+  Read downloaded media through `mediastore.OpenStatic` or `mediastore.OpenMedia`.
+  Preserve MIME sniffing and attachment handling regardless of object metadata.
 - Chatwoot webhooks are mounted before
   Basic Auth and reject calls when the effective secret is empty, unless
   `CHATWOOT_WEBHOOK_ALLOW_UNSIGNED` is set. A device config's own
@@ -63,6 +65,9 @@ usecases. REST and MCP share the `rest` process and device manager.
   MCP send arguments cover a subset of REST DTOs; validate types and preserve result formats.
 - `whatsapp_chat.list_contacts` and `whatsapp_user.my_contacts_detailed` use
   separate, typed subsets of the user service. Keep blocklist operations REST only.
+- `whatsapp_chat.delete` removes local history as well as the linked chat. Keep
+  it under the separate, opt-in `whatsapp:delete_chat` scope. Use `whatsapp:send` for `whatsapp_message.poll_vote`
+  and `whatsapp:manage` for profile About and group membership settings.
 - Map every new tool action to an OAuth scope in `mcp/scopes.go`;
   `TestEveryToolActionHasAScope` fails for unmapped or stale actions, and an
   unmapped action is denied to OAuth tokens.

@@ -117,6 +117,9 @@ type DeviceStatus struct {
 	DeviceID    string `json:"device_id"`
 	IsConnected bool   `json:"is_connected"`
 	IsLoggedIn  bool   `json:"is_logged_in"`
+	// IsBusiness is upstream v10.5 Business-account detection for the
+	// linked number (false when unknown/not logged in).
+	IsBusiness bool `json:"is_business"`
 }
 
 // qrTarget is where a QR image lives until it expires: the local file
@@ -1669,17 +1672,17 @@ func (s *DeviceService) Status(ctx context.Context, actor *store.SessionUser, id
 		return nil, err
 	}
 	if target.embedded {
-		connected, loggedIn, err := s.devices.GetStatus(ctx, target.slotID)
+		st, err := s.devices.GetStatus(ctx, target.slotID)
 		if err != nil {
 			return nil, s.translateDeviceErr(err)
 		}
-		return &DeviceStatus{DeviceID: canonicalID(target.dev), IsConnected: connected, IsLoggedIn: loggedIn}, nil
+		return &DeviceStatus{DeviceID: canonicalID(target.dev), IsConnected: st.IsConnected, IsLoggedIn: st.IsLoggedIn, IsBusiness: st.IsBusiness}, nil
 	}
 	remote, err := target.remote.client.Status(ctx, target.remote.remoteID)
 	if err != nil {
 		return nil, err
 	}
-	return &DeviceStatus{DeviceID: remote.DeviceID, IsConnected: remote.IsConnected, IsLoggedIn: remote.IsLoggedIn}, nil
+	return &DeviceStatus{DeviceID: remote.DeviceID, IsConnected: remote.IsConnected, IsLoggedIn: remote.IsLoggedIn, IsBusiness: remote.IsBusiness}, nil
 }
 
 // QRImage serves the QR image of the last login started for a device:

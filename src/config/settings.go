@@ -7,7 +7,7 @@ import (
 )
 
 var (
-	AppVersion             = "v0.0.2" // Wasla release version; upstream engine is v10.3.0+
+	AppVersion             = "v0.0.2" // Wasla release version; upstream engine is v10.5.0
 	AppPort                = "3000"
 	AppHost                = "0.0.0.0"
 	AppDebug               = false
@@ -52,6 +52,7 @@ var (
 	PathQrCode    = "statics/qrcode"
 	PathSendItems = "statics/senditems"
 	PathMedia     = "statics/media"
+	MediaStorage  = "local"
 	PathStorages  = "storages"
 	PathUICache   = "storages/ui"
 
@@ -74,7 +75,6 @@ var (
 	WhatsappWebhookIncludeOutgoing    = false                    // Forward messages sent through the API as message events with source "api"
 	WhatsappWebhookDeviceMergeGlobal  = false                    // Per-device webhook adds to the global WHATSAPP_WEBHOOK targets instead of replacing them
 	WhatsappWebhookMaxAttempts        = 5                        // Delivery attempts per webhook URL, including the first
-	WhatsappWebhookRetryDelay         = 1 * time.Second          // Wait before the second attempt; doubles after each failure, capped at one minute
 	WhatsappWebhookTimeout            = 10 * time.Second         // HTTP timeout of one delivery attempt
 	WhatsappWebhookHeaders            map[string]string          // Extra headers sent to the global WHATSAPP_WEBHOOK URLs only
 	WhatsappAutoRejectCall                               = false // Auto-reject incoming calls

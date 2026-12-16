@@ -143,20 +143,20 @@ func (f *handlerFakeDevices) ReconnectDevice(_ context.Context, deviceID string)
 	return nil
 }
 
-func (f *handlerFakeDevices) GetStatus(_ context.Context, deviceID string) (bool, bool, error) {
+func (f *handlerFakeDevices) GetStatus(_ context.Context, deviceID string) (domainApp.StatusResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	d, ok := f.devices[deviceID]
 	if !ok {
-		return false, false, fmt.Errorf("device %s not found", deviceID)
+		return domainApp.StatusResponse{}, fmt.Errorf("device %s not found", deviceID)
 	}
 	switch d.State {
 	case domainDevice.DeviceStateLoggedIn:
-		return true, true, nil
+		return domainApp.StatusResponse{DeviceID: deviceID, IsConnected: true, IsLoggedIn: true}, nil
 	case domainDevice.DeviceStateConnected:
-		return true, false, nil
+		return domainApp.StatusResponse{DeviceID: deviceID, IsConnected: true}, nil
 	default:
-		return false, false, nil
+		return domainApp.StatusResponse{DeviceID: deviceID}, nil
 	}
 }
 

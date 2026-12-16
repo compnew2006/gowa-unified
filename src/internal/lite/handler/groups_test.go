@@ -130,8 +130,8 @@ func (f *fakeGroupDeviceUsecase) ReconnectDevice(_ context.Context, _ string) er
 	return errFakeGroup("not implemented in tests")
 }
 
-func (f *fakeGroupDeviceUsecase) GetStatus(_ context.Context, _ string) (bool, bool, error) {
-	return true, true, nil
+func (f *fakeGroupDeviceUsecase) GetStatus(_ context.Context, _ string) (domainApp.StatusResponse, error) {
+	return domainApp.StatusResponse{IsConnected: true, IsLoggedIn: true}, nil
 }
 
 func (f *fakeGroupDeviceUsecase) SetDeviceWebhook(_ context.Context, _, _ string) error { return nil }
