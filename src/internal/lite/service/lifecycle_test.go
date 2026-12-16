@@ -42,6 +42,8 @@ type fakeChatUsecase struct {
 	deleted           map[string]bool
 	deleteErr         error
 	panicNotConnected bool
+	deleteCalls       int
+	deleteHook        func()
 }
 
 func newFakeChatUsecase() *fakeChatUsecase {
@@ -67,6 +69,10 @@ func (f *fakeChatUsecase) PinChat(_ context.Context, req domainChat.PinChatReque
 }
 
 func (f *fakeChatUsecase) DeleteChat(_ context.Context, req domainChat.DeleteChatRequest) error {
+	f.deleteCalls++
+	if f.deleteHook != nil {
+		f.deleteHook()
+	}
 	if f.panicNotConnected {
 		panic(pkgError.ErrNotConnected)
 	}
@@ -440,7 +446,7 @@ func TestChatDeletedTombstone(t *testing.T) {
 	_, err = svc.CreateNote(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", "will be deleted", false)
 	require.NoError(t, err)
 
-	delRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
+	delRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "")
 	require.NoError(t, err)
 	require.NotZero(t, delRes.DeletedAtMs)
 	require.Equal(t, "deleted", delRes.LocalState)
@@ -463,7 +469,7 @@ func TestChatDeletedTombstone(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrChatDeleted)
 
 	// A second delete re-stamps the tombstone (Lite: re-stamp).
-	delRes2, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
+	delRes2, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "")
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, delRes2.DeletedAtMs, delRes.DeletedAtMs)
 }
@@ -669,7 +675,7 @@ func TestChatDeleteSyncTransientAndHardError(t *testing.T) {
 	svc := env.svc
 
 	env.chats.panicNotConnected = true
-	delRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "")
+	delRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-u1")
 	require.NoError(t, err)
 	require.NotZero(t, delRes.DeletedAtMs)
 	require.Equal(t, "deleted", delRes.LocalState)
@@ -679,11 +685,11 @@ func TestChatDeleteSyncTransientAndHardError(t *testing.T) {
 	require.False(t, env.chats.deleted[lifeChat2])
 
 	env.chats.deleteErr = pkgError.ErrNotLoggedIn
-	_, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "")
+	_, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "", "op-test")
 	require.NoError(t, err) // not-logged-in = not-synced, local applies
 
 	env.chats.deleteErr = errHardDelete
-	hardRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
+	hardRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "")
 	require.ErrorIs(t, err, errHardDelete)
 	require.Equal(t, "not_deleted", hardRes.LocalState)
 	require.Equal(t, "failed", hardRes.WhatsAppState)
@@ -693,13 +699,13 @@ func TestChatDeleteSyncTransientAndHardError(t *testing.T) {
 	require.NoError(t, env.st.SetSetting(context.Background(), env.tenantA.ID,
 		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat3,
 		"confirmed:op-test:"+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)))
-	retryRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "")
+	retryRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "", "op-test")
 	require.NoError(t, err)
 	require.Equal(t, "confirmed", retryRes.WhatsAppState)
 	require.Equal(t, "deleted", retryRes.LocalState)
 	// Unconfirmed marker (lifeChat2): immediate retry re-declares
 	// unconfirmed without resending to WhatsApp (hard error armed).
-	unconfRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "")
+	unconfRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-u1")
 	require.NoError(t, err)
 	require.Equal(t, "unconfirmed", unconfRes.WhatsAppState)
 	require.Equal(t, "deleted", unconfRes.LocalState)
@@ -709,11 +715,57 @@ func TestChatDeleteSyncTransientAndHardError(t *testing.T) {
 	require.NoError(t, env.st.SetSetting(context.Background(), env.tenantA.ID,
 		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat1,
 		"confirmed:op-old:"+strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)))
-	staleRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
+	staleRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "")
 	require.ErrorIs(t, err, errHardDelete)
 	require.Equal(t, "failed", staleRes.WhatsAppState)
 	env.chats.deleteErr = nil
 	// No tombstone was written: writes still work.
 	_, err = svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)
+}
+
+// Instinct #233: opID compared on retry, atomic claim, marker-save
+// failure fails closed.
+func TestChatDeleteClaimOpBinding(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	ctx := context.Background()
+	key2 := "chat_delete_wa_confirmed::" + lifeDevA + ":" + lifeChat2
+
+	// New operation inside the window does NOT inherit the old
+	// unconfirmed state: it syncs fresh (gateway called).
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID, key2,
+		"unconfirmed:op-old:"+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)))
+	env.chats.deleteCalls = 0
+	res, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-new")
+	require.NoError(t, err)
+	require.Equal(t, "confirmed", res.WhatsAppState)
+	require.Equal(t, 1, env.chats.deleteCalls)
+
+	// Concurrent operation holding the claim: second request
+	// deletes nothing, declares unconfirmed/not_deleted.
+	key3 := "chat_delete_wa_confirmed::" + lifeDevA + ":" + lifeChat3
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID, key3,
+		"inflight:op-holder:"+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)))
+	env.chats.deleteCalls = 0
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "", "op-second")
+	require.ErrorIs(t, err, service.ErrChatDeleteInProgress)
+	require.Equal(t, "unconfirmed", res.WhatsAppState)
+	require.Equal(t, "not_deleted", res.LocalState)
+	require.Equal(t, 0, env.chats.deleteCalls)
+
+	// Marker-save failure (marker replaced during WhatsApp sync):
+	// fail closed — declared WhatsApp state, local NOT deleted.
+	env.chats.deleteHook = func() {
+		_ = env.st.SetSetting(ctx, env.tenantA.ID,
+			"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat1,
+			"inflight:op-other:"+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10))
+	}
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-savefail")
+	require.Error(t, err)
+	require.Equal(t, "confirmed", res.WhatsAppState)
+	require.Equal(t, "not_deleted", res.LocalState)
+	env.chats.deleteHook = nil
+	_, err = env.st.GetDeletedChat(ctx, env.tenantA.ID, "", lifeDevA, lifeChat1)
+	require.Error(t, err) // no tombstone written
 }

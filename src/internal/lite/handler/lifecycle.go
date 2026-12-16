@@ -18,6 +18,7 @@
 package handler
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -448,12 +449,18 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 			return writeError(c, err)
 		}
 		res, err := svc.DeleteChat(c.Context(), service.SessionUserFromLocals(c),
-			deviceID, chatJID, requestConnectionID(c))
+			deviceID, chatJID, requestConnectionID(c), c.Get("Idempotency-Key"))
 		results := fiber.Map{
 			"chat_jid":       chatJID,
 			"deleted_at_ms":  res.DeletedAtMs,
 			"local_state":    res.LocalState,
 			"whatsapp_state": res.WhatsAppState,
+		}
+		if errors.Is(err, service.ErrChatDeleteInProgress) {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"code": "CHAT_DELETE_IN_PROGRESS", "message": "chat delete already in progress",
+				"results": results,
+			})
 		}
 		if err != nil {
 			// Declared per-side state even on failure: the client

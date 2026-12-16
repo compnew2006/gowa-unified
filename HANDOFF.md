@@ -806,3 +806,18 @@ Live UI check still owed (needs-live-test, owner deferred trial):
 profile About form, group member-add/join-approval controls, and
 the WhatsApp-delete confirmation notice on a real paired device.
 Not claimed done.
+
+### Chat-delete claim + op binding (2026-12-16, Instinct #233 partial)
+
+Atomic claim before WhatsApp delete (`ClaimSetting` insert-or-nothing,
+marker `inflight:<opID>:<expiry>`), opID compared on retry: same
+opID (client `Idempotency-Key` header) finishes locally/re-declares
+without re-delete; a different opID never inherits the old state —
+finished marker is CAS-replaced and the new operation syncs fresh;
+inflight holder makes concurrent requests return 409
+`CHAT_DELETE_IN_PROGRESS` with declared unconfirmed/not_deleted and
+zero gateway calls. Marker-save failure (CAS replace) fails closed:
+declared WhatsApp state, local not deleted, error returned — never
+ignored. No opID header = new operation every call. Tests:
+new-op-in-window fresh sync, concurrent holder, marker-replaced
+save failure, same-op retry (existing).
