@@ -96,7 +96,11 @@ func (s *SendService) sendPoll(ctx context.Context, caller *store.SessionUser, d
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll",
+	metaUserID := caller.User.ID
+	if !enforce {
+		metaUserID = 0 // system poll: retry user may differ (see sendText)
+	}
+	meta := store.IdempotencyMeta{UserID: metaUserID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll",
 		ContentHash: pollContentHash(question, strings.Join(clean, "\x00"), fmt.Sprint(maxAnswer))}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {

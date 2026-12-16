@@ -821,3 +821,18 @@ declared WhatsApp state, local not deleted, error returned — never
 ignored. No opID header = new operation every call. Tests:
 new-op-in-window fresh sync, concurrent holder, marker-replaced
 save failure, same-op retry (existing).
+### Rating duplicate window bound (2026-12-16, Instinct #232)
+
+Full-cycle fake-gateway test: poll dispatch succeeds, rating-row
+save fails (row re-queued), retry replays the idempotency result —
+one gateway dispatch, same poll id recorded
+(`TestPollRatingSendSaveFailRetryNoDuplicate`). Bound, honestly:
+the guarantee holds while the idempotency result is valid —
+`store.IdempotencyResultTTL` = 24h — which covers the rating
+retry horizon (also 24h); it is not an open-ended guarantee
+beyond that window.
+The full-cycle test found a real bug: system-send idempotency
+identity included the user id, but a rating retry runs under a
+different user (closer vs rated agent) — the retry conflicted
+instead of replaying and fell back to a duplicate text prompt.
+Fixed: system text/poll claims use user_id 0 identity.

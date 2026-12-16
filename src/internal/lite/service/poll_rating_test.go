@@ -2,13 +2,17 @@ package service_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"testing"
 	"time"
 
+	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
 	"github.com/stretchr/testify/require"
 )
 
@@ -187,3 +191,72 @@ func TestPollRatingDeterministicIdempotencyKey(t *testing.T) {
 	require.NotEqual(t, keys[0], keys[1])
 }
 
+// Instinct #232 full cycle: rating poll dispatch succeeds, the
+// rating-row save then fails (row re-queued), retry must replay the
+// idempotency result — gateway dispatch count stays 1, same poll id
+// recorded. Bound: idempotency result TTL is 24h
+// (store.IdempotencyResultTTL); the rating retry horizon is also
+// 24h, so the guarantee covers the whole retry window, not beyond.
+func TestPollRatingSendSaveFailRetryNoDuplicate(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	enablePollRating(t, env, 0)
+	seedInbound(t, env, lifeChat1, time.Now().Add(-time.Hour))
+
+	sender := &fakeSender{}
+	tenants := service.NewTenantService(env.st)
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := chatstorage.NewStorageRepository(db)
+	require.NoError(t, repo.InitializeSchema())
+	now := time.Now().UTC()
+	require.NoError(t, repo.StoreChat(&domainChatStorage.Chat{
+		DeviceID: lifeDevA, JID: lifeChat1, Name: "Alice",
+		LastMessageTime: now, CreatedAt: now, UpdatedAt: now,
+	}))
+	inbox := service.NewInboxService(env.st, tenants, env.devices, env.gateways, repo, nil, nil)
+	sendSvc := service.NewSendService(env.st, tenants, env.devices, env.gateways, inbox,
+		sender, &fakeMessenger{}, &fakeChatter{}, nil,
+		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil })
+
+	sabotage := true
+	svc.SetRatingPollSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string, key string) (string, error) {
+		tctx := service.WithTenant(ctx, tenantID, false)
+		res, err := sendSvc.SendSystemPoll(tctx, userID, deviceID, chatJID, connectionID, question, options, key)
+		if err != nil {
+			return "", err
+		}
+		if sabotage {
+			sabotage = false
+			// Simulate the result-save failure window: the claimed
+			// row leaves 'sending' before MarkRatingPromptSent, so
+			// the mark no-ops and the row is queued for retry.
+			eventID, perr := strconv.ParseInt(key[len("close-rating-poll:"):], 10, 64)
+			require.NoError(t, perr)
+			outcome, ferr := env.st.FailRatingPrompt(ctx, tenantID, eventID,
+				time.Now().Add(-2*time.Hour).UnixMilli())
+			require.NoError(t, ferr)
+			require.Equal(t, "retried", outcome)
+		}
+		return res.MessageID, nil
+	})
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
+		return "wamid.text", nil
+	})
+
+	eventID := closeChat(t, env, lifeChat1)
+	require.Equal(t, 1, sender.pollCalls)
+	row, err := env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", row.Status) // save failed, retry owed
+
+	svc.ResumeQueuedRatings(context.Background(), env.tenantA.ID)
+	require.Equal(t, 1, sender.pollCalls) // replay, no second poll
+	row, err = env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", row.Status)
+	require.NotNil(t, row.PromptMessageID)
+	require.Equal(t, "3EB0POLL", *row.PromptMessageID)
+}
