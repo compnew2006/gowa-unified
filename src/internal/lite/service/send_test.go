@@ -721,3 +721,34 @@ func TestSendAliasReplayCompat(t *testing.T) {
 	text, _, _ := env.sender.calls()
 	require.Equal(t, 1, text)
 }
+
+// Instinct #244 residual: alias compat on media/poll/link too.
+func TestSendAliasReplayMediaPollLink(t *testing.T) {
+	env := newSendEnv(t)
+	caller := env.ienv.sessionA()
+	up := service.MediaUpload{
+		File:     realFileHeader(t, "a.png", "image/png", sizedBytes(10, 3)),
+		Filename: "a.png", MIMEType: "image/png",
+	}
+	r1, err := env.svc.SendMedia(env.ctxA, env.userA.ID, "main-a", inboxChatA1, "", up, "key-alias-m")
+	require.NoError(t, err)
+	r2, err := env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", up, "key-alias-m")
+	require.NoError(t, err)
+	require.Equal(t, r1.MessageID, r2.MessageID)
+	_, media, _ := env.sender.calls()
+	require.Equal(t, 1, media)
+
+	p1, err := env.svc.SendPoll(env.ctxA, caller, "main-a", inboxChatA1, "", "q?", []string{"a", "b"}, 1, "key-alias-p")
+	require.NoError(t, err)
+	p2, err := env.svc.SendPoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", "q?", []string{"a", "b"}, 1, "key-alias-p")
+	require.NoError(t, err)
+	require.Equal(t, p1.MessageID, p2.MessageID)
+	require.Equal(t, 1, env.sender.pollCalls)
+
+	l1, err := env.svc.SendLink(env.ctxA, caller, "main-a", inboxChatA1, "", "https://example.com", "cap", service.LinkPreview{}, "key-alias-l")
+	require.NoError(t, err)
+	l2, err := env.svc.SendLink(env.ctxA, caller, inboxDevA, inboxChatA1, "", "https://example.com", "cap", service.LinkPreview{}, "key-alias-l")
+	require.NoError(t, err)
+	require.Equal(t, l1.MessageID, l2.MessageID)
+	require.Equal(t, 1, env.sender.linkCalls)
+}

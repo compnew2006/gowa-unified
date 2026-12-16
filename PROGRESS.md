@@ -1389,3 +1389,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix: rating atomic reservation both modes + 24h crossing (Instinct #241).
 - chore: pin Lite f02ef74; marker-retention assertion (Instinct #242).
 - fix: chat-delete local replay + crash-before-save reconcile (Instinct #240).
+- fix: forward TOCTOU re-check, remote MIME part header, alias tests, rating crash test; #244 merge CI flake evidence.
