@@ -19,6 +19,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/mediastore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
@@ -151,9 +152,6 @@ func loadWebhookDeliveryConfig(cmd *cobra.Command) error {
 		}
 		config.WhatsappWebhookMaxAttempts = n
 	}
-	if err := loadDuration(cmd, "whatsapp_webhook_retry_delay", "webhook-retry-delay", &config.WhatsappWebhookRetryDelay); err != nil {
-		return err
-	}
 	if err := loadDuration(cmd, "whatsapp_webhook_timeout", "webhook-timeout", &config.WhatsappWebhookTimeout); err != nil {
 		return err
 	}
@@ -162,9 +160,6 @@ func loadWebhookDeliveryConfig(cmd *cobra.Command) error {
 	}
 	// Bounded so one event cannot hold a delivery for hours: at most 20 attempts
 	// of 2m each plus capped waits.
-	if config.WhatsappWebhookRetryDelay < 0 || config.WhatsappWebhookRetryDelay > time.Minute {
-		return fmt.Errorf("webhook retry delay must be between 0 and 1m, got %s", config.WhatsappWebhookRetryDelay)
-	}
 	if config.WhatsappWebhookTimeout <= 0 || config.WhatsappWebhookTimeout > 2*time.Minute {
 		return fmt.Errorf("webhook timeout must be greater than zero and at most 2m, got %s", config.WhatsappWebhookTimeout)
 	}
@@ -203,6 +198,36 @@ func loadDeviceName(cmd *cobra.Command, name string) {
 	}
 	config.AppOs = name
 	config.DeviceName = name
+}
+
+func loadMediaStorage() error {
+	switch strings.ToLower(strings.TrimSpace(config.MediaStorage)) {
+	case "local":
+		mediastore.Remote = nil
+		return nil
+	case "s3":
+		var pathStyle bool
+		var err error
+		if raw := viper.GetString("s3_force_path_style"); raw != "" {
+			pathStyle, err = strconv.ParseBool(strings.TrimSpace(raw))
+			if err != nil {
+				return fmt.Errorf("S3_FORCE_PATH_STYLE must be true or false")
+			}
+		}
+		mediastore.Remote, err = mediastore.NewS3(mediastore.S3Config{
+			Bucket:          viper.GetString("s3_bucket"),
+			Region:          viper.GetString("s3_region"),
+			Endpoint:        viper.GetString("s3_endpoint"),
+			Prefix:          viper.GetString("s3_prefix"),
+			AccessKeyID:     viper.GetString("s3_access_key_id"),
+			SecretAccessKey: viper.GetString("s3_secret_access_key"),
+			SessionToken:    viper.GetString("s3_session_token"),
+			ForcePathStyle:  pathStyle,
+		})
+		return err
+	default:
+		return fmt.Errorf("MEDIA_STORAGE or --media-storage must be local or s3")
+	}
 }
 
 // initEnvConfig applies env and .env values only when Cobra did not set the flag.
@@ -272,6 +297,10 @@ func initEnvConfig() {
 	envString("db-uri", "db_uri", &config.DBURI)
 	envString("db-keys-uri", "db_keys_uri", &config.DBKeysURI)
 	envString("chat-storage-uri", "chat_storage_uri", &config.ChatStorageURI)
+	envString("media-storage", "media_storage", &config.MediaStorage)
+	if err := loadMediaStorage(); err != nil {
+		logrus.Fatal(err)
+	}
 
 	envString("autoreply", "whatsapp_auto_reply", &config.WhatsappAutoReplyMessage)
 	envBool("auto-mark-read", "whatsapp_auto_mark_read", &config.WhatsappAutoMarkRead)
@@ -397,6 +426,8 @@ func initFlags() {
 		&config.AppStaticsRequireAuth, "statics-require-auth", config.AppStaticsRequireAuth,
 		"require the API's Basic Auth credentials for QR codes and files under /statics",
 	)
+	rootCmd.PersistentFlags().StringVar(&config.MediaStorage, "media-storage", config.MediaStorage,
+		"storage for downloaded media (local or s3)")
 	rootCmd.PersistentFlags().StringVarP(
 		&config.AppBasePath,
 		"base-path", "",
@@ -545,12 +576,6 @@ func initFlags() {
 		"webhook-max-attempts", "",
 		config.WhatsappWebhookMaxAttempts,
 		`delivery attempts per webhook URL, the first included (1-20) --webhook-max-attempts <int> | example: --webhook-max-attempts=8`,
-	)
-	rootCmd.PersistentFlags().DurationVarP(
-		&config.WhatsappWebhookRetryDelay,
-		"webhook-retry-delay", "",
-		config.WhatsappWebhookRetryDelay,
-		`wait before the first webhook retry; doubles after each failure, capped at 1m --webhook-retry-delay <duration> | example: --webhook-retry-delay=5s`,
 	)
 	rootCmd.PersistentFlags().DurationVarP(
 		&config.WhatsappWebhookTimeout,

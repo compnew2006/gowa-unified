@@ -1357,3 +1357,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Rating tx gate + concurrency/retry tests (2026-12-15).** Instinct retest owed.
 
 **Frontend CI gate + pin f2a0f93 + revoked cross-tenant (2026-12-15).** Instinct retest owed.
+
+**Upstream v10.4–v10.5 merge + Lite feature analysis (2026-12-16, owner order):** 11 upstream commits b19cf40→23b6267; conflicts settings/go.mod/whatsapp.go storage seam/README rename resolved preserving Lite seams (HANDOFF §50). Lite gaps queued as separate PRs: poll create+vote, chat-delete sync, profile About, group member-add/join-approval, send preview/status-style fields, is_business surfacing. S3/Chatwoot/webhook-jitter document-only with reasons. No deploy/release/rename/real numbers.

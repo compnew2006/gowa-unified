@@ -652,3 +652,23 @@ Username/avatar row is the ONLY account entry point (rail + mobile drawer); them
 - **Rating tx gate+retry DONE (this PR, #206 caveats):** enable/block read inside transition tx (GateSettingKey), queued result from tx; concurrency test exactly-one rating; prompt outbox retry proven fail->resume->pending. Instinct retest owed.
 - **Frontend CI + pin f2a0f93 + #213 caveats DONE (this PR):** Lite PR #43 private-mode draft notice + expired formatDay; frontend CI job runs full Lite test suite (npm ci+npm test) at pinned commit; cross-tenant revoked-media 404 test; remote revoked-media gateway-bound residual in readme+HANDOFF. Instinct retest owed.
 - **Expiry marker errors DONE (this PR, #214 caveat):** mark/clear failures logged, not counted, retried next sweep. Instinct retest owed.
+
+## 50. Upstream merge v10.4–v10.5 + Lite feature analysis (2026-12-16, owner order)
+- **Order:** owner 2026-12-16 ~14:20 EET: "get the commits from the main repo and merge it here and make analyze to add the new features in out project". D31 upstream merge + Lite gaps as separate PRs. No deploy/release/rename/real numbers.
+- **Upstream:** 11 commits `b19cf40` (v10.3.0, PR #180) → `23b6267`: v10.4.0 (S3 media storage #1061, webhook equal-jitter retries #1060 BREAKING, whatsmeow/deps, photo-as-document one-download recovery #1059), v10.5.0 messaging/account controls (#1063), Chatwoot inbox auto-create (#1064), document filename spaces/accents (#1065), `readme.md`→`README.md` rename. 139 files +4732/−897. `src/cmd/rest.go` NOT touched upstream; `src/internal/lite/*` untouched by the merge.
+- **Conflicts (4):** settings.go (`AppVersion` stays Wasla `v0.0.2`, comment engine v10.5.0); go.mod (upstream whatsmeow + x/exp taken, `golang.org/x/crypto` stays direct — Lite bcrypt imports it); `src/pkg/utils/whatsapp.go` storage seam — Lite PR23 guard/record (`extractMedia`) now wraps upstream S3-aware `storeDownloadedMedia`, guard before bytes, record actual `FileSize` after store, local or bucket; README.md — Wasla readme content kept under upstream's canonical `README.md` name (lowercase `readme.md` deleted), v10.4–v10.5 notes added, functional references fixed (`release.yml`, `scripts/check-lite-pin.sh`); historical HANDOFF/PROGRESS mentions of `readme.md` are ledger history, unchanged.
+- **Feature analysis [مؤكد — checked in Lite code 2026-12-16]:**
+  | Upstream feature | Lite before merge | Verdict |
+  |---|---|---|
+  | Poll vote `POST /message/:id/poll-vote` | No poll create or vote anywhere in Lite API/UI (`grep poll` = scheduler comment only) | GAP → Lite PR: poll create + vote |
+  | Chat deletion `POST /chat/:jid/delete` | `POST /api/unified/chats/:deviceId/:jid/delete` exists but Lite-side only (tombstone, no gateway call; archive/pin DO sync) | GAP (weaker) → Lite PR: sync delete to WhatsApp like archive/pin |
+  | Profile About `POST /user/about` | Pushname + avatar exist (`/devices/:deviceId/user/pushname|avatar`), no About | GAP → Lite PR |
+  | Group member-add-mode / join-approval | Group settings exist (name/topic/photo/announce/locked/participants/requests), these two missing | GAP → Lite PR |
+  | Custom link previews (send fields) | Lite send text = message+reply only | GAP → Lite PR: optional preview fields pass-through |
+  | Status styles (background/text color, font, allow_reshare) | No status posting in Lite (statuses read-only `GET /misc/statuses`, status chats excluded from inbox) | GAP → same send-fields PR (fields validated/passed; status posting UI is a separate product decision, not invented here) |
+  | Business account detection (`is_business`) | Not surfaced in Lite device/account payloads (business-profile lookup exists separately) | GAP → Lite PR: surface flag |
+  | S3 media storage | Local only; PR23 quota guard on download path | Document + seam preserved (above); no Lite UI (operator env) |
+  | Chatwoot inbox auto-create | GOWA surface off by default with Lite (F-1) | Document-only (operator opt-in surface) |
+  | Webhook equal jitter (breaking) | Lite receiver never read removed var | Document breaking note in README |
+  | Photo-as-document recovery, filename fix, poll-data consistency/cleanup | Engine-internal | No Lite work; arrives with merge |
+- Every Lite PR: gate-table entry (default-deny), RBAC permission, device grant (tenancy 404 → grant 403), cross-tenant 404 test, contract test. UI only where a user control is genuinely needed.

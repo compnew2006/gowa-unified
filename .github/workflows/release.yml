@@ -142,7 +142,7 @@ jobs:
                 - zip
               name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}"
               files:
-                - readme.md
+                - README.md
                 - NOTICE.md
                 - LICENCE.txt
                 - src: src/internal/lite/ui/LICENSE-GOWA-LITE
@@ -224,7 +224,7 @@ jobs:
                 - zip
               name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
               files:
-                - readme.md
+                - README.md
                 - NOTICE.md
                 - LICENCE.txt
                 - src: src/internal/lite/ui/LICENSE-GOWA-LITE

@@ -677,6 +677,41 @@ where noted:
   mentions on webhooks (`group_mentions`), and optional participants
   in joined-group lists. The Lite dashboard and `/api` do not use these
   routes; Lite data stays in its own SQLite store.
+- Upstream v10.4–v10.5 (merged 2026-12-16, upstream `23b6267`):
+  - **Breaking:** `--webhook-retry-delay` is removed and
+    `WHATSAPP_WEBHOOK_RETRY_DELAY` is ignored — webhook retries now use
+    equal jitter (0.5–1s, doubling to 30–60s). Delete the variable from
+    existing `.env` files; `WHATSAPP_WEBHOOK_MAX_ATTEMPTS` and
+    `WHATSAPP_WEBHOOK_TIMEOUT` still apply. Lite's own webhook receiver
+    never read the removed variable.
+  - Optional S3-compatible storage for **downloaded** media
+    (`MEDIA_STORAGE=s3` plus `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`,
+    `S3_FORCE_PATH_STYLE`, `S3_PREFIX`, `S3_ACCESS_KEY_ID`,
+    `S3_SECRET_ACCESS_KEY`, `S3_SESSION_TOKEN`; see
+    [docs/media-storage.md](./docs/media-storage.md)). Default stays
+    `local`. With Lite, the per-tenant storage-quota guard still runs
+    before the download and stored bytes are recorded in the tenant
+    media inventory whether they land on local disk or in the bucket,
+    so S3 does not bypass tenant storage limits; it only moves where
+    the bytes live. Media is still served through Lite's
+    session-gated `/api/unified/media/*` in the dashboard.
+  - Chatwoot per-device inbox auto-create (`auto_create` without
+    `inbox_id`, needs `CHATWOOT_WEBHOOK_URL` + an administrator token)
+    is an operator/GOWA-surface feature: with Lite on, the GOWA surface
+    (including Chatwoot config routes) is off by default, so this is
+    reachable only under `LITE_GOWA_SURFACE=operator`. No Lite
+    dashboard surface is added for it.
+  - New GOWA messaging/account controls — poll votes
+    (`POST /message/:id/poll-vote`), chat deletion
+    (`POST /chat/:jid/delete`), profile About (`POST /user/about`),
+    group member-add mode and join approval
+    (`POST /group/member-add-mode`, `POST /group/join-approval`),
+    custom link previews and status styles on sends, and Business
+    account detection (`is_business` on device status) — are exposed
+    in the Lite dashboard/API under Lite tenancy, RBAC and
+    device-grant rules (see HANDOFF §50 for the per-feature map).
+    Photos sent as documents now recover in one download, and
+    document filenames from URLs keep spaces and accents.
 
 ## Data and backups
 

@@ -630,6 +630,7 @@ type GowaDeviceStatus struct {
 	DeviceID    string `json:"device_id"`
 	IsConnected bool   `json:"is_connected"`
 	IsLoggedIn  bool   `json:"is_logged_in"`
+	IsBusiness  bool   `json:"is_business"`
 }
 
 // ProbeResult mirrors Lite's probeGowa result.
