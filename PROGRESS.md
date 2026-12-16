@@ -1386,3 +1386,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - chore: pin Lite ee56edb (delete Idempotency-Key UI).
 - fix: chat-delete marker retained 24h + expiry reconciliation (Instinct #236); UI key Gowa-Lite #51.
 - fix: forward policy check split, final MIME binding, alias replay compat (Instinct #238).
+- fix: rating atomic reservation both modes + 24h crossing (Instinct #241).

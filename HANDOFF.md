@@ -908,3 +908,13 @@ identity normalized to storage device/connection, so alias or
 implicit-connection replay replays instead of conflicting (test).
 Legacy keys recorded before content binding may return 409
 instead of the stored result — prevents resend, client handles.
+### Rating atomic reservation (2026-12-16, Instinct #241)
+
+One reservation per closed event (`rating_prompt_reservation:<id>`
+setting, atomic ClaimSetting at dispatch, finalized `sent:<msgID>`
+and retained without expiry): covers mode switch, 24h-crossing
+(idempotency result expired) and concurrent attempts (inflight
+with 10m lease; expired inflight takeover only after two-key guard
+proved nothing dispatched). Definitive failure releases it so
+fallback/retry proceeds. Test: poll dispatch + save fail + retry
+with no surviving idempotency record = no duplicate.
