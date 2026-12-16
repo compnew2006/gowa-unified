@@ -918,3 +918,10 @@ with 10m lease; expired inflight takeover only after two-key guard
 proved nothing dispatched). Definitive failure releases it so
 fallback/retry proceeds. Test: poll dispatch + save fail + retry
 with no surviving idempotency record = no duplicate.
+
+### Pin f02ef74 + marker lifecycle (2026-12-16, Instinct #242)
+
+Gowa-Lite #52 browser key-reuse tests vendored (pin ee56edb ->
+f02ef74). Backend marker lifecycle asserted: marker retained
+after local delete, bound to op, never cleared before reply;
+only hard-error/inflight-takeover paths remove it.
