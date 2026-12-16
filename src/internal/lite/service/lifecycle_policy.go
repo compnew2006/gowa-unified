@@ -492,145 +492,191 @@ func (s *LifecycleService) inboxPolicyBeforeSend(ctx context.Context, user *stor
 	if err != nil {
 		return err
 	}
+	for attempt := 0; ; attempt++ {
+		item, err := s.planInboxPolicy(ctx, tenantID, user, deviceID, chatJID, connectionID)
+		if err != nil {
+			return err
+		}
+		if checkOnly || item == nil {
+			return nil
+		}
+		saved, event, err := s.saveAssignmentCAS(ctx, tenantID, item.Expected, item.Assignment, item.Event)
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return ErrAlreadyClaimed
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		s.broadcastLifecycle(tenantID, saved, event)
+		return nil
+	}
+}
+
+// EnforceSendPolicyPair enforces the inbox policy on BOTH ends of
+// a forward atomically (Instinct #248 note): both transitions are
+// planned first (either rejection writes nothing), then applied in
+// one store transaction — a source failure can no longer leave the
+// destination reopened/auto-claimed, or vice versa. Same chat on
+// both ends enforces once.
+func (s *LifecycleService) EnforceSendPolicyPair(ctx context.Context, userID int64, srcDeviceID, srcChatJID, srcConnectionID, dstDeviceID, dstChatJID, dstConnectionID string) error {
+	u, err := s.st.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	su, err := s.st.SessionUserForUser(ctx, u)
+	if err != nil {
+		return err
+	}
+	tenantID, err := s.tenantForLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	same := srcDeviceID == dstDeviceID && srcChatJID == dstChatJID && srcConnectionID == dstConnectionID
+	for attempt := 0; ; attempt++ {
+		var items []store.AssignmentEventCAS
+		ends := [][3]string{{srcDeviceID, srcChatJID, srcConnectionID}, {dstDeviceID, dstChatJID, dstConnectionID}}
+		if same {
+			ends = ends[:1]
+		}
+		for _, end := range ends {
+			item, err := s.planInboxPolicy(ctx, tenantID, su, end[0], end[1], end[2])
+			if err != nil {
+				return err
+			}
+			if item != nil {
+				items = append(items, *item)
+			}
+		}
+		if len(items) == 0 {
+			return nil
+		}
+		saved, events, err := s.st.SaveAssignmentEventsCAS(ctx, tenantID, items)
+		if errors.Is(err, store.ErrAssignmentConflict) {
+			if attempt == lifecycleCASAttempts-1 {
+				return ErrAlreadyClaimed
+			}
+			continue
+		}
+		if errors.Is(err, store.ErrChatDeleted) {
+			return ErrChatDeleted
+		}
+		if err != nil {
+			return err
+		}
+		for i := range saved {
+			s.broadcastLifecycle(tenantID, saved[i], events[i])
+		}
+		return nil
+	}
+}
+
+// planInboxPolicy decides the inbox-policy transition for one send
+// WITHOUT writing: nil item = send may proceed with no state
+// change; a PolicyError = refused. The caller applies the item
+// (single CAS, or both forward ends in one transaction).
+func (s *LifecycleService) planInboxPolicy(ctx context.Context, tenantID string, user *store.SessionUser, deviceID, chatJID, connectionID string) (*store.AssignmentEventCAS, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	chatJID = normalizeWhatsAppJID(strings.TrimSpace(chatJID))
 	if deviceID == "" || chatJID == "" {
-		return &ValidationError{Msg: "device id and chat id are required"}
+		return nil, &ValidationError{Msg: "device id and chat id are required"}
 	}
 	target, err := s.resolveLifecycleDevice(ctx, deviceID, connectionID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
 	if err := assertDeviceGrant(user, connID, storageID); err != nil {
-		return err
+		return nil, err
 	}
-	// Groups/channels/status skip the inbox policy (Lite's
-	// isGroupJid early return) — after the grant check above.
 	lowerJID := strings.ToLower(chatJID)
 	if strings.HasSuffix(lowerJID, "@g.us") || strings.HasSuffix(lowerJID, "@newsletter") || lowerJID == "status@broadcast" {
-		return nil
+		return nil, nil
 	}
 	policy, err := readInboxPolicy(ctx, s.st, tenantID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	supervisor := hasSupervisorView(user)
-	// The grant was asserted above, so auto-claim / reopen-claim
-	// only need the assign permission.
 	canAssign := HasPermission(user, "chats:assign")
 	canClose := HasPermission(user, "chats:close")
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()
-
 	actorID := int64(0)
 	actorName := ""
 	if user != nil && user.User != nil {
 		actorID = user.User.ID
 		actorName = user.User.DisplayName
 	}
-
-	// F-4: the reopen/auto-claim transitions are CAS on the state
-	// just read (see ClaimChat); a concurrent claim/close winner
-	// makes the loser re-read and re-decide the policy against the
-	// winner's state (e.g. CHAT_ASSIGNED_TO_OTHER) instead of
-	// overwriting it and sending anyway.
-	for attempt := 0; ; attempt++ {
-		existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
-		if err != nil {
-			return err
+	existing, exists, err := s.readAssignmentState(ctx, tenantID, connID, storageID, chatJID)
+	if err != nil {
+		return nil, err
+	}
+	activityMs := existing.LastActivityMs
+	if activityMs < nowMs {
+		activityMs = nowMs
+	}
+	switch existing.Status {
+	case "closed":
+		if policy.ClosedReplyPolicy == "block" {
+			return nil, &PolicyError{Code: "CHAT_CLOSED", Status: 409,
+				Msg: "هذه المحادثة مغلقة حاليًا؛ يرجى إعادة فتحها قبل إرسال الرد"}
 		}
-		activityMs := existing.LastActivityMs
-		if activityMs < nowMs {
-			activityMs = nowMs
+		if !canClose && !supervisor {
+			return nil, &PolicyError{Code: "FORBIDDEN", Status: 403,
+				Msg: "ليس لديك صلاحية إعادة فتح المحادثات المغلقة"}
 		}
-
-		switch existing.Status {
-		case "closed":
-			if policy.ClosedReplyPolicy == "block" {
-				return &PolicyError{Code: "CHAT_CLOSED", Status: 409,
-					Msg: "هذه المحادثة مغلقة حاليًا؛ يرجى إعادة فتحها قبل إرسال الرد"}
-			}
-			if !canClose && !supervisor {
-				return &PolicyError{Code: "FORBIDDEN", Status: 403,
-					Msg: "ليس لديك صلاحية إعادة فتح المحادثات المغلقة"}
-			}
-			if checkOnly {
-				return nil
-			}
-			// reopen_and_claim: reopen, claimed by the sender when
-			// they may assign, else pending.
-			status := "pending"
-			var assignedID *int64
-			var assignedAt, claimedAt *time.Time
-			var targetID *int64
-			targetName := ""
-			if canAssign {
-				status = "open"
-				assignedID = &actorID
-				assignedAt, claimedAt = &now, &now
-				targetID = &actorID
-				targetName = actorName
-			}
-			assignment := &store.ChatAssignment{
+		status := "pending"
+		var assignedID *int64
+		var assignedAt, claimedAt *time.Time
+		var targetID *int64
+		targetName := ""
+		if canAssign {
+			status = "open"
+			assignedID = &actorID
+			assignedAt, claimedAt = &now, &now
+			targetID = &actorID
+			targetName = actorName
+		}
+		return &store.AssignmentEventCAS{
+			Expected: store.StateOf(existing, exists),
+			Assignment: &store.ChatAssignment{
 				ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
-				Status:         status,
-				AssignedUserID: assignedID,
-				AssignedAt:     assignedAt,
-				ClaimedAt:      claimedAt,
-				CachedTitle:    existing.CachedTitle,
-				LastActivityMs: activityMs,
-				UpdatedAt:      now,
+				Status: status, AssignedUserID: assignedID,
+				AssignedAt: assignedAt, ClaimedAt: claimedAt,
+				CachedTitle: existing.CachedTitle, LastActivityMs: activityMs, UpdatedAt: now,
+			},
+			Event: lifecycleEvent(now, "reopened", user, targetID, targetName, ""),
+		}, nil
+	case "open":
+		if existing.AssignedUserID != nil && *existing.AssignedUserID != actorID && !supervisor {
+			ownerName := "وكيل آخر"
+			if existing.AssignedUserName != nil && *existing.AssignedUserName != "" {
+				ownerName = *existing.AssignedUserName
 			}
-			saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
-				lifecycleEvent(now, "reopened", user, targetID, targetName, ""))
-			if errors.Is(err, store.ErrAssignmentConflict) {
-				if attempt == lifecycleCASAttempts-1 {
-					return ErrAlreadyClaimed
-				}
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			s.broadcastLifecycle(tenantID, saved, event)
-			return nil
-		case "open":
-			if existing.AssignedUserID != nil && *existing.AssignedUserID != actorID && !supervisor {
-				ownerName := "وكيل آخر"
-				if existing.AssignedUserName != nil && *existing.AssignedUserName != "" {
-					ownerName = *existing.AssignedUserName
-				}
-				return &PolicyError{Code: "CHAT_ASSIGNED_TO_OTHER", Status: 403,
-					Msg: fmt.Sprintf("هذه المحادثة مسندة حاليًا إلى %s", ownerName)}
-			}
-			return nil
-		default: // pending
-			if policy.UnassignedReplyPolicy == "require_claim" {
-				return &PolicyError{Code: "CLAIM_REQUIRED", Status: 409,
-					Msg: "سياسة العمل تتطلب استلام المحادثة أولًا قبل الرد عليها"}
-			}
-			if policy.UnassignedReplyPolicy == "auto_claim" && canAssign && !checkOnly {
-				assignment := &store.ChatAssignment{
+			return nil, &PolicyError{Code: "CHAT_ASSIGNED_TO_OTHER", Status: 403,
+				Msg: fmt.Sprintf("هذه المحادثة مسندة حاليًا إلى %s", ownerName)}
+		}
+		return nil, nil
+	default: // pending
+		if policy.UnassignedReplyPolicy == "require_claim" {
+			return nil, &PolicyError{Code: "CLAIM_REQUIRED", Status: 409,
+				Msg: "سياسة العمل تتطلب استلام المحادثة أولًا قبل الرد عليها"}
+		}
+		if policy.UnassignedReplyPolicy == "auto_claim" && canAssign {
+			return &store.AssignmentEventCAS{
+				Expected: store.StateOf(existing, exists),
+				Assignment: &store.ChatAssignment{
 					ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
 					Status: "open", AssignedUserID: &actorID, AssignedAt: &now, ClaimedAt: &now,
 					CachedTitle: existing.CachedTitle, LastActivityMs: activityMs, UpdatedAt: now,
-				}
-				saved, event, err := s.saveAssignmentCAS(ctx, tenantID, store.StateOf(existing, exists), assignment,
-					lifecycleEvent(now, "auto_claimed", user, &actorID, actorName, ""))
-				if errors.Is(err, store.ErrAssignmentConflict) {
-					if attempt == lifecycleCASAttempts-1 {
-						return ErrAlreadyClaimed
-					}
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				s.broadcastLifecycle(tenantID, saved, event)
-			}
-			return nil
+				},
+				Event: lifecycleEvent(now, "auto_claimed", user, &actorID, actorName, ""),
+			}, nil
 		}
+		return nil, nil
 	}
 }
 

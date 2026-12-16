@@ -217,6 +217,12 @@ type SendService struct {
 	policyEnforcer func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error
 	// policyChecker is the no-state-change access check (forward).
 	policyChecker func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error
+	// policyPair is the atomic both-ends forward policy (Instinct
+	// #248 note), built in NewSendService from the same store /
+	// devices / hub — the policy path never touches the chat
+	// usecase, so no extra wiring seam is needed. Used only when
+	// a policy enforcer is wired (fail-closed preserved).
+	policyPair *LifecycleService
 }
 
 // SetPolicyEnforcer wires the inbox-policy hook. Passing nil does
@@ -304,6 +310,7 @@ func NewSendService(st *store.Store, tenants *TenantService, devices *DeviceServ
 	return &SendService{
 		st: st, tenants: tenants, devices: devices, gateways: gateways, inbox: inbox,
 		sender: sender, messenger: messenger, chatter: chatter, hub: hub, deviceCtx: deviceCtx,
+		policyPair: NewLifecycleService(st, devices, nil, deviceCtx, hub),
 	}
 }
 
@@ -864,26 +871,17 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 	case store.ClaimConflict:
 		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrIdempotencyConflict)
 	}
-	// Fresh claim accepted. TOCTOU guard: re-check both ends
-	// (no state change) immediately before transitions, then
-	// enforce destination FIRST — a destination state change
-	// since the pre-claim check rejects before the source is
-	// reopened/reassigned.
-	if err := s.checkSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+	// Fresh claim accepted. Atomic both-ends policy (Instinct
+	// #248 note): both transitions planned first, applied in one
+	// transaction — neither end is reopened/auto-claimed when the
+	// other rejects or the apply fails.
+	if s.policyEnforcer == nil {
 		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
-		return SendResult{}, err
+		return SendResult{}, ErrPolicyEnforcerNotWired
 	}
-	if targetDeviceID != srcDeviceID || targetChatJID != srcChatJID || targetConnectionID != srcConnectionID {
-		if err := s.checkSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
-			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
-			return SendResult{}, err
-		}
-		if err := s.enforceSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
-			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
-			return SendResult{}, err
-		}
-	}
-	if err := s.enforceSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+	if err := s.policyPair.EnforceSendPolicyPair(ctx, userID,
+		srcDeviceID, srcChatJID, srcConnectionID,
+		targetDeviceID, targetChatJID, targetConnectionID); err != nil {
 		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
 		return SendResult{}, err
 	}

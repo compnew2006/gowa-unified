@@ -329,3 +329,65 @@ func TestForwardDestinationRejectLeavesSourceUnchanged(t *testing.T) {
 	_, _, fwd := env.sender.calls()
 	require.Equal(t, 0, fwd)
 }
+
+// Instinct #248 note: forward both-ends policy is atomic — when
+// one end rejects, the other end's transition (reopen/auto-claim)
+// must not land, in either direction.
+func TestForwardPairPolicyAtomic(t *testing.T) {
+	env := newSendEnv(t)
+	lifecycle := wireRealPolicy(t, env)
+	agent1 := lifeAgent(t, env.st, env.tenantA.ID, "fw-pair-1")
+	agent2 := lifeAgent(t, env.st, env.tenantA.ID, "fw-pair-2")
+	require.NoError(t, env.st.SetSetting(env.ctxA, env.tenantA.ID, "inbox_policy",
+		`{"unassigned_reply_policy":"auto_claim","closed_reply_policy":"reopen_and_claim"}`))
+	adminSU := mustSessionUser(t, env.st, env.userA)
+
+	// Destination closed (would reopen), source assigned to
+	// another agent: forward rejected, destination stays closed.
+	_, err := lifecycle.ClaimChat(env.ctxA, agent1, inboxDevA, inboxChatA1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	_, err = lifecycle.CloseChat(env.ctxA, adminSU, inboxDevA, inboxChatA2, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	_, err = env.svc.ForwardMessage(env.ctxA, agent2.User.ID, inboxDevA, inboxChatA1, "", "m1",
+		inboxDevA, inboxChatA2, "", "", "", "", "key-fw-pair-dst")
+	requirePolicyError(t, err, "CHAT_ASSIGNED_TO_OTHER", 403)
+	a, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA2)
+	require.NoError(t, err)
+	require.Equal(t, "closed", a.Status, "destination must not reopen on rejected forward")
+
+	// Source closed (would reopen), destination assigned to
+	// another agent: forward rejected, source stays closed.
+	// inboxChatA2 is still closed from above; use it as source.
+	_, err = env.svc.ForwardMessage(env.ctxA, agent2.User.ID, inboxDevA, inboxChatA2, "", "m1",
+		inboxDevA, inboxChatA1, "", "", "", "", "key-fw-pair-src")
+	requirePolicyError(t, err, "CHAT_ASSIGNED_TO_OTHER", 403)
+	a, err = env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA2)
+	require.NoError(t, err)
+	require.Equal(t, "closed", a.Status, "source must not reopen on rejected forward")
+	_, _, fwd := env.sender.calls()
+	require.Equal(t, 0, fwd)
+}
+
+// Direct pair-enforce proof (no pre-check in between): planning
+// both ends before any write means a rejection on either end
+// leaves the other end's transition unapplied.
+func TestEnforceSendPolicyPairDirect(t *testing.T) {
+	env := newSendEnv(t)
+	lifecycle := wireRealPolicy(t, env)
+	agent1 := lifeAgent(t, env.st, env.tenantA.ID, "fw-pair-direct-1")
+	agent2 := lifeAgent(t, env.st, env.tenantA.ID, "fw-pair-direct-2")
+	require.NoError(t, env.st.SetSetting(env.ctxA, env.tenantA.ID, "inbox_policy",
+		`{"unassigned_reply_policy":"auto_claim","closed_reply_policy":"reopen_and_claim"}`))
+	adminSU := mustSessionUser(t, env.st, env.userA)
+	_, err := lifecycle.ClaimChat(env.ctxA, agent1, inboxDevA, inboxChatA1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	_, err = lifecycle.CloseChat(env.ctxA, adminSU, inboxDevA, inboxChatA2, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+
+	err = lifecycle.EnforceSendPolicyPair(env.ctxA, agent2.User.ID,
+		inboxDevA, inboxChatA1, "", inboxDevA, inboxChatA2, "")
+	requirePolicyError(t, err, "CHAT_ASSIGNED_TO_OTHER", 403)
+	a, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA2)
+	require.NoError(t, err)
+	require.Equal(t, "closed", a.Status)
+}

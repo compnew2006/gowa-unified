@@ -194,6 +194,55 @@ func (s *Store) SaveAssignmentEventCAS(ctx context.Context, tenantID string, exp
 	return saved, event, err
 }
 
+// AssignmentEventCAS is one planned lifecycle transition for
+// SaveAssignmentEventsCAS.
+type AssignmentEventCAS struct {
+	Expected   AssignmentState
+	Assignment *ChatAssignment
+	Event      *LifecycleEvent
+}
+
+// SaveAssignmentEventsCAS applies several lifecycle transitions in
+// ONE transaction (forward source+destination policy, Instinct
+// #248 note): any tombstone/CAS failure rolls every transition
+// back, so a rejected forward never leaves one end reopened or
+// auto-claimed. Returned slices align with items.
+func (s *Store) SaveAssignmentEventsCAS(ctx context.Context, tenantID string, items []AssignmentEventCAS) ([]*ChatAssignment, []*LifecycleEvent, error) {
+	saved := make([]*ChatAssignment, len(items))
+	events := make([]*LifecycleEvent, len(items))
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		for i, item := range items {
+			a, ev := item.Assignment, item.Event
+			if _, err := getDeletedChat(ctx, tx, tenantID, a.ConnectionID, a.DeviceID, a.ChatJID); err == nil {
+				return ErrChatDeleted
+			} else if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if err := casChatAssignmentTx(ctx, tx, tenantID, item.Expected, a); err != nil {
+				return err
+			}
+			saved[i] = a
+			if ev != nil {
+				ev.TenantID = tenantID
+				ev.ConnectionID = a.ConnectionID
+				ev.DeviceID = a.DeviceID
+				ev.ChatJID = a.ChatJID
+				id, err := insertLifecycleEventTx(ctx, tx, ev)
+				if err != nil {
+					return err
+				}
+				ev.ID = id
+				events[i] = ev
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return saved, events, nil
+}
+
 // SaveAssignmentEventCASWithRating is SaveAssignmentEventCAS plus the
 // close-rating side effect in the SAME transaction (Instinct #147):
 // rating != nil queues it for the inserted event (expiring any live
