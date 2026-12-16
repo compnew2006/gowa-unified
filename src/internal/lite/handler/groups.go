@@ -247,6 +247,37 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث وضع الإعلانات"})
 	})
+	r.Post("/devices/:deviceId/groups/member-add-mode", manage, func(c fiber.Ctx) error {
+		var body struct {
+			GroupID       string `json:"group_id"`
+			MemberAddMode string `json:"member_add_mode"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		if err := svc.SetGroupMemberAddMode(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.MemberAddMode); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث إعداد إضافة الأعضاء"})
+	})
+	r.Post("/devices/:deviceId/groups/join-approval", manage, func(c fiber.Ctx) error {
+		var body struct {
+			GroupID      string `json:"group_id"`
+			JoinApproval *bool  `json:"join_approval"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		if body.JoinApproval == nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"code": "VALIDATION_ERROR", "message": "join_approval is required",
+			})
+		}
+		if err := svc.SetGroupJoinApproval(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, *body.JoinApproval); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث إعداد موافقة الانضمام"})
+	})
 	r.Get("/devices/:deviceId/groups/invite-link", read, func(c fiber.Ctx) error {
 		reset := c.Query("reset") == "true"
 		if reset && !service.HasPermission(service.SessionUserFromLocals(c), "groups:manage") {

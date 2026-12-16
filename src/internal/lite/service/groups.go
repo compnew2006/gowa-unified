@@ -60,6 +60,8 @@ type LiteGroupUsecase interface {
 	SetGroupLocked(ctx context.Context, req domainGroup.SetGroupLockedRequest) error
 	SetGroupAnnounce(ctx context.Context, req domainGroup.SetGroupAnnounceRequest) error
 	SetGroupTopic(ctx context.Context, req domainGroup.SetGroupTopicRequest) error
+	SetGroupMemberAddMode(ctx context.Context, req domainGroup.SetGroupMemberAddModeRequest) error
+	SetGroupJoinApproval(ctx context.Context, req domainGroup.SetGroupJoinApprovalRequest) error
 }
 
 // LiteGroupLister is the GOWA user usecase surface this service needs
@@ -782,6 +784,54 @@ func (s *GroupService) SetGroupAnnounce(ctx context.Context, actor *store.Sessio
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/announce", nil,
 		map[string]any{"group_id": groupID, "announce": announce}, nil, target.GatewayID)
+}
+
+// SetGroupMemberAddMode sets who may add members (upstream v10.5
+// POST /group/member-add-mode): "admin_add" or "all_member_add".
+// Validation mirrors upstream ValidateSetGroupMemberAddMode so a bad
+// mode is a 400 before any gateway call, embedded or remote.
+func (s *GroupService) SetGroupMemberAddMode(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID, mode string) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if err := requireGroupID(groupID); err != nil {
+		return err
+	}
+	mode = strings.TrimSpace(mode)
+	if mode != string(types.GroupMemberAddModeAdmin) && mode != string(types.GroupMemberAddModeAllMember) {
+		return &ValidationError{Msg: "member_add_mode must be admin_add or all_member_add"}
+	}
+	if target.Embedded {
+		devCtx, err := s.embeddedCtx(ctx, target)
+		if err != nil {
+			return err
+		}
+		return s.groups.SetGroupMemberAddMode(devCtx, domainGroup.SetGroupMemberAddModeRequest{GroupID: groupID, MemberAddMode: mode})
+	}
+	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/member-add-mode", nil,
+		map[string]any{"group_id": groupID, "member_add_mode": mode}, nil, target.GatewayID)
+}
+
+// SetGroupJoinApproval sets whether joining via invite link needs
+// admin approval (upstream v10.5 POST /group/join-approval).
+func (s *GroupService) SetGroupJoinApproval(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, groupID string, joinApproval bool) error {
+	target, err := s.resolve(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if err := requireGroupID(groupID); err != nil {
+		return err
+	}
+	if target.Embedded {
+		devCtx, err := s.embeddedCtx(ctx, target)
+		if err != nil {
+			return err
+		}
+		return s.groups.SetGroupJoinApproval(devCtx, domainGroup.SetGroupJoinApprovalRequest{GroupID: groupID, JoinApproval: &joinApproval})
+	}
+	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/join-approval", nil,
+		map[string]any{"group_id": groupID, "join_approval": joinApproval}, nil, target.GatewayID)
 }
 
 // GetGroupInviteLink returns a group's invite link (Lite
