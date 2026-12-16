@@ -897,3 +897,14 @@ entry's broader sentence and PROGRESS "no drift" now carry the
 scan-scope qualification. Live checks still owed, trial
 deferred: actual newsletter 404 responses, About/group-settings
 save, delete-unconfirmed notice in browser. Not claimed done.
+### Forward policy split + final MIME + alias compat (2026-12-16, Instinct #238)
+
+Forward: access check (no state change) both ends before claim;
+reopen/auto-claim only after fresh claim — destination rejection
+leaves source unchanged (test). Media fingerprint binds final
+gateway MIME (explicit, else header, else sniffed bytes) and the
+embedded audio/document paths now send that final MIME. Idempotency
+identity normalized to storage device/connection, so alias or
+implicit-connection replay replays instead of conflicting (test).
+Legacy keys recorded before content binding may return 409
+instead of the stored result — prevents resend, client handles.

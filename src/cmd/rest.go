@@ -762,6 +762,7 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 	// resolution, before the gateway call); the rating prompt is a
 	// system send and bypasses it (SendSystemText).
 	sendSvc.SetPolicyEnforcer(lifecycle.EnforceSendPolicy)
+	sendSvc.SetPolicyChecker(lifecycle.CheckSendPolicy)
 	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message, idempotencyKey string) (string, error) {
 		tctx := liteservice.WithTenant(ctx, tenantID, false)
 		res, err := sendSvc.SendSystemText(tctx, userID, deviceID, chatJID, connectionID, message, idempotencyKey)

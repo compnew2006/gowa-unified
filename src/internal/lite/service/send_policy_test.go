@@ -26,6 +26,7 @@ func wireRealPolicy(t *testing.T, env *sendEnv) *service.LifecycleService {
 	lifecycle := service.NewLifecycleService(env.st, env.devices, newFakeChatUsecase(),
 		func(ctx context.Context, _ string) (context.Context, error) { return ctx, nil }, nil)
 	env.svc.SetPolicyEnforcer(lifecycle.EnforceSendPolicy)
+	env.svc.SetPolicyChecker(lifecycle.CheckSendPolicy)
 	return lifecycle
 }
 
@@ -305,4 +306,26 @@ func TestForwardIntoPendingChatAllowed(t *testing.T) {
 
 	_, _, fwd := env.sender.calls()
 	require.Equal(t, 2, fwd, "only the two allowed forwards reach the gateway")
+}
+
+// Instinct #238: destination rejection must not reopen/reassign
+// the source chat (access check split from state change).
+func TestForwardDestinationRejectLeavesSourceUnchanged(t *testing.T) {
+	env := newSendEnv(t)
+	lifecycle := wireRealPolicy(t, env)
+	agent1 := lifeAgent(t, env.st, env.tenantA.ID, "fw-agent-1")
+	agent2 := lifeAgent(t, env.st, env.tenantA.ID, "fw-agent-2")
+	_, err := lifecycle.ClaimChat(env.ctxA, agent1, inboxDevA, inboxChatA1, "", service.LifecycleActionOptions{})
+	require.NoError(t, err)
+	// Source A2 pending; destination A1 owned by agent1.
+	_, err = env.svc.ForwardMessage(env.ctxA, agent2.User.ID, inboxDevA, inboxChatA2, "", "m4",
+		inboxDevA, inboxChatA1, "", "", "", "", "key-fw-src-unchanged")
+	requirePolicyError(t, err, "CHAT_ASSIGNED_TO_OTHER", 403)
+	assignment, err := env.st.GetChatAssignment(env.ctxA, env.tenantA.ID, "", inboxDevA, inboxChatA2)
+	if err == nil && assignment != nil {
+		require.NotEqual(t, "open", assignment.Status)
+		require.Nil(t, assignment.AssignedUserID)
+	}
+	_, _, fwd := env.sender.calls()
+	require.Equal(t, 0, fwd)
 }

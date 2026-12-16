@@ -214,12 +214,31 @@ type SendService struct {
 	// ErrPolicyEnforcerNotWired. System sends (rating prompts,
 	// away replies) bypass it via SendSystemText.
 	policyEnforcer func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error
+	// policyChecker is the no-state-change access check (forward).
+	policyChecker func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error
 }
 
 // SetPolicyEnforcer wires the inbox-policy hook. Passing nil does
 // not disable the policy: user sends then fail closed.
 func (s *SendService) SetPolicyEnforcer(fn func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error) {
 	s.policyEnforcer = fn
+}
+
+// SetPolicyChecker wires the access-check-only policy hook.
+func (s *SendService) SetPolicyChecker(fn func(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error) {
+	s.policyChecker = fn
+}
+
+func (s *SendService) checkSendPolicy(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
+	if s.policyChecker == nil {
+		// No checker wired: fall back to enforcer presence check
+		// only — never run state changes pre-claim.
+		if s.policyEnforcer == nil {
+			return ErrPolicyEnforcerNotWired
+		}
+		return nil
+	}
+	return s.policyChecker(ctx, userID, deviceID, chatJID, connectionID)
 }
 
 // enforceSendPolicy runs the inbox policy for one user send,
@@ -318,7 +337,7 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	if !enforcePolicy {
 		metaUserID = 0
 	}
-	meta := store.IdempotencyMeta{UserID: metaUserID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text",
+	meta := store.IdempotencyMeta{UserID: metaUserID, DeviceID: target.StorageID, ChatJID: chatJID, ConnectionID: target.ConnectionID, Kind: "text",
 		ContentHash: pollContentHash(message, replyTo)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
@@ -384,19 +403,25 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 }
 
 // hashUploadFile content-hashes an upload for idempotency binding.
-func hashUploadFile(fh *multipart.FileHeader) (string, error) {
+func hashUploadFile(fh *multipart.FileHeader) (string, string, error) {
 	f, err := fh.Open()
 	if err != nil {
 		// No weak name+size fallback: different bytes with the
 		// same name/size must never collide (Instinct #234).
-		return "", &ValidationError{Msg: "uploaded file could not be read"}
+		return "", "", &ValidationError{Msg: "uploaded file could not be read"}
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+	h.Write(head)
 	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	// Sniffed type: the gateway's final MIME on audio/document
+	// paths when no explicit type is supplied.
+	return hex.EncodeToString(h.Sum(nil)), http.DetectContentType(head), nil
 }
 
 // SendMedia sends one media message, routed by MIME type (Lite
@@ -427,7 +452,7 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	// fresh dispatch, never the replay of a send that already
 	// went out.
 	key := normalizeIdempotencyKey(idempotencyKey)
-	fileHash, hashErr := hashUploadFile(upload.File)
+	fileHash, sniffedMIME, hashErr := hashUploadFile(upload.File)
 	if hashErr != nil {
 		return SendResult{}, hashErr
 	}
@@ -437,7 +462,11 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if actualMIME == "" {
 		actualMIME = upload.File.Header.Get("Content-Type")
 	}
-	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "media",
+	if actualMIME == "" || actualMIME == "application/octet-stream" {
+		actualMIME = sniffedMIME
+	}
+	upload.MIMEType = actualMIME // final gateway MIME, bound below
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: target.StorageID, ChatJID: chatJID, ConnectionID: target.ConnectionID, Kind: "media",
 		ContentHash: pollContentHash(upload.Filename, actualMIME, mediaKindFor(actualMIME), upload.Caption, fmt.Sprint(size), fileHash)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
@@ -802,11 +831,21 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 	if err := s.assertSendGrant(ctx, userID, target); err != nil {
 		return SendResult{}, err
 	}
+	// Access check (no state change) on both ends BEFORE claim:
+	// a destination rejection must not reopen/reassign source.
+	if err := s.checkSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+		return SendResult{}, err
+	}
+	if targetDeviceID != srcDeviceID || targetChatJID != srcChatJID || targetConnectionID != srcConnectionID {
+		if err := s.checkSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
+			return SendResult{}, err
+		}
+	}
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, srcConnectionID, srcDeviceID, srcChatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot forward a revoked message"}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: userID, DeviceID: srcDeviceID, ChatJID: srcChatJID, ConnectionID: srcConnectionID, Kind: "forward",
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: src.StorageID, ChatJID: srcChatJID, ConnectionID: src.ConnectionID, Kind: "forward",
 		ContentHash: pollContentHash(messageID, targetDeviceID, targetChatJID, targetConnectionID)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
