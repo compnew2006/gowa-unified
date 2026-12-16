@@ -1366,3 +1366,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Chat-delete sync (2026-12-16):** Lite delete syncs to WhatsApp (v10.5), transient=local applies, hard=abort. Instinct retest owed.
 
 **Send-link preview (2026-12-16):** Lite send-link route with custom preview fields; status styles documented-only (no status posting surface). Instinct retest owed.
+**S3 Lite media fix (2026-12-16):** mediastore reads + quota reconcile never prunes with remote storage; README retry-delay list fixed. Instinct retest owed.

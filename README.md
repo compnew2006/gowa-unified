@@ -632,7 +632,7 @@ where noted:
   `call.terminate` events reach webhooks whose event list is empty (all
   events), and `group.info` reports every group setting change in
   `changes`. Delivery is per-URL parallel with configurable retries
-  (`WHATSAPP_WEBHOOK_MAX_ATTEMPTS`, `_RETRY_DELAY`, `_TIMEOUT`,
+  (`WHATSAPP_WEBHOOK_MAX_ATTEMPTS`, `_TIMEOUT`,
   `_HEADERS`); a device `webhook_url` may list several comma-separated
   `http(s)` URLs, its credentials are write-only, and `PATCH` preserves
   omitted fields. `WHATSAPP_WEBHOOK_INCLUDE_OUTGOING=true` also sends

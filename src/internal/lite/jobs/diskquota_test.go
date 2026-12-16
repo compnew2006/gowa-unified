@@ -8,6 +8,7 @@ import (
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/jobs"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/mediastore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,4 +77,24 @@ func TestDiskQuotaReconcileReportsOverQuotaWithoutDeleting(t *testing.T) {
 	require.Equal(t, int64(50), used)
 	_, err = os.Stat(path)
 	require.NoError(t, err)
+}
+
+// Instinct #218 blocker: with S3 media storage, bucket files are
+// not on local disk — reconcile must never prune their inventory
+// records.
+func TestDiskQuotaReconcileNeverPrunesWithRemoteStorage(t *testing.T) {
+	st, ids := openDedupStore(t, "S3 Co")
+	ctx := context.Background()
+	tenantID := ids[0]
+	bucketPath := filepath.Join(t.TempDir(), "in-bucket.jpg") // never created locally
+	require.NoError(t, st.RecordTenantMedia(ctx, tenantID, bucketPath, 60))
+
+	mediastore.Remote = &mediastore.S3{}
+	defer func() { mediastore.Remote = nil }()
+
+	job := jobs.NewDiskQuotaJob(st)
+	require.Zero(t, job.Reconcile(ctx))
+	used, err := st.TenantDiskUsage(ctx, tenantID)
+	require.NoError(t, err)
+	require.Equal(t, int64(60), used, "bucket inventory record must survive reconcile")
 }

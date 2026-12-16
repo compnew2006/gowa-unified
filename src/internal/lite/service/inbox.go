@@ -31,6 +31,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -46,6 +47,7 @@ import (
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/mediastore"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/webp"
@@ -2051,7 +2053,7 @@ func (s *InboxService) MediaFile(ctx context.Context, actor *store.SessionUser, 
 		if err != nil {
 			return "", "", nil, err
 		}
-		data, err := os.ReadFile(filePath)
+		data, err := readMediaFile(ctx, filePath)
 		if err != nil {
 			return "", "", nil, err
 		}
@@ -2177,7 +2179,7 @@ func (s *InboxService) MediaThumbnail(ctx context.Context, actor *store.SessionU
 		if err != nil {
 			return nil, err
 		}
-		data, err = os.ReadFile(filePath)
+		data, err = readMediaFile(ctx, filePath)
 		if err != nil {
 			return nil, err
 		}
@@ -2539,4 +2541,23 @@ func isPublicIP(ip net.IP) bool {
 		}
 	}
 	return true
+}
+
+// readMediaFile reads downloaded media through mediastore so
+// S3-stored files (MEDIA_STORAGE=s3) resolve from the bucket when
+// they are not on local disk (Instinct #218 blocker). Local files
+// keep working exactly as before (mediastore checks disk first).
+func readMediaFile(ctx context.Context, filePath string) ([]byte, error) {
+	f, err := mediastore.OpenMedia(ctx, filePath)
+	if err != nil {
+		// OpenMedia confines to the downloaded-media tree; a
+		// local path outside it (legacy/test layouts) reads
+		// directly from disk as before.
+		if errors.Is(err, fs.ErrInvalid) {
+			return os.ReadFile(filePath)
+		}
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
 }
