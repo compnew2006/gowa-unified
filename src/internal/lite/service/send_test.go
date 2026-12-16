@@ -708,3 +708,16 @@ func TestForwardReplaySkipsPolicy(t *testing.T) {
 	require.Equal(t, 2, policyCalls)
 	require.Equal(t, 1, env.sender.forwardCalls)
 }
+
+// Instinct #238: alias/implicit-connection compat — same key via
+// slot alias then storage JID replays, never conflicts/resends.
+func TestSendAliasReplayCompat(t *testing.T) {
+	env := newSendEnv(t)
+	res, err := env.svc.SendText(env.ctxA, env.userA.ID, "main-a", inboxChatA1, "", "hi", "", "key-alias")
+	require.NoError(t, err)
+	res2, err := env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "hi", "", "key-alias")
+	require.NoError(t, err)
+	require.Equal(t, res.MessageID, res2.MessageID)
+	text, _, _ := env.sender.calls()
+	require.Equal(t, 1, text)
+}

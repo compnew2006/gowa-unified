@@ -70,7 +70,7 @@ func (s *SendService) SendLink(ctx context.Context, caller *store.SessionUser, d
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "link",
+	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: target.StorageID, ChatJID: chatJID, ConnectionID: target.ConnectionID, Kind: "link",
 		ContentHash: pollContentHash(link, caption, preview.Title, preview.Description, preview.ThumbnailURL)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {

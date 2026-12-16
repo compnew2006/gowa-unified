@@ -391,6 +391,17 @@ func (s *LifecycleService) resumeAllTenants(ctx context.Context) {
 // idempotency claim in SendService, so a refused send leaves no
 // idempotency row behind.
 func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) error {
+	return s.inboxPolicyBeforeSend(ctx, user, deviceID, chatJID, connectionID, false)
+}
+
+// CheckInboxPolicyBeforeSend is the access-check half only: same
+// rejections, NO reopen/auto-claim state change (forward source
+// must not change before destination acceptance, Instinct #238).
+func (s *LifecycleService) CheckInboxPolicyBeforeSend(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) error {
+	return s.inboxPolicyBeforeSend(ctx, user, deviceID, chatJID, connectionID, true)
+}
+
+func (s *LifecycleService) inboxPolicyBeforeSend(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string, checkOnly bool) error {
 	tenantID, err := s.tenantForLifecycle(ctx)
 	if err != nil {
 		return err
@@ -458,6 +469,9 @@ func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, use
 				return &PolicyError{Code: "FORBIDDEN", Status: 403,
 					Msg: "ليس لديك صلاحية إعادة فتح المحادثات المغلقة"}
 			}
+			if checkOnly {
+				return nil
+			}
 			// reopen_and_claim: reopen, claimed by the sender when
 			// they may assign, else pending.
 			status := "pending"
@@ -510,7 +524,7 @@ func (s *LifecycleService) EnforceInboxPolicyBeforeSend(ctx context.Context, use
 				return &PolicyError{Code: "CLAIM_REQUIRED", Status: 409,
 					Msg: "سياسة العمل تتطلب استلام المحادثة أولًا قبل الرد عليها"}
 			}
-			if policy.UnassignedReplyPolicy == "auto_claim" && canAssign {
+			if policy.UnassignedReplyPolicy == "auto_claim" && canAssign && !checkOnly {
 				assignment := &store.ChatAssignment{
 					ConnectionID: connID, DeviceID: storageID, ChatJID: chatJID,
 					Status: "open", AssignedUserID: &actorID, AssignedAt: &now, ClaimedAt: &now,
@@ -546,6 +560,19 @@ func (s *LifecycleService) EnforceSendPolicy(ctx context.Context, userID int64, 
 		return err
 	}
 	return s.EnforceInboxPolicyBeforeSend(ctx, su, deviceID, chatJID, connectionID)
+}
+
+// CheckSendPolicy is EnforceSendPolicy without state changes.
+func (s *LifecycleService) CheckSendPolicy(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
+	u, err := s.st.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	su, err := s.st.SessionUserForUser(ctx, u)
+	if err != nil {
+		return err
+	}
+	return s.CheckInboxPolicyBeforeSend(ctx, su, deviceID, chatJID, connectionID)
 }
 
 // arabicDigitReplacer converts Arabic-Indic digits to ASCII (Lite

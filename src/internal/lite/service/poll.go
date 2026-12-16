@@ -100,7 +100,7 @@ func (s *SendService) sendPoll(ctx context.Context, caller *store.SessionUser, d
 	if !enforce {
 		metaUserID = 0 // system poll: retry user may differ (see sendText)
 	}
-	meta := store.IdempotencyMeta{UserID: metaUserID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll",
+	meta := store.IdempotencyMeta{UserID: metaUserID, DeviceID: target.StorageID, ChatJID: chatJID, ConnectionID: target.ConnectionID, Kind: "poll",
 		ContentHash: pollContentHash(question, strings.Join(clean, "\x00"), fmt.Sprint(maxAnswer))}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
@@ -199,7 +199,7 @@ func (s *SendService) VotePoll(ctx context.Context, caller *store.SessionUser, d
 		return SendResult{}, &ValidationError{Msg: "cannot vote in a revoked poll"}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll-vote",
+	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: target.StorageID, ChatJID: chatJID, ConnectionID: target.ConnectionID, Kind: "poll-vote",
 		ContentHash: pollContentHash(messageID, strings.Join(clean, "\x00"))}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
