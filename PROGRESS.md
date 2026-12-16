@@ -1390,3 +1390,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - chore: pin Lite f02ef74; marker-retention assertion (Instinct #242).
 - fix: chat-delete local replay + crash-before-save reconcile (Instinct #240).
 - fix: forward TOCTOU re-check, remote MIME part header, alias tests, rating crash test; #244 merge CI flake evidence.
+- fix: chat-delete same-key replay after new message returns stored result, new message survives (Instinct 71016).

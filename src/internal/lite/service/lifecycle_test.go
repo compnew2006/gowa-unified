@@ -856,3 +856,79 @@ func TestChatDeleteLocalReplayAndCrashBeforeSave(t *testing.T) {
 	require.True(t, ok)
 	require.Contains(t, marker, "unconfirmed:op-crash:")
 }
+
+// Instinct 71016: same-key replay AFTER a new message arrived must
+// return the stored result — no local re-delete, tombstone not
+// restamped, new message survives, no WhatsApp re-delete. But a
+// same-op retry whose local delete never landed (tombstone older
+// than the operation) must still finish locally.
+func TestChatDeleteReplayAfterNewMessage(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	ctx := context.Background()
+
+	res, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-replay-new")
+	require.NoError(t, err)
+	firstDeleted := res.DeletedAtMs
+	require.Equal(t, 1, env.chats.deleteCalls)
+
+	// New inbound arrives after the delete; response to the
+	// original request was lost, UI retries with the same key.
+	_, err = env.st.UpsertCachedMessages(ctx, env.tenantA.ID,
+		[]store.CachedMessage{{
+			DeviceID: lifeDevA, ChatJID: lifeChat1, ID: "inbound-after-delete-replay",
+			SenderJID: lifeChat1, Content: "جديدة",
+			Timestamp:   time.Now().UTC().Format(time.RFC3339),
+			TimestampMs: time.Now().Add(time.Hour).UnixMilli(),
+		}}, store.UpsertCachedOptions{})
+	require.NoError(t, err)
+
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-replay-new")
+	require.NoError(t, err)
+	require.Equal(t, "confirmed", res.WhatsAppState)
+	require.Equal(t, "deleted", res.LocalState)
+	require.Equal(t, firstDeleted, res.DeletedAtMs) // not restamped
+	require.Equal(t, 1, env.chats.deleteCalls)      // no WA re-delete
+	msgs, err := env.st.ListCachedMessagesByIDs(ctx, env.tenantA.ID, "", lifeDevA, lifeChat1,
+		[]string{"inbound-after-delete-replay"})
+	require.NoError(t, err)
+	require.Len(t, msgs, 1) // new message survives the replay
+
+	// Local delete never landed for this operation (marker
+	// finalized now, tombstone is from an older delete): retry
+	// finishes locally, still without a WhatsApp call.
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-old")
+	require.NoError(t, err)
+	require.Equal(t, 2, env.chats.deleteCalls)
+	_, err = env.st.UpsertCachedMessages(ctx, env.tenantA.ID,
+		[]store.CachedMessage{{
+			DeviceID: lifeDevA, ChatJID: lifeChat2, ID: "inbound-before-retry",
+			SenderJID: lifeChat2, Content: "قبل الإعادة",
+			Timestamp:   time.Now().UTC().Format(time.RFC3339),
+			TimestampMs: time.Now().Add(time.Hour).UnixMilli(),
+		}}, store.UpsertCachedOptions{})
+	require.NoError(t, err)
+	// Simulate op-retry: WhatsApp confirmed + marker saved, then
+	// local delete failed — marker finalize is after the tombstone.
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID,
+		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat2,
+		"confirmed:op-retry:"+strconv.FormatInt(time.Now().Add(24*time.Hour+5*time.Second).UnixMilli(), 10)))
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-retry")
+	require.NoError(t, err)
+	require.Equal(t, "deleted", res.LocalState)
+	require.Equal(t, 2, env.chats.deleteCalls)
+	msgs, err = env.st.ListCachedMessagesByIDs(ctx, env.tenantA.ID, "", lifeDevA, lifeChat2,
+		[]string{"inbound-before-retry"})
+	require.NoError(t, err)
+	require.Empty(t, msgs) // finishing the operation wiped it
+
+	// Concurrent same-key request while claim is inflight: nothing
+	// deleted, no gateway call.
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID,
+		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat3,
+		"inflight:op-concurrent:"+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)))
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "", "op-concurrent")
+	require.ErrorIs(t, err, service.ErrChatDeleteInProgress)
+	require.Equal(t, "not_deleted", res.LocalState)
+	require.Equal(t, 2, env.chats.deleteCalls)
+}

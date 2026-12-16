@@ -2047,9 +2047,13 @@ func chatDeleteMarkerKey(connectionID, deviceID, chatJID string) string {
 	return "chat_delete_wa_confirmed:" + connectionID + ":" + deviceID + ":" + chatJID
 }
 
+// Marker value: "<state>:<opID>:<expiryMs>[:<deletedAtMs>]" — the
+// optional 4th field is appended after local deletion lands, so a
+// same-key replay can return the exact stored result (Instinct
+// 71016) without guessing from tombstone timing.
 func parseChatDeleteMarker(value string, nowMs int64) (state, opID string, valid bool) {
 	parts := strings.Split(value, ":")
-	if len(parts) != 3 || (parts[0] != "confirmed" && parts[0] != "unconfirmed" && parts[0] != "inflight") || parts[1] == "" {
+	if (len(parts) != 3 && len(parts) != 4) || (parts[0] != "confirmed" && parts[0] != "unconfirmed" && parts[0] != "inflight") || parts[1] == "" {
 		return "", "", false
 	}
 	expiry, err := strconv.ParseInt(parts[2], 10, 64)
@@ -2057,6 +2061,18 @@ func parseChatDeleteMarker(value string, nowMs int64) (state, opID string, valid
 		return "", "", false
 	}
 	return parts[0], parts[1], true
+}
+
+func chatDeleteMarkerDeletedMs(value string) int64 {
+	parts := strings.Split(value, ":")
+	if len(parts) != 4 {
+		return 0
+	}
+	deletedMs, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return deletedMs
 }
 
 // ErrChatDeleteInProgress: another delete operation for this chat
@@ -2108,6 +2124,14 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	// window finishes locally / re-declares without re-deleting;
 	// a different opID never inherits the old state.
 	claimed := false
+	// sameOpFinalizedMs: when this operation's marker was finalized
+	// (expiry - TTL) on a same-opID retry. A tombstone stamped at or
+	// after it proves this operation already deleted locally, so the
+	// replay returns the stored result untouched (Instinct 71016).
+	var sameOpFinalizedMs int64
+	var sameOpDeletedMs int64
+	var claimedFinalMarker string
+	var sameOpMarker string
 	for attempt := 0; attempt < 3 && !claimed && res.WhatsAppState == "failed"; attempt++ {
 		nowMs0 := time.Now().UTC().UnixMilli()
 		inflight := fmt.Sprintf("inflight:%s:%d", opID, nowMs0+(2*time.Minute).Milliseconds())
@@ -2129,6 +2153,7 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 			}
 			final := fmt.Sprintf("%s:%s:%d", res.WhatsAppState, opID,
 				time.Now().UTC().UnixMilli()+chatDeleteMarkerTTL.Milliseconds())
+			claimedFinalMarker = final
 			saved, err := s.st.ReplaceSettingCAS(ctx, tenantID, markerKey, inflight, final)
 			if err != nil || !saved {
 				// Marker-save failure is NOT ignored: WhatsApp
@@ -2205,6 +2230,13 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 				return res, ErrChatDeleteInProgress
 			}
 			res.WhatsAppState = state // same operation retry
+			sameOpMarker = value
+			sameOpDeletedMs = chatDeleteMarkerDeletedMs(value)
+			if parts := strings.Split(value, ":"); len(parts) >= 3 {
+				if expiry, perr := strconv.ParseInt(parts[2], 10, 64); perr == nil {
+					sameOpFinalizedMs = expiry - chatDeleteMarkerTTL.Milliseconds()
+				}
+			}
 			break
 		}
 		if state == "inflight" {
@@ -2222,19 +2254,37 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 		return res, ErrChatDeleteInProgress
 	}
 	if !claimed {
-		// Local-delete replay: same operation already deleted
-		// locally and nothing arrived since — return the
-		// tombstone without re-running local deletion (which
-		// would restamp it and wipe newer local state).
+		// Local-delete replay: return the stored result without
+		// re-running local deletion (which would restamp the
+		// tombstone and wipe local state that arrived after the
+		// original operation — Instinct 71016). Same-operation
+		// proof: tombstone stamped at/after this operation's
+		// marker finalize. An older tombstone means this
+		// operation's local delete never landed (e.g. it failed
+		// after WhatsApp confirmed) — fall through and finish it.
+		// Crash-reconcile path (no same-op finalize): keep the
+		// nothing-arrived-since rule.
+		if sameOpDeletedMs > 0 {
+			res.LocalState = "deleted"
+			res.DeletedAtMs = sameOpDeletedMs
+			return res, nil
+		}
 		if tomb, terr := s.st.GetDeletedChat(ctx, tenantID, connID, storageID, chatJID); terr == nil {
-			lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
-			if lerr != nil {
-				return res, lerr
-			}
-			if lastInbound <= tomb.DeletedAtMs {
+			if sameOpFinalizedMs > 0 && tomb.DeletedAtMs >= sameOpFinalizedMs {
 				res.LocalState = "deleted"
 				res.DeletedAtMs = tomb.DeletedAtMs
 				return res, nil
+			}
+			if sameOpFinalizedMs == 0 {
+				lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
+				if lerr != nil {
+					return res, lerr
+				}
+				if lastInbound <= tomb.DeletedAtMs {
+					res.LocalState = "deleted"
+					res.DeletedAtMs = tomb.DeletedAtMs
+					return res, nil
+				}
 			}
 		}
 	}
@@ -2255,6 +2305,17 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	}
 	res.DeletedAtMs = deletedMs
 	res.LocalState = "deleted"
+	if !claimed && sameOpMarker != "" && sameOpDeletedMs == 0 {
+		_, _ = s.st.ReplaceSettingCAS(ctx, tenantID, markerKey,
+			sameOpMarker, fmt.Sprintf("%s:%d", sameOpMarker, deletedMs))
+	}
+	if claimed && claimedFinalMarker != "" {
+		// Record the exact local result in the marker so a
+		// same-key replay returns it verbatim. Best effort: on
+		// failure the tombstone-timing fallback still applies.
+		_, _ = s.st.ReplaceSettingCAS(ctx, tenantID, markerKey,
+			claimedFinalMarker, fmt.Sprintf("%s:%d", claimedFinalMarker, deletedMs))
+	}
 	// Marker RETAINED until expiry (confirmed too): if this
 	// response is lost, the same-opID retry re-declares the
 	// outcome instead of blindly re-deleting on WhatsApp.
