@@ -2110,7 +2110,7 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	claimed := false
 	for attempt := 0; attempt < 3 && !claimed && res.WhatsAppState == "failed"; attempt++ {
 		nowMs0 := time.Now().UTC().UnixMilli()
-		inflight := fmt.Sprintf("inflight:%s:%d", opID, nowMs0+chatDeleteMarkerTTL.Milliseconds())
+		inflight := fmt.Sprintf("inflight:%s:%d", opID, nowMs0+(2*time.Minute).Milliseconds())
 		ok, err := s.st.ClaimSetting(ctx, tenantID, markerKey, inflight)
 		if err != nil {
 			return res, err // fail closed: no claim, no delete
@@ -2159,6 +2159,23 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 			// gateway call, and refresh the marker. New inbound
 			// after the tombstone means the chat is active again:
 			// fresh sync is legitimate.
+			if expState, _, wellFormed := parseChatDeleteMarker(value, 0); wellFormed && expState == "inflight" {
+				// Crash-before-save: WhatsApp delete may have
+				// succeeded before the marker finalize. Never
+				// re-delete blindly: declare unconfirmed, finish
+				// locally below, refresh marker as unconfirmed.
+				fresh := fmt.Sprintf("unconfirmed:%s:%d", opID,
+					nowMs0+chatDeleteMarkerTTL.Milliseconds())
+				saved, rerr := s.st.ReplaceSettingCAS(ctx, tenantID, markerKey, value, fresh)
+				if rerr != nil {
+					return res, rerr
+				}
+				if !saved {
+					continue
+				}
+				res.WhatsAppState = "unconfirmed"
+				break
+			}
 			if expState, _, wellFormed := parseChatDeleteMarker(value, 0); wellFormed && expState != "inflight" {
 				if tomb, terr := s.st.GetDeletedChat(ctx, tenantID, connID, storageID, chatJID); terr == nil {
 					lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
@@ -2203,6 +2220,23 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	if !claimed && res.WhatsAppState == "failed" {
 		res.WhatsAppState = "unconfirmed"
 		return res, ErrChatDeleteInProgress
+	}
+	if !claimed {
+		// Local-delete replay: same operation already deleted
+		// locally and nothing arrived since — return the
+		// tombstone without re-running local deletion (which
+		// would restamp it and wipe newer local state).
+		if tomb, terr := s.st.GetDeletedChat(ctx, tenantID, connID, storageID, chatJID); terr == nil {
+			lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
+			if lerr != nil {
+				return res, lerr
+			}
+			if lastInbound <= tomb.DeletedAtMs {
+				res.LocalState = "deleted"
+				res.DeletedAtMs = tomb.DeletedAtMs
+				return res, nil
+			}
+		}
 	}
 	nowMs := time.Now().UTC().UnixMilli()
 	var byID *int64
