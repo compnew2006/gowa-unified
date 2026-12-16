@@ -70,6 +70,7 @@ type fakeAccountUser struct {
 	panicErr error
 
 	pushName       string
+	about          string
 	avatarFilename string
 	avatarBytes    []byte
 	avatarReq      domainUser.AvatarRequest
@@ -121,6 +122,14 @@ func (f *fakeAccountUser) ChangePushName(_ context.Context, req domainUser.Chang
 		return err
 	}
 	f.pushName = req.PushName
+	return nil
+}
+
+func (f *fakeAccountUser) ChangeAbout(_ context.Context, req domainUser.ChangeAboutRequest) error {
+	if err := f.gate(); err != nil {
+		return err
+	}
+	f.about = req.About
 	return nil
 }
 
@@ -490,6 +499,9 @@ func TestAccountUserRoutesEmbedded(t *testing.T) {
 	require.NoError(t, svc.ChangeAccountPushName(ctx, actor, inboxDevA, "", "  متجر الاختبار  "))
 	require.Equal(t, "متجر الاختبار", user.pushName)
 
+	require.NoError(t, svc.ChangeAccountAbout(ctx, actor, inboxDevA, "", "  متاح من 8 صباحًا  "))
+	require.Equal(t, "متاح من 8 صباحًا", user.about)
+
 	// Seed a cached avatar for this device and another tenant/device:
 	// only this pair's rows clear on a successful avatar change.
 	now := time.Now().UTC()
@@ -551,6 +563,7 @@ func TestAccountUserRoutesEmbedded(t *testing.T) {
 	_, err = svc.AccountContacts(env.ctxB, actorB, inboxDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 	require.ErrorIs(t, svc.ChangeAccountPushName(env.ctxB, actorB, inboxDevA, "", "X"), store.ErrNotFound)
+	require.ErrorIs(t, svc.ChangeAccountAbout(env.ctxB, actorB, inboxDevA, "", "X"), store.ErrNotFound)
 	require.ErrorIs(t, svc.ChangeAccountAvatar(env.ctxB, actorB, inboxDevA, "", service.AccountAvatarUpload{
 		MimeType: "image/png", DataBase64: "aGk=",
 	}), store.ErrNotFound)
@@ -569,6 +582,8 @@ func TestAccountUserRoutesEmbedded(t *testing.T) {
 	_, err = svc.AccountContacts(ctx, restricted, inboxDevA, "")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	require.ErrorIs(t, svc.ChangeAccountPushName(ctx, restricted, inboxDevA, "", "X"),
+		service.ErrDeviceForbidden)
+	require.ErrorIs(t, svc.ChangeAccountAbout(ctx, restricted, inboxDevA, "", "X"),
 		service.ErrDeviceForbidden)
 	_, err = svc.LookupAccountCheck(ctx, restricted, inboxDevA, "", "3333333333")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
@@ -595,6 +610,17 @@ func TestAccountUserRoutesValidation(t *testing.T) {
 	err = svc.ChangeAccountPushName(ctx, actor, "nope@s.whatsapp.net", "", "")
 	require.ErrorAs(t, err, &valErr)
 	require.Equal(t, "الاسم مطلوب", valErr.Msg)
+
+	err = svc.ChangeAccountAbout(ctx, actor, inboxDevA, "", "   ")
+	require.ErrorAs(t, err, &valErr)
+	require.Equal(t, "النبذة مطلوبة", valErr.Msg)
+	long := ""
+	for len([]rune(long)) <= 139 {
+		long += "ن"
+	}
+	err = svc.ChangeAccountAbout(ctx, actor, inboxDevA, "", long)
+	require.ErrorAs(t, err, &valErr)
+	require.Contains(t, valErr.Msg, "139")
 
 	for _, tc := range []struct {
 		name string

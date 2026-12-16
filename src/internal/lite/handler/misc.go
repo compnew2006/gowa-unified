@@ -84,6 +84,24 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث اسم الحساب"})
 	})
 
+	r.Post("/devices/:deviceId/user/about", accountsWrite, func(c fiber.Ctx) error {
+		var body struct {
+			About any `json:"about"`
+		}
+		if len(c.Body()) > 0 {
+			if err := json.Unmarshal(c.Body(), &body); err != nil {
+				return writeError(c, &service.ValidationError{Msg: "invalid JSON body"})
+			}
+		}
+		about, _ := body.About.(string)
+		if err := svc.ChangeAccountAbout(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c), about); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث النبذة"})
+	})
+
 	r.Post("/devices/:deviceId/user/avatar", accountsWrite, func(c fiber.Ctx) error {
 		var body struct {
 			Filename   any `json:"filename"`

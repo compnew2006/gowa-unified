@@ -1361,3 +1361,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Upstream v10.4–v10.5 merge + Lite feature analysis (2026-12-16, owner order):** 11 upstream commits b19cf40→23b6267; conflicts settings/go.mod/whatsapp.go storage seam/README rename resolved preserving Lite seams (HANDOFF §50). Lite gaps queued as separate PRs: poll create+vote, chat-delete sync, profile About, group member-add/join-approval, send preview/status-style fields, is_business surfacing. S3/Chatwoot/webhook-jitter document-only with reasons. No deploy/release/rename/real numbers.
 
 **Group membership controls (2026-12-16):** member-add-mode + join-approval Lite routes (groups:manage, gate+grant+cross-tenant tests). UI pending Gowa-Lite PR. Instinct retest owed.
+**Profile About (2026-12-16):** Lite about route accounts:write + validation + cross-tenant/grant tests. UI pending Gowa-Lite PR. Instinct retest owed.

@@ -166,6 +166,10 @@ func (s *stubPrivacyUser) ChangePushName(_ context.Context, req domainUser.Chang
 	return nil
 }
 
+func (s *stubPrivacyUser) ChangeAbout(_ context.Context, _ domainUser.ChangeAboutRequest) error {
+	return s.gate()
+}
+
 func (s *stubPrivacyUser) ChangeAvatar(_ context.Context, req domainUser.ChangeAvatarRequest) error {
 	if err := s.gate(); err != nil {
 		return err

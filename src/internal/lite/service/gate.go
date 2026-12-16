@@ -204,6 +204,7 @@ var routeGateTable = []RouteGate{
 	{Method: "GET", Pattern: "/api/devices/:deviceId/user/privacy", Kind: GatePermission, Keys: []string{"accounts:read"}},
 	{Method: "GET", Pattern: "/api/devices/:deviceId/user/contacts", Kind: GatePermission, Keys: []string{"accounts:read"}},
 	{Method: "POST", Pattern: "/api/devices/:deviceId/user/pushname", Kind: GatePermission, Keys: []string{"accounts:write"}},
+	{Method: "POST", Pattern: "/api/devices/:deviceId/user/about", Kind: GatePermission, Keys: []string{"accounts:write"}},
 	{Method: "POST", Pattern: "/api/devices/:deviceId/user/avatar", Kind: GatePermission, Keys: []string{"accounts:write"}},
 	{Method: "GET", Pattern: "/api/devices/:deviceId/user/avatar", Kind: GatePermission, Keys: []string{"accounts:read"}},
 	{Method: "GET", Pattern: "/api/devices/:deviceId/user/info", Kind: GatePermission, Keys: []string{"accounts:read"}},
