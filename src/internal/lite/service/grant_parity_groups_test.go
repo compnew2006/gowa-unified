@@ -319,7 +319,7 @@ func TestGrantParityChatState(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	_, _, err = svc.ClearChat(env.ctxA, restricted, lifeDevA, lifeChat1, "")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
-	_, err = svc.DeleteChat(env.ctxA, restricted, lifeDevA, lifeChat1, "")
+	_, err = svc.DeleteChat(env.ctxA, restricted, lifeDevA, lifeChat1, "", "")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 	_, err = svc.SetArchive(env.ctxA, nil, lifeDevA, lifeChat1, "", true)
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
@@ -342,14 +342,14 @@ func TestGrantParityChatState(t *testing.T) {
 	require.True(t, res.IsBlocked)
 	_, _, err = svc.ClearChat(env.ctxA, granted, lifeDevA, lifeChat1, "")
 	require.NoError(t, err)
-	_, err = svc.DeleteChat(env.ctxA, granted, lifeDevA, lifeChat1, "")
+	_, err = svc.DeleteChat(env.ctxA, granted, lifeDevA, lifeChat1, "", "")
 	require.NoError(t, err)
 
 	// Cross-tenant stays 404, never 403.
 	restrictedB := restrictedAgent(t, env, env.tenantB.ID, "grant-d-state-b", lifeDevB)
 	_, err = svc.SetArchive(env.ctxB, restrictedB, lifeDevA, lifeChat2, "", true)
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.DeleteChat(env.ctxB, restrictedB, lifeDevA, lifeChat2, "")
+	_, err = svc.DeleteChat(env.ctxB, restrictedB, lifeDevA, lifeChat2, "", "")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 

@@ -51,3 +51,41 @@ func (s *Store) DeleteSetting(ctx context.Context, tenantID, key string) error {
 		"DELETE FROM settings WHERE tenant_id = ? AND key = ?", tenantID, key)
 	return err
 }
+
+// ClaimSetting inserts a setting only when absent (atomic claim).
+// claimed=false means another operation already holds the key.
+func (s *Store) ClaimSetting(ctx context.Context, tenantID, key, value string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO settings (tenant_id, key, value, updated_at)
+VALUES (?, ?, ?, strftime('%s','now'))
+ON CONFLICT(tenant_id, key) DO NOTHING`, tenantID, key, value)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ReplaceSettingCAS swaps value only if it still equals oldValue.
+func (s *Store) ReplaceSettingCAS(ctx context.Context, tenantID, key, oldValue, newValue string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE settings SET value = ?, updated_at = strftime('%s','now')
+WHERE tenant_id = ? AND key = ? AND value = ?`, newValue, tenantID, key, oldValue)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// DeleteSettingCAS removes the setting only if value still matches.
+func (s *Store) DeleteSettingCAS(ctx context.Context, tenantID, key, value string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		"DELETE FROM settings WHERE tenant_id = ? AND key = ? AND value = ?",
+		tenantID, key, value)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
