@@ -1380,3 +1380,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - docs: route-inventory rescan at pin 1173498, no drift; live UI check owed (About/group/delete notice).
 - fix: chat-delete atomic claim + opID binding + marker-save fail-closed (Instinct #233).
 - test: rating send+save-fail+retry full cycle, 24h bound documented (Instinct #232).
+- docs: contract-scan precise scope + allowlist breakdown (Instinct #235).
