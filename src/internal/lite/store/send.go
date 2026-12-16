@@ -418,3 +418,28 @@ func (s *Store) PurgeExpiredDedupState(ctx context.Context, now time.Time) (gate
 	}
 	return gatewayEvents, idempotencyKeys, errors.Join(errs...)
 }
+
+// LookupIdempotency returns a key's stored status/result without
+// claiming it (rating mode-switch guard: a prior poll/text prompt
+// for the same closed event must block the other mode's send).
+func (s *Store) LookupIdempotency(ctx context.Context, tenantID, key string) (string, *IdempotencyResult, bool, error) {
+	var status string
+	var resultNull sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+SELECT status, result_json FROM sent_message_idempotency
+WHERE tenant_id = ? AND idempotency_key = ?`, tenantID, key).Scan(&status, &resultNull)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, false, nil
+	}
+	if err != nil {
+		return "", nil, false, err
+	}
+	var result *IdempotencyResult
+	if resultNull.Valid && resultNull.String != "" {
+		result = &IdempotencyResult{}
+		if err := json.Unmarshal([]byte(resultNull.String), result); err != nil {
+			return status, nil, true, err
+		}
+	}
+	return status, result, true, nil
+}

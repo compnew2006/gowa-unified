@@ -864,3 +864,13 @@ replay re-checks device grant before returning the stored result.
 Upgrade note: an old idempotency key recorded without the new
 fingerprint may return 409 instead of the stored result — this
 prevents a resend; clients must handle the 409.
+
+### Rating mode-switch guard (2026-12-16, Instinct #237 residual)
+
+Before either mode sends, the other mode's deterministic key for
+the closed event is looked up: a sent/unknown/pending prior prompt
+blocks the second mode (row marked pending with prior message id,
+no dispatch); a definitively failed claim dispatched nothing and
+proceeds (poll-failure text fallback preserved). Same-mode retry
+still replays via its own key. Test: poll dispatched + save fail
++ switch to text + retry = zero text sends.

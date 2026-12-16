@@ -175,6 +175,44 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 	if senderUserID == 0 && row.ClosedByUserID != nil {
 		senderUserID = *row.ClosedByUserID
 	}
+	// Mode-switch guard (Instinct #237 residual): if either mode's
+	// prompt for this closed event already dispatched (sent /
+	// unknown / in-flight pending), never send the other mode on
+	// top — mark pending with the prior message id instead. A
+	// definitively failed claim dispatched nothing and may proceed.
+	for _, priorKey := range []string{
+		fmt.Sprintf("close-rating-poll:%d", closedEventID),
+		fmt.Sprintf("close-rating-text:%d", closedEventID),
+	} {
+		status, result, found, lerr := s.st.LookupIdempotency(ctx, tenantID, priorKey)
+		if lerr != nil {
+			log.Printf("[close-rating] prior prompt lookup for %d failed: %v", closedEventID, lerr)
+			failClaimed()
+			return
+		}
+		if found && status != "failed" {
+			// Only block when this attempt is not the same mode's
+			// own replay path: same-mode retry replays via its
+			// deterministic key below without dispatching. Detect
+			// by checking the other mode's key only.
+			mode, _ := closeRatingMode(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
+			sameMode := (mode == RatingModePoll && priorKey == fmt.Sprintf("close-rating-poll:%d", closedEventID)) ||
+				(mode != RatingModePoll && priorKey == fmt.Sprintf("close-rating-text:%d", closedEventID))
+			if sameMode {
+				continue
+			}
+			msgID := ""
+			if result != nil {
+				msgID = result.MessageID
+			}
+			sentAt := time.Now()
+			log.Printf("[close-rating] prompt for closed event %d already sent via other mode (%s); not duplicating", closedEventID, priorKey)
+			if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, msgID, sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
+				log.Printf("[close-rating] mark rating %d sent (mode-switch guard) failed: %v", closedEventID, err)
+			}
+			return
+		}
+	}
 	// Poll mode (explicit per-device opt-in; default text):
 	// guardrails first — cooldown since the last prompt to this
 	// chat, and the customer's last inbound within 24h (mirroring

@@ -260,3 +260,52 @@ func TestPollRatingSendSaveFailRetryNoDuplicate(t *testing.T) {
 	require.NotNil(t, row.PromptMessageID)
 	require.Equal(t, "3EB0POLL", *row.PromptMessageID)
 }
+
+// Instinct #237 residual: poll dispatched, save failed, mode
+// switched poll->text before retry — text must not duplicate.
+func TestRatingModeSwitchNoDuplicate(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	enablePollRating(t, env, 0)
+	seedInbound(t, env, lifeChat1, time.Now().Add(-time.Hour))
+	pollCalls, textCalls := 0, 0
+	svc.SetRatingPollSender(func(ctx context.Context, _ int64, tenantID, _, _, _ string, _ string, _ []string, key string) (string, error) {
+		pollCalls++
+		// Simulate the real dispatch claim completing 'sent'.
+		_, _, err := env.st.ClaimIdempotencyKey(ctx, tenantID, key, store.IdempotencyMeta{
+			DeviceID: lifeDevA, ChatJID: lifeChat1, Kind: "poll"})
+		require.NoError(t, err)
+		require.NoError(t, env.st.CompleteIdempotencyKey(ctx, tenantID, key, "sent",
+			&store.IdempotencyResult{MessageID: "poll-9", Status: "sent"}))
+		// Save-failure window: row leaves 'sending' before mark.
+		eventID, perr := strconv.ParseInt(key[len("close-rating-poll:"):], 10, 64)
+		require.NoError(t, perr)
+		_, ferr := env.st.FailRatingPrompt(ctx, tenantID, eventID, time.Now().Add(-2*time.Hour).UnixMilli())
+		require.NoError(t, ferr)
+		return "poll-9", nil
+	})
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
+		textCalls++
+		return "wamid.text", nil
+	})
+	eventID := closeChat(t, env, lifeChat1)
+	require.Equal(t, 1, pollCalls)
+	row, err := env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "queued", row.Status)
+
+	// Switch mode to text, then retry: no text duplicate.
+	mode := service.RatingModeText
+	cooldown := 0
+	_, err = service.NewSettingsService(env.st, env.gateways, env.devices).
+		UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), nil, &mode, &cooldown)
+	require.NoError(t, err)
+	svc.ResumeQueuedRatings(context.Background(), env.tenantA.ID)
+	require.Equal(t, 0, textCalls)
+	require.Equal(t, 1, pollCalls)
+	row, err = env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", row.Status)
+	require.NotNil(t, row.PromptMessageID)
+	require.Equal(t, "poll-9", *row.PromptMessageID)
+}

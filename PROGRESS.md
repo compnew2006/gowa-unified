@@ -1382,3 +1382,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - test: rating send+save-fail+retry full cycle, 24h bound documented (Instinct #232).
 - docs: contract-scan precise scope + allowlist breakdown (Instinct #235).
 - fix: media fingerprint bytes+type, forward policy after claim, replay grant re-check (Instinct #234).
+- fix: rating mode-switch duplicate guard (Instinct #237 residual).
