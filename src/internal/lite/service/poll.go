@@ -41,6 +41,23 @@ func cleanPollOptions(options []string) ([]string, error) {
 // terminal (never auto-resent). The question is cached as the sent
 // message content so the chat list/timeline show it immediately.
 func (s *SendService) SendPoll(ctx context.Context, caller *store.SessionUser, deviceID, chatJID, connectionID, question string, options []string, maxAnswer int, idempotencyKey string) (SendResult, error) {
+	return s.sendPoll(ctx, caller, deviceID, chatJID, connectionID, question, options, maxAnswer, idempotencyKey, true)
+}
+
+// SendSystemPoll is SendPoll for system flows (close-rating poll):
+// skips grant + inbox policy like SendSystemText, keeps tenancy,
+// validation and idempotency. Unknown outcome signals
+// ErrSendOutcomeUnknown so retry queues never double-prompt.
+func (s *SendService) SendSystemPoll(ctx context.Context, userID int64, deviceID, chatJID, connectionID, question string, options []string, idempotencyKey string) (SendResult, error) {
+	caller := &store.SessionUser{User: &store.User{ID: userID}}
+	res, err := s.sendPoll(ctx, caller, deviceID, chatJID, connectionID, question, options, 1, idempotencyKey, false)
+	if err == nil && res.Status == "unknown" {
+		return res, ErrSendOutcomeUnknown
+	}
+	return res, err
+}
+
+func (s *SendService) sendPoll(ctx context.Context, caller *store.SessionUser, deviceID, chatJID, connectionID, question string, options []string, maxAnswer int, idempotencyKey string, enforce bool) (SendResult, error) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return SendResult{}, &ValidationError{Msg: "poll question is required"}
@@ -59,14 +76,18 @@ func (s *SendService) SendPoll(ctx context.Context, caller *store.SessionUser, d
 	if err != nil {
 		return SendResult{}, err
 	}
-	if err := assertDeviceGrant(caller, target.ConnectionID, target.StorageID); err != nil {
-		return SendResult{}, err
+	if enforce {
+		if err := assertDeviceGrant(caller, target.ConnectionID, target.StorageID); err != nil {
+			return SendResult{}, err
+		}
 	}
 	if caller == nil || caller.User == nil {
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
-	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
-		return SendResult{}, err
+	if enforce {
+		if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
+			return SendResult{}, err
+		}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
 	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "poll"}

@@ -25,7 +25,7 @@ func policyErr(t *testing.T, err error) *service.PolicyError {
 func enableCloseRating(t *testing.T, env *lifeEnv) {
 	t.Helper()
 	_, err := service.NewSettingsService(env.st, env.gateways, env.devices).
-		UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), nil)
+		UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), nil, nil, nil)
 	require.NoError(t, err)
 }
 
@@ -270,7 +270,7 @@ func TestLifecycleCloseRatingStuckSendingReclaimed(t *testing.T) {
 
 	// Tenant B: same stuck row, to prove reclaim stays tenant-scoped.
 	_, err = service.NewSettingsService(env.st, env.gateways, env.devices).
-		UpdateCloseRatings(env.ctxB, lifeDevB, "", boolptr(true), nil)
+		UpdateCloseRatings(env.ctxB, lifeDevB, "", boolptr(true), nil, nil, nil)
 	require.NoError(t, err)
 	_, err = svc.ClaimChat(env.ctxB, env.adminB, lifeDevB, lifeChat2, "", service.LifecycleActionOptions{})
 	require.NoError(t, err)

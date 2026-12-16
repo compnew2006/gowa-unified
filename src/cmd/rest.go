@@ -770,6 +770,14 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 		}
 		return res.MessageID, nil
 	})
+	lifecycle.SetRatingPollSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string) (string, error) {
+		tctx := liteservice.WithTenant(ctx, tenantID, false)
+		res, err := sendSvc.SendSystemPoll(tctx, userID, deviceID, chatJID, connectionID, question, options, "")
+		if err != nil {
+			return "", err
+		}
+		return res.MessageID, nil
+	})
 	ingest.CloseRatingHook = lifecycle.HandleCloseRatingIngest
 	liteCloseRatingStop = lifecycle.StartRatingRetry(context.Background())
 
@@ -785,7 +793,7 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 		if deviceID == "" {
 			return
 		}
-		ingest.HandleWhatsmeowEvent(deviceID, evt)
+		ingest.HandleWhatsmeowEventWithClient(deviceID, evt, client)
 	})
 
 	// Misc (S8): statuses, newsletter list/directory, call reject +

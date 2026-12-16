@@ -15,6 +15,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/ws"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -54,6 +55,22 @@ type IngestEvent struct {
 	Message      *store.CachedMessage
 	Reaction     *ReactionChange
 	Revoke       *RevokeChange
+	PollVote     *PollVoteChange
+}
+
+// PollVoteChange is one poll vote (upstream v10.5). SelectedOptions
+// carries decrypted option names when known (remote webhook payload
+// or embedded decryption in the ingest worker); empty = vote
+// removal. decrypt, when set, resolves names in the worker — never
+// on the whatsmeow event loop.
+type PollVoteChange struct {
+	ChatJID         string
+	MessageID       string
+	PollID          string
+	SelectedOptions []string
+	IsFromMe        bool
+	Timestamp       time.Time
+	decrypt         func(ctx context.Context) ([]string, error)
 }
 
 // ReactionChange is one reaction (or removal, empty Emoji) on a message.
@@ -776,6 +793,21 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			e.broadcast(tenantID, evt, nil)
 		}
 		return nil
+	case "MESSAGE_POLL_VOTE":
+		if evt.PollVote != nil {
+			if evt.PollVote.decrypt != nil && evt.PollVote.SelectedOptions == nil {
+				names, err := evt.PollVote.decrypt(ctx)
+				if err != nil {
+					log.Printf("lite events: poll vote decrypt failed for poll %s: %v", evt.PollVote.PollID, err)
+					return nil
+				}
+				evt.PollVote.SelectedOptions = names
+			}
+			if e.CloseRatingHook != nil {
+				e.CloseRatingHook(ctx, tenantID, evt)
+			}
+		}
+		return nil
 	default:
 		// Device lifecycle + anything else: broadcast only, no store write.
 		e.broadcast(tenantID, evt, nil)
@@ -998,9 +1030,40 @@ func mergeReactions(snapshot string, change ReactionChange) ([]cachedReaction, e
 // it. Cheap only (protobuf access, no I/O) — it must return
 // immediately so the event loop is never blocked.
 func (e *EventIngest) HandleWhatsmeowEvent(deviceID string, raw any) {
+	e.HandleWhatsmeowEventWithClient(deviceID, raw, nil)
+}
+
+// HandleWhatsmeowEventWithClient is HandleWhatsmeowEvent with the
+// device client, needed to decrypt poll votes (the creation message
+// secret lives on the creating device). Decryption itself runs in
+// the ingest worker, never here.
+func (e *EventIngest) HandleWhatsmeowEventWithClient(deviceID string, raw any, client *whatsmeow.Client) {
 	evt, ok := e.normalizeWhatsmeowEvent(deviceID, raw)
 	if !ok {
 		return
+	}
+	if evt.PollVote != nil && client != nil {
+		if msgEvt, isMsg := raw.(*events.Message); isMsg {
+			evt.PollVote.decrypt = func(ctx context.Context) ([]string, error) {
+				vote, err := client.DecryptPollVote(ctx, msgEvt)
+				if err != nil {
+					return nil, err
+				}
+				// Selected options arrive as hashes; map the known
+				// rating labels (unknown hashes stay unmatched and
+				// record nothing).
+				hashes := whatsmeow.HashPollOptions(RatingPollOptions)
+				var names []string
+				for _, sel := range vote.GetSelectedOptions() {
+					for i, h := range hashes {
+						if string(sel) == string(h) {
+							names = append(names, RatingPollOptions[i])
+						}
+					}
+				}
+				return names, nil
+			}
+		}
 	}
 	e.Enqueue(evt)
 }
@@ -1057,6 +1120,21 @@ func (e *EventIngest) normalizeWhatsmeowMessage(deviceID string, evt *events.Mes
 		return IngestEvent{}, false
 	}
 	base := IngestEvent{DeviceID: deviceID, ChatJID: chatJID}
+
+	// Poll vote (upstream v10.5): encrypted update; names resolve
+	// in the worker via the device client (see
+	// HandleWhatsmeowEventWithClient).
+	if update := msg.GetPollUpdateMessage(); update != nil {
+		base.Code = "MESSAGE_POLL_VOTE"
+		base.PollVote = &PollVoteChange{
+			ChatJID:   chatJID,
+			MessageID: evt.Info.ID,
+			PollID:    update.GetPollCreationMessageKey().GetID(),
+			IsFromMe:  evt.Info.IsFromMe,
+			Timestamp: evt.Info.Timestamp,
+		}
+		return base, true
+	}
 
 	// Reaction (GOWA event_message.go: reaction check first).
 	if reaction := msg.GetReactionMessage(); reaction != nil {
@@ -1184,6 +1262,28 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 	chatJID := webhookString(payload, "chat_id", "chat_jid")
 	switch strings.ToLower(strings.TrimSpace(env.Event)) {
 	case "message":
+		if pollRaw, ok := payload["poll"].(map[string]any); ok && webhookString(pollRaw, "type") == "vote" {
+			var selected []string
+			if arr, ok := pollRaw["selected_options"].([]any); ok {
+				for _, v := range arr {
+					if name, ok := v.(string); ok {
+						selected = append(selected, name)
+					}
+				}
+			}
+			return e.Ingest(ctx, IngestEvent{
+				ConnectionID: connectionID, DeviceID: deviceID,
+				Code: "MESSAGE_POLL_VOTE", ChatJID: chatJID,
+				PollVote: &PollVoteChange{
+					ChatJID:         chatJID,
+					MessageID:       webhookString(payload, "id", "message_id"),
+					PollID:          webhookString(pollRaw, "poll_id"),
+					SelectedOptions: selected,
+					IsFromMe:        webhookBool(payload, "is_from_me", "from_me"),
+					Timestamp:       webhookTime(payload, "timestamp"),
+				},
+			})
+		}
 		msg := webhookCachedMessage(deviceID, chatJID, payload)
 		if msg == nil {
 			return fmt.Errorf("%w: message webhook without an id", ErrWebhookMalformed)

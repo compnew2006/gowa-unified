@@ -214,7 +214,7 @@ func TestRatingPromptCachesMessage(t *testing.T) {
 	env := newSendEnv(t)
 	lifecycle := wireRealPolicy(t, env)
 	_, err := service.NewSettingsService(env.st, nil, env.devices).
-		UpdateCloseRatings(env.ctxA, inboxDevA, "", boolptr(true), nil)
+		UpdateCloseRatings(env.ctxA, inboxDevA, "", boolptr(true), nil, nil, nil)
 	require.NoError(t, err)
 
 	var logBuf bytes.Buffer

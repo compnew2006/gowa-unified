@@ -20,6 +20,7 @@ package service
 
 import (
 	"context"
+	"strconv"
 	"encoding/json"
 	"net/url"
 	"os"
@@ -49,6 +50,54 @@ func closeRatingEnabledKey(connectionID, deviceID string) string {
 
 func closeRatingPromptKey(connectionID, deviceID string) string {
 	return "close_rating_prompt:" + connectionID + "::" + deviceID
+}
+
+func closeRatingModeKey(connectionID, deviceID string) string {
+	return "close_rating_mode:" + connectionID + "::" + deviceID
+}
+
+func closeRatingCooldownKey(connectionID, deviceID string) string {
+	return "close_rating_cooldown_days:" + connectionID + "::" + deviceID
+}
+
+// Rating modes: text (default, existing behaviour) or poll
+// (upstream v10.5 native poll, explicit per-device opt-in).
+const (
+	RatingModeText = "text"
+	RatingModePoll = "poll"
+)
+
+// DefaultRatingCooldownDays is the poll-rating frequency guardrail:
+// a chat is not polled again within this many days of the last
+// rating prompt (0 disables the cooldown).
+const DefaultRatingCooldownDays = 7
+
+// closeRatingMode reads close_rating_mode:<pair>; absent/invalid
+// is text — current tenants see no behaviour change.
+func closeRatingMode(ctx context.Context, st *store.Store, tenantID, connectionID, deviceID string) (string, error) {
+	val, ok, err := st.GetSetting(ctx, tenantID, closeRatingModeKey(connectionID, deviceID))
+	if err != nil {
+		return RatingModeText, err
+	}
+	if ok && val == RatingModePoll {
+		return RatingModePoll, nil
+	}
+	return RatingModeText, nil
+}
+
+// closeRatingCooldownDays reads close_rating_cooldown_days:<pair>;
+// absent/invalid is the default.
+func closeRatingCooldownDays(ctx context.Context, st *store.Store, tenantID, connectionID, deviceID string) (int, error) {
+	val, ok, err := st.GetSetting(ctx, tenantID, closeRatingCooldownKey(connectionID, deviceID))
+	if err != nil {
+		return DefaultRatingCooldownDays, err
+	}
+	if ok {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(val)); convErr == nil && n >= 0 && n <= 365 {
+			return n, nil
+		}
+	}
+	return DefaultRatingCooldownDays, nil
 }
 
 func callAutoRejectEnabledKey(connectionID, deviceID string) string {
@@ -492,6 +541,8 @@ func (s *SettingsService) UpdateInboxPolicy(ctx context.Context, unassigned, clo
 type CloseRatingsSettings struct {
 	DeviceID          string                      `json:"device_id"`
 	Enabled           bool                        `json:"enabled"`
+	Mode              string                      `json:"mode"`
+	CooldownDays      int                         `json:"cooldown_days"`
 	WebhookConfigured bool                        `json:"webhook_configured"`
 	PromptMessage     string                      `json:"prompt_message"`
 	DefaultPrompt     string                      `json:"default_prompt"`
@@ -537,6 +588,14 @@ func (s *SettingsService) GetCloseRatings(ctx context.Context, deviceID, connect
 	if err != nil {
 		return nil, err
 	}
+	mode, err := closeRatingMode(ctx, s.st, tenantID, connID, storageID)
+	if err != nil {
+		return nil, err
+	}
+	cooldown, err := closeRatingCooldownDays(ctx, s.st, tenantID, connID, storageID)
+	if err != nil {
+		return nil, err
+	}
 	data, err := s.st.GetAccountRatingData(ctx, tenantID, connID, storageID)
 	if err != nil {
 		return nil, err
@@ -544,6 +603,8 @@ func (s *SettingsService) GetCloseRatings(ctx context.Context, deviceID, connect
 	return &CloseRatingsSettings{
 		DeviceID:          storageID,
 		Enabled:           enabled,
+		Mode:              mode,
+		CooldownDays:      cooldown,
 		WebhookConfigured: s.webhookConfiguredFor(ctx, tenantID, connID),
 		PromptMessage:     prompt,
 		DefaultPrompt:     DefaultRatingPrompt,
@@ -558,7 +619,7 @@ func (s *SettingsService) GetCloseRatings(ctx context.Context, deviceID, connect
 // UpdateCloseRatings patches one device's close-rating settings
 // (Lite updateAccountCloseRatingSettings): a prompt equal to the
 // default (or empty) deletes the custom key.
-func (s *SettingsService) UpdateCloseRatings(ctx context.Context, deviceID, connectionID string, enabled *bool, prompt *string) (*CloseRatingsSettings, error) {
+func (s *SettingsService) UpdateCloseRatings(ctx context.Context, deviceID, connectionID string, enabled *bool, prompt *string, mode *string, cooldownDays *int) (*CloseRatingsSettings, error) {
 	tenantID, err := s.tenantForSettings(ctx)
 	if err != nil {
 		return nil, err
@@ -567,8 +628,14 @@ func (s *SettingsService) UpdateCloseRatings(ctx context.Context, deviceID, conn
 	if err != nil {
 		return nil, err
 	}
-	if enabled == nil && prompt == nil {
+	if enabled == nil && prompt == nil && mode == nil && cooldownDays == nil {
 		return nil, &ValidationError{Msg: "يرجى تحديد إعداد واحد على الأقل للتحديث"}
+	}
+	if mode != nil && *mode != RatingModeText && *mode != RatingModePoll {
+		return nil, &ValidationError{Msg: "وضع التقييم يجب أن يكون text أو poll"}
+	}
+	if cooldownDays != nil && (*cooldownDays < 0 || *cooldownDays > 365) {
+		return nil, &ValidationError{Msg: "فترة الانتظار بين التقييمات يجب أن تكون بين 0 و365 يوم"}
 	}
 	if enabled != nil {
 		val := "false"
@@ -589,6 +656,16 @@ func (s *SettingsService) UpdateCloseRatings(ctx context.Context, deviceID, conn
 				return nil, err
 			}
 		} else if err := s.st.SetSetting(ctx, tenantID, closeRatingPromptKey(connID, storageID), clean); err != nil {
+			return nil, err
+		}
+	}
+	if mode != nil {
+		if err := s.st.SetSetting(ctx, tenantID, closeRatingModeKey(connID, storageID), *mode); err != nil {
+			return nil, err
+		}
+	}
+	if cooldownDays != nil {
+		if err := s.st.SetSetting(ctx, tenantID, closeRatingCooldownKey(connID, storageID), strconv.Itoa(*cooldownDays)); err != nil {
 			return nil, err
 		}
 	}
