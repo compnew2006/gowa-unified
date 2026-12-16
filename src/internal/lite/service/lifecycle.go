@@ -67,8 +67,11 @@ import (
 // gateway error throws before the local write; a transient one
 // (not configured / 502 / 503 / unreachable) only marks
 // synced_remote=false. The remote call is itself the verification
-// (PR6 R15): no separate pre-check round-trip. Block/clear/delete
-// are local-only in Lite and stay local-only here.
+// (PR6 R15): no separate pre-check round-trip. Block/clear are
+// local-only in Lite and stay local-only here. Delete joined the
+// sync family with upstream v10.5 chat deletion: deleting in Lite
+// now also deletes the chat on WhatsApp (app-state), same
+// transient/hard error rules as archive/pin.
 
 var (
 	// ErrChatDeleted is returned when a write targets a deleted chat
@@ -107,6 +110,7 @@ const MaxNoteContentRunes = 4000
 type LiteChatStateUsecase interface {
 	ArchiveChat(ctx context.Context, req domainChat.ArchiveChatRequest) (domainChat.ArchiveChatResponse, error)
 	PinChat(ctx context.Context, req domainChat.PinChatRequest) (domainChat.PinChatResponse, error)
+	DeleteChat(ctx context.Context, req domainChat.DeleteChatRequest) error
 }
 
 // LifecycleService serves Lite chat lifecycle, notes, ratings and
@@ -2009,11 +2013,14 @@ func (s *LifecycleService) ClearChat(ctx context.Context, user *store.SessionUse
 	return clearedBeforeMs, deletedMessages, nil
 }
 
-// DeleteChat deletes a chat Lite-side and writes the tombstone
-// (Lite inbox-chats.ts delete + deleteChatInDb). Returns the
-// deletion timestamp (ms). Schedules targeting the chat are NOT
-// cancelled (Lite keeps them — the ruling is recorded in the PR12
-// report); managing one afterwards 404s CHAT_DELETED.
+// DeleteChat deletes a chat on WhatsApp (upstream v10.5 app-state
+// delete, archive/pin sync rules: transient failure still applies
+// the local delete, hard error aborts before it), then deletes
+// Lite-side and writes the tombstone (Lite inbox-chats.ts delete +
+// deleteChatInDb). Returns the deletion timestamp (ms). Schedules
+// targeting the chat are NOT cancelled (Lite keeps them — the
+// ruling is recorded in the PR12 report); managing one afterwards
+// 404s CHAT_DELETED.
 func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) (int64, error) {
 	tenantID, err := s.tenantForLifecycle(ctx)
 	if err != nil {
@@ -2033,6 +2040,9 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	// device grant (403 DEVICE_FORBIDDEN, nil fails closed) —
 	// before the tombstone write.
 	if err := assertDeviceGrant(user, connID, storageID); err != nil {
+		return 0, err
+	}
+	if _, err := chatStatePort(target, s.chats, s.deviceCtx).SyncChatDelete(ctx, chatJID); err != nil {
 		return 0, err
 	}
 	nowMs := time.Now().UTC().UnixMilli()
