@@ -1371,3 +1371,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Poll close-rating (2026-12-16):** opt-in poll mode + cooldown/24h guardrails + text fallback + vote capture both paths; policy section HANDOFF §51. Instinct retest owed, live vote needs paired device.
 - fix(delete): declared local/whatsapp per-side state, unconfirmed + partial codes, retry marker no blind re-delete (Instinct #222).
 - fix(poll): explicit-empty retract, content-bound idempotency (migration 020), vote idempotency, replay side-effect free (Instinct #221).
+- fix(link): content-bound idempotency, replay side-effect free, preview-unverified docs (Instinct #223); #225 S3 close noted.

@@ -28,9 +28,17 @@ func TestSendLinkPreview(t *testing.T) {
 	require.Equal(t, "https://example.com/page", env.sender.lastLink.Link)
 
 	res2, err := env.svc.SendLink(env.ctxA, caller, inboxDevA, inboxChatA1, "",
-		"https://example.com/page", "شوف ده", service.LinkPreview{}, "link-key-1")
+		"https://example.com/page", "شوف ده",
+		service.LinkPreview{Title: "عنوان", Description: "وصف", ThumbnailURL: "https://example.com/t.png"},
+		"link-key-1")
 	require.NoError(t, err)
 	require.Equal(t, res.MessageID, res2.MessageID)
+	require.Equal(t, 1, env.sender.linkCalls)
+
+	// Same key, different content: conflict, no dispatch/cache refill.
+	_, err = env.svc.SendLink(env.ctxA, caller, inboxDevA, inboxChatA1, "",
+		"https://example.com/other", "غيره", service.LinkPreview{}, "link-key-1")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
 	require.Equal(t, 1, env.sender.linkCalls)
 
 	for _, tc := range []struct {

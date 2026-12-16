@@ -19,6 +19,9 @@ import (
 // claim/replay/unknown. Lite never fetches the URLs itself — they
 // pass to the gateway, which owns download-time address/redirect
 // checks; Lite only validates shape (http/https, upstream length
+// Preview title/description/thumbnail are SENDER-SUPPLIED and are NOT
+// verified against the site — never present them as verified; the
+// real URL stays in the caption/link fields visible to recipients.
 // caps) before dispatch. Status styles (background_color etc.) are
 // NOT exposed: they only apply to status@broadcast and Lite has no
 // status-posting surface (statuses are read-only, excluded from
@@ -66,28 +69,27 @@ func (s *SendService) SendLink(ctx context.Context, caller *store.SessionUser, d
 	if caller == nil || caller.User == nil {
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
-	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
-		return SendResult{}, err
-	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "link"}
+	meta := store.IdempotencyMeta{UserID: caller.User.ID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "link",
+		ContentHash: pollContentHash(link, caption, preview.Title, preview.Description, preview.ThumbnailURL)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
 		return SendResult{}, err
 	}
 	switch outcome {
 	case store.ClaimReplay:
-		res := SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}
-		if replay.Status == "sent" && replay.MessageID != "" {
-			s.cacheSentText(ctx, tenantID, caller.User.ID, connectionID, deviceID, chatJID, replay.MessageID, caption, "")
-		}
-		return res, nil
+		// Replay side-effect free: no dispatch/policy/cache refill.
+		return SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}, nil
 	case store.ClaimInProgress:
 		return SendResult{}, ErrSendInProgress
 	case store.ClaimConflict:
 		return SendResult{}, ErrIdempotencyConflict
 	}
 
+	if err := s.enforceSendPolicy(ctx, caller.User.ID, deviceID, chatJID, connectionID); err != nil {
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, err
+	}
 	messageID, sendErr := executeSend(func() (string, error) {
 		if target.Embedded {
 			sendCtx, err := s.embeddedSendCtx(ctx, target)

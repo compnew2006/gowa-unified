@@ -729,3 +729,17 @@ deletion; it previously said the opposite) + unconfirmed toast.
   tenancy + grant still run on replay, policy only on fresh claim.
 - Poll vote itself is idempotent (`idempotency_key` accepted, kind
   `poll-vote`, unknown terminal like sends).
+
+### Instinct #223 link hardening + #225 S3 close (2026-12-16)
+
+- Send-link idempotency key bound to content hash (link+caption+
+  preview fields, migration 020 from #228); replay side-effect free
+  (no dispatch/policy/cache refill), tenancy+grant still run.
+  Malformed JSON on send-link: 400, nothing sent (handler test).
+- Preview fields are sender-supplied, NOT verified from the site;
+  README + code say so, real URL stays visible, no verified claim.
+  No send-link UI exists yet, so no UI copy implies verification.
+- #225 S3 blockers closed in code scope (Instinct 70823-70827);
+  caveats already documented above: quota test proves record
+  retention not actual bucket download; out-of-band bucket deletion
+  can leave quota over-counted (fail-safe).
