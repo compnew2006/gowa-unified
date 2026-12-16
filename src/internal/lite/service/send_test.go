@@ -32,6 +32,8 @@ type fakeSender struct {
 	forwardCalls int
 	pollCalls    int
 	lastPoll     domainSend.PollRequest
+	linkCalls    int
+	lastLink     domainSend.LinkRequest
 	lastForward  domainSend.ForwardRequest
 	err          error
 	timeout      bool
@@ -112,6 +114,20 @@ func (f *fakeSender) SendPoll(_ context.Context, req domainSend.PollRequest) (do
 		return domainSend.GenericResponse{}, f.err
 	}
 	return domainSend.GenericResponse{MessageID: "3EB0POLL", Status: "sent"}, nil
+}
+
+func (f *fakeSender) SendLink(_ context.Context, req domainSend.LinkRequest) (domainSend.GenericResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.linkCalls++
+	f.lastLink = req
+	if f.timeout {
+		return domainSend.GenericResponse{}, context.DeadlineExceeded
+	}
+	if f.err != nil {
+		return domainSend.GenericResponse{}, f.err
+	}
+	return domainSend.GenericResponse{MessageID: "3EB0LINK", Status: "sent"}, nil
 }
 
 func (f *fakeSender) calls() (text, media, forward int) {

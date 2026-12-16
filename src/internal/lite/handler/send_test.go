@@ -73,6 +73,10 @@ func (f *handlerFakeSender) SendPoll(_ context.Context, _ domainSend.PollRequest
 	return domainSend.GenericResponse{MessageID: f.nextID, Status: "Message sent"}, nil
 }
 
+func (f *handlerFakeSender) SendLink(_ context.Context, _ domainSend.LinkRequest) (domainSend.GenericResponse, error) {
+	return domainSend.GenericResponse{MessageID: f.nextID, Status: "Message sent"}, nil
+}
+
 func (f *handlerFakeSender) SendForward(_ context.Context, req domainSend.ForwardRequest) (domainSend.GenericResponse, error) {
 	return domainSend.GenericResponse{MessageID: "fwd-" + req.MessageID, Status: "Message sent"}, nil
 }

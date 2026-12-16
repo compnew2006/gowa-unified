@@ -1364,3 +1364,5 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Profile About (2026-12-16):** Lite about route accounts:write + validation + cross-tenant/grant tests. UI pending Gowa-Lite PR. Instinct retest owed.
 **Poll create+vote (2026-12-16):** Lite poll routes chats:write, idempotent create, vote/retract, validation+tenancy+grant tests. UI pending Gowa-Lite PR. Instinct retest owed.
 **Chat-delete sync (2026-12-16):** Lite delete syncs to WhatsApp (v10.5), transient=local applies, hard=abort. Instinct retest owed.
+
+**Send-link preview (2026-12-16):** Lite send-link route with custom preview fields; status styles documented-only (no status posting surface). Instinct retest owed.

@@ -151,6 +151,7 @@ type LiteSender interface {
 	SendAudio(ctx context.Context, req domainSend.AudioRequest) (domainSend.GenericResponse, error)
 	SendForward(ctx context.Context, req domainSend.ForwardRequest) (domainSend.GenericResponse, error)
 	SendPoll(ctx context.Context, req domainSend.PollRequest) (domainSend.GenericResponse, error)
+	SendLink(ctx context.Context, req domainSend.LinkRequest) (domainSend.GenericResponse, error)
 }
 
 // LiteMessenger is the GOWA message usecase surface this service needs.
