@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -213,6 +214,77 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 			return
 		}
 	}
+	// Atomic single-operation reservation covering BOTH modes
+	// (Instinct #241): one claim per closed event, retained
+	// without expiry once sent, so mode switch AND 24h-crossing
+	// retries can never duplicate. Claimed only at dispatch time.
+	reservationKey := fmt.Sprintf("rating_prompt_reservation:%d", closedEventID)
+	reservationHeld := false
+	reservationValue := ""
+	claimReservation := func() bool {
+		if reservationHeld {
+			return true
+		}
+		for attempt := 0; attempt < 3; attempt++ {
+			value := fmt.Sprintf("inflight:%d", time.Now().Add(10*time.Minute).UnixMilli())
+			ok, err := s.st.ClaimSetting(ctx, tenantID, reservationKey, value)
+			if err != nil {
+				log.Printf("[close-rating] reservation claim for %d failed: %v", closedEventID, err)
+				return false
+			}
+			if ok {
+				reservationHeld, reservationValue = true, value
+				return true
+			}
+			existing, exists, err := s.st.GetSetting(ctx, tenantID, reservationKey)
+			if err != nil || !exists {
+				continue
+			}
+			if strings.HasPrefix(existing, "sent:") {
+				// Already dispatched (any mode, any age): mark
+				// pending with prior id, dispatch nothing.
+				sentAt := time.Now()
+				if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID,
+					strings.TrimPrefix(existing, "sent:"), sentAt.UnixMilli(),
+					sentAt.Add(RatingWindow).UnixMilli()); err != nil {
+					log.Printf("[close-rating] mark rating %d sent (reservation) failed: %v", closedEventID, err)
+				}
+				return false
+			}
+			if strings.HasPrefix(existing, "inflight:") {
+				expiry, perr := strconv.ParseInt(strings.TrimPrefix(existing, "inflight:"), 10, 64)
+				if perr == nil && expiry > time.Now().UnixMilli() {
+					return false // another attempt dispatching
+				}
+				// Expired inflight: prior attempt crashed; the
+				// two-key guard above proved nothing dispatched
+				// (sent/unknown would have blocked), take over.
+				if _, err := s.st.DeleteSettingCAS(ctx, tenantID, reservationKey, existing); err != nil {
+					return false
+				}
+				continue
+			}
+			return false
+		}
+		return false
+	}
+	finalizeReservation := func(msgID string) {
+		if !reservationHeld {
+			return
+		}
+		if _, err := s.st.ReplaceSettingCAS(ctx, tenantID, reservationKey,
+			reservationValue, "sent:"+msgID); err != nil {
+			log.Printf("[close-rating] reservation finalize for %d failed: %v", closedEventID, err)
+		}
+		reservationHeld = false
+	}
+	releaseReservation := func() {
+		if !reservationHeld {
+			return
+		}
+		_, _ = s.st.DeleteSettingCAS(ctx, tenantID, reservationKey, reservationValue)
+		reservationHeld = false
+	}
 	// Poll mode (explicit per-device opt-in; default text):
 	// guardrails first — cooldown since the last prompt to this
 	// chat, and the customer's last inbound within 24h (mirroring
@@ -253,11 +325,16 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 			return
 		}
 		if lastInbound > 0 && time.Now().UnixMilli()-lastInbound <= 24*60*60*1000 {
+			if !claimReservation() {
+				failClaimed()
+				return
+			}
 			sentAt := time.Now()
 			pollID, pollErr := s.ratingPollSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, RatingPollQuestion, RatingPollOptions, fmt.Sprintf("close-rating-poll:%d", closedEventID))
 			if errors.Is(pollErr, ErrSendOutcomeUnknown) {
 				// May already be out: never resend, never text on
 				// top. Pending with no poll id; window expires.
+				finalizeReservation("")
 				log.Printf("[close-rating] poll for closed event %d outcome unknown; not resending", closedEventID)
 				if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, "", sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
 					log.Printf("[close-rating] mark rating %d sent (poll unknown) failed: %v", closedEventID, err)
@@ -265,6 +342,7 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 				return
 			}
 			if pollErr == nil && pollID != "" {
+				finalizeReservation(pollID)
 				if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, pollID, sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
 					log.Printf("[close-rating] mark rating %d poll sent failed: %v", closedEventID, err)
 				}
@@ -275,6 +353,10 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 			log.Printf("[close-rating] poll for closed event %d skipped: last inbound older than 24h; text prompt instead", closedEventID)
 		}
 	}
+	if !claimReservation() {
+		failClaimed()
+		return
+	}
 	sentAt := time.Now()
 	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt, fmt.Sprintf("close-rating-text:%d", closedEventID))
 	if errors.Is(err, ErrSendOutcomeUnknown) {
@@ -284,6 +366,7 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 		// pending with no message id — rating capture matches on
 		// chat + window, not the prompt id — and let the window
 		// expire if no reply comes.
+		finalizeReservation("")
 		log.Printf("[close-rating] prompt for closed event %d outcome unknown; not resending", closedEventID)
 		if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, "", sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
 			log.Printf("[close-rating] mark rating %d sent (unknown outcome) failed: %v", closedEventID, err)
@@ -291,15 +374,18 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 		return
 	}
 	if err != nil {
+		releaseReservation()
 		failClaimed()
 		return
 	}
 	if messageID == "" {
 		// A sender that reports no message id is a failed send
 		// (Lite: "Missing gateway message ID").
+		releaseReservation()
 		failClaimed()
 		return
 	}
+	finalizeReservation(messageID)
 	if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, messageID, sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
 		log.Printf("[close-rating] mark rating %d sent failed: %v", closedEventID, err)
 	}

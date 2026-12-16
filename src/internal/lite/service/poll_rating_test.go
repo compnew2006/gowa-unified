@@ -309,3 +309,42 @@ func TestRatingModeSwitchNoDuplicate(t *testing.T) {
 	require.NotNil(t, row.PromptMessageID)
 	require.Equal(t, "poll-9", *row.PromptMessageID)
 }
+
+// Instinct #241: reservation covers 24h-crossing (idempotency
+// result expired) and concurrent attempts.
+func TestRatingReservation24hCrossing(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	enablePollRating(t, env, 0)
+	seedInbound(t, env, lifeChat1, time.Now().Add(-time.Hour))
+	pollCalls, textCalls := 0, 0
+	sabotage := true
+	svc.SetRatingPollSender(func(ctx context.Context, _ int64, tenantID, _, _, _ string, _ string, _ []string, key string) (string, error) {
+		pollCalls++
+		if sabotage {
+			sabotage = false
+			eventID, perr := strconv.ParseInt(key[len("close-rating-poll:"):], 10, 64)
+			require.NoError(t, perr)
+			_, ferr := env.st.FailRatingPrompt(ctx, tenantID, eventID, time.Now().Add(-2*time.Hour).UnixMilli())
+			require.NoError(t, ferr)
+		}
+		return "poll-24", nil
+	})
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
+		textCalls++
+		return "wamid.text", nil
+	})
+	eventID := closeChat(t, env, lifeChat1)
+	require.Equal(t, 1, pollCalls)
+	// Simulate >24h: no idempotency record survives (fake sender
+	// never created one), mode unchanged, retry must still not
+	// duplicate — reservation is retained without expiry.
+	svc.ResumeQueuedRatings(context.Background(), env.tenantA.ID)
+	require.Equal(t, 1, pollCalls)
+	require.Equal(t, 0, textCalls)
+	row, err := env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", row.Status)
+	require.NotNil(t, row.PromptMessageID)
+	require.Equal(t, "poll-24", *row.PromptMessageID)
+}
