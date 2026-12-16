@@ -77,6 +77,7 @@ type LiteUserUsecase interface {
 	MyPrivacySetting(ctx context.Context) (domainUser.MyPrivacySettingResponse, error)
 	MyListContacts(ctx context.Context, req pagination.Request) (domainUser.MyListContactsResponse, error)
 	ChangePushName(ctx context.Context, req domainUser.ChangePushNameRequest) error
+	ChangeAbout(ctx context.Context, req domainUser.ChangeAboutRequest) error
 	ChangeAvatar(ctx context.Context, req domainUser.ChangeAvatarRequest) error
 	Avatar(ctx context.Context, req domainUser.AvatarRequest) (domainUser.AvatarResponse, error)
 	Info(ctx context.Context, req domainUser.InfoRequest) (domainUser.InfoResponse, error)
@@ -361,6 +362,43 @@ func (s *MiscService) ChangeAccountPushName(ctx context.Context, actor *store.Se
 	var out map[string]any
 	if err := target.Client.FetchForDevice(ctx, http.MethodPost, "/user/pushname", nil,
 		map[string]any{"push_name": pushName}, &out, target.GatewayID); err != nil {
+		return gatewayDeviceNotReadyOr(err)
+	}
+	return nil
+}
+
+// ChangeAccountAbout sets one device's WhatsApp profile About
+// (upstream v10.5 POST /user/about). Trimmed, required, max 139
+// runes — upstream ValidateChangeAbout mirrored so a bad value is a
+// localized 400 before device access, like push name.
+func (s *MiscService) ChangeAccountAbout(ctx context.Context, actor *store.SessionUser, deviceID, connectionID, about string) error {
+	about = strings.TrimSpace(about)
+	if about == "" {
+		return accountValidation(ctx, "النبذة مطلوبة", "About is required")
+	}
+	if len([]rune(about)) > 139 {
+		return accountValidation(ctx, "النبذة طويلة جدًا (139 حرف كحد أقصى)", "About is too long (139 characters max)")
+	}
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if target.Embedded {
+		if s.lister == nil {
+			return ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return err
+		}
+		_, err = callEmbeddedUser(func() (struct{}, error) {
+			return struct{}{}, s.lister.ChangeAbout(devCtx, domainUser.ChangeAboutRequest{About: about})
+		})
+		return err
+	}
+	var out map[string]any
+	if err := target.Client.FetchForDevice(ctx, http.MethodPost, "/user/about", nil,
+		map[string]any{"about": about}, &out, target.GatewayID); err != nil {
 		return gatewayDeviceNotReadyOr(err)
 	}
 	return nil
