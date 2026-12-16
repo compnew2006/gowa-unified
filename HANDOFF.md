@@ -743,3 +743,13 @@ deletion; it previously said the opposite) + unconfirmed toast.
   caveats already documented above: quota test proves record
   retention not actual bucket download; out-of-band bucket deletion
   can leave quota over-counted (fail-safe).
+### Lite pin 1173498 (Gowa-Lite PR #48+#49, 2026-12-16)
+
+Vendored UI rebuilt from Gowa-Lite merge `1173498`: profile About form,
+group member-add-mode + join-approval controls, poll close-rating mode
+selector with cooldown + AR/EN ban-risk disclosure. Pin updated in
+`scripts/rebuild-lite-ui.sh` and `.github/workflows/lite-ci.yml`.
+Screenshots: `~/workspace/wasla-v105-ui-screenshots/` (390/1280, AR/EN,
+dark/light). Poll composer/bubble and send-link composer UI remain
+unbuilt (backend routes exist; Lite messages API does not surface poll
+definitions/votes yet).
