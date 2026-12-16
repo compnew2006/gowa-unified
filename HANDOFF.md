@@ -874,3 +874,8 @@ no dispatch); a definitively failed claim dispatched nothing and
 proceeds (poll-failure text fallback preserved). Same-mode retry
 still replays via its own key. Test: poll dispatched + save fail
 + switch to text + retry = zero text sends.
+### Pin ee56edb (2026-12-16)
+
+Gowa-Lite #51 (chat-delete stable Idempotency-Key) vendored;
+pin 1173498 -> ee56edb in all six pin spots, dist rebuilt from
+clean clone at pin, check-lite-pin OK.
