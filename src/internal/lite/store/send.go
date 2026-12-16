@@ -120,8 +120,25 @@ FROM sent_message_idempotency WHERE tenant_id = ? AND idempotency_key = ?`,
 			resultJSON = resultNull.String
 		}
 
-		// Same key, different send: refuse, never replay another send.
+		// Same key, different send: refuse, never replay another
+		// send. Exception: a definitively-failed (or expired) claim
+		// may be reclaimed with new content — nothing was dispatched.
 		if stored != meta {
+			sameSend := stored.UserID == meta.UserID && stored.DeviceID == meta.DeviceID &&
+				stored.ChatJID == meta.ChatJID && stored.ConnectionID == meta.ConnectionID &&
+				stored.Kind == meta.Kind
+			if sameSend && (status == "failed" || (expiresAt <= nowMs && status != "pending" && status != "unknown")) {
+				if err := s.reclaimIdempotencyTx(ctx, tx, tenantID, key, nowMs); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+UPDATE sent_message_idempotency SET content_hash = ?
+WHERE tenant_id = ? AND idempotency_key = ?`, meta.ContentHash, tenantID, key); err != nil {
+					return err
+				}
+				outcome = ClaimClaimed
+				return nil
+			}
 			outcome = ClaimConflict
 			return nil
 		}

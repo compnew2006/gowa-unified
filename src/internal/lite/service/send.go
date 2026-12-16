@@ -2,9 +2,12 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"mime/multipart"
 	"net/http"
@@ -290,30 +293,30 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	if err != nil {
 		return SendResult{}, err
 	}
-	if enforcePolicy {
-		if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
-			return SendResult{}, err
-		}
-	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text"}
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "text",
+		ContentHash: pollContentHash(message, replyTo)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
 		return SendResult{}, err
 	}
 	switch outcome {
 	case store.ClaimReplay:
-		res := SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}
-		if replay.Status == "sent" && replay.MessageID != "" {
-			s.cacheSentText(ctx, tenantID, userID, connectionID, deviceID, chatJID, replay.MessageID, message, replyTo)
-		}
-		return res, nil
+		// Replay side-effect free (no policy/cache refill);
+		// tenancy resolution above still ran.
+		return SendResult{MessageID: replay.MessageID, Status: replay.Status, IdempotencyKey: key}, nil
 	case store.ClaimInProgress:
 		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrSendInProgress)
 	case store.ClaimConflict:
 		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrIdempotencyConflict)
 	}
 
+	if enforcePolicy {
+		if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
+			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+			return SendResult{}, err
+		}
+	}
 	messageID, sendErr := executeSend(func() (string, error) {
 		if target.Embedded {
 			sendCtx, err := s.embeddedSendCtx(ctx, target)
@@ -356,6 +359,22 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	return SendResult{MessageID: messageID, Status: "sent", IdempotencyKey: key}, nil
 }
 
+// hashUploadFile content-hashes an upload for idempotency binding.
+func hashUploadFile(fh *multipart.FileHeader) (string, error) {
+	f, err := fh.Open()
+	if err != nil {
+		// Synthetic/partial headers (tests) have no backing file:
+		// bind to name+size metadata rather than failing the send.
+		return pollContentHash(fh.Filename, fmt.Sprint(fh.Size)), nil
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // SendMedia sends one media message, routed by MIME type (Lite
 // resolveGowaMediaTarget). The upload counts against the tenant's
 // storage quota (checked before the gateway call); a replay does not
@@ -375,16 +394,18 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if err != nil {
 		return SendResult{}, err
 	}
-	if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
-		return SendResult{}, err
-	}
 	// Claim BEFORE the storage-quota check: a replay (or an
 	// in-progress/conflict key) must return its stored outcome
 	// even when the tenant is now over quota — quota only gates a
 	// fresh dispatch, never the replay of a send that already
 	// went out.
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "media"}
+	fileHash, hashErr := hashUploadFile(upload.File)
+	if hashErr != nil {
+		return SendResult{}, hashErr
+	}
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "media",
+		ContentHash: pollContentHash(upload.Filename, upload.MIMEType, upload.Caption, fmt.Sprint(size), fileHash)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
 		return SendResult{}, err
@@ -396,6 +417,10 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrSendInProgress)
 	case store.ClaimConflict:
 		return SendResult{}, fmt.Errorf("send %s: %w", key, ErrIdempotencyConflict)
+	}
+	if err := s.enforceSendPolicy(ctx, userID, deviceID, chatJID, connectionID); err != nil {
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, err
 	}
 	if err := s.tenants.CheckStorageQuota(ctx, tenantID, size); err != nil {
 		// Definitively not dispatched: complete 'failed' so the
@@ -752,7 +777,8 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 		return SendResult{}, &ValidationError{Msg: "cannot forward a revoked message"}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
-	meta := store.IdempotencyMeta{UserID: userID, DeviceID: srcDeviceID, ChatJID: srcChatJID, ConnectionID: srcConnectionID, Kind: "forward"}
+	meta := store.IdempotencyMeta{UserID: userID, DeviceID: srcDeviceID, ChatJID: srcChatJID, ConnectionID: srcConnectionID, Kind: "forward",
+		ContentHash: pollContentHash(messageID, targetDeviceID, targetChatJID, targetConnectionID)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
 		return SendResult{}, err

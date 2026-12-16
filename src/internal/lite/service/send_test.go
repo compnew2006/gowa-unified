@@ -318,7 +318,9 @@ func TestSendTextInProgressAndConflict(t *testing.T) {
 	require.NoError(t, err)
 	_, err = env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "hi", "", "key-busy")
 	require.Error(t, err)
-	require.ErrorIs(t, err, service.ErrSendInProgress)
+	// Direct claim carries no content hash (legacy/unbound): the
+	// content-bound send conflicts rather than replaying blindly.
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
 
 	// Same key for a different chat → conflict.
 	_, _, err = env.st.ClaimIdempotencyKey(ctx, env.tenantA.ID, "key-x", store.IdempotencyMeta{
@@ -596,4 +598,27 @@ func TestEditMessage(t *testing.T) {
 	_, err = env.svc.EditMessage(env.ctxA, adminSU, inboxDevA, inboxChatA1, "", res.MessageID, "  ")
 	require.ErrorAs(t, err, &vErr)
 	require.Equal(t, 1, env.messenger.updateCalls)
+}
+
+// Instinct #228 residual: text/media keys content-bound.
+func TestSendTextMediaContentBinding(t *testing.T) {
+	env := newSendEnv(t)
+	_, err := env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "hello", "", "key-bind")
+	require.NoError(t, err)
+	_, err = env.svc.SendText(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "different", "", "key-bind")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	text, _, _ := env.sender.calls()
+	require.Equal(t, 1, text)
+
+	file := &multipart.FileHeader{Filename: "a.png", Size: 50}
+	_, err = env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", service.MediaUpload{
+		File: file, Filename: "a.png", MIMEType: "image/png", Caption: "hi",
+	}, "key-mbind")
+	require.NoError(t, err)
+	_, err = env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", service.MediaUpload{
+		File: file, Filename: "a.png", MIMEType: "image/png", Caption: "changed",
+	}, "key-mbind")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	_, media, _ := env.sender.calls()
+	require.Equal(t, 1, media)
 }

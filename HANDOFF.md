@@ -782,3 +782,15 @@ unconfirmed re-declares — neither resends to WhatsApp blindly.
 Expired/legacy marker never counts as confirmation for a new delete;
 fresh sync declares its own outcome. Tests: confirmed retry,
 unconfirmed retry, stale-confirmation fresh-sync.
+### Instinct #228 residuals (2026-12-16)
+
+- Text/media/forward idempotency keys content-bound (text
+  message+reply, media filename/mime/caption/size/file-hash,
+  forward message+target); replay side-effect free, policy only on
+  fresh claim, tenancy still runs. Failed/expired claim may reclaim
+  with new content (nothing dispatched); sent/unknown/pending
+  conflict on different content.
+- Revoked-poll check cache-bound, documented in code: cache miss
+  proceeds, gateway/WhatsApp authoritative; test covers cache miss.
+- Link preview sender-supplied/not verified already in README+code
+  (#230); no send-link UI implies verification, URL stays visible.
