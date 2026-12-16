@@ -447,16 +447,30 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		if err != nil {
 			return writeError(c, err)
 		}
-		deletedAtMs, err := svc.DeleteChat(c.Context(), service.SessionUserFromLocals(c),
+		res, err := svc.DeleteChat(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c))
-		if err != nil {
-			return writeError(c, err)
+		results := fiber.Map{
+			"chat_jid":       chatJID,
+			"deleted_at_ms":  res.DeletedAtMs,
+			"local_state":    res.LocalState,
+			"whatsapp_state": res.WhatsAppState,
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
-			"results": fiber.Map{
-				"chat_jid":      chatJID,
-				"deleted_at_ms": deletedAtMs,
-			}})
+		if err != nil {
+			// Declared per-side state even on failure: the client
+			// must never guess which side deleted.
+			if res.LocalState == "not_deleted" && res.WhatsAppState == "failed" {
+				return writeError(c, err)
+			}
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+				"code": "CHAT_DELETE_PARTIAL", "message": "chat delete partially completed",
+				"results": results,
+			})
+		}
+		code := "SUCCESS"
+		if res.WhatsAppState == "unconfirmed" {
+			code = "CHAT_DELETE_WHATSAPP_UNCONFIRMED"
+		}
+		return c.JSON(fiber.Map{"code": code, "message": "ok", "results": results})
 	})
 
 	// GET /api/me/ratings (Lite auth.ts:36 + auth-session-handlers
