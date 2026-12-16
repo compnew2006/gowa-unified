@@ -2015,37 +2015,70 @@ func (s *LifecycleService) ClearChat(ctx context.Context, user *store.SessionUse
 	return clearedBeforeMs, deletedMessages, nil
 }
 
+// DeleteChatResult declares each side of a chat delete separately
+// (Instinct #222): local Lite deletion vs WhatsApp-confirmed
+// deletion are different facts and the response must say both.
+// WhatsAppState: "confirmed" | "unconfirmed" (transient failure or
+// lost response — the phone may or may not have deleted) | "failed"
+// (hard error, nothing deleted anywhere). LocalState: "deleted" |
+// "failed" | "not_deleted".
+type DeleteChatResult struct {
+	DeletedAtMs   int64
+	LocalState    string
+	WhatsAppState string
+}
+
+// chatDeleteMarkerKey records a WhatsApp-confirmed delete whose local
+// side has not completed, so a retry finishes locally WITHOUT a
+// blind WhatsApp re-delete.
+func chatDeleteMarkerKey(connectionID, deviceID, chatJID string) string {
+	return "chat_delete_wa_confirmed:" + connectionID + ":" + deviceID + ":" + chatJID
+}
+
 // DeleteChat deletes a chat on WhatsApp (upstream v10.5 app-state
-// delete, archive/pin sync rules: transient failure still applies
-// the local delete, hard error aborts before it), then deletes
-// Lite-side and writes the tombstone (Lite inbox-chats.ts delete +
-// deleteChatInDb). Returns the deletion timestamp (ms). Schedules
-// targeting the chat are NOT cancelled (Lite keeps them — the
-// ruling is recorded in the PR12 report); managing one afterwards
-// 404s CHAT_DELETED.
-func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) (int64, error) {
+// delete) and Lite-side with tombstone. Per-side state is always
+// declared in the result, including on error: transient WhatsApp
+// failure deletes locally with whatsapp_state=unconfirmed; WhatsApp
+// success + local failure returns whatsapp_state=confirmed,
+// local_state=failed and a marker so retry is local-only. Schedules
+// targeting the chat are NOT cancelled (Lite ruling, PR12).
+func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUser, deviceID, chatJID, connectionID string) (DeleteChatResult, error) {
+	res := DeleteChatResult{LocalState: "not_deleted", WhatsAppState: "failed"}
 	tenantID, err := s.tenantForLifecycle(ctx)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	deviceID = strings.TrimSpace(deviceID)
 	chatJID = normalizeWhatsAppJID(strings.TrimSpace(chatJID))
 	if deviceID == "" || chatJID == "" {
-		return 0, &ValidationError{Msg: "device id and chat id are required"}
+		return res, &ValidationError{Msg: "device id and chat id are required"}
 	}
 	target, err := s.resolveLifecycleDevice(ctx, deviceID, connectionID)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	connID, storageID := target.ConnectionID, target.StorageID
-	// Grant parity PR-D: tenancy first (404), then the actor's
-	// device grant (403 DEVICE_FORBIDDEN, nil fails closed) —
-	// before the tombstone write.
 	if err := assertDeviceGrant(user, connID, storageID); err != nil {
-		return 0, err
+		return res, err
 	}
-	if _, err := chatStatePort(target, s.chats, s.deviceCtx).SyncChatDelete(ctx, chatJID); err != nil {
-		return 0, err
+	markerKey := chatDeleteMarkerKey(connID, storageID, chatJID)
+	if _, confirmed, _ := s.st.GetSetting(ctx, tenantID, markerKey); confirmed {
+		// WhatsApp already confirmed in an earlier attempt whose
+		// local side failed: finish locally, never re-delete blind.
+		res.WhatsAppState = "confirmed"
+	} else {
+		synced, err := chatStatePort(target, s.chats, s.deviceCtx).SyncChatDelete(ctx, chatJID)
+		if err != nil {
+			return res, err
+		}
+		if synced {
+			res.WhatsAppState = "confirmed"
+			// Marker before the local write: if it fails (or the
+			// process dies), retry knows WhatsApp is done.
+			_ = s.st.SetSetting(ctx, tenantID, markerKey, "1")
+		} else {
+			res.WhatsAppState = "unconfirmed"
+		}
 	}
 	nowMs := time.Now().UTC().UnixMilli()
 	var byID *int64
@@ -2059,10 +2092,16 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	}
 	deletedMs, err := s.st.DeleteChatData(ctx, tenantID, connID, storageID, chatJID, byID, byName, nowMs)
 	if err != nil {
-		return 0, err
+		res.LocalState = "failed"
+		return res, err
+	}
+	res.DeletedAtMs = deletedMs
+	res.LocalState = "deleted"
+	if res.WhatsAppState == "confirmed" {
+		_ = s.st.DeleteSetting(ctx, tenantID, markerKey)
 	}
 	s.broadcastChatUpdated(tenantID, connID, storageID, chatJID, "deleted")
-	return deletedMs, nil
+	return res, nil
 }
 
 // broadcastChatUpdated broadcasts CHAT_UPDATED (Lite

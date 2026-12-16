@@ -703,3 +703,16 @@ Username/avatar row is the ONLY account entry point (rail + mobile drawer); them
 - **Guardrails:** cooldown per chat+device (`close_rating_cooldown_days`, default 7, 0 disables) — inside cooldown nothing is sent and the row expires; poll only when customer's last inbound ≤24h (mirrors official customer-service window), otherwise text prompt; poll send failure falls back to text prompt in the same claim; unknown outcome never resends and never texts on top.
 - **Vote delivery [مؤكد in code]:** remote gateway webhook payload carries decrypted `poll.selected_options` + `poll_id` (upstream poll_event.go); embedded raw whatsmeow vote is encrypted — decryption needs the creation secret on the creating device, done in the ingest worker via the device client passed through the grandfathered rest.go event-handler wiring (never on the event loop). Selected hashes map to the known rating labels. Live vote capture = needs-live-test (trial deferred).
 - **Policy analysis (not legal advice):** native polls are a legitimate WhatsApp feature (≤255-char question, ≤12 options ≤100 chars, single-choice, vote change/removal, immutable after send; 1:1 results not anonymous). The official WhatsApp Business Platform API cannot send polls; this path is the unofficial linked-device connection, already prohibited by WhatsApp Terms (bulk/auto-messaging, unofficial clients; temporary/permanent ban risk). The poll adds no new policy category beyond the existing automated text prompt, but identical repeated automated messages raise spam/block/report signals — hence opt-in + cooldown + 24h + neutral copy. No "safe/compliant" claims anywhere. End-time/hidden-names poll features are not promised (unavailable via whatsmeow as far as verified).
+
+### Instinct #222 chat-delete declared state (2026-12-16)
+
+Delete response declares per-side state always: `local_state`
+(deleted|failed|not_deleted) + `whatsapp_state`
+(confirmed|unconfirmed|failed). Transient WhatsApp failure: local
+deleted + `CHAT_DELETE_WHATSAPP_UNCONFIRMED`. WhatsApp confirmed +
+local failure: 500 `CHAT_DELETE_PARTIAL` with both states and a
+`chat_delete_wa_confirmed:` marker setting so retry finishes locally
+without a blind WhatsApp re-delete; marker cleared on completion.
+Hard WhatsApp error: nothing deleted, declared failed/not_deleted.
+UI copy fixed in Gowa-Lite (confirmation now declares WhatsApp-side
+deletion; it previously said the opposite) + unconfirmed toast.
