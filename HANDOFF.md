@@ -773,3 +773,12 @@ the idempotency store before dispatch, so if the poll sends but
 MarkRatingPromptSent fails (or the process dies) and the row is
 reclaimed/retried, the retry replays the stored poll id — no second
 poll, no text on top. Test asserts key determinism per event.
+
+### Instinct #229 delete-marker binding/expiry (2026-12-16)
+
+Marker value is now `<state>:<opID>:<expiryMs>` (15m TTL), bound to
+one operation. Retry inside window: confirmed finishes locally,
+unconfirmed re-declares — neither resends to WhatsApp blindly.
+Expired/legacy marker never counts as confirmation for a new delete;
+fresh sync declares its own outcome. Tests: confirmed retry,
+unconfirmed retry, stale-confirmation fresh-sync.

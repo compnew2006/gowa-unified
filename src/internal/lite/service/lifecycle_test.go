@@ -2,9 +2,10 @@ package service_test
 
 import (
 	"bytes"
-	"errors"
 	"context"
+	"errors"
 	"log"
+	"strconv"
 	"testing"
 	"time"
 
@@ -690,11 +691,27 @@ func TestChatDeleteSyncTransientAndHardError(t *testing.T) {
 	// Marker from an earlier WhatsApp-confirmed attempt: retry is
 	// local-only, no blind WhatsApp re-delete (hard error armed).
 	require.NoError(t, env.st.SetSetting(context.Background(), env.tenantA.ID,
-		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat3, "1"))
+		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat3,
+		"confirmed:op-test:"+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)))
 	retryRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat3, "")
 	require.NoError(t, err)
 	require.Equal(t, "confirmed", retryRes.WhatsAppState)
 	require.Equal(t, "deleted", retryRes.LocalState)
+	// Unconfirmed marker (lifeChat2): immediate retry re-declares
+	// unconfirmed without resending to WhatsApp (hard error armed).
+	unconfRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "")
+	require.NoError(t, err)
+	require.Equal(t, "unconfirmed", unconfRes.WhatsAppState)
+	require.Equal(t, "deleted", unconfRes.LocalState)
+
+	// Stale expired confirmation never counts for a new delete:
+	// fresh sync is attempted (hard error surfaces), not confirmed.
+	require.NoError(t, env.st.SetSetting(context.Background(), env.tenantA.ID,
+		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat1,
+		"confirmed:op-old:"+strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)))
+	staleRes, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "")
+	require.ErrorIs(t, err, errHardDelete)
+	require.Equal(t, "failed", staleRes.WhatsAppState)
 	env.chats.deleteErr = nil
 	// No tombstone was written: writes still work.
 	_, err = svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
