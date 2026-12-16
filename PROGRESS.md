@@ -1372,3 +1372,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix(delete): declared local/whatsapp per-side state, unconfirmed + partial codes, retry marker no blind re-delete (Instinct #222).
 - fix(poll): explicit-empty retract, content-bound idempotency (migration 020), vote idempotency, replay side-effect free (Instinct #221).
 - fix(link): content-bound idempotency, replay side-effect free, preview-unverified docs (Instinct #223); #225 S3 close noted.
+- chore(lite): pin Gowa-Lite 0b90975 (PR #48 UI: About, group controls, poll rating mode), vendored dist rebuilt.
