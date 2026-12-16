@@ -186,6 +186,11 @@ func (s *SendService) VotePoll(ctx context.Context, caller *store.SessionUser, d
 	if caller == nil || caller.User == nil {
 		return SendResult{}, &ValidationError{Msg: "caller is required"}
 	}
+	// Revoked check is cache-bound (documented limit): Lite only
+	// knows revocations it ingested into its cache. On cache miss
+	// the vote proceeds and WhatsApp/the gateway is authoritative —
+	// a revoked poll's vote is rejected there, never silently
+	// accepted by Lite as recorded.
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, connectionID, deviceID, chatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot vote in a revoked poll"}
 	}

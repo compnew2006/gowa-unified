@@ -133,3 +133,14 @@ func TestPollVoteRetractAndIdempotency(t *testing.T) {
 	require.Equal(t, 2, env.messenger.pollVoteCalls)
 	require.Empty(t, env.messenger.lastPollVote.Options)
 }
+
+// Revoked-poll bound: cache miss proceeds to gateway (authoritative),
+// cache-known revoked is refused locally.
+func TestPollVoteRevokedCacheBound(t *testing.T) {
+	env := newSendEnv(t)
+	caller := env.ienv.sessionA()
+	// Unknown poll id (cache miss): gateway decides.
+	_, err := env.svc.VotePoll(env.ctxA, caller, inboxDevA, inboxChatA1, "", "unknown-poll", &[]string{"a"}, "")
+	require.NoError(t, err)
+	require.Equal(t, 1, env.messenger.pollVoteCalls)
+}
