@@ -946,3 +946,17 @@ CI evidence: #244 merge commit 46d3f6fb Go job FAILED
 (TestScheduleRescheduleRecreatesText, known schedule flake;
 standalone -count=3 green, same failure seen on #240 head) —
 that merge was NOT green; PR-head checks were green.
+
+### Chat-delete replay after new message (2026-12-16, Instinct 71016)
+
+Same-key replay after a new inbound arrived re-ran full local
+delete (new message wiped, tombstone restamped, no WhatsApp
+re-delete). Fix: same-operation proof = tombstone stamped at or
+after the operation's marker finalize time (expiry - 24h TTL);
+then replay returns the stored result untouched regardless of
+newer inbound. An older tombstone means this operation's local
+delete never landed, so the retry still finishes it locally.
+Crash-reconcile path keeps the nothing-arrived-since rule.
+Fake-gateway tests: replay after new message (message survives,
+tombstone unchanged, deleteCalls stays 1), local-failed retry
+finishes, concurrent same-key inflight deletes nothing.

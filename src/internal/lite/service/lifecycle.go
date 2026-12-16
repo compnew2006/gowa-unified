@@ -2108,6 +2108,11 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 	// window finishes locally / re-declares without re-deleting;
 	// a different opID never inherits the old state.
 	claimed := false
+	// sameOpFinalizedMs: when this operation's marker was finalized
+	// (expiry - TTL) on a same-opID retry. A tombstone stamped at or
+	// after it proves this operation already deleted locally, so the
+	// replay returns the stored result untouched (Instinct 71016).
+	var sameOpFinalizedMs int64
 	for attempt := 0; attempt < 3 && !claimed && res.WhatsAppState == "failed"; attempt++ {
 		nowMs0 := time.Now().UTC().UnixMilli()
 		inflight := fmt.Sprintf("inflight:%s:%d", opID, nowMs0+(2*time.Minute).Milliseconds())
@@ -2205,6 +2210,11 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 				return res, ErrChatDeleteInProgress
 			}
 			res.WhatsAppState = state // same operation retry
+			if parts := strings.Split(value, ":"); len(parts) == 3 {
+				if expiry, perr := strconv.ParseInt(parts[2], 10, 64); perr == nil {
+					sameOpFinalizedMs = expiry - chatDeleteMarkerTTL.Milliseconds()
+				}
+			}
 			break
 		}
 		if state == "inflight" {
@@ -2222,19 +2232,32 @@ func (s *LifecycleService) DeleteChat(ctx context.Context, user *store.SessionUs
 		return res, ErrChatDeleteInProgress
 	}
 	if !claimed {
-		// Local-delete replay: same operation already deleted
-		// locally and nothing arrived since — return the
-		// tombstone without re-running local deletion (which
-		// would restamp it and wipe newer local state).
+		// Local-delete replay: return the stored result without
+		// re-running local deletion (which would restamp the
+		// tombstone and wipe local state that arrived after the
+		// original operation — Instinct 71016). Same-operation
+		// proof: tombstone stamped at/after this operation's
+		// marker finalize. An older tombstone means this
+		// operation's local delete never landed (e.g. it failed
+		// after WhatsApp confirmed) — fall through and finish it.
+		// Crash-reconcile path (no same-op finalize): keep the
+		// nothing-arrived-since rule.
 		if tomb, terr := s.st.GetDeletedChat(ctx, tenantID, connID, storageID, chatJID); terr == nil {
-			lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
-			if lerr != nil {
-				return res, lerr
-			}
-			if lastInbound <= tomb.DeletedAtMs {
+			if sameOpFinalizedMs > 0 && tomb.DeletedAtMs >= sameOpFinalizedMs {
 				res.LocalState = "deleted"
 				res.DeletedAtMs = tomb.DeletedAtMs
 				return res, nil
+			}
+			if sameOpFinalizedMs == 0 {
+				lastInbound, lerr := s.st.LastInboundMessageMs(ctx, tenantID, connID, storageID, chatJID)
+				if lerr != nil {
+					return res, lerr
+				}
+				if lastInbound <= tomb.DeletedAtMs {
+					res.LocalState = "deleted"
+					res.DeletedAtMs = tomb.DeletedAtMs
+					return res, nil
+				}
 			}
 		}
 	}
