@@ -1362,3 +1362,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 
 **Group membership controls (2026-12-16):** member-add-mode + join-approval Lite routes (groups:manage, gate+grant+cross-tenant tests). UI pending Gowa-Lite PR. Instinct retest owed.
 **Profile About (2026-12-16):** Lite about route accounts:write + validation + cross-tenant/grant tests. UI pending Gowa-Lite PR. Instinct retest owed.
+**Poll create+vote (2026-12-16):** Lite poll routes chats:write, idempotent create, vote/retract, validation+tenancy+grant tests. UI pending Gowa-Lite PR. Instinct retest owed.

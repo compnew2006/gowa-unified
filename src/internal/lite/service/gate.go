@@ -241,6 +241,8 @@ var routeGateTable = []RouteGate{
 	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/send", Kind: GatePermission, Keys: []string{"chats:write"}},
 	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/send-media", Kind: GatePermission, Keys: []string{"chats:write"}},
 	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/messages/:messageId/reaction", Kind: GatePermission, Keys: []string{"chats:write"}},
+	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/poll", Kind: GatePermission, Keys: []string{"chats:write"}},
+	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/messages/:messageId/poll-vote", Kind: GatePermission, Keys: []string{"chats:write"}},
 	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/messages/:messageId/revoke", Kind: GatePermission, Keys: []string{"chats:revoke", "chats:revoke_own"}},
 	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/messages/:messageId/edit", Kind: GatePermission, Keys: []string{"chats:write"}},
 	{Method: "POST", Pattern: "/api/unified/chats/:deviceId/:jid/messages/:messageId/forward", Kind: GatePermission, Keys: []string{"chats:write"}},

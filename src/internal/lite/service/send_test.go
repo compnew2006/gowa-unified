@@ -30,6 +30,8 @@ type fakeSender struct {
 	mediaKind    string // image | video | audio | file
 	mediaCalls   int
 	forwardCalls int
+	pollCalls    int
+	lastPoll     domainSend.PollRequest
 	lastForward  domainSend.ForwardRequest
 	err          error
 	timeout      bool
@@ -98,6 +100,20 @@ func (f *fakeSender) SendForward(_ context.Context, req domainSend.ForwardReques
 	return domainSend.GenericResponse{MessageID: "3EB0FWD", Status: "sent"}, nil
 }
 
+func (f *fakeSender) SendPoll(_ context.Context, req domainSend.PollRequest) (domainSend.GenericResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollCalls++
+	f.lastPoll = req
+	if f.timeout {
+		return domainSend.GenericResponse{}, context.DeadlineExceeded
+	}
+	if f.err != nil {
+		return domainSend.GenericResponse{}, f.err
+	}
+	return domainSend.GenericResponse{MessageID: "3EB0POLL", Status: "sent"}, nil
+}
+
 func (f *fakeSender) calls() (text, media, forward int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -111,6 +127,8 @@ type fakeMessenger struct {
 	revokeCalls  int
 	lastRevoke   domainMessage.RevokeRequest
 	updateCalls  int
+	pollVoteCalls int
+	lastPollVote domainMessage.PollVoteRequest
 	lastUpdate   domainMessage.UpdateMessageRequest
 	err          error
 }
@@ -142,6 +160,17 @@ func (f *fakeMessenger) UpdateMessage(_ context.Context, req domainMessage.Updat
 	defer f.mu.Unlock()
 	f.updateCalls++
 	f.lastUpdate = req
+	if f.err != nil {
+		return domainMessage.GenericResponse{}, f.err
+	}
+	return domainMessage.GenericResponse{Status: "ok"}, nil
+}
+
+func (f *fakeMessenger) PollVote(_ context.Context, req domainMessage.PollVoteRequest) (domainMessage.GenericResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollVoteCalls++
+	f.lastPollVote = req
 	if f.err != nil {
 		return domainMessage.GenericResponse{}, f.err
 	}

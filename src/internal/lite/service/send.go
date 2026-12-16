@@ -150,6 +150,7 @@ type LiteSender interface {
 	SendVideo(ctx context.Context, req domainSend.VideoRequest) (domainSend.GenericResponse, error)
 	SendAudio(ctx context.Context, req domainSend.AudioRequest) (domainSend.GenericResponse, error)
 	SendForward(ctx context.Context, req domainSend.ForwardRequest) (domainSend.GenericResponse, error)
+	SendPoll(ctx context.Context, req domainSend.PollRequest) (domainSend.GenericResponse, error)
 }
 
 // LiteMessenger is the GOWA message usecase surface this service needs.
@@ -157,6 +158,7 @@ type LiteMessenger interface {
 	ReactMessage(ctx context.Context, req domainMessage.ReactionRequest) (domainMessage.GenericResponse, error)
 	RevokeMessage(ctx context.Context, req domainMessage.RevokeRequest) (domainMessage.GenericResponse, error)
 	UpdateMessage(ctx context.Context, req domainMessage.UpdateMessageRequest) (domainMessage.GenericResponse, error)
+	PollVote(ctx context.Context, req domainMessage.PollVoteRequest) (domainMessage.GenericResponse, error)
 }
 
 // LiteChatter is the GOWA chat usecase surface this service needs.
