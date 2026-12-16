@@ -359,6 +359,14 @@ func (f *fakeGroupHandlerUsecase) SetGroupAnnounce(_ context.Context, _ domainGr
 	return nil
 }
 
+func (f *fakeGroupHandlerUsecase) SetGroupMemberAddMode(_ context.Context, _ domainGroup.SetGroupMemberAddModeRequest) error {
+	return nil
+}
+
+func (f *fakeGroupHandlerUsecase) SetGroupJoinApproval(_ context.Context, _ domainGroup.SetGroupJoinApprovalRequest) error {
+	return nil
+}
+
 func (f *fakeGroupHandlerUsecase) SetGroupTopic(ctx context.Context, req domainGroup.SetGroupTopicRequest) error {
 	if _, err := f.state(ctx, req.GroupID); err != nil {
 		return err
@@ -407,6 +415,8 @@ func TestGroupRoutesRequireAuth(t *testing.T) {
 		{"POST", "/api/devices/dev-a/groups/topic"},
 		{"POST", "/api/devices/dev-a/groups/locked"},
 		{"POST", "/api/devices/dev-a/groups/announce"},
+		{"POST", "/api/devices/dev-a/groups/member-add-mode"},
+		{"POST", "/api/devices/dev-a/groups/join-approval"},
 		{"GET", "/api/devices/dev-a/groups/invite-link?group_id=" + groupAlphaHTTPJID},
 		{"POST", "/api/devices/dev-a/groups/photo"},
 	}

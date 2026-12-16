@@ -155,6 +155,8 @@ var routeGateTable = []RouteGate{
 	{Method: "POST", Pattern: "/api/devices/:deviceId/groups/topic", Kind: GatePermission, Keys: []string{"groups:manage"}},
 	{Method: "POST", Pattern: "/api/devices/:deviceId/groups/locked", Kind: GatePermission, Keys: []string{"groups:manage"}},
 	{Method: "POST", Pattern: "/api/devices/:deviceId/groups/announce", Kind: GatePermission, Keys: []string{"groups:manage"}},
+	{Method: "POST", Pattern: "/api/devices/:deviceId/groups/member-add-mode", Kind: GatePermission, Keys: []string{"groups:manage"}},
+	{Method: "POST", Pattern: "/api/devices/:deviceId/groups/join-approval", Kind: GatePermission, Keys: []string{"groups:manage"}},
 	{Method: "GET", Pattern: "/api/devices/:deviceId/groups/invite-link", Kind: GatePermission, Keys: []string{"groups:read"}},
 	{Method: "POST", Pattern: "/api/devices/:deviceId/groups/photo", Kind: GatePermission, Keys: []string{"groups:manage"}},
 

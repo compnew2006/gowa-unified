@@ -88,6 +88,8 @@ type fakeGroupState struct {
 	topic        string
 	locked       bool
 	announce     bool
+	memberAddMode string
+	joinApproval bool
 	participants []string // phone JIDs, e.g. 966500000001@s.whatsapp.net
 	requests     []string // pending join-request phone JIDs
 	pictureID    string
@@ -331,6 +333,28 @@ func (f *fakeGroupUsecase) SetGroupAnnounce(ctx context.Context, req domainGroup
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	g.announce = req.Announce
+	return nil
+}
+
+func (f *fakeGroupUsecase) SetGroupMemberAddMode(ctx context.Context, req domainGroup.SetGroupMemberAddModeRequest) error {
+	g, err := f.group(ctx, req.GroupID)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g.memberAddMode = req.MemberAddMode
+	return nil
+}
+
+func (f *fakeGroupUsecase) SetGroupJoinApproval(ctx context.Context, req domainGroup.SetGroupJoinApprovalRequest) error {
+	g, err := f.group(ctx, req.GroupID)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g.joinApproval = req.JoinApproval != nil && *req.JoinApproval
 	return nil
 }
 
@@ -726,6 +750,8 @@ func TestGroupInfoInviteLeaveSettings(t *testing.T) {
 	require.Error(t, svc.SetGroupTopic(ctxA, &store.SessionUser{}, groupDevAID, "", "", "x"))
 	require.Error(t, svc.SetGroupLocked(ctxA, &store.SessionUser{}, groupDevAID, "", "", true))
 	require.Error(t, svc.SetGroupAnnounce(ctxA, &store.SessionUser{}, groupDevAID, "", "", true))
+	require.Error(t, svc.SetGroupMemberAddMode(ctxA, &store.SessionUser{}, groupDevAID, "", "", "admin_add"))
+	require.Error(t, svc.SetGroupJoinApproval(ctxA, &store.SessionUser{}, groupDevAID, "", "", true))
 	_, err = svc.GetGroupInviteLink(ctxA, &store.SessionUser{}, groupDevAID, "", "", false)
 	require.Error(t, err)
 
@@ -1141,4 +1167,25 @@ func TestGroupsUnreadLiveDevicesOnlyAfterPrune(t *testing.T) {
 	total, err = svc.GroupsUnread(ctxB, sessionUserFor(t, adminB))
 	require.NoError(t, err)
 	require.Equal(t, 1, total) // tenant B untouched by tenant A's prune
+}
+
+// Upstream v10.5 group membership controls: member-add mode and join
+// approval round-trip embedded, bad mode is validation before the
+// gateway, cross-tenant device is 404 (tenancy before grant).
+func TestGroupMembershipControls(t *testing.T) {
+	st := openTestStore(t)
+	svc, ctxA, ctxB, _, _, _ := groupsFixture(t, st)
+
+	require.NoError(t, svc.SetGroupMemberAddMode(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "admin_add"))
+	require.NoError(t, svc.SetGroupMemberAddMode(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "all_member_add"))
+	err := svc.SetGroupMemberAddMode(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "admin")
+	require.Error(t, err)
+	require.IsType(t, &service.ValidationError{}, err)
+
+	require.NoError(t, svc.SetGroupJoinApproval(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, true))
+	require.NoError(t, svc.SetGroupJoinApproval(ctxA, &store.SessionUser{}, groupDevAID, "", groupBetaJID, false))
+
+	// Cross-tenant: tenant B acting on tenant A's device is 404.
+	require.ErrorIs(t, svc.SetGroupMemberAddMode(ctxB, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "admin_add"), store.ErrNotFound)
+	require.ErrorIs(t, svc.SetGroupJoinApproval(ctxB, &store.SessionUser{}, groupDevAID, "", groupBetaJID, true), store.ErrNotFound)
 }
