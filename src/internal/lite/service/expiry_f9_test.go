@@ -106,7 +106,7 @@ func TestExpiryRatingPromptNoSend(t *testing.T) {
 	expireTenantF9(t, env.st, env.tenantA.ID)
 
 	sends := 0
-	env.svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	env.svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		sends++
 		return "wamid.prompt", nil
 	})

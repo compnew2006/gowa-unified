@@ -48,7 +48,7 @@ func (e *PolicyError) Error() string {
 // policy enforcement by construction). userID attributes the send
 // (the closer, or the rated user on resume); 0 means "resolve from
 // the rating row".
-type RatingPromptSender func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message string) (string, error)
+type RatingPromptSender func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message, idempotencyKey string) (string, error)
 
 // SetRatingPromptSender wires the prompt sender (nil = no prompt
 // goes out; queued rows stay dormant, PR12 behaviour).
@@ -58,7 +58,7 @@ func (s *LifecycleService) SetRatingPromptSender(sender RatingPromptSender) {
 
 // RatingPollSender sends one single-choice rating poll and returns
 // its message id (the poll id votes are matched by).
-type RatingPollSender func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string) (string, error)
+type RatingPollSender func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string, idempotencyKey string) (string, error)
 
 // SetRatingPollSender wires the poll sender for poll rating mode.
 func (s *LifecycleService) SetRatingPollSender(sender RatingPollSender) {
@@ -216,7 +216,7 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 		}
 		if lastInbound > 0 && time.Now().UnixMilli()-lastInbound <= 24*60*60*1000 {
 			sentAt := time.Now()
-			pollID, pollErr := s.ratingPollSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, RatingPollQuestion, RatingPollOptions)
+			pollID, pollErr := s.ratingPollSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, RatingPollQuestion, RatingPollOptions, fmt.Sprintf("close-rating-poll:%d", closedEventID))
 			if errors.Is(pollErr, ErrSendOutcomeUnknown) {
 				// May already be out: never resend, never text on
 				// top. Pending with no poll id; window expires.
@@ -238,7 +238,7 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 		}
 	}
 	sentAt := time.Now()
-	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt)
+	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt, fmt.Sprintf("close-rating-text:%d", closedEventID))
 	if errors.Is(err, ErrSendOutcomeUnknown) {
 		// Unconfirmed outcome: the prompt may already have gone
 		// out, so it must never be re-queued for an automatic

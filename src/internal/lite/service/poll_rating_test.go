@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -65,13 +66,13 @@ func TestPollCloseRatingVoteFlow(t *testing.T) {
 	seedInbound(t, env, lifeChat1, time.Now().Add(-time.Hour))
 
 	pollCalls, textCalls := 0, 0
-	svc.SetRatingPollSender(func(_ context.Context, _ int64, _, _, _, _ string, question string, options []string) (string, error) {
+	svc.SetRatingPollSender(func(_ context.Context, _ int64, _, _, _, _ string, question string, options []string, _ string) (string, error) {
 		pollCalls++
 		require.Equal(t, service.RatingPollQuestion, question)
 		require.Equal(t, service.RatingPollOptions, options)
 		return "poll-1", nil
 	})
-	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		textCalls++
 		return "wamid.text", nil
 	})
@@ -117,14 +118,14 @@ func TestPollCloseRatingGuardrailsAndFallback(t *testing.T) {
 
 	pollCalls, textCalls := 0, 0
 	pollErr := errors.New("gateway down")
-	svc.SetRatingPollSender(func(context.Context, int64, string, string, string, string, string, []string) (string, error) {
+	svc.SetRatingPollSender(func(context.Context, int64, string, string, string, string, string, []string, string) (string, error) {
 		pollCalls++
 		if pollErr != nil {
 			return "", pollErr
 		}
 		return "poll-x", nil
 	})
-	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		textCalls++
 		return "wamid.text", nil
 	})
@@ -158,3 +159,31 @@ func TestPollCloseRatingGuardrailsAndFallback(t *testing.T) {
 	row, _ = env.st.GetCloseRatingByEvent(context.Background(), env.tenantA.ID, eventID)
 	require.Equal(t, "expired", row.Status)
 }
+
+// Instinct #224: poll send + result-save failure must not duplicate.
+// The rating poll carries a deterministic idempotency key per closed
+// event, claimed in the idempotency store before dispatch
+// (SendSystemPoll), so a retry after a save failure/reclaim replays
+// the stored poll id instead of sending a second poll.
+func TestPollRatingDeterministicIdempotencyKey(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	enablePollRating(t, env, 0)
+	seedInbound(t, env, lifeChat1, time.Now().Add(-time.Hour))
+	seedInbound(t, env, lifeChat2, time.Now().Add(-time.Hour))
+	var keys []string
+	svc.SetRatingPollSender(func(_ context.Context, _ int64, _, _, _, _ string, _ string, _ []string, key string) (string, error) {
+		keys = append(keys, key)
+		return "poll-" + key, nil
+	})
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
+		return "wamid.text", nil
+	})
+	event1 := closeChat(t, env, lifeChat1)
+	event2 := closeChat(t, env, lifeChat2)
+	require.Len(t, keys, 2)
+	require.Equal(t, "close-rating-poll:"+strconv.FormatInt(event1, 10), keys[0])
+	require.Equal(t, "close-rating-poll:"+strconv.FormatInt(event2, 10), keys[1])
+	require.NotEqual(t, keys[0], keys[1])
+}
+

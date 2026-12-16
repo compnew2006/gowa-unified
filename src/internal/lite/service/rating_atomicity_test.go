@@ -79,7 +79,7 @@ func TestRatingConcurrentCloseAndPromptRetry(t *testing.T) {
 	require.NoError(t, err)
 
 	attempts := 0
-	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _ string) (string, error) {
+	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _, _ string) (string, error) {
 		attempts++
 		if attempts == 1 {
 			return "", context.DeadlineExceeded
