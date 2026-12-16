@@ -56,7 +56,7 @@ func TestLifecycleCloseChatRatingGated(t *testing.T) {
 	// Enabled + sender → the prompt is sent on close and the row is
 	// pending with the gateway message id.
 	var sent []string
-	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, chatJID, message string) (string, error) {
+	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, chatJID, message, _ string) (string, error) {
 		sent = append(sent, chatJID+":"+message)
 		return "wamid.prompt1", nil
 	})
@@ -83,7 +83,7 @@ func TestLifecycleCloseChatRatingSendFailureRetries(t *testing.T) {
 	env := newLifeEnv(t)
 	svc := env.svc
 	enableCloseRating(t, env)
-	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		return "", errors.New("gateway down")
 	})
 	_, err := svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
@@ -171,7 +171,7 @@ func TestLifecycleCloseRatingIngest(t *testing.T) {
 	enableCloseRating(t, env)
 	// Wire a prompt sender so the close itself sends the prompt
 	// (queued → sending → pending), like production.
-	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		return "wamid.prompt1", nil
 	})
 	_, err := svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
@@ -281,7 +281,7 @@ func TestLifecycleCloseRatingStuckSendingReclaimed(t *testing.T) {
 	require.NoError(t, err)
 
 	sends := 0
-	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		sends++
 		return "wamid.prompt", nil
 	})
@@ -320,7 +320,7 @@ func TestLifecycleCloseRatingStuckSendingReclaimed(t *testing.T) {
 	require.Equal(t, "sending", claimed.Status)
 	require.Greater(t, claimed.NextRetryAtMs, time.Now().UnixMilli(),
 		"claim must stamp a lease so a later tick can tell fresh from stuck")
-	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string) (string, error) {
+	svc.SetRatingPromptSender(func(context.Context, int64, string, string, string, string, string, string) (string, error) {
 		sends++
 		return "wamid.prompt", nil
 	})

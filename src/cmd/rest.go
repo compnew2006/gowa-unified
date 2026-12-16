@@ -762,17 +762,17 @@ func registerLiteAPI(apiGroup fiber.Router, svc services) (*litews.Hub, error) {
 	// resolution, before the gateway call); the rating prompt is a
 	// system send and bypasses it (SendSystemText).
 	sendSvc.SetPolicyEnforcer(lifecycle.EnforceSendPolicy)
-	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message string) (string, error) {
+	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message, idempotencyKey string) (string, error) {
 		tctx := liteservice.WithTenant(ctx, tenantID, false)
-		res, err := sendSvc.SendSystemText(tctx, userID, deviceID, chatJID, connectionID, message, "")
+		res, err := sendSvc.SendSystemText(tctx, userID, deviceID, chatJID, connectionID, message, idempotencyKey)
 		if err != nil {
 			return "", err
 		}
 		return res.MessageID, nil
 	})
-	lifecycle.SetRatingPollSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string) (string, error) {
+	lifecycle.SetRatingPollSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string, idempotencyKey string) (string, error) {
 		tctx := liteservice.WithTenant(ctx, tenantID, false)
-		res, err := sendSvc.SendSystemPoll(tctx, userID, deviceID, chatJID, connectionID, question, options, "")
+		res, err := sendSvc.SendSystemPoll(tctx, userID, deviceID, chatJID, connectionID, question, options, idempotencyKey)
 		if err != nil {
 			return "", err
 		}

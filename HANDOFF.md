@@ -764,3 +764,12 @@ definitions/votes yet).
   manage-requests/invite-link/set-photo engine errors pass through
   `convertGowaError`/`convertGowaResult` (validation -> 400), parity
   with remote. Tests: engine ValidationError in member/photo.
+### Instinct #224 poll-rating duplicate window (2026-12-16)
+
+Rating poll/text senders now receive a deterministic idempotency key
+per closed event (`close-rating-poll:<event>`, `close-rating-text:<event>`)
+instead of an empty key (random per attempt). The key is claimed in
+the idempotency store before dispatch, so if the poll sends but
+MarkRatingPromptSent fails (or the process dies) and the row is
+reclaimed/retried, the retry replays the stored poll id — no second
+poll, no text on top. Test asserts key determinism per event.

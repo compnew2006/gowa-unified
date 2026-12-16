@@ -1374,3 +1374,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix(link): content-bound idempotency, replay side-effect free, preview-unverified docs (Instinct #223); #225 S3 close noted.
 - chore(lite): pin Gowa-Lite 0b90975 (PR #48 UI: About, group controls, poll rating mode), vendored dist rebuilt.
 - fix(parity): schedule decode 400, group member/photo engine-error parity (Instinct #226 caveats).
+- fix(rating): deterministic idempotency key per closed event, save-failure retry replays (Instinct #224).

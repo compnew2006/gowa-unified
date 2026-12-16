@@ -236,7 +236,7 @@ func TestRatingPromptCachesMessage(t *testing.T) {
 		"UPDATE chat_close_ratings SET rated_user_id = NULL, closed_by_user_id = NULL WHERE tenant_id = ? AND closed_event_id = ?",
 		env.tenantA.ID, closed.Event.ID)
 	require.NoError(t, err)
-	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message string) (string, error) {
+	lifecycle.SetRatingPromptSender(func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, message, idempotencyKey string) (string, error) {
 		res, err := env.svc.SendSystemText(service.WithTenant(ctx, tenantID, false), userID, deviceID, chatJID, connectionID, message, "")
 		if err != nil {
 			return "", err

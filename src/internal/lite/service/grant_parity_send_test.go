@@ -435,7 +435,7 @@ func TestCloseChatGrantForbidden(t *testing.T) {
 	svc := env.svc
 	enableCloseRating(t, env)
 	prompts := 0
-	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _ string) (string, error) {
+	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _, _ string) (string, error) {
 		prompts++
 		return "prompt-1", nil
 	})
@@ -556,7 +556,7 @@ func TestRatingPromptUnknownNotResent(t *testing.T) {
 	svc := env.svc
 	enableCloseRating(t, env)
 	calls := 0
-	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _ string) (string, error) {
+	svc.SetRatingPromptSender(func(_ context.Context, _ int64, _, _, _, _, _, _ string) (string, error) {
 		calls++
 		return "", service.ErrSendOutcomeUnknown
 	})
