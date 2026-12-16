@@ -794,3 +794,15 @@ unconfirmed retry, stale-confirmation fresh-sync.
   proceeds, gateway/WhatsApp authoritative; test covers cache miss.
 - Link preview sender-supplied/not verified already in README+code
   (#230); no send-link UI implies verification, URL stays visible.
+
+### Route-inventory rescan at pin 1173498 (2026-12-16, Instinct #227 residual)
+
+Fresh rescan: `TestVendoredUICallsHaveRoutes` +
+`TestGateTableCoversEveryRegisteredRoute` pass against vendored
+Lite@1173498 — every UI-called /api path has a registered route
+(170 gate-table entries; allowlist = page routes + honest-404
+newsletter subroutes only). No drift found; no code change needed.
+Live UI check still owed (needs-live-test, owner deferred trial):
+profile About form, group member-add/join-approval controls, and
+the WhatsApp-delete confirmation notice on a real paired device.
+Not claimed done.
