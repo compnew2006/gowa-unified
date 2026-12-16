@@ -224,6 +224,18 @@ func (s *SendService) SetPolicyEnforcer(fn func(ctx context.Context, userID int6
 
 // enforceSendPolicy runs the inbox policy for one user send,
 // failing closed when no enforcer is wired.
+// assertSendGrant re-checks the device grant for a user send
+// BEFORE the idempotency claim, so a replay after grant revocation
+// never returns the stored result (Instinct #234). Tenancy was
+// already resolved (404 before 403).
+func (s *SendService) assertSendGrant(ctx context.Context, userID int64, target *ResolvedDevice) error {
+	su, err := s.sessionUserForID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	return assertDeviceGrant(su, target.ConnectionID, target.StorageID)
+}
+
 func (s *SendService) enforceSendPolicy(ctx context.Context, userID int64, deviceID, chatJID, connectionID string) error {
 	if s.policyEnforcer == nil {
 		return ErrPolicyEnforcerNotWired
@@ -292,6 +304,11 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
 	if err != nil {
 		return SendResult{}, err
+	}
+	if enforcePolicy {
+		if err := s.assertSendGrant(ctx, userID, target); err != nil {
+			return SendResult{}, err
+		}
 	}
 	key := normalizeIdempotencyKey(idempotencyKey)
 	// System sends (rating prompt) retry under a possibly different
@@ -370,9 +387,9 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 func hashUploadFile(fh *multipart.FileHeader) (string, error) {
 	f, err := fh.Open()
 	if err != nil {
-		// Synthetic/partial headers (tests) have no backing file:
-		// bind to name+size metadata rather than failing the send.
-		return pollContentHash(fh.Filename, fmt.Sprint(fh.Size)), nil
+		// No weak name+size fallback: different bytes with the
+		// same name/size must never collide (Instinct #234).
+		return "", &ValidationError{Msg: "uploaded file could not be read"}
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
@@ -401,6 +418,9 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if err != nil {
 		return SendResult{}, err
 	}
+	if err := s.assertSendGrant(ctx, userID, target); err != nil {
+		return SendResult{}, err
+	}
 	// Claim BEFORE the storage-quota check: a replay (or an
 	// in-progress/conflict key) must return its stored outcome
 	// even when the tenant is now over quota — quota only gates a
@@ -411,8 +431,14 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 	if hashErr != nil {
 		return SendResult{}, hashErr
 	}
+	// Bind the ACTUAL sent type (resolved MIME + routing kind),
+	// not just the caller-declared fields.
+	actualMIME := strings.TrimSpace(upload.MIMEType)
+	if actualMIME == "" {
+		actualMIME = upload.File.Header.Get("Content-Type")
+	}
 	meta := store.IdempotencyMeta{UserID: userID, DeviceID: deviceID, ChatJID: chatJID, ConnectionID: connectionID, Kind: "media",
-		ContentHash: pollContentHash(upload.Filename, upload.MIMEType, upload.Caption, fmt.Sprint(size), fileHash)}
+		ContentHash: pollContentHash(upload.Filename, actualMIME, mediaKindFor(actualMIME), upload.Caption, fmt.Sprint(size), fileHash)}
 	outcome, replay, err := s.st.ClaimIdempotencyKey(ctx, tenantID, key, meta)
 	if err != nil {
 		return SendResult{}, err
@@ -437,11 +463,7 @@ func (s *SendService) SendMedia(ctx context.Context, userID int64, deviceID, cha
 		return SendResult{}, err
 	}
 
-	mime := strings.TrimSpace(upload.MIMEType)
-	if mime == "" {
-		mime = upload.File.Header.Get("Content-Type")
-	}
-	kind := mediaKindFor(mime)
+	kind := mediaKindFor(actualMIME)
 	messageID, sendErr := executeSend(func() (string, error) {
 		if target.Embedded {
 			sendCtx, err := s.embeddedSendCtx(ctx, target)
@@ -765,20 +787,20 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 	if err != nil {
 		return SendResult{}, err
 	}
-	if _, err := s.devices.ResolveDevice(ctx, targetDeviceID, targetConnectionID); err != nil {
+	target, err := s.devices.ResolveDevice(ctx, targetDeviceID, targetConnectionID)
+	if err != nil {
 		return SendResult{}, err
 	}
-	// Same inbox policy as text/media (S2), on both ends: the
-	// source (forwarding must not exfiltrate a message from
-	// another agent's or a closed chat) and the target (the
-	// forwarded message lands there, like a text send).
-	if err := s.enforceSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+	// Grant re-check on both ends BEFORE the claim (replay after
+	// revocation returns nothing). The inbox policy itself —
+	// which can reopen/reassign chats — runs only after a fresh
+	// claim is accepted, so replay/conflict never changes chat
+	// state (Instinct #234).
+	if err := s.assertSendGrant(ctx, userID, src); err != nil {
 		return SendResult{}, err
 	}
-	if targetDeviceID != srcDeviceID || targetChatJID != srcChatJID || targetConnectionID != srcConnectionID {
-		if err := s.enforceSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
-			return SendResult{}, err
-		}
+	if err := s.assertSendGrant(ctx, userID, target); err != nil {
+		return SendResult{}, err
 	}
 	if cached, err := s.st.GetCachedMessage(ctx, tenantID, srcConnectionID, srcDeviceID, srcChatJID, messageID); err == nil && cached.IsRevoked {
 		return SendResult{}, &ValidationError{Msg: "cannot forward a revoked message"}
@@ -797,6 +819,18 @@ func (s *SendService) ForwardMessage(ctx context.Context, userID int64, srcDevic
 		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrSendInProgress)
 	case store.ClaimConflict:
 		return SendResult{}, fmt.Errorf("forward %s: %w", key, ErrIdempotencyConflict)
+	}
+	// Fresh claim accepted: now the policy state changes may run,
+	// on both ends (source exfiltration + target landing).
+	if err := s.enforceSendPolicy(ctx, userID, srcDeviceID, srcChatJID, srcConnectionID); err != nil {
+		s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+		return SendResult{}, err
+	}
+	if targetDeviceID != srcDeviceID || targetChatJID != srcChatJID || targetConnectionID != srcConnectionID {
+		if err := s.enforceSendPolicy(ctx, userID, targetDeviceID, targetChatJID, targetConnectionID); err != nil {
+			s.completeIdempotency(ctx, tenantID, key, "failed", nil)
+			return SendResult{}, err
+		}
 	}
 
 	messageIDOut, sendErr := executeSend(func() (string, error) {

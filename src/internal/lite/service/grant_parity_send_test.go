@@ -3,7 +3,6 @@ package service_test
 import (
 	"context"
 	"errors"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -75,7 +74,7 @@ func TestSendFamilyGrantForbidden(t *testing.T) {
 		store.DeviceAccessPair{ConnectionID: "", DeviceID: inboxDevA})
 	uid := restricted.User.ID
 	media := service.MediaUpload{
-		File:     &multipart.FileHeader{Filename: "a.png", Size: 10},
+		File:     realFileHeader(t, "a.png", "image/png", sizedBytes(10, 5)),
 		Filename: "a.png", MIMEType: "image/png",
 	}
 
@@ -516,7 +515,7 @@ func TestSendMediaReplayBeforeQuota(t *testing.T) {
 	require.NoError(t, env.st.UpdateTenant(context.Background(), &store.Tenant{
 		ID: env.tenantB.ID, Name: env.tenantB.Name, PlanID: plan.ID,
 	}))
-	file := &multipart.FileHeader{Filename: "a.png", Size: 60}
+	file := realFileHeader(t, "a.png", "image/png", sizedBytes(60, 6))
 	upload := service.MediaUpload{File: file, Filename: "a.png", MIMEType: "image/png", Caption: "hi"}
 
 	res, err := env.svc.SendMedia(env.ctxB, env.userB.ID, inboxDevB, inboxChatB1, "", upload, "key-quota-1")
@@ -540,7 +539,7 @@ func TestSendMediaReplayBeforeQuota(t *testing.T) {
 	_, media, _ = env.sender.calls()
 	require.Equal(t, 1, media)
 	small := service.MediaUpload{
-		File:     &multipart.FileHeader{Filename: "b.png", Size: 10},
+		File:     realFileHeader(t, "b.png", "image/png", sizedBytes(10, 7)),
 		Filename: "b.png", MIMEType: "image/png",
 	}
 	res, err = env.svc.SendMedia(env.ctxB, env.userB.ID, inboxDevB, inboxChatB1, "", small, "key-quota-2")
@@ -586,4 +585,31 @@ func TestAwayReplyUnknownNotResent(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrSendOutcomeUnknown)
 	text, _, _ := env.sender.calls()
 	require.Equal(t, 1, text)
+}
+
+// Instinct #234: replay after grant revocation returns nothing.
+func TestSendReplayAfterGrantRevocation(t *testing.T) {
+	env := sendGrantEnv(t)
+	agent := grantAgent(t, env.st, env.tenantA.ID, "send-replay-revoke",
+		store.DeviceAccessPair{ConnectionID: "", DeviceID: inboxDevA})
+	uid := agent.User.ID
+	_, err := env.svc.SendText(env.ctxA, uid, inboxDevA, inboxChatA1, "", "hi", "", "key-revoke")
+	require.NoError(t, err)
+	media := service.MediaUpload{
+		File:     realFileHeader(t, "a.png", "image/png", sizedBytes(10, 9)),
+		Filename: "a.png", MIMEType: "image/png",
+	}
+	_, err = env.svc.SendMedia(env.ctxA, uid, inboxDevA, inboxChatA1, "", media, "key-revoke-m")
+	require.NoError(t, err)
+
+	// Revoke: grant now covers only the other account.
+	require.NoError(t, env.st.SetUserDeviceAccess(context.Background(), env.tenantA.ID, uid,
+		[]store.DeviceAccessPair{{ConnectionID: "", DeviceID: grantAcctB}}))
+	_, err = env.svc.SendText(env.ctxA, uid, inboxDevA, inboxChatA1, "", "hi", "", "key-revoke")
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+	_, err = env.svc.SendMedia(env.ctxA, uid, inboxDevA, inboxChatA1, "", media, "key-revoke-m")
+	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+	text, mediaCalls, _ := env.sender.calls()
+	require.Equal(t, 1, text)
+	require.Equal(t, 1, mediaCalls)
 }

@@ -1,10 +1,13 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"mime/multipart"
+	"net/http"
+	"net/textproto"
 	"sync"
 	"testing"
 
@@ -17,6 +20,30 @@ import (
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/require"
 )
+
+// realFileHeader builds a multipart FileHeader backed by real bytes
+// (synthetic headers have no readable content and are now rejected).
+func realFileHeader(t *testing.T, filename, contentType string, content []byte) *multipart.FileHeader {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", `form-data; name="file"; filename="`+filename+`"`)
+	h.Set("Content-Type", contentType)
+	part, err := w.CreatePart(h)
+	require.NoError(t, err)
+	_, err = part.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	req, err := http.NewRequest(http.MethodPost, "/", &buf)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	require.NoError(t, req.ParseMultipartForm(1<<20))
+	fh := req.MultipartForm.File["file"][0]
+	return fh
+}
+
+func sizedBytes(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
 
 // PR6 (send/WS) send tests: fake GOWA send/message/chat usecases; the
 // service delegates to them and owns idempotency, tenancy, quotas and
@@ -137,16 +164,16 @@ func (f *fakeSender) calls() (text, media, forward int) {
 }
 
 type fakeMessenger struct {
-	mu           sync.Mutex
-	reactCalls   int
-	lastReaction domainMessage.ReactionRequest
-	revokeCalls  int
-	lastRevoke   domainMessage.RevokeRequest
-	updateCalls  int
+	mu            sync.Mutex
+	reactCalls    int
+	lastReaction  domainMessage.ReactionRequest
+	revokeCalls   int
+	lastRevoke    domainMessage.RevokeRequest
+	updateCalls   int
 	pollVoteCalls int
-	lastPollVote domainMessage.PollVoteRequest
-	lastUpdate   domainMessage.UpdateMessageRequest
-	err          error
+	lastPollVote  domainMessage.PollVoteRequest
+	lastUpdate    domainMessage.UpdateMessageRequest
+	err           error
 }
 
 func (f *fakeMessenger) ReactMessage(_ context.Context, req domainMessage.ReactionRequest) (domainMessage.GenericResponse, error) {
@@ -239,7 +266,7 @@ func newSendEnv(t *testing.T) *sendEnv {
 	chatter := &fakeChatter{}
 	env := &sendEnv{
 		ienv: ienv,
-		st: ienv.st, devices: ienv.devices, inbox: ienv.svc,
+		st:   ienv.st, devices: ienv.devices, inbox: ienv.svc,
 		sender: sender, messenger: messenger, chatter: chatter,
 		ctxA: ienv.ctxA, ctxB: ienv.ctxB,
 		tenantA: ienv.tenantA, tenantB: ienv.tenantB,
@@ -405,7 +432,7 @@ func TestSendMediaQuotaAndRouting(t *testing.T) {
 	_ = plan
 
 	// A 200-byte upload against a 100-byte quota → quota error naming the limit.
-	file := &multipart.FileHeader{Filename: "big.png", Size: 200}
+	file := realFileHeader(t, "big.png", "image/png", sizedBytes(200, 1))
 	_, err := env.svc.SendMedia(env.ctxB, env.userB.ID, inboxDevB, inboxChatB1, "", service.MediaUpload{
 		File: file, Filename: "big.png", MIMEType: "image/png", Caption: "",
 	}, "key-m1")
@@ -417,7 +444,7 @@ func TestSendMediaQuotaAndRouting(t *testing.T) {
 	require.Equal(t, 0, media)
 
 	// A small image routes to SendImage and counts against the quota.
-	small := &multipart.FileHeader{Filename: "a.png", Size: 50}
+	small := realFileHeader(t, "a.png", "image/png", sizedBytes(50, 2))
 	res, err := env.svc.SendMedia(env.ctxB, env.userB.ID, inboxDevB, inboxChatB1, "", service.MediaUpload{
 		File: small, Filename: "a.png", MIMEType: "image/png", Caption: "hi",
 	}, "key-m2")
@@ -460,7 +487,7 @@ func TestSendMediaRoutesByMime(t *testing.T) {
 		{"audio/ogg", "audio"},
 		{"application/pdf", "file"},
 	} {
-		fh := &multipart.FileHeader{Filename: "f.bin", Size: 10}
+		fh := realFileHeader(t, "f.bin", tc.mime, sizedBytes(10, 3))
 		_, err := env.svc.SendMedia(ctx, env.userA.ID, inboxDevA, inboxChatA1, "", service.MediaUpload{
 			File: fh, Filename: "f.bin", MIMEType: tc.mime,
 		}, "key-mime-"+tc.want)
@@ -610,7 +637,7 @@ func TestSendTextMediaContentBinding(t *testing.T) {
 	text, _, _ := env.sender.calls()
 	require.Equal(t, 1, text)
 
-	file := &multipart.FileHeader{Filename: "a.png", Size: 50}
+	file := realFileHeader(t, "a.png", "image/png", sizedBytes(50, 4))
 	_, err = env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", service.MediaUpload{
 		File: file, Filename: "a.png", MIMEType: "image/png", Caption: "hi",
 	}, "key-mbind")
@@ -621,4 +648,63 @@ func TestSendTextMediaContentBinding(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
 	_, media, _ := env.sender.calls()
 	require.Equal(t, 1, media)
+}
+
+// Instinct #234: media fingerprint binds real bytes + actual type;
+// unreadable upload rejected, no weak fallback.
+func TestSendMediaFingerprintBytesAndType(t *testing.T) {
+	env := newSendEnv(t)
+	up := func(content []byte, mime string) service.MediaUpload {
+		return service.MediaUpload{
+			File:     realFileHeader(t, "a.png", mime, content),
+			Filename: "a.png", MIMEType: mime, Caption: "hi",
+		}
+	}
+	_, err := env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "",
+		up(sizedBytes(50, 1), "image/png"), "key-fp")
+	require.NoError(t, err)
+	// Same name/size/caption, different bytes -> conflict.
+	_, err = env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "",
+		up(sizedBytes(50, 2), "image/png"), "key-fp")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	// Same bytes, different actual type -> conflict.
+	_, err = env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "",
+		up(sizedBytes(50, 1), "video/mp4"), "key-fp")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	_, media, _ := env.sender.calls()
+	require.Equal(t, 1, media)
+
+	// Unreadable/synthetic header: rejected, nothing dispatched.
+	_, err = env.svc.SendMedia(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "",
+		service.MediaUpload{
+			File:     &multipart.FileHeader{Filename: "a.png", Size: 50},
+			Filename: "a.png", MIMEType: "image/png",
+		}, "key-fp2")
+	require.Error(t, err)
+	_, media, _ = env.sender.calls()
+	require.Equal(t, 1, media)
+}
+
+// Instinct #234: forward replay/conflict must not run the inbox
+// policy (no chat reopen/reassign side effects).
+func TestForwardReplaySkipsPolicy(t *testing.T) {
+	env := newSendEnv(t)
+	policyCalls := 0
+	env.svc.SetPolicyEnforcer(func(context.Context, int64, string, string, string) error {
+		policyCalls++
+		return nil
+	})
+	_, err := env.svc.ForwardMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "m1",
+		inboxDevA, inboxChatA2, "", "hello", "", "", "key-fwd")
+	require.NoError(t, err)
+	require.Equal(t, 2, policyCalls) // source + target, fresh claim
+	_, err = env.svc.ForwardMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "m1",
+		inboxDevA, inboxChatA2, "", "hello", "", "", "key-fwd")
+	require.NoError(t, err) // replay
+	require.Equal(t, 2, policyCalls)
+	_, err = env.svc.ForwardMessage(env.ctxA, env.userA.ID, inboxDevA, inboxChatA1, "", "m2",
+		inboxDevA, inboxChatA2, "", "hello", "", "", "key-fwd")
+	require.ErrorIs(t, err, service.ErrIdempotencyConflict)
+	require.Equal(t, 2, policyCalls)
+	require.Equal(t, 1, env.sender.forwardCalls)
 }
