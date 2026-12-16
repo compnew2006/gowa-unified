@@ -78,7 +78,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Participants []string `json:"participants"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		id, err := svc.CreateGroup(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.Title, body.Participants)
 		if err != nil {
@@ -94,7 +94,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Link string `json:"link"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		id, err := svc.JoinGroupWithLink(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.Link)
 		if err != nil {
@@ -124,7 +124,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			GroupID string `json:"group_id"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := svc.LeaveGroup(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID); err != nil {
 			return writeError(c, err)
@@ -154,7 +154,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Participants []string `json:"participants"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.ManageParticipants(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c),
 			body.GroupID, decodedParam(c, "action"), body.Participants)
@@ -176,7 +176,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Participants []string `json:"participants"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.DecideParticipantRequests(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c),
 			body.GroupID, decodedParam(c, "decision"), body.Participants)
@@ -191,7 +191,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Name    string `json:"name"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := svc.SetGroupName(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.Name); err != nil {
 			return writeError(c, err)
@@ -204,7 +204,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Topic   string `json:"topic"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := svc.SetGroupTopic(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.Topic); err != nil {
 			return writeError(c, err)
@@ -217,7 +217,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Locked  *bool  `json:"locked"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if body.Locked == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -235,7 +235,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			Announce *bool  `json:"announce"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if body.Announce == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -253,7 +253,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			MemberAddMode string `json:"member_add_mode"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := svc.SetGroupMemberAddMode(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "deviceId"), requestConnectionID(c), body.GroupID, body.MemberAddMode); err != nil {
 			return writeError(c, err)
@@ -266,7 +266,7 @@ func RegisterGroupRoutes(r fiber.Router, svc *service.GroupService) {
 			JoinApproval *bool  `json:"join_approval"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if body.JoinApproval == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{

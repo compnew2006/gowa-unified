@@ -30,7 +30,7 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 			ClearPassword bool    `json:"clear_password"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		got, err := settings.UpdateGowaSettings(c.Context(), service.GowaSettingsInput{
 			URL: body.URL, Username: body.Username, Password: body.Password, ClearPassword: body.ClearPassword,
@@ -47,7 +47,7 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 			Password *string `json:"gowa_password"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		got, err := settings.TestGowaSettings(c.Context(), service.GowaSettingsInput{
 			URL: body.URL, Username: body.Username, Password: body.Password,
@@ -75,7 +75,7 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 			Closed     *string `json:"closed_reply_policy"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		got, err := settings.UpdateInboxPolicy(c.Context(), body.Unassigned, body.Closed)
 		if err != nil {
@@ -109,7 +109,7 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 			PromptLegacy *string `json:"prompt"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		prompt := body.Prompt
 		if prompt == nil {
@@ -145,7 +145,7 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 			ResetMessage bool    `json:"reset_message"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		got, err := settings.UpdateCallAutoReject(c.Context(), deviceID, connID, body.Enabled, body.ReplyMessage, body.ResetMessage)
 		if err != nil {

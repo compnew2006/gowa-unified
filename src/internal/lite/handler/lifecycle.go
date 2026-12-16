@@ -95,7 +95,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 	r.Post("/unified/chats/bulk-lifecycle", func(c fiber.Ctx) error {
 		var body bulkLifecycleBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		c.Locals(bulkLifecycleBodyKey, &body)
 		switch strings.TrimSpace(body.Action) {
@@ -147,7 +147,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		var body lifecycleActionBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.ClaimChat(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c),
@@ -168,7 +168,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		var body lifecycleActionBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.AssignChat(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c), body.AssignedUserID,
@@ -188,7 +188,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		var body lifecycleActionBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.ReleaseChat(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c),
@@ -208,7 +208,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		var body lifecycleActionBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.CloseChat(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c),
@@ -228,7 +228,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 		}
 		var body lifecycleActionBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.ReopenChat(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c),
@@ -285,7 +285,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 			IsPinned *bool  `json:"is_pinned"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		pinned := body.IsPinned != nil && *body.IsPinned
 		note, err := svc.CreateNote(c.Context(), service.SessionUserFromLocals(c),
@@ -312,7 +312,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 			IsPinned *bool   `json:"is_pinned"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		note, err := svc.UpdateNote(c.Context(), service.SessionUserFromLocals(c),
 			deviceID, chatJID, requestConnectionID(c), noteID, body.Content, body.IsPinned)
@@ -353,7 +353,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 			Archived *bool `json:"archived"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if body.Archived == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -379,7 +379,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 			Pinned *bool `json:"pinned"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if body.Pinned == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -405,7 +405,7 @@ func RegisterLifecycleRoutes(r fiber.Router, svc *service.LifecycleService) {
 			Blocked *bool `json:"blocked"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if body.Blocked == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{

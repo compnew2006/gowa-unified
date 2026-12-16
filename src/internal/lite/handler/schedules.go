@@ -58,7 +58,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 			Message     string `json:"message"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		resp, err := svc.RescheduleDeviceSchedule(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), decodedParam(c, "id"), body.ScheduledAt, body.Message)
@@ -109,7 +109,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 			Message     string `json:"message"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		resp, err := svc.RescheduleChatSchedule(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), decodedParam(c, "id"), body.ScheduledAt, body.Message)

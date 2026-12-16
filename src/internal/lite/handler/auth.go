@@ -137,7 +137,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 			Password string `json:"password"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if req.Username == "" || req.Password == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -234,7 +234,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 			DisplayName string `json:"display_name"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		token, su, err := svc.Setup(c.Context(), req.Passcode, req.Username, req.Password, req.DisplayName, c.IP())
 		if err != nil {
@@ -259,7 +259,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 			NewPassword     string `json:"new_password"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		su := service.SessionUserFromLocals(c)
 		token, revoked, err := svc.ChangePassword(c.Context(), su.User.ID,
@@ -293,7 +293,7 @@ func RegisterAuthRoutes(r fiber.Router, svc *service.AuthService) {
 			Language *string `json:"language"`
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		su := service.SessionUserFromLocals(c)
 		updated, err := svc.UpdatePreferences(c.Context(), su.User.ID, req.Theme, req.Language)

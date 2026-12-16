@@ -35,7 +35,7 @@ func RegisterUserRoutes(r fiber.Router, svc *service.UserService) {
 	r.Post("/users", service.RequirePermission("users", "write"), func(c fiber.Ctx) error {
 		var body userCreateBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		created, err := svc.CreateUser(c.Context(), service.SessionUserFromLocals(c), service.UserCreateInput{
 			Username:         strings.TrimSpace(body.Username),
@@ -60,7 +60,7 @@ func RegisterUserRoutes(r fiber.Router, svc *service.UserService) {
 		}
 		var body userUpdateBody
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		updated, err := svc.UpdateUser(c.Context(), service.SessionUserFromLocals(c), id, service.UserUpdateInput{
 			DisplayName:      body.DisplayName,

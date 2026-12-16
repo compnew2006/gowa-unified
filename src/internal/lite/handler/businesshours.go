@@ -40,7 +40,7 @@ func RegisterBusinessHoursRoutes(r fiber.Router, svc *service.BusinessHoursServi
 		}
 		var body store.BusinessHoursSettingsInput
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.UpdateSettings(c.Context(), service.SessionUserFromLocals(c), deviceID, requestConnectionID(c), body)
 		if err != nil {

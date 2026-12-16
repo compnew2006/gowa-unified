@@ -678,3 +678,22 @@ Username/avatar row is the ONLY account entry point (rail + mobile drawer); them
 - **Chat-delete sync (this PR):** Lite delete now syncs to WhatsApp via upstream v10.5 app-state delete (embedded DeleteChat / remote `POST /chat/:jid/delete`), archive/pin rules: not-connected/not-logged-in/transient gateway = local tombstone still applies; hard error aborts before tombstone. Behavior change documented: deleting in Lite deletes on the phone too. Instinct retest owed; live delete needs paired device.
 - **Send-link + custom preview (this PR):** `POST /api/unified/chats/:deviceId/:jid/send-link` {link, caption, preview_title, preview_description, preview_thumbnail_url, idempotency_key}, chats:write + gate, idempotent, tenancy 404 → grant 403 → policy. Lite validates http(s) shape + upstream caps (512/2048) and never fetches URLs itself; gateway owns download checks. **Status styles documented-only:** background/text/font/allow_reshare apply only to status@broadcast; Lite has no status-posting surface (read-only statuses, excluded from inbox) — adding one is a product decision, not invented. Instinct retest owed.
 - **S3 Lite media fix (Instinct #218 blocker, this PR):** Lite media file/thumbnail reads now go through `mediastore.OpenMedia` (disk first, bucket fallback), and disk-quota reconcile never prunes inventory records while remote storage is configured (bucket files are not on local disk; usage may overcount out-of-band bucket deletions — fail-safe). Correction: the #218 merge final state changed 6 Lite files (device-status `is_business` adaptation + test fakes) — "Lite untouched" would be inaccurate for #218. `is_business` is in the device-status API; no gap item remains for it. README webhook env list no longer lists removed `_RETRY_DELAY`.
+
+### Instinct #219/#220 follow-up (2026-12-16)
+
+- **JSON decode halt (all Lite routes):** `decodeJSON` wrote 400 then
+  returned the write's nil error, so handlers fell through and mutated
+  with a zero-value request. It now returns `*service.ValidationError`
+  without writing; all 71 call sites halt via `writeError` (same 400
+  `VALIDATION_ERROR` shape). Test `TestGroupSettingsInvalidJSONNoMutation`
+  proves rejected bodies on locked/announce/member-add-mode/join-approval
+  invoke no usecase mutation.
+- **Group validation unified:** `requireGroupID` now parses the JID and
+  requires `@g.us` before either backend (same 400 embedded/remote);
+  embedded group-settings engine errors pass through `convertGowaError`
+  (`pkgError.ValidationError` → 400) like schedules already did.
+- **#220 merge CI:** Lite CI run 49802088613 on merge `1ef9c6a` failed
+  only `TestWsBroadcastSingleAndBatch` (known ws-batching flake);
+  standalone rerun `-count=5` green on current main. PR-head checks for
+  #220 were all green before merge; no About-code failure. Not claimed
+  green on the merge commit itself — flake evidence recorded here.

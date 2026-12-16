@@ -201,7 +201,7 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 			CallID    string `json:"call_id"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		if err := svc.RejectCall(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), body.CallerJID, body.CallID); err != nil {

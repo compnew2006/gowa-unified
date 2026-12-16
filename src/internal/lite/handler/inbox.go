@@ -81,7 +81,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			Unread *bool `json:"unread"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		deviceID, jid, connID := decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c)
 		if body.Unread != nil && !*body.Unread {
@@ -103,7 +103,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			Favourite *bool `json:"favourite"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		fav := true
 		if body.Favourite != nil {
@@ -122,7 +122,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			Duration string `json:"duration"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		mutedUntilMs, err := svc.SetChatMute(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.Duration)
@@ -138,7 +138,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			ListIDs []int64 `json:"list_ids"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		saved, err := svc.SetChatListMembership(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), body.ListIDs)
@@ -167,7 +167,7 @@ func RegisterInboxRoutes(r fiber.Router, svc *service.InboxService) {
 			Name string `json:"name"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		created, err := svc.CreateChatList(c.Context(), userID, body.Name)
 		if err != nil {

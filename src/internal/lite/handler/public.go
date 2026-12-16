@@ -120,7 +120,7 @@ func RegisterPublicRoutes(r fiber.Router, svc *service.PublicService) {
 			// like any other extra field.
 		}
 		if err := decodeJSON(c, &req); err != nil {
-			return err
+			return writeError(c, err)
 		}
 		res, err := svc.Signup(c.Context(), service.SignupInput{
 			TenantName: req.TenantName, Username: req.Username,
