@@ -125,6 +125,8 @@ type LifecycleService struct {
 	// ratingPromptSender sends the close-rating prompt (PR15);
 	// nil = no prompt goes out (queued rows stay dormant).
 	ratingPromptSender RatingPromptSender
+	// ratingPollSender sends the rating poll in poll mode.
+	ratingPollSender RatingPollSender
 }
 
 // NewLifecycleService builds the service. chats is GOWA's chat

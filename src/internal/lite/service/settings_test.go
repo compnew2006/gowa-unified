@@ -256,14 +256,14 @@ func TestSettingsCloseRatings(t *testing.T) {
 	require.Equal(t, service.DefaultRatingPrompt, got.PromptMessage)
 	require.Equal(t, 0, got.Count)
 
-	updated, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), strptr("قيّم خدمتنا من 1 إلى 5"))
+	updated, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), strptr("قيّم خدمتنا من 1 إلى 5"), nil, nil)
 	require.NoError(t, err)
 	require.True(t, updated.Enabled)
 	require.True(t, updated.IsCustomPrompt)
 	require.Equal(t, "قيّم خدمتنا من 1 إلى 5", updated.PromptMessage)
 
 	// Resetting the prompt to the default deletes the custom key.
-	updated, err = svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, strptr(service.DefaultRatingPrompt))
+	updated, err = svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, strptr(service.DefaultRatingPrompt), nil, nil)
 	require.NoError(t, err)
 	require.True(t, updated.Enabled, "enabled is untouched by a prompt-only patch")
 	require.False(t, updated.IsCustomPrompt)
@@ -272,7 +272,7 @@ func TestSettingsCloseRatings(t *testing.T) {
 	// Cross-tenant: tenant B's device is not tenant A's.
 	_, err = svc.GetCloseRatings(env.ctxB, lifeDevA, "")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	_, err = svc.UpdateCloseRatings(env.ctxB, lifeDevA, "", boolptr(true), nil)
+	_, err = svc.UpdateCloseRatings(env.ctxB, lifeDevA, "", boolptr(true), nil, nil, nil)
 	require.ErrorIs(t, err, store.ErrNotFound)
 
 	// Prompt over 1000 chars is a 400 (Lite closeRatingSettingsSchema).
@@ -280,7 +280,7 @@ func TestSettingsCloseRatings(t *testing.T) {
 	for i := range long {
 		long[i] = 'x'
 	}
-	_, err = svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, strptr(string(long)))
+	_, err = svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, strptr(string(long)), nil, nil)
 	var valErr2 *service.ValidationError
 	require.ErrorAs(t, err, &valErr2)
 }
@@ -289,7 +289,7 @@ func TestSettingsCloseRatings(t *testing.T) {
 // account report (count/average/by_user/recent).
 func TestSettingsCloseRatingsReport(t *testing.T) {
 	env, svc := newSettingsEnv(t)
-	_, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), nil)
+	_, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", boolptr(true), nil, nil, nil)
 	require.NoError(t, err)
 
 	_, err = env.svc.ClaimChat(env.ctxA, env.agentA1, lifeDevA, lifeChat1, "", service.LifecycleActionOptions{})
@@ -342,7 +342,7 @@ func TestSettingsCallAutoReject(t *testing.T) {
 // silent no-op 200.
 func TestSettingsCloseRatingsEmptyPatch(t *testing.T) {
 	env, svc := newSettingsEnv(t)
-	_, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, nil)
+	_, err := svc.UpdateCloseRatings(env.ctxA, lifeDevA, "", nil, nil, nil, nil)
 	var valErr *service.ValidationError
 	require.ErrorAs(t, err, &valErr)
 	require.Equal(t, "يرجى تحديد إعداد واحد على الأقل للتحديث", valErr.Msg)

@@ -56,6 +56,38 @@ func (s *LifecycleService) SetRatingPromptSender(sender RatingPromptSender) {
 	s.ratingPromptSender = sender
 }
 
+// RatingPollSender sends one single-choice rating poll and returns
+// its message id (the poll id votes are matched by).
+type RatingPollSender func(ctx context.Context, userID int64, tenantID, connectionID, deviceID, chatJID, question string, options []string) (string, error)
+
+// SetRatingPollSender wires the poll sender for poll rating mode.
+func (s *LifecycleService) SetRatingPollSender(sender RatingPollSender) {
+	s.ratingPollSender = sender
+}
+
+// Rating poll copy: neutral, no incentive, no positive-only
+// wording (policy guardrails, HANDOFF §51). Options map 5..1.
+const RatingPollQuestion = "قيّم خدمتنا — اختر تقييمك\nRate our service — choose your rating"
+
+var RatingPollOptions = []string{
+	"⭐⭐⭐⭐⭐ ممتاز (5)",
+	"⭐⭐⭐⭐ جيد جدًا (4)",
+	"⭐⭐⭐ جيد (3)",
+	"⭐⭐ مقبول (2)",
+	"⭐ ضعيف (1)",
+}
+
+// ratingScoreFromPollOption maps a selected poll option label to
+// its score, 0 when it is not a rating option.
+func ratingScoreFromPollOption(option string) int {
+	for i, label := range RatingPollOptions {
+		if strings.TrimSpace(option) == label {
+			return 5 - i
+		}
+	}
+	return 0
+}
+
 // sendQueuedRatingPrompt sends the prompt for one queued rating
 // (Lite sendChatCloseRatingPrompt): claim the row (queued →
 // sending), re-check the setting + the block, send, mark sent — or
@@ -142,6 +174,68 @@ func (s *LifecycleService) sendQueuedRatingPrompt(ctx context.Context, tenantID 
 	}
 	if senderUserID == 0 && row.ClosedByUserID != nil {
 		senderUserID = *row.ClosedByUserID
+	}
+	// Poll mode (explicit per-device opt-in; default text):
+	// guardrails first — cooldown since the last prompt to this
+	// chat, and the customer's last inbound within 24h (mirroring
+	// the official customer-service window). Cooldown expiry drops
+	// the prompt entirely; stale contact falls back to the text
+	// prompt below; a poll send failure also falls back to text in
+	// the same claim, so the rating request is never lost silently.
+	if mode, modeErr := closeRatingMode(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID); modeErr != nil {
+		log.Printf("[close-rating] read mode for %d failed: %v", closedEventID, modeErr)
+		failClaimed()
+		return
+	} else if mode == RatingModePoll && s.ratingPollSender != nil {
+		cooldownDays, cdErr := closeRatingCooldownDays(ctx, s.st, tenantID, row.ConnectionID, row.DeviceID)
+		if cdErr != nil {
+			log.Printf("[close-rating] read cooldown for %d failed: %v", closedEventID, cdErr)
+			failClaimed()
+			return
+		}
+		if cooldownDays > 0 {
+			lastSent, lsErr := s.st.LastRatingPromptSentMs(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, closedEventID)
+			if lsErr != nil {
+				log.Printf("[close-rating] cooldown check for %d failed: %v", closedEventID, lsErr)
+				failClaimed()
+				return
+			}
+			if lastSent > 0 && time.Now().UnixMilli()-lastSent < int64(cooldownDays)*24*60*60*1000 {
+				log.Printf("[close-rating] poll for closed event %d skipped: cooldown (%d days)", closedEventID, cooldownDays)
+				if err := s.st.ExpireCloseRatings(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID); err != nil {
+					log.Printf("[close-rating] expire rating %d (cooldown) failed: %v", closedEventID, err)
+				}
+				return
+			}
+		}
+		lastInbound, liErr := s.st.LastInboundMessageMs(ctx, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID)
+		if liErr != nil {
+			log.Printf("[close-rating] last-inbound check for %d failed: %v", closedEventID, liErr)
+			failClaimed()
+			return
+		}
+		if lastInbound > 0 && time.Now().UnixMilli()-lastInbound <= 24*60*60*1000 {
+			sentAt := time.Now()
+			pollID, pollErr := s.ratingPollSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, RatingPollQuestion, RatingPollOptions)
+			if errors.Is(pollErr, ErrSendOutcomeUnknown) {
+				// May already be out: never resend, never text on
+				// top. Pending with no poll id; window expires.
+				log.Printf("[close-rating] poll for closed event %d outcome unknown; not resending", closedEventID)
+				if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, "", sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
+					log.Printf("[close-rating] mark rating %d sent (poll unknown) failed: %v", closedEventID, err)
+				}
+				return
+			}
+			if pollErr == nil && pollID != "" {
+				if err := s.st.MarkRatingPromptSent(ctx, tenantID, closedEventID, pollID, sentAt.UnixMilli(), sentAt.Add(RatingWindow).UnixMilli()); err != nil {
+					log.Printf("[close-rating] mark rating %d poll sent failed: %v", closedEventID, err)
+				}
+				return
+			}
+			log.Printf("[close-rating] poll send for closed event %d failed (%v); falling back to text prompt", closedEventID, pollErr)
+		} else {
+			log.Printf("[close-rating] poll for closed event %d skipped: last inbound older than 24h; text prompt instead", closedEventID)
+		}
 	}
 	sentAt := time.Now()
 	messageID, err := s.ratingPromptSender(ctx, senderUserID, tenantID, row.ConnectionID, row.DeviceID, row.ChatJID, prompt)
@@ -444,6 +538,10 @@ func ratingScoreFromText(text string) int {
 // 1:1 chats, never from-me, never media, never blocked, only when a
 // pending rating exists for the chat.
 func (s *LifecycleService) HandleCloseRatingIngest(ctx context.Context, tenantID string, evt IngestEvent) {
+	if evt.Code == "MESSAGE_POLL_VOTE" && evt.PollVote != nil {
+		s.handlePollRatingVote(ctx, tenantID, evt)
+		return
+	}
 	if evt.Code != "MESSAGE_RECEIVED" || evt.Message == nil {
 		return
 	}
@@ -487,5 +585,52 @@ func (s *LifecycleService) HandleCloseRatingIngest(ctx context.Context, tenantID
 	}
 	if outcome == "recorded" {
 		log.Printf("[close-rating] recorded %d/5 for %s", score, evt.ChatJID)
+	}
+}
+
+// handlePollRatingVote records a rating poll vote: matched by poll
+// message id + chat inside the 48h window, same close_ratings flow
+// as text replies. Vote change inside the window updates the score
+// (last vote wins); removal (no selected option) does not erase a
+// recorded rating. Blocked chats and expired tenants never record.
+func (s *LifecycleService) handlePollRatingVote(ctx context.Context, tenantID string, evt IngestEvent) {
+	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
+		return
+	}
+	vote := evt.PollVote
+	if vote.IsFromMe || !isIndividualChat(evt.ChatJID) || vote.PollID == "" {
+		return
+	}
+	if len(vote.SelectedOptions) == 0 {
+		return // removal: documented, never erases a rating
+	}
+	score := ratingScoreFromPollOption(vote.SelectedOptions[0])
+	if score == 0 {
+		return
+	}
+	blocked, err := s.st.IsChatBlocked(ctx, tenantID, evt.ConnectionID, evt.DeviceID, evt.ChatJID)
+	if err != nil {
+		log.Printf("[close-rating] poll vote block check failed: %v", err)
+		return
+	}
+	if blocked {
+		return
+	}
+	now := vote.Timestamp
+	if now.IsZero() {
+		now = time.Now()
+	}
+	outcome, err := s.st.RecordCloseRatingByPoll(ctx, tenantID, evt.ConnectionID, evt.DeviceID, evt.ChatJID, vote.PollID, score, vote.MessageID, now)
+	if err != nil {
+		log.Printf("[close-rating] poll vote record failed: %v", err)
+		return
+	}
+	if outcome == "recorded" || outcome == "updated" {
+		log.Printf("[close-rating] poll vote %s %d/5 for %s", outcome, score, evt.ChatJID)
+		_, _ = s.st.RecordChatActionEvent(ctx, tenantID, &store.LifecycleEvent{
+			ConnectionID: evt.ConnectionID, DeviceID: evt.DeviceID, ChatJID: evt.ChatJID,
+			EventType: "rating_submitted", Note: fmt.Sprintf("%d", score),
+			CreatedAt: now.UTC(), CreatedAtMs: now.UTC().UnixMilli(),
+		})
 	}
 }

@@ -1818,3 +1818,92 @@ ORDER BY count DESC, average DESC`,
 	}
 	return out, byRows.Err()
 }
+
+// RecordCloseRatingByPoll records (or updates) the rating for the
+// close whose prompt was the poll message pollID. First vote:
+// pending row with prompt_message_id = pollID inside its window and
+// the chat still closed (RecordCloseRating parity) → "recorded".
+// Vote change inside the window: the rated row for the same poll
+// updates its score → "updated" (last vote wins). Removal never
+// reaches here (documented: it does not erase a recorded rating).
+// Anything else → "none".
+func (s *Store) RecordCloseRatingByPoll(ctx context.Context, tenantID, connectionID, deviceID, chatJID, pollID string, score int, replyMessageID string, now time.Time) (string, error) {
+	nowMs := now.UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE chat_close_ratings
+SET status = 'rated', score = ?, reply_message_id = ?, rated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND prompt_message_id = ? AND status = 'pending' AND expires_at > ?
+  AND EXISTS (
+    SELECT 1 FROM chat_assignments a
+    WHERE a.tenant_id = chat_close_ratings.tenant_id
+      AND a.connection_id = chat_close_ratings.connection_id
+      AND a.device_id = chat_close_ratings.device_id
+      AND a.chat_jid = chat_close_ratings.chat_jid AND a.status = 'closed'
+  )`,
+		score, replyMessageID, now.Unix(),
+		tenantID, connectionID, deviceID, chatJID, pollID, nowMs)
+	if err != nil {
+		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return "", err
+	} else if n > 0 {
+		return "recorded", nil
+	}
+	res, err = s.db.ExecContext(ctx, `
+UPDATE chat_close_ratings
+SET score = ?, reply_message_id = ?, rated_at = ?
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND prompt_message_id = ? AND status = 'rated' AND expires_at > ?`,
+		score, replyMessageID, now.Unix(),
+		tenantID, connectionID, deviceID, chatJID, pollID, nowMs)
+	if err != nil {
+		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return "", err
+	} else if n > 0 {
+		return "updated", nil
+	}
+	return "none", nil
+}
+
+// LastRatingPromptSentMs returns when a rating prompt (text or
+// poll) was last sent to this chat on this device, excluding the
+// given close event (0 when never). Drives the poll-rating
+// frequency cooldown.
+func (s *Store) LastRatingPromptSentMs(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, excludeEventID int64) (int64, error) {
+	var sent sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+SELECT MAX(sent_at) FROM chat_close_ratings
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND closed_event_id != ? AND sent_at IS NOT NULL`,
+		tenantID, connectionID, deviceID, chatJID, excludeEventID).Scan(&sent)
+	if err != nil {
+		return 0, err
+	}
+	if sent.Valid {
+		return sent.Int64, nil
+	}
+	return 0, nil
+}
+
+// LastInboundMessageMs returns the newest cached inbound message
+// timestamp for the chat (0 when none). Drives the poll-rating
+// recent-contact guardrail (≤24h, mirroring the official window).
+func (s *Store) LastInboundMessageMs(ctx context.Context, tenantID, connectionID, deviceID, chatJID string) (int64, error) {
+	var ts sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+SELECT MAX(timestamp_ms) FROM cached_messages
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
+  AND is_from_me = 0`,
+		tenantID, connectionID, deviceID, chatJID).Scan(&ts)
+	if err != nil {
+		return 0, err
+	}
+	if ts.Valid {
+		return ts.Int64, nil
+	}
+	return 0, nil
+}

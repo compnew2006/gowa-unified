@@ -1368,3 +1368,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 **Send-link preview (2026-12-16):** Lite send-link route with custom preview fields; status styles documented-only (no status posting surface). Instinct retest owed.
 **S3 Lite media fix (2026-12-16):** mediastore reads + quota reconcile never prunes with remote storage; README retry-delay list fixed. Instinct retest owed.
 - fix(json): decodeJSON halt + group JID/engine-error unification (Instinct #219 partial); #220 merge-CI ws flake evidence in HANDOFF.
+**Poll close-rating (2026-12-16):** opt-in poll mode + cooldown/24h guardrails + text fallback + vote capture both paths; policy section HANDOFF §51. Instinct retest owed, live vote needs paired device.

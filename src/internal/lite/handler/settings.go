@@ -107,6 +107,8 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 			Enabled      *bool   `json:"enabled"`
 			Prompt       *string `json:"prompt_message"`
 			PromptLegacy *string `json:"prompt"`
+			Mode         *string `json:"mode"`
+			CooldownDays *int    `json:"cooldown_days"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
 			return writeError(c, err)
@@ -115,7 +117,7 @@ func RegisterSettingsRoutes(r fiber.Router, settings *service.SettingsService) {
 		if prompt == nil {
 			prompt = body.PromptLegacy
 		}
-		got, err := settings.UpdateCloseRatings(c.Context(), deviceID, connID, body.Enabled, prompt)
+		got, err := settings.UpdateCloseRatings(c.Context(), deviceID, connID, body.Enabled, prompt, body.Mode, body.CooldownDays)
 		if err != nil {
 			return writeError(c, err)
 		}
