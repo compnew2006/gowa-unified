@@ -836,3 +836,20 @@ identity included the user id, but a rating retry runs under a
 different user (closer vs rated agent) — the retry conflicted
 instead of replaying and fell back to a duplicate text prompt.
 Fixed: system text/poll claims use user_id 0 identity.
+
+### Contract-scan scope, precise claim (2026-12-16, Instinct #235)
+
+The route contract test is a static literal scan: it matches
+literal path shapes in the vendored dist against registered route
+shapes only — no HTTP method, no permissions, no dynamically
+built requests. The precise claim is "no unmatched literal paths
+inside the scan, outside the allowlist exceptions", NOT full UI
+coverage. Allowlist = 29 entries: 17 SPA page routes, 5 non-API
+literals (root, URL-join artifact, cookie probe, axios baseURL,
+UI section name), and 7 unsupported newsletter subroutes which
+are EXCLUDED from the scan, not passing it. The scan does not
+prove there are no gaps outside the allowlist, nor that the
+newsletter subroutes actually answer 404 at runtime. Live tests
+still owed (owner deferred trial): About/group-settings save on a
+paired device, and the "WhatsApp delete unconfirmed" notice in a
+real browser. Not claimed done.
