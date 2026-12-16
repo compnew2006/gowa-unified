@@ -39,6 +39,7 @@ type handlerFakeSender struct {
 	audioCalls int
 	fileCalls  int
 	pollCalls  int
+	linkCalls  int
 	nextID     string
 	timeout    bool
 }
@@ -77,6 +78,7 @@ func (f *handlerFakeSender) SendPoll(_ context.Context, _ domainSend.PollRequest
 }
 
 func (f *handlerFakeSender) SendLink(_ context.Context, _ domainSend.LinkRequest) (domainSend.GenericResponse, error) {
+	f.linkCalls++
 	return domainSend.GenericResponse{MessageID: f.nextID, Status: "Message sent"}, nil
 }
 
@@ -432,4 +434,18 @@ func TestPollInvalidJSONAndMissingOptionsHTTP(t *testing.T) {
 	status, body, _ = doReq(t, app, "POST", base+"/messages/m1/poll-vote",
 		map[string]any{"options": []string{}, "idempotency_key": "retract-1"}, tokenA)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
+}
+
+// Instinct #223 (1): malformed JSON on send-link halts, sends nothing.
+func TestSendLinkInvalidJSONHTTP(t *testing.T) {
+	_, _, _, sender, app, tokenA, _ := seedSendEnv(t)
+	path := "/api/unified/chats/" + hInboxDevA + "/" + hInboxChatA1 + "/send-link"
+	req := httptest.NewRequest("POST", path, strings.NewReader(`{"link":`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tokenA)
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.Zero(t, sender.linkCalls)
 }

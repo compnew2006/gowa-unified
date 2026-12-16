@@ -710,6 +710,10 @@ where noted:
     account detection (`is_business` on device status) — are exposed
     in the Lite dashboard/API under Lite tenancy, RBAC and
     device-grant rules (see HANDOFF §50 for the per-feature map).
+    Custom link-preview title/description/thumbnail are sender-supplied
+    and are NOT verified against the linked site; the real URL remains
+    visible in the message and the preview must not be treated as
+    verified content.
     Photos sent as documents now recover in one download, and
     document filenames from URLs keep spaces and accents.
 
