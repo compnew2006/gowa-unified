@@ -769,3 +769,50 @@ func TestChatDeleteClaimOpBinding(t *testing.T) {
 	_, err = env.st.GetDeletedChat(ctx, env.tenantA.ID, "", lifeDevA, lifeChat1)
 	require.Error(t, err) // no tombstone written
 }
+
+// Instinct #236: lost response retry (same opID) re-declares
+// without re-deleting; expired marker reconciles via tombstone.
+func TestChatDeleteLostResponseAndExpiryReconcile(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	ctx := context.Background()
+
+	res, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-lost")
+	require.NoError(t, err)
+	require.Equal(t, "confirmed", res.WhatsAppState)
+	require.Equal(t, 1, env.chats.deleteCalls)
+	// Response lost; UI retries with the same Idempotency-Key.
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-lost")
+	require.NoError(t, err)
+	require.Equal(t, "confirmed", res.WhatsAppState)
+	require.Equal(t, "deleted", res.LocalState)
+	require.Equal(t, 1, env.chats.deleteCalls) // no blind re-delete
+
+	// Expired marker + tombstone + no new inbound: reconcile,
+	// declare unconfirmed/deleted, zero gateway calls.
+	key1 := "chat_delete_wa_confirmed::" + lifeDevA + ":" + lifeChat1
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID, key1,
+		"confirmed:op-lost:"+strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)))
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-after-expiry")
+	require.NoError(t, err)
+	require.Equal(t, "unconfirmed", res.WhatsAppState)
+	require.Equal(t, "deleted", res.LocalState)
+	require.Equal(t, 1, env.chats.deleteCalls)
+
+	// New inbound after tombstone + expired marker: chat active
+	// again, fresh WhatsApp sync is legitimate.
+	_, err = env.st.UpsertCachedMessages(ctx, env.tenantA.ID,
+		[]store.CachedMessage{{
+			DeviceID: lifeDevA, ChatJID: lifeChat1, ID: "inbound-after-delete",
+			SenderJID: lifeChat1, Content: "رجعت",
+			Timestamp:   time.Now().UTC().Format(time.RFC3339),
+			TimestampMs: time.Now().Add(time.Hour).UnixMilli(),
+		}}, store.UpsertCachedOptions{})
+	require.NoError(t, err)
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID, key1,
+		"unconfirmed:op-after-expiry:"+strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)))
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-fresh")
+	require.NoError(t, err)
+	require.Equal(t, "confirmed", res.WhatsAppState)
+	require.Equal(t, 2, env.chats.deleteCalls)
+}
