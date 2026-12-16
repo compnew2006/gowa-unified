@@ -716,3 +716,16 @@ without a blind WhatsApp re-delete; marker cleared on completion.
 Hard WhatsApp error: nothing deleted, declared failed/not_deleted.
 UI copy fixed in Gowa-Lite (confirmation now declares WhatsApp-side
 deletion; it previously said the opposite) + unconfirmed toast.
+### Instinct #221 poll hardening (2026-12-16)
+
+- Malformed JSON on poll create/vote: 400, nothing sent (handler test;
+  root fix was #226 decode halt, poll path now explicitly covered).
+- Vote retract ONLY on explicit `options: []`; missing/null options is
+  400 (`options` is `*[]string` end to end).
+- Idempotency keys bound to content: migration 020 adds
+  `content_hash`; poll hash = question+options+max_answer, vote hash =
+  message+options. Same key + different content = conflict. Replay has
+  no side effects (no dispatch, no policy re-trigger, no re-cache);
+  tenancy + grant still run on replay, policy only on fresh claim.
+- Poll vote itself is idempotent (`idempotency_key` accepted, kind
+  `poll-vote`, unknown terminal like sends).

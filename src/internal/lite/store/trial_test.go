@@ -64,7 +64,15 @@ INSERT INTO schedule_ownership (connection_id, schedule_id, device_id,
 VALUES ('', 'sch-legacy', 'dev-legacy', 1, 'Root', '628@s.whatsapp.net', 1700000000, 'tnt-legacy');
 CREATE TABLE tenant_devices (
   device_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
-  alias TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`)
+  alias TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE sent_message_idempotency (
+  tenant_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+  user_id INTEGER NOT NULL, device_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL, connection_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'text', status TEXT NOT NULL DEFAULT 'pending',
+  result_json TEXT, created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, idempotency_key));`)
 	require.NoError(t, err)
 	for v := 1; v <= 15; v++ {
 		_, err = raw.Exec(
@@ -80,7 +88,7 @@ CREATE TABLE tenant_devices (
 
 	version, err := st.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 19, version)
+	require.Equal(t, 20, version)
 
 	plan, err := st.GetPlan(ctx, "plan_old")
 	require.NoError(t, err)

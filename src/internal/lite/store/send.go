@@ -60,6 +60,10 @@ type IdempotencyMeta struct {
 	ChatJID      string
 	ConnectionID string
 	Kind         string
+	// ContentHash binds the key to the exact content first claimed
+	// (poll question/options, vote options). Empty = unbound legacy
+	// kinds. A mismatch is ClaimConflict, never a replay.
+	ContentHash string
 }
 
 // IdempotencyResult is the stored outcome of a completed send.
@@ -81,10 +85,10 @@ func (s *Store) ClaimIdempotencyKey(ctx context.Context, tenantID, key string, m
 		// Fast path: insert the fresh pending claim.
 		res, err := tx.ExecContext(ctx, `
 INSERT INTO sent_message_idempotency
-  (tenant_id, idempotency_key, user_id, device_id, chat_jid, connection_id, kind, status, created_at, updated_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+  (tenant_id, idempotency_key, user_id, device_id, chat_jid, connection_id, kind, content_hash, status, created_at, updated_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
 ON CONFLICT(tenant_id, idempotency_key) DO NOTHING`,
-			tenantID, key, meta.UserID, meta.DeviceID, meta.ChatJID, meta.ConnectionID, meta.Kind,
+			tenantID, key, meta.UserID, meta.DeviceID, meta.ChatJID, meta.ConnectionID, meta.Kind, meta.ContentHash,
 			nowMs, nowMs, nowMs+IdempotencyResultTTL.Milliseconds())
 		if err != nil {
 			return err
@@ -104,10 +108,10 @@ ON CONFLICT(tenant_id, idempotency_key) DO NOTHING`,
 		var createdAt, expiresAt int64
 		var resultNull sql.NullString
 		err = tx.QueryRowContext(ctx, `
-SELECT user_id, device_id, chat_jid, connection_id, kind, status, result_json, created_at, expires_at
+SELECT user_id, device_id, chat_jid, connection_id, kind, content_hash, status, result_json, created_at, expires_at
 FROM sent_message_idempotency WHERE tenant_id = ? AND idempotency_key = ?`,
 			tenantID, key).Scan(
-			&stored.UserID, &stored.DeviceID, &stored.ChatJID, &stored.ConnectionID, &stored.Kind,
+			&stored.UserID, &stored.DeviceID, &stored.ChatJID, &stored.ConnectionID, &stored.Kind, &stored.ContentHash,
 			&status, &resultNull, &createdAt, &expiresAt)
 		if err != nil {
 			return err

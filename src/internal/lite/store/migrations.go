@@ -1247,6 +1247,16 @@ ALTER TABLE tenant_devices ADD COLUMN expiry_disconnected INTEGER NOT NULL DEFAU
   CHECK(expiry_disconnected IN (0, 1));
 `,
 	},
+	{
+		version: 20,
+		name:    "020_idempotency_content_hash",
+		sql: `
+-- Instinct #221: an idempotency key is bound to the content it first
+-- claimed; same key + different content is a conflict, never a replay
+-- of another send. Legacy rows keep '' (unbound, pre-existing kinds).
+ALTER TABLE sent_message_idempotency ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending
