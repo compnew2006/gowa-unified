@@ -342,7 +342,7 @@ func (s *GroupService) CreateGroup(ctx context.Context, actor *store.SessionUser
 		if err != nil {
 			return "", err
 		}
-		return s.groups.CreateGroup(devCtx, domainGroup.CreateGroupRequest{Title: title, Participants: clean})
+		return convertGowaResult(s.groups.CreateGroup(devCtx, domainGroup.CreateGroupRequest{Title: title, Participants: clean}))
 	}
 	var out struct {
 		GroupID string `json:"group_id"`
@@ -371,7 +371,7 @@ func (s *GroupService) JoinGroupWithLink(ctx context.Context, actor *store.Sessi
 		if err != nil {
 			return "", err
 		}
-		return s.groups.JoinGroupWithLink(devCtx, domainGroup.JoinGroupWithLinkRequest{Link: link})
+		return convertGowaResult(s.groups.JoinGroupWithLink(devCtx, domainGroup.JoinGroupWithLinkRequest{Link: link}))
 	}
 	var out struct {
 		GroupID string `json:"group_id"`
@@ -400,7 +400,7 @@ func (s *GroupService) GroupInfoFromLink(ctx context.Context, actor *store.Sessi
 		if err != nil {
 			return domainGroup.GetGroupInfoFromLinkResponse{}, err
 		}
-		return s.groups.GetGroupInfoFromLink(devCtx, domainGroup.GetGroupInfoFromLinkRequest{Link: link})
+		return convertGowaResult(s.groups.GetGroupInfoFromLink(devCtx, domainGroup.GetGroupInfoFromLinkRequest{Link: link}))
 	}
 	var out domainGroup.GetGroupInfoFromLinkResponse
 	err = target.Client.FetchForDevice(ctx, http.MethodGet, "/group/info-from-link",
@@ -454,7 +454,7 @@ func (s *GroupService) LeaveGroup(ctx context.Context, actor *store.SessionUser,
 		if err != nil {
 			return err
 		}
-		return s.groups.LeaveGroup(devCtx, domainGroup.LeaveGroupRequest{GroupID: groupID})
+		return convertGowaError(s.groups.LeaveGroup(devCtx, domainGroup.LeaveGroupRequest{GroupID: groupID}))
 	}
 	return target.Client.FetchForDevice(ctx, http.MethodPost, "/group/leave", nil,
 		map[string]any{"group_id": groupID}, nil, target.GatewayID)
@@ -613,9 +613,9 @@ func (s *GroupService) ManageParticipants(ctx context.Context, actor *store.Sess
 		if err != nil {
 			return nil, err
 		}
-		return s.groups.ManageParticipant(devCtx, domainGroup.ParticipantRequest{
+		return convertGowaResult(s.groups.ManageParticipant(devCtx, domainGroup.ParticipantRequest{
 			GroupID: groupID, Participants: clean, Action: change,
-		})
+		}))
 	}
 	var out []domainGroup.ParticipantStatus
 	err = target.Client.FetchForDevice(ctx, http.MethodPost, remotePath, nil,
@@ -689,9 +689,9 @@ func (s *GroupService) DecideParticipantRequests(ctx context.Context, actor *sto
 		if err != nil {
 			return nil, err
 		}
-		return s.groups.ManageGroupRequestParticipants(devCtx, domainGroup.GroupRequestParticipantsRequest{
+		return convertGowaResult(s.groups.ManageGroupRequestParticipants(devCtx, domainGroup.GroupRequestParticipantsRequest{
 			GroupID: groupID, Participants: clean, Action: change,
-		})
+		}))
 	}
 	var out []domainGroup.ParticipantStatus
 	err = target.Client.FetchForDevice(ctx, http.MethodPost,
@@ -859,7 +859,7 @@ func (s *GroupService) GetGroupInviteLink(ctx context.Context, actor *store.Sess
 		if err != nil {
 			return domainGroup.GetGroupInviteLinkResponse{}, err
 		}
-		return s.groups.GetGroupInviteLink(devCtx, domainGroup.GetGroupInviteLinkRequest{GroupID: groupID, Reset: reset})
+		return convertGowaResult(s.groups.GetGroupInviteLink(devCtx, domainGroup.GetGroupInviteLinkRequest{GroupID: groupID, Reset: reset}))
 	}
 	var out domainGroup.GetGroupInviteLinkResponse
 	query := map[string]string{"group_id": groupID}
@@ -899,7 +899,7 @@ func (s *GroupService) SetGroupPhoto(ctx context.Context, actor *store.SessionUs
 			}
 			req.Photo = fh
 		}
-		return s.groups.SetGroupPhoto(devCtx, req)
+		return convertGowaResult(s.groups.SetGroupPhoto(devCtx, req))
 	}
 	if upload == nil || len(upload.Data) == 0 {
 		var out domainGroup.SetGroupPhotoResponse

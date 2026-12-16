@@ -40,7 +40,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 	r.Post("/devices/:deviceId/schedules", service.RequirePermission("schedules", "write"), func(c fiber.Ctx) error {
 		input, err := decodeScheduleBody(c)
 		if err != nil {
-			return err
+			return writeError(c, err)
 		}
 		resp, err := svc.CreateDeviceSchedule(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), requestConnectionID(c), input, nil)
@@ -91,7 +91,7 @@ func RegisterScheduleRoutes(r fiber.Router, svc *service.ScheduleService) {
 	r.Post("/unified/chats/:deviceId/:jid/schedules", service.RequirePermission("schedules", "write"), func(c fiber.Ctx) error {
 		input, media, err := decodeChatScheduleBody(c)
 		if err != nil {
-			return err
+			return writeError(c, err)
 		}
 		resp, err := svc.CreateChatSchedule(c.Context(), service.SessionUserFromLocals(c),
 			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c), input, media)
@@ -199,9 +199,10 @@ func decodeChatScheduleBody(c fiber.Ctx) (service.CreateScheduleInput, *service.
 		return scheduleFormInput(c), nil, nil
 	}
 	if fh.Size > service.MaxMediaUploadBytes {
-		return service.CreateScheduleInput{}, nil, c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{
-			"code": "PAYLOAD_TOO_LARGE", "message": "حجم الملف يتجاوز الحد الأقصى المسموح به (20 ميجابايت)",
-		})
+		return service.CreateScheduleInput{}, nil, &service.PolicyError{
+			Code: "PAYLOAD_TOO_LARGE", Status: fiber.StatusRequestEntityTooLarge,
+			Msg: "حجم الملف يتجاوز الحد الأقصى المسموح به (20 ميجابايت)",
+		}
 	}
 	input := scheduleFormInput(c)
 	media := &service.MediaScheduleUpload{

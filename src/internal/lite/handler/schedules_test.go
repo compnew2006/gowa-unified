@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -457,4 +458,26 @@ func TestScheduleEncodedDeviceAndChatHTTP(t *testing.T) {
 
 	status, body, _ = doReq(t, app, "GET", "/api/devices/"+encDevice+"/schedules", nil, token)
 	require.Equal(t, http.StatusOK, status, "encoded device list body: %v", body)
+}
+
+// Instinct #226 caveat: schedule decode helper paths return
+// 400 VALIDATION_ERROR on malformed JSON, never raw 500.
+func TestScheduleInvalidJSON400(t *testing.T) {
+	st := openTestStore(t)
+	fake := newHandlerFakeDevices()
+	backend := newHandlerFakeScheduleBackend()
+	app := testSchedulesApp(st, fake, backend)
+	token, _ := mustScheduleTenant(t, app, st, fake, "badjson", "dev-badjson")
+	for _, path := range []string{
+		"/api/devices/dev-badjson/schedules",
+		"/api/unified/chats/dev-badjson/62812@s.whatsapp.net/schedules",
+	} {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"phone":`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := app.Test(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+	}
 }

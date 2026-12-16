@@ -753,3 +753,14 @@ Screenshots: `~/workspace/wasla-v105-ui-screenshots/` (390/1280, AR/EN,
 dark/light). Poll composer/bubble and send-link composer UI remain
 unbuilt (backend routes exist; Lite messages API does not surface poll
 definitions/votes yet).
+
+### Instinct #226 caveats (2026-12-16)
+
+- Schedule decode paths (device + chat) now `writeError`: malformed
+  JSON is 400 VALIDATION_ERROR, never raw 500; multipart oversize
+  returns PolicyError 413 instead of write-then-nil.
+- Group error parity beyond the six settings ops: embedded
+  create/join/info-from-link/leave/manage-participants/
+  manage-requests/invite-link/set-photo engine errors pass through
+  `convertGowaError`/`convertGowaResult` (validation -> 400), parity
+  with remote. Tests: engine ValidationError in member/photo.

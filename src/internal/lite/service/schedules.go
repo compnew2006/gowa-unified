@@ -509,6 +509,12 @@ func recipientMatchesChatJID(phone, chatJID string) bool {
 // ErrScheduledSendNotFound → store.ErrNotFound (404, spec R-T4);
 // pkgError.ValidationError → *ValidationError (400). Anything else
 // passes through.
+// convertGowaResult is convertGowaError for (value, error) embedded
+// usecase calls (group member/photo parity, Instinct #226 caveat).
+func convertGowaResult[T any](v T, err error) (T, error) {
+	return v, convertGowaError(err)
+}
+
 func convertGowaError(err error) error {
 	if err == nil {
 		return nil
