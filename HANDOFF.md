@@ -799,9 +799,10 @@ unconfirmed retry, stale-confirmation fresh-sync.
 
 Fresh rescan: `TestVendoredUICallsHaveRoutes` +
 `TestGateTableCoversEveryRegisteredRoute` pass against vendored
-Lite@1173498 — every UI-called /api path has a registered route
-(170 gate-table entries; allowlist = page routes + honest-404
-newsletter subroutes only). No drift found; no code change needed.
+Lite@1173498 — no unmatched literal paths inside the static scan
+outside the allowlist exceptions (170 gate-table entries; see the
+precise-scope note below — this is not full UI coverage). No
+drift inside scan scope; no code change needed.
 Live UI check still owed (needs-live-test, owner deferred trial):
 profile About form, group member-add/join-approval controls, and
 the WhatsApp-delete confirmation notice on a real paired device.
@@ -890,3 +891,9 @@ gateway calls and refresh marker; inbound after tombstone → chat
 active, fresh sync legitimate. Tests: lost-response same-op
 retry, expiry reconcile, expiry+new-inbound fresh sync, concurrent
 holder (existing).
+
+Docs-accuracy correction (Instinct #239 residual): the rescan
+entry's broader sentence and PROGRESS "no drift" now carry the
+scan-scope qualification. Live checks still owed, trial
+deferred: actual newsletter 404 responses, About/group-settings
+save, delete-unconfirmed notice in browser. Not claimed done.
