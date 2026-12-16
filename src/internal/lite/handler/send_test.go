@@ -69,6 +69,10 @@ func (f *handlerFakeSender) SendAudio(_ context.Context, _ domainSend.AudioReque
 	return domainSend.GenericResponse{MessageID: f.nextID, Status: "Message sent"}, nil
 }
 
+func (f *handlerFakeSender) SendPoll(_ context.Context, _ domainSend.PollRequest) (domainSend.GenericResponse, error) {
+	return domainSend.GenericResponse{MessageID: f.nextID, Status: "Message sent"}, nil
+}
+
 func (f *handlerFakeSender) SendForward(_ context.Context, req domainSend.ForwardRequest) (domainSend.GenericResponse, error) {
 	return domainSend.GenericResponse{MessageID: "fwd-" + req.MessageID, Status: "Message sent"}, nil
 }
@@ -84,6 +88,10 @@ func (handlerFakeMessenger) RevokeMessage(_ context.Context, _ domainMessage.Rev
 }
 
 func (handlerFakeMessenger) UpdateMessage(_ context.Context, req domainMessage.UpdateMessageRequest) (domainMessage.GenericResponse, error) {
+	return domainMessage.GenericResponse{MessageID: req.MessageID, Status: "ok"}, nil
+}
+
+func (handlerFakeMessenger) PollVote(_ context.Context, req domainMessage.PollVoteRequest) (domainMessage.GenericResponse, error) {
 	return domainMessage.GenericResponse{MessageID: req.MessageID, Status: "ok"}, nil
 }
 
