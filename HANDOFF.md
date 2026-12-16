@@ -925,3 +925,10 @@ Gowa-Lite #52 browser key-reuse tests vendored (pin ee56edb ->
 f02ef74). Backend marker lifecycle asserted: marker retained
 after local delete, bound to op, never cleared before reply;
 only hard-error/inflight-takeover paths remove it.
+### Chat-delete replay + crash-before-save (2026-12-16, Instinct #240)
+
+Local-delete replay returns the existing tombstone without
+re-running local deletion when nothing arrived since. Inflight
+marker lease is 2m (final marker 24h); expired inflight =
+crash-before-save: declare unconfirmed, finish locally, zero
+gateway re-delete, marker refreshed unconfirmed. Tests both.

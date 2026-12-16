@@ -1388,3 +1388,4 @@ Queue rationale coordinator: D26 repair already running + licence docs small; D2
 - fix: forward policy check split, final MIME binding, alias replay compat (Instinct #238).
 - fix: rating atomic reservation both modes + 24h crossing (Instinct #241).
 - chore: pin Lite f02ef74; marker-retention assertion (Instinct #242).
+- fix: chat-delete local replay + crash-before-save reconcile (Instinct #240).

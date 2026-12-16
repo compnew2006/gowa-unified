@@ -823,3 +823,36 @@ func TestChatDeleteLostResponseAndExpiryReconcile(t *testing.T) {
 	require.Equal(t, "confirmed", res.WhatsAppState)
 	require.Equal(t, 2, env.chats.deleteCalls)
 }
+
+// Instinct #240: local-delete replay + crash-before-save.
+func TestChatDeleteLocalReplayAndCrashBeforeSave(t *testing.T) {
+	env := newLifeEnv(t)
+	svc := env.svc
+	ctx := context.Background()
+
+	res, err := svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-replay")
+	require.NoError(t, err)
+	firstDeleted := res.DeletedAtMs
+	require.Equal(t, 1, env.chats.deleteCalls)
+	// Replay: same tombstone time, no local re-delete, no gateway.
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat1, "", "op-replay")
+	require.NoError(t, err)
+	require.Equal(t, firstDeleted, res.DeletedAtMs)
+	require.Equal(t, 1, env.chats.deleteCalls)
+
+	// Crash-before-save: expired inflight marker (WhatsApp may
+	// have deleted, marker never finalized) -> unconfirmed,
+	// local finished, ZERO gateway re-delete.
+	key2 := "chat_delete_wa_confirmed::" + lifeDevA + ":" + lifeChat2
+	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID, key2,
+		"inflight:op-crash:"+strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)))
+	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-crash")
+	require.NoError(t, err)
+	require.Equal(t, "unconfirmed", res.WhatsAppState)
+	require.Equal(t, "deleted", res.LocalState)
+	require.Equal(t, 1, env.chats.deleteCalls)
+	marker, ok, err := env.st.GetSetting(ctx, env.tenantA.ID, key2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Contains(t, marker, "unconfirmed:op-crash:")
+}
