@@ -15,6 +15,7 @@ import (
 	domainGroup "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/group"
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/service"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow/types"
@@ -98,9 +99,10 @@ type fakeGroupState struct {
 // fakeGroupUsecase is an in-memory LiteGroupUsecase: no whatsmeow, no
 // network. Groups live per device id (the ctx device key).
 type fakeGroupUsecase struct {
-	mu     sync.Mutex
-	groups map[string]map[string]*fakeGroupState // device -> jid -> group
-	seq    int
+	mu        sync.Mutex
+	groups    map[string]map[string]*fakeGroupState // device -> jid -> group
+	seq       int
+	engineErr error
 }
 
 func newFakeGroupUsecase() *fakeGroupUsecase {
@@ -211,6 +213,9 @@ func (f *fakeGroupUsecase) GroupInfo(ctx context.Context, req domainGroup.GroupI
 }
 
 func (f *fakeGroupUsecase) ManageParticipant(ctx context.Context, req domainGroup.ParticipantRequest) ([]domainGroup.ParticipantStatus, error) {
+	if f.engineErr != nil {
+		return nil, f.engineErr
+	}
 	g, err := f.group(ctx, req.GroupID)
 	if err != nil {
 		return nil, err
@@ -289,6 +294,9 @@ func (f *fakeGroupUsecase) ManageGroupRequestParticipants(ctx context.Context, r
 }
 
 func (f *fakeGroupUsecase) SetGroupPhoto(ctx context.Context, req domainGroup.SetGroupPhotoRequest) (string, error) {
+	if f.engineErr != nil {
+		return "", f.engineErr
+	}
 	g, err := f.group(ctx, req.GroupID)
 	if err != nil {
 		return "", err
@@ -466,6 +474,11 @@ func groupsFixture(t *testing.T, st *store.Store) (*service.GroupService, contex
 // groupsFixtureWithLister is groupsFixture plus the fake lister, so
 // merge tests can re-seed a first-seen device's groups.
 func groupsFixtureWithLister(t *testing.T, st *store.Store) (*service.GroupService, context.Context, context.Context, *store.User, *store.Tenant, *store.Tenant, *fakeGroupLister) {
+	svc, ctxA, ctxB, adminA, tenantA, tenantB, lister, _ := groupsFixtureFull(t, st)
+	return svc, ctxA, ctxB, adminA, tenantA, tenantB, lister
+}
+
+func groupsFixtureFull(t *testing.T, st *store.Store) (*service.GroupService, context.Context, context.Context, *store.User, *store.Tenant, *store.Tenant, *fakeGroupLister, *fakeGroupUsecase) {
 	t.Helper()
 	ctx := context.Background()
 	tenants := service.NewTenantService(st)
@@ -513,7 +526,7 @@ func groupsFixtureWithLister(t *testing.T, st *store.Store) (*service.GroupServi
 	devices := service.NewDeviceService(st, tenants, fakeDevices, gateways)
 	svc := service.NewGroupService(st, devices, groups, lister, groupTestDeviceCtx)
 	return svc, service.WithTenant(ctx, tenantA.ID, false),
-		service.WithTenant(ctx, tenantB.ID, false), adminA, tenantA, tenantB, lister
+		service.WithTenant(ctx, tenantB.ID, false), adminA, tenantA, tenantB, lister, groups
 }
 
 func seedFakeGroupDevice(t *testing.T, f *fakeDeviceUsecase, id, jid string) {
@@ -1188,4 +1201,22 @@ func TestGroupMembershipControls(t *testing.T) {
 	// Cross-tenant: tenant B acting on tenant A's device is 404.
 	require.ErrorIs(t, svc.SetGroupMemberAddMode(ctxB, &store.SessionUser{}, groupDevAID, "", groupBetaJID, "admin_add"), store.ErrNotFound)
 	require.ErrorIs(t, svc.SetGroupJoinApproval(ctxB, &store.SessionUser{}, groupDevAID, "", groupBetaJID, true), store.ErrNotFound)
+}
+
+// Instinct #226 caveat: embedded engine validation errors in member
+// management / group photo map to Lite ValidationError (400), parity
+// with remote, never raw 500.
+func TestGroupMemberPhotoEngineErrorParity(t *testing.T) {
+	st := openTestStore(t)
+	svc, ctxA, _, _, _, _, _, fake := groupsFixtureFull(t, st)
+	fake.engineErr = pkgError.ValidationError("invalid participant")
+	_, err := svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, "add",
+		[]string{"966500000010@s.whatsapp.net"})
+	require.IsType(t, &service.ValidationError{}, err)
+	_, err = svc.SetGroupPhoto(ctxA, &store.SessionUser{}, groupDevAID, "", groupAlphaJID, nil)
+	require.IsType(t, &service.ValidationError{}, err)
+	// Bad group JID rejected before backend on both paths.
+	_, err = svc.ManageParticipants(ctxA, &store.SessionUser{}, groupDevAID, "", "111@s.whatsapp.net", "add",
+		[]string{"966500000010@s.whatsapp.net"})
+	require.IsType(t, &service.ValidationError{}, err)
 }
