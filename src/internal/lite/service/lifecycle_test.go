@@ -912,7 +912,7 @@ func TestChatDeleteReplayAfterNewMessage(t *testing.T) {
 	// local delete failed — marker finalize is after the tombstone.
 	require.NoError(t, env.st.SetSetting(ctx, env.tenantA.ID,
 		"chat_delete_wa_confirmed::"+lifeDevA+":"+lifeChat2,
-		"confirmed:op-retry:"+strconv.FormatInt(time.Now().Add(24*time.Hour).UnixMilli(), 10)))
+		"confirmed:op-retry:"+strconv.FormatInt(time.Now().Add(24*time.Hour+5*time.Second).UnixMilli(), 10)))
 	res, err = svc.DeleteChat(env.ctxA, env.adminA, lifeDevA, lifeChat2, "", "op-retry")
 	require.NoError(t, err)
 	require.Equal(t, "deleted", res.LocalState)
