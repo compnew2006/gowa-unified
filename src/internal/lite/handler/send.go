@@ -76,6 +76,35 @@ func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
 		}})
 	})
 
+	r.Post("/unified/chats/:deviceId/:jid/send-link", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
+		var body struct {
+			Link                string `json:"link"`
+			Caption             string `json:"caption"`
+			PreviewTitle        string `json:"preview_title"`
+			PreviewDescription  string `json:"preview_description"`
+			PreviewThumbnailURL string `json:"preview_thumbnail_url"`
+			IdempotencyKey      string `json:"idempotency_key"`
+		}
+		if err := decodeJSON(c, &body); err != nil {
+			return err
+		}
+		res, err := svc.SendLink(c.Context(), service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), decodedParam(c, "jid"), requestConnectionID(c),
+			body.Link, body.Caption,
+			service.LinkPreview{Title: body.PreviewTitle, Description: body.PreviewDescription, ThumbnailURL: body.PreviewThumbnailURL},
+			body.IdempotencyKey)
+		if err != nil {
+			return writeError(c, err)
+		}
+		code := "SUCCESS"
+		if res.Status == "unknown" {
+			code = "SEND_STATUS_UNKNOWN"
+		}
+		return c.JSON(fiber.Map{"code": code, "message": "ok", "results": fiber.Map{
+			"message_id": res.MessageID, "status": res.Status, "idempotency_key": res.IdempotencyKey,
+		}})
+	})
+
 	r.Post("/unified/chats/:deviceId/:jid/messages/:messageId/reaction", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID
 		var body struct {
