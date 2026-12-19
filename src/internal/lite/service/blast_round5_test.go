@@ -123,10 +123,17 @@ func TestBlastRound5CorruptAndPartialOutboxFailClosed(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrBlastStopOutboxUnreadable, "partial tail blocks away decision")
 	require.Nil(t, pending)
 
-	// Preview replay quarantines the partial tail; then away works.
+	// Round 6: preview refuses read-only (no maintenance in an
+	// actor request); the engine tick quarantines the partial
+	// tail, then preview and away work.
 	_, err = env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
 		blastCSV(blastRowFor("966500000002", "Sara")))
-	require.NoError(t, err, "replay quarantines partial tail")
+	require.ErrorIs(t, err, service.ErrBlastStopOutboxUnreadable,
+		"preview fail-closed until tick quarantines the partial tail")
+	env.svc.RunBlastTick(ctx, env.now)
+	_, err = env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
+		blastCSV(blastRowFor("966500000002", "Sara")))
+	require.NoError(t, err, "tick replay quarantines partial tail")
 	pending, err = schedule()
 	require.NoError(t, err)
 	require.NotNil(t, pending, "away schedules after quarantine")
@@ -251,8 +258,15 @@ func TestBlastRound5FirstStopInstantWinsFileThenDB(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, t2.Unix(), row.CreatedAt.Unix(), "DB copy initially stamps t2")
 
-	// Preview triggers replay: first instant t1 must win, so the
-	// consent at t1+1h stands and the row is valid.
+	// Preview refuses read-only while the file copy is
+	// undrained (round 6); the engine tick replays it: first
+	// instant t1 must win, so the consent at t1+1h stands and
+	// the row is valid.
+	_, err = env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
+		blastCSV(fmt.Sprintf("%s,signup-form,%s,Ali", phone, consentAt.Format(time.RFC3339))))
+	require.ErrorIs(t, err, service.ErrBlastStopOutboxUnresolved,
+		"preview fail-closed until tick drains the file copy")
+	env.svc.RunBlastTick(ctx, env.now)
 	preview, err := env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
 		blastCSV(fmt.Sprintf("%s,signup-form,%s,Ali", phone, consentAt.Format(time.RFC3339))))
 	require.NoError(t, err)
@@ -415,6 +429,10 @@ func TestBlastRound5RemoveOptOutFileLIDTiming(t *testing.T) {
 	ok, err := env.st.IsBlastOptedOut(ctx, env.tenantA.ID, phone)
 	require.NoError(t, err)
 	require.True(t, ok, "opt-out row remains")
+
+	// Engine tick drains the file STOP into the DB (round 6:
+	// removal itself performs no maintenance).
+	env.svc.RunBlastTick(ctx, env.now)
 
 	// Strictly newer consent lifts (both phone and LID rows).
 	env.create(t, "remove-lid-consent-2", blastCSV(

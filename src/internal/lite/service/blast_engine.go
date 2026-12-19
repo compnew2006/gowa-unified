@@ -458,16 +458,14 @@ func (s *BlastService) watchBlastSend(sendCtx context.Context, cancel context.Ca
 			// gateway call continue. Identity expansion is the
 			// shared one, so a file-only STOP under a linked LID
 			// cancels the phone recipient's send.
-			optedOut, err := s.st.IsBlastOptedOutForRecipient(sendCtx, campaign.TenantID, recipient.Phone, recipient.JID)
-			if err == nil && !optedOut {
-				optedOut, err = blastFileOptedOut(sendCtx, s.st, campaign.TenantID, recipient.Phone, recipient.JID)
-			}
-			if err == nil && !optedOut {
-				optedOut, err = s.st.BlastUnresolvedLIDOptOut(sendCtx, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
-			}
-			if err == nil && !optedOut {
-				optedOut, err = blastFileUnresolvedLID(sendCtx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
-			}
+			// Consistent read (round 6): file -> DB -> file
+			// sandwich for both the recipient opt-out and the
+			// unresolved-LID device pause, so a STOP replaying
+			// file -> DB during this poll is seen by at least
+			// one side and still cancels the call.
+			optedOut, err := blastWatcherSuppressedConsistent(sendCtx, s.st,
+				campaign.TenantID, recipient.Phone, recipient.JID,
+				campaign.ConnectionID, campaign.DeviceID)
 			if err != nil {
 				if sendCtx.Err() == nil {
 					log.Printf("lite blast: suppression check during gateway call failed; cancelling send (fail-closed): %v", err)

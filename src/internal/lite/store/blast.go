@@ -981,7 +981,14 @@ func (s *Store) AddBlastOptOut(ctx context.Context, o BlastOptOut, actorUserID i
 		o.CreatedAt = now
 	}
 	created := false
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	// Round 6: actor authority verified inside the same BEGIN
+	// IMMEDIATE transaction as the write (like campaign/proof/
+	// transition), so a demotion during the request refuses
+	// with zero writes instead of being outrun.
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := requireBlastSuperAdminTx(ctx, tx, actorUserID); err != nil {
+			return err
+		}
 		var existedCount int
 		if err := tx.QueryRowContext(ctx,
 			"SELECT COUNT(*) FROM blast_opt_outs WHERE tenant_id = ? AND phone = ?",
@@ -1043,7 +1050,10 @@ func (s *Store) DeleteBlastOptOut(ctx context.Context, tenantID, phone string, a
 	if !ok {
 		return ErrNotFound
 	}
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := requireBlastSuperAdminTx(ctx, tx, actorUserID); err != nil {
+			return err
+		}
 		keys, err := blastIdentityKeysTx(ctx, tx, tenantID, key, "")
 		if err != nil {
 			return err
@@ -2107,55 +2117,86 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 		// STOP: that STOP's own tombstone retains its instant and
 		// every latest-stop decision reads tombstones too.
 		if fingerprint != "" {
-			var recorded int64
+			// Round 6 identity-stable event matching: the same
+			// STOP event redelivered under a different addressing
+			// form (LID chat vs phone chat, AD-suffixed JID, a
+			// link learned between copies) must still be ONE
+			// event for first-instant purposes. The service
+			// canonicalizes the fingerprint over the sorted
+			// identity-key set, and here the match ALSO accepts
+			// the same message-id suffix under any identity key
+			// of this recipient — so even a fingerprint minted
+			// before the phone<->LID link was known deduplicates
+			// against the copy minted after.
+			keys, kerr := blastIdentityKeysTx(ctx, tx, tenantID, phoneKey, "")
+			if kerr != nil {
+				return kerr
+			}
+			if len(keys) == 0 {
+				keys = []string{phoneKey}
+			}
+			placeholders := make([]string, len(keys))
+			keyArgs := make([]any, len(keys))
+			for i, k := range keys {
+				placeholders[i] = "?"
+				keyArgs[i] = k
+			}
+			inKeys := "(" + strings.Join(placeholders, ",") + ")"
+			msgSuffix := ""
+			if i := strings.LastIndex(fingerprint, "::"); i >= 0 && i+2 < len(fingerprint) {
+				msgSuffix = fingerprint[i:] // "::" + message id
+			}
+			// sameEvent matches history/pending rows of this event
+			// under either fingerprint form. phoneCol differs per
+			// table (phone_key in both history and pending).
+			sameEvent := "fingerprint = ?"
+			sameArgs := []any{fingerprint}
+			if msgSuffix != "" {
+				sameEvent = "(fingerprint = ? OR (phone_key IN " + inKeys +
+					" AND substr(fingerprint, length(fingerprint) - length(?) + 1) = ?))"
+				sameArgs = append([]any{fingerprint}, keyArgs...)
+				sameArgs = append(sameArgs, msgSuffix, msgSuffix)
+			}
+			var recorded sql.NullInt64
+			qargs := append([]any{tenantID}, sameArgs...)
 			err := tx.QueryRowContext(ctx, `
-SELECT stopped_at FROM blast_stop_history
-WHERE tenant_id = ? AND fingerprint = ?`, tenantID, fingerprint).Scan(&recorded)
-			if err == nil && recorded > 0 {
-				if fromUnix(recorded).Before(stoppedAt) {
-					stoppedAt = fromUnix(recorded)
-				} else if stoppedAt.Before(fromUnix(recorded)) {
+SELECT MIN(stopped_at) FROM blast_stop_history
+WHERE tenant_id = ? AND `+sameEvent, qargs...).Scan(&recorded)
+			if err != nil {
+				return err
+			}
+			if recorded.Valid && recorded.Int64 > 0 {
+				if fromUnix(recorded.Int64).Before(stoppedAt) {
+					stoppedAt = fromUnix(recorded.Int64)
+				} else if stoppedAt.Before(fromUnix(recorded.Int64)) {
 					// This copy is EARLIER than the DB record: it
 					// is the first instant, recorded late (file
 					// replay after a DB copy). Lower every DB
-					// record of this same event to it.
-					if _, err := tx.ExecContext(ctx, `
-UPDATE blast_stop_history SET stopped_at = ?
-WHERE tenant_id = ? AND fingerprint = ? AND stopped_at > ?`,
-						unix(stoppedAt), tenantID, fingerprint, unix(stoppedAt)); err != nil {
-						return err
-					}
-					if _, err := tx.ExecContext(ctx, `
-UPDATE blast_opt_out_pending SET stopped_at = ?
-WHERE tenant_id = ? AND fingerprint = ? AND stopped_at > ?`,
-						unix(stoppedAt), tenantID, fingerprint, unix(stoppedAt)); err != nil {
-						return err
+					// record of this same event — under either
+					// fingerprint form — to it.
+					for _, table := range []string{"blast_stop_history", "blast_opt_out_pending"} {
+						uargs := append([]any{unix(stoppedAt), tenantID}, sameArgs...)
+						uargs = append(uargs, unix(stoppedAt))
+						if _, err := tx.ExecContext(ctx, `
+UPDATE `+table+` SET stopped_at = ?
+WHERE tenant_id = ? AND `+sameEvent+` AND stopped_at > ?`, uargs...); err != nil {
+							return err
+						}
 					}
 					// The two copies may have resolved identity
 					// differently (first copy LID-keyed in the
 					// file, second phone-keyed in the DB): lower
 					// the opt-out row under EVERY identity key of
 					// this recipient, not just this copy's key.
-					keys, kerr := blastIdentityKeysTx(ctx, tx, tenantID, phoneKey, "")
-					if kerr != nil {
-						return kerr
-					}
-					placeholders := make([]string, len(keys))
-					args := []any{unix(stoppedAt), tenantID}
-					for i, k := range keys {
-						placeholders[i] = "?"
-						args = append(args, k)
-					}
-					args = append(args, unix(stoppedAt))
+					oargs := append([]any{unix(stoppedAt), tenantID}, keyArgs...)
+					oargs = append(oargs, unix(stoppedAt))
 					if _, err := tx.ExecContext(ctx, `
 UPDATE blast_opt_outs SET created_at = ?
-WHERE tenant_id = ? AND phone IN (`+strings.Join(placeholders, ",")+`)
-  AND source = 'inbound_keyword' AND created_at > ?`, args...); err != nil {
+WHERE tenant_id = ? AND phone IN `+inKeys+`
+  AND source = 'inbound_keyword' AND created_at > ?`, oargs...); err != nil {
 						return err
 					}
 				}
-			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -2173,6 +2214,26 @@ WHERE excluded.stopped_at > blast_opt_out_pending.stopped_at`,
 		return insertBlastStopHistoryTx(ctx, tx, tenantID, phoneKey, "inbound_keyword",
 			keyword, deviceID, connectionID, fingerprint, stoppedAt)
 	})
+}
+
+// BlastPendingStopAt returns the pending STOP instant recorded
+// for a key (the canonical first instant after same-event
+// lowering), or false when no pending row exists.
+func (s *Store) BlastPendingStopAt(ctx context.Context, tenantID, phoneKey string) (time.Time, bool, error) {
+	if key, ok := CanonicalBlastIdentity(phoneKey); ok {
+		phoneKey = key
+	}
+	var stopped int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT stopped_at FROM blast_opt_out_pending
+WHERE tenant_id = ? AND phone_key = ?`, tenantID, phoneKey).Scan(&stopped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return fromUnix(stopped), true, nil
 }
 
 // FinalizeBlastOptOutPending moves one pending STOP into

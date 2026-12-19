@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -358,6 +359,16 @@ type BlastService struct {
 	// insert. Nil in production.
 	createBeforeInsertHook func()
 
+	// previewBeforeProofHook / createAfterInsertHook /
+	// transitionAfterWriteHook (tests only, round 6) mark the
+	// authorization linearization points: demotion before the
+	// atomic proof write refuses with zero writes; demotion
+	// after the atomic campaign/transition commit does not
+	// refuse the response. Nil in production.
+	previewBeforeProofHook   func()
+	createAfterInsertHook    func()
+	transitionAfterWriteHook func()
+
 	// replayHook, when set (tests only), runs inside
 	// blastReplayCampaign after the read-only device resolution
 	// and before the atomic return re-authorization — the seam
@@ -411,6 +422,21 @@ func WithBlastCreateBeforeInsertHook(hook func()) BlastOption {
 // WithBlastReplayHook installs the replay-return test seam.
 func WithBlastReplayHook(hook func()) BlastOption {
 	return func(s *BlastService) { s.replayHook = hook }
+}
+
+// WithBlastPreviewBeforeProofHook installs the pre-proof test seam.
+func WithBlastPreviewBeforeProofHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.previewBeforeProofHook = hook }
+}
+
+// WithBlastCreateAfterInsertHook installs the post-insert test seam.
+func WithBlastCreateAfterInsertHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.createAfterInsertHook = hook }
+}
+
+// WithBlastTransitionAfterWriteHook installs the post-transition test seam.
+func WithBlastTransitionAfterWriteHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.transitionAfterWriteHook = hook }
 }
 
 // WithBlastSendPollInterval overrides the mid-call watcher interval (tests).
@@ -916,9 +942,23 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	// tombstone, linked LIDs included): the last STOP wins unless
 	// the attestation is strictly newer; a redelivered old STOP
 	// never re-blocks past a newer attestation.
+	// Consistent read (round 6): file -> DB -> file sandwich so
+	// a STOP replaying file -> DB during analysis is seen by at
+	// least one side. The first file merge lands in a scratch
+	// map merged after the DB read; the existing merge below is
+	// the second file read.
+	fileFirst := map[string]time.Time{}
+	if err := blastFileStopTimes(s.st, tenantID, fileFirst); err != nil {
+		return nil, err
+	}
 	lastStops, err := s.st.BlastLatestStopTimes(ctx, tenantID, candidatePhones)
 	if err != nil {
 		return nil, err
+	}
+	for phone, at := range fileFirst {
+		if at.After(lastStops[phone]) {
+			lastStops[phone] = at
+		}
 	}
 	// Merged file STOPs (round 4, error contract round 5): entries
 	// whose DB replay has not landed block preview/create exactly
@@ -1055,9 +1095,9 @@ func (s *BlastService) ListDevices(ctx context.Context, actor *store.SessionUser
 // BlastPreviewTTL) is stored, and the raw token is returned once.
 // Device resolution runs read-only (no connection-device cache
 // upserts) and analysis only reads opt-out/blocked state; every
-// excluded row is returned with its reason (no first-N cap). A
-// pending file-outbox STOP is replayed first (best effort) so the
-// preview sees it.
+// excluded row is returned with its reason (no first-N cap). An
+// undrained file-outbox STOP refuses the preview read-only
+// (round 6; engine tick/start drains it).
 func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 	deviceID, connectionID, template, csvText string) (*BlastPreview, error) {
 	return s.PreviewDraft(ctx, actor, BlastPreviewInput{
@@ -1082,10 +1122,14 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 	if in.ScheduledAt != nil && !in.ScheduledAt.After(s.now()) {
 		return nil, &ValidationError{Msg: "scheduled_at must be in the future"}
 	}
-	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil {
+	// Round 6 zero-write ordering: preview performs NO STOP
+	// maintenance and NO device-cache write before its atomic
+	// proof write — an undrained/unreadable outbox refuses
+	// read-only here (engine tick/start drains it), so a
+	// demotion during the request refuses at the proof
+	// transaction with literally zero writes in the request.
+	if err := checkBlastStopOutboxDrained(s.st); err != nil {
 		return nil, err
-	} else if unresolved > 0 {
-		return nil, ErrBlastStopOutboxUnresolved
 	}
 	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, deviceID, connectionID)
 	if err != nil {
@@ -1131,6 +1175,9 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 	out.DraftHash = blastDraftHash(tenantID, target.ConnectionID, target.StorageID, template, csvText,
 		in.ScheduledAt, interval)
 	out.ExpiresAt = now.Add(BlastPreviewTTL)
+	if s.previewBeforeProofHook != nil {
+		s.previewBeforeProofHook()
+	}
 	if err := s.st.CreateBlastPreview(ctx, tenantID, token, store.BlastPreviewRecord{
 		TenantID: tenantID, ActorUserID: actor.User.ID, DraftHash: out.DraftHash,
 		DeviceID: target.StorageID, ConnectionID: target.ConnectionID,
@@ -1286,15 +1333,24 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 		return nil, false, err
 	}
 	now := s.now()
-	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil {
+	// Round 6 zero-write ordering: create performs NO STOP
+	// maintenance and NO device-cache write before its atomic
+	// campaign write. An undrained/unreadable STOP outbox
+	// refuses read-only (engine tick/start drains it; merged
+	// read still blocks sends meanwhile), and the sender pair
+	// resolves READ-ONLY — so the replay return, the
+	// concurrent-conflict return, and an authorization refusal
+	// at the insert transaction are all provably zero-write for
+	// the whole request (no campaign, no proof, no STOP
+	// maintenance, no device cache). The device cache upsert
+	// runs only AFTER a successful authorized insert.
+	if err := checkBlastStopOutboxDrained(s.st); err != nil {
 		return nil, false, err
-	} else if unresolved > 0 {
-		return nil, false, ErrBlastStopOutboxUnresolved
 	}
 
-	// Resolve the sender pair first: the preview draft hash and
-	// the content hash both bind the RESOLVED pair.
-	target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
+	// Resolve the sender pair first (read-only): the preview
+	// draft hash and the content hash both bind the RESOLVED pair.
+	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, in.DeviceID, in.ConnectionID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1446,14 +1502,26 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 		}
 		return nil, false, err
 	}
+	if s.createAfterInsertHook != nil {
+		s.createAfterInsertHook()
+	}
+	// The insert transaction was the authorization linearization
+	// point (round 6): the role was verified INSIDE it, so a
+	// demotion landing after that commit does not refuse this
+	// response — the write was authorized when it committed, it
+	// is fully audited, and the engine's creator check pauses
+	// its sends if the creator is no longer super-admin. The
+	// alternative (refusing the response while the campaign
+	// exists) would leave an undocumented-to-the-caller write.
+	// Only now, after the authorized write, refresh the remote
+	// device cache the engine's pair-ownership check keys on
+	// (best-effort; a miss pauses the campaign fail-closed at
+	// decision time rather than sending from an unverified pair).
+	if _, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID); err != nil {
+		log.Printf("lite blast: post-create device cache refresh for campaign %s failed: %v", campaign.ID, err)
+	}
 	created, err := s.st.GetBlastCampaign(ctx, tenantID, campaign.ID)
 	if err != nil {
-		return nil, false, err
-	}
-	// Re-authorize at return (round 4, every return path): a
-	// demotion landing during creation refuses the hand-back; the
-	// campaign itself is governed by the engine's creator check.
-	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
 		return nil, false, err
 	}
 	return created, true, nil
@@ -1584,9 +1652,14 @@ func (s *BlastService) transition(ctx context.Context, actor *store.SessionUser,
 	if !moved {
 		return nil, ErrBlastInvalidTransition
 	}
-	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
-		return nil, err
+	if s.transitionAfterWriteHook != nil {
+		s.transitionAfterWriteHook()
 	}
+	// Round 6 linearization: the transition transaction verified
+	// the role inside the write, so a demotion after that commit
+	// does not refuse this response (the audited write was
+	// authorized when it committed); refusing here would report
+	// failure for a state change that already happened.
 	return s.st.GetBlastCampaign(ctx, tenantID, id)
 }
 
@@ -1612,6 +1685,9 @@ func (s *BlastService) AddOptOut(ctx context.Context, actor *store.SessionUser, 
 	o := store.BlastOptOut{TenantID: tenantID, Phone: phone, Source: "manual",
 		Reason: reason, CreatedAt: s.now()}
 	created, err := s.st.AddBlastOptOut(ctx, o, actor.User.ID)
+	if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
+		return nil, false, ErrBlastForbidden
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -1643,20 +1719,21 @@ func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUse
 	if !ok {
 		return store.ErrNotFound
 	}
-	// Land any file-outbox STOP first so the lift decision sees
-	// the full stop history (round 4 merged read); if replay
-	// still fails the file entry keeps blocking suppression
-	// until a strictly newer consent supersedes it at replay.
-	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil {
-		return err
-	} else if unresolved > 0 {
-		return ErrBlastStopOutboxUnresolved
-	}
-	// Defense in depth (round 5): a file STOP naming this identity
-	// under any linked form (phone or LID) that landed after the
-	// replay above still gates the lift under the same timing
-	// rule — removal only with consent strictly newer than the
-	// file STOP. An unreadable file refuses outright.
+	// Round 6 zero-write ordering: removal performs NO STOP
+	// maintenance before its atomic delete — the file side is
+	// read-only here (engine tick/start drains the outbox), so
+	// an authorization refusal at the delete transaction is
+	// zero-write for the whole request. A file STOP naming this
+	// identity under any linked form (phone or LID) gates the
+	// lift under the same timing rule — removal only with
+	// consent strictly newer than the file STOP — and even then
+	// an undrained entry refuses until replay lands it, so the
+	// delete transaction decides on the complete DB history.
+	// An unreadable file refuses outright. The file read is
+	// repeated after the consent lookup (file -> DB -> file
+	// sandwich, round 6) so a STOP moving file -> DB during the
+	// check is seen by the delete transaction's own latest-stop
+	// recheck or by the second file read.
 	keys, err := s.st.BlastIdentityKeys(ctx, tenantID, key, "")
 	if err != nil {
 		return err
@@ -1683,7 +1760,16 @@ func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUse
 			return ErrBlastOptOutRemovalRefused
 		}
 	}
-	return s.st.DeleteBlastOptOut(ctx, tenantID, key, actor.User.ID)
+	if err := checkBlastStopOutboxDrained(s.st); err != nil {
+		return err
+	}
+	if err := s.st.DeleteBlastOptOut(ctx, tenantID, key, actor.User.ID); err != nil {
+		if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
+			return ErrBlastForbidden
+		}
+		return err
+	}
+	return nil
 }
 
 // ListOptOuts / ListOptIns are the audit read surfaces
@@ -1844,7 +1930,7 @@ func blastStopFromMessage(ctx context.Context, st *store.Store, tenantID string,
 // When the DB fails but the file outbox (append+fsync in the Lite
 // storage directory, blast_stop_outbox.go) succeeds, the STOP is
 // durable and retryable: ingestion proceeds, and replay at engine
-// start/tick (and before preview/create) applies it to the DB and
+// start/tick applies it to the DB and
 // clears the file entry. A duplicate redelivery still finalizes a
 // recorded pending row.
 var errBlastStopRecord = errors.New("lite blast: record STOP pending failed")
@@ -1852,6 +1938,94 @@ var errBlastStopRecord = errors.New("lite blast: record STOP pending failed")
 // blastStopRecordHook is a test seam (white-box tests inject a
 // DB-write failure); nil in production.
 var blastStopRecordHook func() error
+
+// blastStopFingerprintMsgID extracts the message-id suffix of a
+// STOP fingerprint (raw gateway form or canonical form), "" when
+// the fingerprint carries none.
+func blastStopFingerprintMsgID(fingerprint string) string {
+	if i := strings.LastIndex(fingerprint, "::"); i >= 0 && i+2 < len(fingerprint) {
+		return fingerprint[i+2:]
+	}
+	return ""
+}
+
+// blastStopSameEvent reports whether a file entry and a fresh
+// STOP copy are the same event: identical fingerprint, or the
+// same message id under an overlapping identity key (round 6 —
+// addressing-form redelivery).
+func blastStopSameEvent(entryFingerprint, fingerprint string, entryKeys []string, intent *blastStopIntent) bool {
+	if entryFingerprint == fingerprint {
+		return true
+	}
+	msgID := blastStopFingerprintMsgID(fingerprint)
+	if msgID == "" || blastStopFingerprintMsgID(entryFingerprint) != msgID {
+		return false
+	}
+	mine := map[string]bool{}
+	for _, raw := range []string{intent.Key, intent.Phone} {
+		if k, ok := store.CanonicalBlastIdentity(raw); ok {
+			mine[k] = true
+		}
+	}
+	if intent.LID != "" {
+		mine["lid:"+intent.LID] = true
+	}
+	for _, k := range entryKeys {
+		if mine[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalBlastStopFingerprint rebuilds the STOP event
+// fingerprint over canonical identity (round 6, see
+// recordBlastStopPending). A fingerprint without a message id
+// is returned unchanged (nothing stable to bind).
+func canonicalBlastStopFingerprint(ctx context.Context, st *store.Store, tenantID,
+	fingerprint string, intent *blastStopIntent, deviceID, connectionID string) string {
+	msgID := blastStopFingerprintMsgID(fingerprint)
+	if msgID == "" {
+		return fingerprint
+	}
+	seen := map[string]bool{}
+	var keys []string
+	add := func(raw string) {
+		if k, ok := store.CanonicalBlastIdentity(raw); ok && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	add(intent.Key)
+	add(intent.Phone)
+	if intent.LID != "" {
+		add("lid:" + intent.LID)
+	}
+	// Expand through known links/cached pairs so a copy that
+	// knows only the LID and a copy that knows only the phone
+	// converge once the link exists. A lookup failure (DB down —
+	// the file-outbox path) keeps the addressing-known set; the
+	// store's message-id-suffix match covers the rest.
+	if st != nil {
+		for _, seed := range []string{intent.Key, intent.Phone} {
+			if seed == "" {
+				continue
+			}
+			if expanded, err := st.BlastIdentityKeys(ctx, tenantID, seed, ""); err == nil {
+				for _, k := range expanded {
+					add(k)
+				}
+			}
+		}
+	}
+	sort.Strings(keys)
+	device := strings.TrimSpace(deviceID)
+	if k, ok := store.CanonicalBlastIdentity(device); ok {
+		device = k
+	}
+	return "blast-stop::" + strings.TrimSpace(connectionID) + "::" + device +
+		"::" + strings.Join(keys, ",") + "::" + msgID
+}
 
 // recordBlastStopPending durably records the STOP intent in the
 // outbox BEFORE the message dedup claim, learns the LID link, and
@@ -1866,6 +2040,20 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 	if !ok {
 		return nil, nil
 	}
+	// Identity-stable STOP fingerprint (round 6): the raw
+	// gateway fingerprint embeds the chat JID as addressed, so
+	// the same STOP event redelivered under a different form
+	// (LID chat vs phone chat, AD-suffixed JID) minted a
+	// different fingerprint and lost first-instant dedup. The
+	// canonical fingerprint binds (connection, canonical device,
+	// the SORTED identity-key set — intent phone/LID expanded
+	// through BlastIdentityKeys links/cached pairs — and the
+	// message id), so every addressing form of the same event
+	// that knows the same identity set mints the same
+	// fingerprint; the store additionally matches the same
+	// message-id suffix under any identity key for copies minted
+	// before a link was learned.
+	fingerprint = canonicalBlastStopFingerprint(ctx, st, tenantID, fingerprint, intent, deviceID, connectionID)
 	// First-instant-wins across file + DB (round 5): if this same
 	// STOP event (same fingerprint) is already durable in the file
 	// outbox with an earlier instant — first copy arrived while
@@ -1878,9 +2066,13 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 	if fingerprint != "" {
 		if entries, err := blastStopOutboxEntries(st); err == nil {
 			for _, entry := range entries {
-				if entry.TenantID != tenantID || entry.Fingerprint != fingerprint {
+				if entry.TenantID != tenantID ||
+					!blastStopSameEvent(entry.Fingerprint, fingerprint, entry.entryKeys(), intent) {
 					continue
 				}
+				// Adopt the first copy's fingerprint so every
+				// record of this event shares one identity.
+				fingerprint = entry.Fingerprint
 				if at := entry.stoppedAt(); at.Before(intent.StoppedAt) {
 					intent.StoppedAt = at
 				}
@@ -1918,6 +2110,13 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 		intent.FileOutboxed = true
 		log.Printf("lite blast: STOP for tenant %s recorded in file outbox (DB write failed: %v); replay will apply it", tenantID, dbErr)
 		return intent, nil
+	}
+	// Adopt the canonical first instant the store recorded for
+	// this event (round 6): a redelivery under a different
+	// identity form may have arrived with a receipt stamp, but
+	// the pending row carries the same-event first instant.
+	if at, ok, err := st.BlastPendingStopAt(ctx, tenantID, intent.Key); err == nil && ok && at.Before(intent.StoppedAt) {
+		intent.StoppedAt = at
 	}
 	if intent.Phone != "" && intent.LID != "" {
 		// Best-effort link learning; the pending row already blocks
