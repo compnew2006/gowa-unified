@@ -52,11 +52,12 @@ func (f *fakeBlastSender) uniqueSends() int {
 
 type blastEnv struct {
 	*inboxEnv
-	svc    *service.BlastService
-	sender *fakeBlastSender
-	now    time.Time
-	actorA *store.SessionUser
-	actorB *store.SessionUser
+	svc       *service.BlastService
+	sender    *fakeBlastSender
+	now       time.Time
+	actorA    *store.SessionUser
+	actorB    *store.SessionUser
+	superUser *store.User
 }
 
 func newBlastEnv(t *testing.T) *blastEnv {
@@ -70,8 +71,18 @@ func newBlastEnv(t *testing.T) *blastEnv {
 	env.svc = service.NewBlastService(ienv.st, ienv.devices, env.sender,
 		service.WithBlastClock(func() time.Time { return env.now }),
 		service.WithBlastJitter(func() int { return 0 }))
-	env.actorA = mustSessionUser(t, ienv.st, ienv.userA)
-	env.actorB = mustSessionUser(t, ienv.st, ienv.userB)
+	// Blast authority is the platform super-admin only (round 2);
+	// ctxA/ctxB carry the explicit target tenant, as the admin
+	// handler sets from tenant_id. actorB is the same platform
+	// authority acting on tenant B (cross-tenant scoping checks).
+	superUser, err := ienv.st.CreateSuperAdmin(context.Background(), &store.User{
+		Username: "blast-super", DisplayName: "Blast Super",
+		PasswordHash: "x", IsActive: true,
+	})
+	require.NoError(t, err)
+	env.superUser = superUser
+	env.actorA = mustSessionUser(t, ienv.st, superUser)
+	env.actorB = env.actorA
 	return env
 }
 
@@ -263,7 +274,7 @@ func TestBlastCreateDisabledAndIdempotency(t *testing.T) {
 	require.Equal(t, "signup-form", optIns[0].Source)
 }
 
-func TestBlastCrossTenantAndGrant(t *testing.T) {
+func TestBlastCrossTenantScoping(t *testing.T) {
 	env := newBlastEnv(t)
 	// The inbox env shares one plan between tenants; give B its own
 	// closed plan so enablement is tenant-scoped in this test.
@@ -290,13 +301,15 @@ func TestBlastCrossTenantAndGrant(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, statusB.Enabled) // B's own plan is closed
 
-	// A grant-restricted actor without this device is refused even
-	// though the tenant owns it.
-	restricted := *env.actorA
-	restricted.AllowedDevicePairs = []string{"|9999999999@s.whatsapp.net"}
-	_, err = env.svc.Preview(env.ctxA, &restricted, inboxDevA, "", "Hi {{name}}",
+	// The tenant system admin is refused like every tenant role.
+	tenantAdmin := mustSessionUser(t, env.st, env.userA)
+	_, err = env.svc.Preview(env.ctxA, tenantAdmin, inboxDevA, "", "Hi {{name}}",
 		blastCSV(blastRowFor("966500000001", "Ali")))
-	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+	require.ErrorIs(t, err, service.ErrBlastForbidden)
+	// A device belonging to another tenant does not resolve here.
+	_, err = env.svc.Preview(env.ctxA, env.actorA, inboxDevB, "", "Hi {{name}}",
+		blastCSV(blastRowFor("966500000001", "Ali")))
+	require.Error(t, err)
 }
 
 func TestBlastEngineSendsPacesAndCompletes(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -57,10 +58,14 @@ type IngestEvent struct {
 	// this usually carries the phone JID (and vice versa). Used
 	// only to resolve Blast STOP identity; never stored as-is.
 	SenderAltJID string
-	Message      *store.CachedMessage
-	Reaction     *ReactionChange
-	Revoke       *RevokeChange
-	PollVote     *PollVoteChange
+	// resolveLID resolves a @lid chat to its phone JID via the
+	// device client's whatsmeow LID store (embedded path only;
+	// Blast STOP identity). Runs in the ingest worker.
+	resolveLID blastLIDResolver
+	Message    *store.CachedMessage
+	Reaction   *ReactionChange
+	Revoke     *RevokeChange
+	PollVote   *PollVoteChange
 }
 
 // PollVoteChange is one poll vote (upstream v10.5). SelectedOptions
@@ -328,7 +333,23 @@ func (e *EventIngest) ingestOne(evt IngestEvent) {
 	runBackgroundTick("events-ingest", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), ingestEventTimeout)
 		defer cancel()
-		if err := e.Ingest(ctx, evt); err != nil {
+		err := e.Ingest(ctx, evt)
+		// A Blast STOP whose outbox write failed must not be lost:
+		// the embedded whatsmeow path has no redelivery, so retry
+		// the whole event here (nothing was persisted or
+		// deduplicated yet — the STOP record precedes the dedup
+		// claim — so the retry cannot double-apply). Bounded
+		// attempts with backoff inside the ingest timeout; the
+		// webhook path instead answers 503 for sender redelivery.
+		for attempt := 1; err != nil && errors.Is(err, errBlastStopRecord) && attempt <= 5; attempt++ {
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+				err = e.Ingest(ctx, evt)
+			}
+		}
+		if err != nil {
 			log.Printf("lite events: ingest %s failed: %v", evt.Code, err)
 		}
 	})
@@ -707,7 +728,8 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 		var stopIntent *blastStopIntent
 		if evt.Code == "MESSAGE_RECEIVED" {
 			fingerprint := evt.ConnectionID + "::" + evt.DeviceID + "::" + evt.ChatJID + "::" + msg.ID
-			intent, err := recordBlastStopPending(ctx, e.st, tenantID, fingerprint, &msg, evt.SenderAltJID)
+			intent, err := recordBlastStopPending(ctx, e.st, tenantID, fingerprint, &msg,
+				evt.SenderAltJID, evt.DeviceID, evt.ConnectionID, evt.resolveLID)
 			if err != nil {
 				return fmt.Errorf("lite events: record blast stop pending: %w", err)
 			}
@@ -1083,6 +1105,21 @@ func (e *EventIngest) HandleWhatsmeowEventWithClient(deviceID string, raw any, c
 	evt, ok := e.normalizeWhatsmeowEvent(deviceID, raw)
 	if !ok {
 		return
+	}
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		// Blast STOP LID resolution via the pinned whatsmeow LID
+		// store (GetPNForLID); executed in the ingest worker.
+		evt.resolveLID = func(ctx context.Context, lidJID string) (string, error) {
+			jid, err := types.ParseJID(lidJID)
+			if err != nil {
+				return "", err
+			}
+			pn, err := client.Store.LIDs.GetPNForLID(ctx, jid)
+			if err != nil || pn.IsEmpty() {
+				return "", err
+			}
+			return pn.ToNonAD().String(), nil
+		}
 	}
 	if evt.PollVote != nil && client != nil {
 		if msgEvt, isMsg := raw.(*events.Message); isMsg {

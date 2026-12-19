@@ -120,6 +120,52 @@ FROM sent_message_idempotency WHERE tenant_id = ? AND idempotency_key = ?`,
 			resultJSON = resultNull.String
 		}
 
+		// Blast keys are NEVER reclaimed while their recipient is
+		// non-terminal (round 2): an expired 'sent' result replays
+		// instead of re-arming a second send after a >24h recovery,
+		// a stale 'pending' becomes 'unknown', and a recorded
+		// 'failed' replays as failed — one attempt per recipient,
+		// ever. The engine terminalizes the recipient from this
+		// record (ReclaimStaleBlastSending / DecideBlastSend).
+		if len(key) > 6 && key[:6] == "blast:" {
+			var open int
+			if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM blast_recipients
+WHERE tenant_id = ? AND send_idempotency_key = ?
+  AND status IN ('pending', 'sending')`, tenantID, key).Scan(&open); err != nil {
+				return err
+			}
+			if open > 0 {
+				switch status {
+				case "sent", "unknown", "failed":
+					result = &IdempotencyResult{Status: status}
+					if resultJSON != "" {
+						if err := json.Unmarshal([]byte(resultJSON), result); err != nil {
+							return err
+						}
+						result.Status = status
+					}
+					outcome = ClaimReplay
+					return nil
+				case "pending":
+					if createdAt <= now.Add(-IdempotencyPendingStaleAfter).UnixMilli() {
+						if _, err := tx.ExecContext(ctx, `
+UPDATE sent_message_idempotency
+SET status = 'unknown', result_json = '{"message_id":"","status":"unknown"}', updated_at = ?
+WHERE tenant_id = ? AND idempotency_key = ? AND status = 'pending'`,
+							nowMs, tenantID, key); err != nil {
+							return err
+						}
+						result = &IdempotencyResult{Status: "unknown"}
+						outcome = ClaimReplay
+						return nil
+					}
+					outcome = ClaimInProgress
+					return nil
+				}
+			}
+		}
+
 		// Same key, different send: refuse, never replay another
 		// send. Exception: a definitively-failed (or expired) claim
 		// may be reclaimed with new content — nothing was dispatched.
@@ -284,23 +330,18 @@ WHERE tenant_id = ? AND idempotency_key = ? AND status = 'unknown'`,
 // Keeping expired pending rows instead would leak one row per
 // crashed send forever. Returns the number of rows removed.
 //
-// Blast exception (Instinct blocker): a 'blast:<recipient_id>' key
-// whose recipient is still NON-TERMINAL (pending/sending) is never
-// purged, however old — a recovery after >24h must replay the
-// original send, not re-arm it. Once the recipient is terminal the
-// durable outcome on blast_recipients is the record and the key
-// purges normally.
+// Blast exception (Instinct blockers, rounds 1-2): a
+// 'blast:<recipient_id>' key is NEVER purged — not while its
+// recipient is non-terminal (a recovery after >24h must replay the
+// original send, not re-arm it) and not after, either: the key row
+// is part of the recipient's durable outcome record, retained with
+// the recipient row itself. Blast volume is hard-capped, so the
+// retention is bounded by the recipient table it mirrors.
 func (s *Store) DeleteExpiredIdempotencyKeys(ctx context.Context, tenantID string, now time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 DELETE FROM sent_message_idempotency
 WHERE tenant_id = ? AND expires_at <= ? AND status != 'unknown'
-  AND NOT (
-    idempotency_key LIKE 'blast:%'
-    AND EXISTS (SELECT 1 FROM blast_recipients r
-                WHERE r.tenant_id = sent_message_idempotency.tenant_id
-                  AND r.send_idempotency_key = sent_message_idempotency.idempotency_key
-                  AND r.status IN ('pending', 'sending'))
-  )`,
+  AND idempotency_key NOT LIKE 'blast:%'`,
 		tenantID, now.UnixMilli())
 	if err != nil {
 		return 0, err

@@ -621,6 +621,14 @@ func (s *BusinessHoursService) MaybeScheduleAwayReply(ctx context.Context, tenan
 	if blocked {
 		return nil, nil
 	}
+	// A Blast STOP (opt-out / pending / tombstone) never gets an
+	// away reply, even for a later non-STOP message.
+	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
+		blastPhoneFromChatJID(chatJID), chatJID); err != nil {
+		return nil, err
+	} else if optedOut {
+		return nil, nil
+	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, deviceID)
 	if errors.Is(err, store.ErrNotFound) {
 		settings = defaultBusinessHoursSettings(deviceID)
@@ -710,6 +718,15 @@ func (s *BusinessHoursService) FirePendingAwayReply(ctx context.Context, pending
 	// F-9 full stop: a reply armed before expiry never fires after
 	// it — drop the pending row, send nothing.
 	if err := checkTenantNotExpired(ctx, s.st, tenantID); err != nil {
+		return s.cancelPending(ctx, tenantID, pendingID)
+	}
+	// Blast STOP after scheduling withdraws the reply: the pending
+	// row is deleted at STOP-record time, and this fire-time
+	// re-check is the backstop if that withdrawal raced/failed.
+	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
+		blastPhoneFromChatJID(pending.JID), pending.JID); err != nil {
+		return AwayReplyFailed, err
+	} else if optedOut {
 		return s.cancelPending(ctx, tenantID, pendingID)
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, pending.DeviceID)

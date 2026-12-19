@@ -13,7 +13,7 @@ import (
 // Restricted-Blast store tests: migration 021 defaults, role
 // seeding, atomic cap reservation under concurrency, claim/reclaim.
 
-func TestBlastMigrationDefaultsClosedAndAdminOnlyKeys(t *testing.T) {
+func TestBlastMigrationDefaultsClosedAndNoTenantKeys(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 
@@ -28,8 +28,8 @@ func TestBlastMigrationDefaultsClosedAndAdminOnlyKeys(t *testing.T) {
 	require.Zero(t, got.BlastDailyCapTenant)
 	require.Zero(t, got.BlastMaxRecipientsPerCampaign)
 
-	// Blast keys: admin only, never manager/agent.
-	for slug, want := range map[string]bool{"admin": true, "manager": false, "agent": false} {
+	// Blast keys: NO tenant role holds them (super-admin only).
+	for slug, want := range map[string]bool{"admin": false, "manager": false, "agent": false} {
 		role, err := st.GetRoleBySlug(ctx, slug)
 		require.NoError(t, err)
 		perms, err := st.GetRolePermissions(ctx, role.ID)

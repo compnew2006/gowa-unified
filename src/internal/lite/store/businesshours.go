@@ -352,6 +352,34 @@ func (s *Store) DeletePendingAwayReply(ctx context.Context, tenantID string, id 
 	return n > 0, nil
 }
 
+// DeletePendingAwayRepliesForChat withdraws every queued away reply
+// for one chat on one scoped device (Blast STOP: a reply queued
+// before the STOP must never fire after it). The armed timer, when
+// it fires, finds no row and sends nothing; FirePendingAwayReply
+// additionally re-checks the opt-out at fire time. Returns the
+// number of rows withdrawn.
+func (s *Store) DeletePendingAwayRepliesForChat(ctx context.Context, tenantID, connectionID, deviceID string, jids ...string) (int64, error) {
+	var total int64
+	for _, jid := range jids {
+		if jid == "" {
+			continue
+		}
+		res, err := s.db.ExecContext(ctx, `
+DELETE FROM pending_away_replies
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND jid = ?`,
+			tenantID, connectionID, deviceID, jid)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
 // GetAwayReplyLog reads one customer's away-reply state (ErrNotFound
 // when nothing was ever sent to them).
 func (s *Store) GetAwayReplyLog(ctx context.Context, tenantID, connectionID, deviceID, jid string) (*AwayReplyLogEntry, error) {

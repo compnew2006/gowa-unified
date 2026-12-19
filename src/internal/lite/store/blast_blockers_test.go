@@ -15,14 +15,14 @@ import (
 // exclusion, STOP outbox + LID links, guarded opt-out removal.
 // Fake data only; nothing sends.
 
-// TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys
+// TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys
 // simulates a v20 database with live plans/tenants/users/roles
 // (including a custom role wrongly holding blast keys, as 021
 // allowed delegating), upgrades by reopening, and asserts: data
 // preserved, Blast closed by default, blast keys stripped from
-// every non-system-admin role, admin keeps them. Reopening again
-// (restart) is a no-op.
-func TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys(t *testing.T) {
+// EVERY tenant role including the system admin (023: super-admin
+// only). Reopening again (restart) is a no-op.
+func TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "gowa-lite.db")
 	st, err := store.OpenLiteDB(path)
@@ -47,6 +47,7 @@ func TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys(t *testing.T) {
 	// and the 021/022 migration records, keep the custom role's
 	// (delegated) blast keys as 021-era data would have them.
 	for _, q := range []string{
+		"DROP TABLE blast_stop_history",
 		"DROP TABLE blast_opt_out_pending",
 		"DROP TABLE blast_lid_links",
 		"DROP TABLE blast_audit",
@@ -59,7 +60,7 @@ func TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys(t *testing.T) {
 		"ALTER TABLE plans DROP COLUMN blast_daily_cap_per_device",
 		"ALTER TABLE plans DROP COLUMN blast_daily_cap_tenant",
 		"ALTER TABLE plans DROP COLUMN blast_max_recipients_per_campaign",
-		"DELETE FROM schema_migrations WHERE version IN (21, 22)",
+		"DELETE FROM schema_migrations WHERE version IN (21, 22, 23)",
 	} {
 		_, err := st.ExecForTest(ctx, q)
 		require.NoError(t, err, q)
@@ -75,7 +76,7 @@ func TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys(t *testing.T) {
 		require.NoError(t, err)
 		version, err = st.SchemaVersion(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 22, version)
+		require.Equal(t, 23, version)
 		gotPlan, err := st.GetPlan(ctx, plan.ID)
 		require.NoError(t, err)
 		require.False(t, gotPlan.BlastEnabled, "blast must stay closed after upgrade")
@@ -96,7 +97,7 @@ func TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys(t *testing.T) {
 		adminPerms, err := st.GetRolePermissions(ctx, adminRole.ID)
 		require.NoError(t, err)
 		for _, key := range []string{"blast:read", "blast:write", "blast:manage"} {
-			require.Contains(t, adminPerms, key)
+			require.NotContains(t, adminPerms, key, "system admin holds no blast keys (023)")
 		}
 		for _, slug := range []string{"manager", "agent"} {
 			role, err := st.GetRoleBySlug(ctx, slug)
@@ -111,8 +112,8 @@ func TestBlastUpgradeV20ToV22PreservesDataAndStripsDelegatedKeys(t *testing.T) {
 	}
 }
 
-// blastStoreCampaign builds a tenant+admin+campaign with one
-// pending recipient directly at store level.
+// blastStoreCampaign builds a tenant + super-admin creator +
+// campaign with one pending recipient directly at store level.
 func blastStoreCampaign(t *testing.T, st *store.Store) (*store.Tenant, *store.BlastCampaign, *store.BlastRecipient) {
 	t.Helper()
 	ctx := context.Background()
@@ -122,13 +123,11 @@ func blastStoreCampaign(t *testing.T, st *store.Store) (*store.Tenant, *store.Bl
 	require.NoError(t, err)
 	tenant, err := st.CreateTenant(ctx, &store.Tenant{Name: "Blast Store Co", PlanID: plan.ID})
 	require.NoError(t, err)
-	adminRole, err := st.GetRoleBySlug(ctx, "admin")
-	require.NoError(t, err)
-	admin, err := st.CreateUser(ctx, &store.User{
-		TenantID: &tenant.ID, Username: "blast-store-admin", Role: "admin",
-		RoleID: &adminRole.ID, PasswordHash: "x", IsActive: true,
+	admin, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "blast-store-super", PasswordHash: "x", IsActive: true,
 	})
 	require.NoError(t, err)
+	require.NoError(t, st.MapDevice(ctx, "dev-1", tenant.ID, ""))
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	campaign := &store.BlastCampaign{
 		TenantID: tenant.ID, DeviceID: "dev-1", Name: "Promo", Template: "Hi",
@@ -251,10 +250,11 @@ VALUES (?, ?, 'dev-1', ?, 0, 'sent', ?, ?, ?)`,
 	require.NoError(t, err)
 	require.Equal(t, "failed", got[0].Status)
 	require.Equal(t, "unknown", got[0].SendOutcome)
-	// Recipient terminal: the key may now purge.
+	// Recipient terminal: blast keys are STILL never purged — the
+	// key row is part of the recipient's durable outcome record.
 	removed, err = st.DeleteExpiredIdempotencyKeys(ctx, tenant.ID, now.Add(48*time.Hour))
 	require.NoError(t, err)
-	require.Equal(t, int64(1), removed)
+	require.Zero(t, removed)
 }
 
 func TestBlastStopOutboxAndLIDLink(t *testing.T) {
@@ -263,7 +263,7 @@ func TestBlastStopOutboxAndLIDLink(t *testing.T) {
 	tenant, _, _ := blastStoreCampaign(t, st)
 
 	// Pending STOP blocks before finalization.
-	require.NoError(t, st.RecordBlastOptOutPending(ctx, tenant.ID, "lid:123456", "stop", "fp1"))
+	require.NoError(t, st.RecordBlastOptOutPending(ctx, tenant.ID, "lid:123456", "stop", "fp1", "dev-1", ""))
 	blocked, err := st.IsBlastOptedOutForRecipient(ctx, tenant.ID, "966500000001", "966500000001@s.whatsapp.net")
 	require.NoError(t, err)
 	require.False(t, blocked, "unlinked LID does not match the phone yet")

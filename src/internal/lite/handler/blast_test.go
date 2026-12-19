@@ -49,17 +49,38 @@ func blastCampaignBody(key string) map[string]any {
 func TestBlastHTTPFlow(t *testing.T) {
 	st, _, _, _, app, tokenA, tokenB := seedSendEnv(t)
 	tenantA := tenantIDForToken(t, app, tokenA)
+	tenantB := tenantIDForToken(t, app, tokenB)
+	superToken := setupSuperAdmin(t, app, "blast-super-passcode")
+	admin := "/api/admin/blast"
+	qA := "?tenant_id=" + tenantA
 
-	// Unauthenticated: 401. Agent (no blast keys): 403.
-	status, _, _ := doReq(t, app, "GET", "/api/blast/status", nil, "")
+	// Unauthenticated: 401. Tenant admin + agent: 403 on BOTH the
+	// admin surface (gate) and the tenant surface (refusal).
+	// Super-admin on the tenant surface: 403 (gate).
+	status, _, _ := doReq(t, app, "GET", admin+"/status"+qA, nil, "")
 	require.Equal(t, http.StatusUnauthorized, status)
 	agentToken := mustAgentTokenForSend(t, st, app, tokenA)
-	status, body, _ := doReq(t, app, "GET", "/api/blast/status", nil, agentToken)
-	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
+	for _, token := range []string{tokenA, tokenB, agentToken} {
+		status, body, _ := doReq(t, app, "GET", admin+"/status"+qA, nil, token)
+		require.Equal(t, http.StatusForbidden, status, "tenant caller on admin blast: %v", body)
+		status, body, _ = doReq(t, app, "GET", "/api/blast/status", nil, token)
+		require.Equal(t, http.StatusForbidden, status, "tenant surface refuses: %v", body)
+		require.Equal(t, "BLAST_SUPER_ADMIN_ONLY", body["code"])
+		status, _, _ = doReq(t, app, "POST", "/api/blast/campaigns", blastCampaignBody("hk-tenant"), token)
+		require.Equal(t, http.StatusForbidden, status)
+	}
+	status, _, _ = doReq(t, app, "GET", "/api/blast/status", nil, superToken)
+	require.Equal(t, http.StatusForbidden, status, "super-admin uses /api/admin/blast, not the tenant surface")
+
+	// Missing tenant_id: 400. Unknown tenant_id: 404.
+	status, body, _ := doReq(t, app, "GET", admin+"/status", nil, superToken)
+	require.Equal(t, http.StatusBadRequest, status, "body: %v", body)
+	status, _, _ = doReq(t, app, "GET", admin+"/status?tenant_id=nope", nil, superToken)
+	require.Equal(t, http.StatusNotFound, status)
 
 	// Status: feature gate LOCKED by default (separate activation
 	// lock, not merely default-off) + exact public contract names.
-	status, body, _ = doReq(t, app, "GET", "/api/blast/status", nil, tokenA)
+	status, body, _ = doReq(t, app, "GET", admin+"/status"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	results, _ := body["results"].(map[string]any)
 	require.Equal(t, false, results["enabled"])
@@ -76,9 +97,29 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Contains(t, usage, "tenant")
 	require.Contains(t, usage, "per_device")
 
+	// Devices picker: {results:{devices:[{id,...}]}} scoped to the
+	// explicit tenant; tenant callers refused.
+	status, body, _ = doReq(t, app, "GET", admin+"/devices"+qA, nil, superToken)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	devices, _ := body["results"].(map[string]any)["devices"].([]any)
+	require.NotEmpty(t, devices)
+	found := false
+	for _, d := range devices {
+		if d.(map[string]any)["id"] == hInboxDevA {
+			found = true
+		}
+	}
+	require.True(t, found, "tenant A device in picker: %v", devices)
+	status, _, _ = doReq(t, app, "GET", admin+"/devices"+qA, nil, tokenA)
+	require.Equal(t, http.StatusForbidden, status)
+	status, _, _ = doReq(t, app, "GET", admin+"/devices", nil, superToken)
+	require.Equal(t, http.StatusBadRequest, status, "devices without tenant_id")
+
 	// Create while gate locked: 403 BLAST_GATE_LOCKED. Enabling a
 	// plan while locked is refused too.
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns", blastCampaignBody("hk1"), tokenA)
+	createBody := blastCampaignBody("hk1")
+	createBody["tenant_id"] = tenantA
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", createBody, superToken)
 	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
 	require.Equal(t, "BLAST_GATE_LOCKED", body["code"])
 	plans := service.NewPlanService(st)
@@ -95,7 +136,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	// normal plan-enable path works.
 	t.Setenv(service.BlastFeatureGateEnv, "open")
 	enableBlastForTenant(t, st, tenantA)
-	status, body, _ = doReq(t, app, "GET", "/api/blast/status", nil, tokenA)
+	status, body, _ = doReq(t, app, "GET", admin+"/status"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	results, _ = body["results"].(map[string]any)
 	require.Equal(t, true, results["enabled"])
@@ -104,11 +145,16 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, float64(100), caps["daily_per_device"])
 	require.Equal(t, float64(300), caps["daily_tenant"])
 	require.Equal(t, float64(200), caps["max_recipients_per_campaign"])
+	// Tenant B's own status stays closed (its plan has no Blast).
+	status, body, _ = doReq(t, app, "GET", admin+"/status?tenant_id="+tenantB, nil, superToken)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, false, body["results"].(map[string]any)["enabled"])
 
 	// Preview: both rows valid, sample rendered, nothing written.
-	status, body, _ = doReq(t, app, "POST", "/api/blast/preview", map[string]any{
-		"device_id": hInboxDevA, "message_template": "Hi {{name}}", "csv_text": blastTestCSV,
-	}, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/preview"+qA, map[string]any{
+		"device_id":        hInboxDevA,
+		"message_template": "Hi {{name}}", "csv_text": blastTestCSV,
+	}, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	results, _ = body["results"].(map[string]any)
 	require.Equal(t, true, results["blast_enabled"])
@@ -116,97 +162,114 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, float64(0), results["excluded_count"])
 
 	// Create (scheduled future) + idempotent replay + conflict.
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns", blastCampaignBody("hk1"), tokenA)
+	// CSV carries one invalid row too: counts identity must hold
+	// (total = pending+sent+failed+skipped, skipped includes the
+	// creation-time exclusion with no recipient row).
+	createBody = blastCampaignBody("hk1")
+	createBody["tenant_id"] = tenantA
+	createBody["csv_text"] = blastTestCSV + "bad,signup-form,2026-01-01,Bad\n"
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", createBody, superToken)
 	require.Equal(t, http.StatusCreated, status, "body: %v", body)
 	results, _ = body["results"].(map[string]any)
 	campaignID, _ := results["id"].(string)
 	require.NotEmpty(t, campaignID)
 	require.Equal(t, "running", results["status"])
 	counts, _ := results["counts"].(map[string]any)
+	require.Equal(t, float64(3), counts["total"])
 	require.Equal(t, float64(2), counts["pending"])
-	require.Equal(t, float64(2), counts["total"])
 	require.Equal(t, float64(0), counts["sent"])
 	require.Equal(t, float64(0), counts["failed"])
-	require.Equal(t, float64(0), counts["skipped"])
+	require.Equal(t, float64(1), counts["skipped"], "skipped includes invalid_phone exclusion")
+	require.Equal(t, counts["total"],
+		counts["pending"].(float64)+counts["sent"].(float64)+counts["failed"].(float64)+counts["skipped"].(float64))
 	require.NotContains(t, results, "total_count")
 	require.NotContains(t, results, "excluded_count")
 
-	// Replay needs the identical body (same scheduled_at second is
-	// not guaranteed), so replay with a fresh key-body pair instead:
-	// create hk2 twice with the exact same map.
 	replayBody := blastCampaignBody("hk2")
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns", replayBody, tokenA)
+	replayBody["tenant_id"] = tenantA
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", replayBody, superToken)
 	require.Equal(t, http.StatusCreated, status, "body: %v", body)
 	replayID, _ := body["results"].(map[string]any)["id"].(string)
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns", replayBody, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", replayBody, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	require.Equal(t, replayID, body["results"].(map[string]any)["id"])
 	conflictBody := blastCampaignBody("hk2")
+	conflictBody["tenant_id"] = tenantA
 	conflictBody["name"] = "Different"
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns", conflictBody, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", conflictBody, superToken)
 	require.Equal(t, http.StatusConflict, status, "body: %v", body)
 	require.Equal(t, "IDEMPOTENCY_KEY_CONFLICT", body["code"])
 
-	// Cross-tenant: campaign detail + transitions are 404.
-	status, _, _ = doReq(t, app, "GET", "/api/blast/campaigns/"+campaignID, nil, tokenB)
+	// Cross-tenant: campaign detail + transitions under tenant B
+	// are 404 (explicit tenant scoping).
+	status, _, _ = doReq(t, app, "GET", admin+"/campaigns/"+campaignID+"?tenant_id="+tenantB, nil, superToken)
 	require.Equal(t, http.StatusNotFound, status)
-	status, _, _ = doReq(t, app, "POST", "/api/blast/campaigns/"+campaignID+"/pause", nil, tokenB)
+	status, _, _ = doReq(t, app, "POST", admin+"/campaigns/"+campaignID+"/pause?tenant_id="+tenantB, nil, superToken)
 	require.Equal(t, http.StatusNotFound, status)
-	// Tenant B's own status stays closed (its plan has no Blast).
-	status, body, _ = doReq(t, app, "GET", "/api/blast/status", nil, tokenB)
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, false, body["results"].(map[string]any)["enabled"])
 
-	// Pause → resume → cancel (2 recipients: the engine cannot
-	// complete the campaign inside one tick, so cancel stays legal
-	// even if a send lands between resume and cancel).
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns/"+campaignID+"/pause", nil, tokenA)
+	// Pause → resume → cancel.
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns/"+campaignID+"/pause"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	require.Equal(t, "paused", body["results"].(map[string]any)["status"])
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns/"+campaignID+"/pause", nil, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns/"+campaignID+"/pause"+qA, nil, superToken)
 	require.Equal(t, http.StatusConflict, status, "body: %v", body)
 	require.Equal(t, "BLAST_INVALID_TRANSITION", body["code"])
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns/"+campaignID+"/resume", nil, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns/"+campaignID+"/resume"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	require.Equal(t, "running", body["results"].(map[string]any)["status"])
-	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns/"+campaignID+"/cancel", nil, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns/"+campaignID+"/cancel"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	require.Equal(t, "cancelled", body["results"].(map[string]any)["status"])
 
-	// List + detail with recipients.
-	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns?limit=1&offset=0", nil, tokenA)
+	// List contract {results:{data,total,limit,offset}} with
+	// NORMALIZED limit/offset echoed: absent limit → default 100
+	// (never 0), over-ceiling → 500, negative offset → 0.
+	status, body, _ = doReq(t, app, "GET", admin+"/campaigns"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status)
-	page, _ := body["results"].(map[string]any)
-	require.Len(t, page["data"].([]any), 1)
-	require.Equal(t, float64(2), page["total"], "explicit pagination total, no silent cap")
-	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns?limit=1&offset=1", nil, tokenA)
+	list, _ := body["results"].(map[string]any)
+	require.Len(t, list["data"].([]any), 2)
+	require.Equal(t, float64(2), list["total"])
+	require.Equal(t, float64(100), list["limit"], "absent limit echoes the applied default")
+	require.Equal(t, float64(0), list["offset"])
+	status, body, _ = doReq(t, app, "GET", admin+"/campaigns"+qA+"&limit=9999&offset=-5", nil, superToken)
 	require.Equal(t, http.StatusOK, status)
-	page, _ = body["results"].(map[string]any)
-	require.Len(t, page["data"].([]any), 1)
-	require.Equal(t, float64(2), page["total"])
-	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns/"+campaignID, nil, tokenA)
+	list, _ = body["results"].(map[string]any)
+	require.Equal(t, float64(500), list["limit"], "over-ceiling limit echoes the applied ceiling")
+	require.Equal(t, float64(0), list["offset"], "negative offset echoes 0")
+	status, body, _ = doReq(t, app, "GET", admin+"/campaigns"+qA+"&limit=1&offset=1", nil, superToken)
+	require.Equal(t, http.StatusOK, status)
+	list, _ = body["results"].(map[string]any)
+	require.Len(t, list["data"].([]any), 1)
+	require.Equal(t, float64(2), list["total"], "explicit pagination total, no silent cap")
+	require.Equal(t, float64(1), list["limit"])
+	require.Equal(t, float64(1), list["offset"])
+	status, body, _ = doReq(t, app, "GET", admin+"/campaigns/"+campaignID+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, float64(2), body["results"].(map[string]any)["recipients_total"])
 
 	// Opt-outs CRUD + cross-tenant 404 on delete.
-	status, body, _ = doReq(t, app, "POST", "/api/blast/opt-outs",
-		map[string]any{"phone": "+966500000099", "reason": "asked"}, tokenA)
+	status, body, _ = doReq(t, app, "POST", admin+"/opt-outs"+qA,
+		map[string]any{"phone": "+966500000099", "reason": "asked"}, superToken)
 	require.Equal(t, http.StatusCreated, status, "body: %v", body)
-	status, _, _ = doReq(t, app, "DELETE", "/api/blast/opt-outs/966500000099", nil, tokenB)
+	status, _, _ = doReq(t, app, "DELETE", admin+"/opt-outs/966500000099?tenant_id="+tenantB, nil, superToken)
 	require.Equal(t, http.StatusNotFound, status)
-	status, body, _ = doReq(t, app, "GET", "/api/blast/opt-outs", nil, tokenA)
+	status, body, _ = doReq(t, app, "GET", admin+"/opt-outs"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, float64(1), body["results"].(map[string]any)["total"])
+	list, _ = body["results"].(map[string]any)
+	require.Equal(t, float64(1), list["total"])
+	require.Equal(t, float64(100), list["limit"])
 	// Removal without a NEWER opt-in attestation is refused (409):
 	// an opt-out cannot be silently lifted.
-	status, body, _ = doReq(t, app, "DELETE", "/api/blast/opt-outs/966500000099", nil, tokenA)
+	status, body, _ = doReq(t, app, "DELETE", admin+"/opt-outs/966500000099"+qA, nil, superToken)
 	require.Equal(t, http.StatusConflict, status, "body: %v", body)
 	require.Equal(t, "BLAST_OPT_OUT_REMOVAL_REFUSED", body["code"])
 
 	// Opt-ins audit list carries the CSV evidence.
-	status, body, _ = doReq(t, app, "GET", "/api/blast/opt-ins", nil, tokenA)
+	status, body, _ = doReq(t, app, "GET", admin+"/opt-ins"+qA, nil, superToken)
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, float64(2), body["results"].(map[string]any)["total"])
+	list, _ = body["results"].(map[string]any)
+	require.Equal(t, float64(2), list["total"])
+	require.Equal(t, float64(100), list["limit"])
 }
 
 func TestBlastAdminPlanFields(t *testing.T) {
@@ -284,12 +347,14 @@ func TestBlastListAndPlanGateContract(t *testing.T) {
 	// Gate locked (env not "open"): lists still answer, empty page.
 	t.Setenv(service.BlastFeatureGateEnv, "")
 	_, _, _, _, app, tokenA, _ := seedSendEnv(t)
+	tenantA := tenantIDForToken(t, app, tokenA)
+	superToken := setupSuperAdmin(t, app, "blast-contract-passcode")
 	for _, path := range []string{
-		"/api/blast/campaigns?limit=2&offset=0",
-		"/api/blast/opt-outs?limit=2&offset=0",
-		"/api/blast/opt-ins?limit=2&offset=0",
+		"/api/admin/blast/campaigns?tenant_id=" + tenantA + "&limit=2&offset=0",
+		"/api/admin/blast/opt-outs?tenant_id=" + tenantA + "&limit=2&offset=0",
+		"/api/admin/blast/opt-ins?tenant_id=" + tenantA + "&limit=2&offset=0",
 	} {
-		status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
+		status, body, _ := doReq(t, app, "GET", path, nil, superToken)
 		require.Equal(t, http.StatusOK, status, "%s body: %v", path, body)
 		requireExactKeys(body, "code", "message", "results")
 		require.Equal(t, "SUCCESS", body["code"], path)

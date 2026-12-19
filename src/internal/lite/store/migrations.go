@@ -1459,6 +1459,64 @@ CREATE INDEX IF NOT EXISTS idx_blast_lid_links_lid
   ON blast_lid_links(tenant_id, lid);
 `,
 	},
+	{
+		version: 23,
+		name:    "023_blast_super_admin_round2",
+		sql: `
+-- Blast authority moves from the tenant system admin to the PLATFORM
+-- super-admin only (Instinct round 2 on #259): no tenant role — not
+-- even the system admin role — may hold a blast:* key, and the keys
+-- leave the permission catalog entirely (back to Lite's 31). Blast
+-- management lives under /api/admin/blast/* behind RequireSuperAdmin
+-- with an explicit tenant_id; /api/blast/* refuses everyone.
+DELETE FROM role_permissions
+WHERE permission_key IN ('blast:read', 'blast:write', 'blast:manage');
+
+-- Opt-out device attribution: an unresolved LID STOP (phone unknown)
+-- pauses Blast sends from the device it arrived on until the LID is
+-- resolved or an operator reviews it — sending anyway could message
+-- exactly the person who said STOP. Rows written before this
+-- migration carry '' (unknown device) and pause every device of the
+-- tenant (fail closed).
+ALTER TABLE blast_opt_outs ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_opt_outs ADD COLUMN connection_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_opt_out_pending ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_opt_out_pending ADD COLUMN connection_id TEXT NOT NULL DEFAULT '';
+
+-- STOP history tombstones: every STOP (manual or inbound keyword) is
+-- appended here and NEVER deleted by an opt-out removal. The latest
+-- STOP wins over any opt-in attestation that is not strictly newer —
+-- even if the blast_opt_outs row was lifted/removed — in preview and
+-- in the engine's send decision. fingerprint deduplicates inbound
+-- redeliveries ('' for manual entries, which may repeat).
+CREATE TABLE IF NOT EXISTS blast_stop_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  phone_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  keyword TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  connection_id TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL DEFAULT '',
+  stopped_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blast_stop_history_key
+  ON blast_stop_history(tenant_id, phone_key, stopped_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_blast_stop_history_fingerprint
+  ON blast_stop_history(tenant_id, fingerprint) WHERE fingerprint != '';
+-- Backfill tombstones for opt-outs recorded before this migration so
+-- lifting one of those rows later cannot resurrect a pre-STOP opt-in.
+INSERT OR IGNORE INTO blast_stop_history
+  (tenant_id, phone_key, source, keyword, device_id, connection_id, fingerprint, stopped_at)
+SELECT tenant_id, phone, source, keyword, device_id, connection_id, '', created_at
+FROM blast_opt_outs;
+INSERT OR IGNORE INTO blast_stop_history
+  (tenant_id, phone_key, source, keyword, device_id, connection_id, fingerprint, stopped_at)
+SELECT tenant_id, phone_key, 'inbound_keyword', keyword, device_id, connection_id,
+       fingerprint, created_at
+FROM blast_opt_out_pending;
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending
