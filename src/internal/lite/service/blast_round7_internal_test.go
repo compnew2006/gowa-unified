@@ -298,3 +298,78 @@ func TestBlastRound8UnterminatedInvalidRecordKeepsBlocking(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, linked, "replay never links identity on assertion alone")
 }
+
+// Round 9 (Instinct on #270): link-evidence validation covers
+// EVERY identity field including the primary key. Key=lid:X
+// with a Phone field, or Key=phone with a LID field, asserts an
+// unevidenced pair exactly like Phone+LID fields together —
+// corrupt, decision-refusing, and matching never treats the
+// two identities as one person.
+func TestBlastRound9UnevidencedPairViaPrimaryKeyRejected(t *testing.T) {
+	ctx := context.Background()
+	st, tenantID, dir := round6Store(t)
+	path := filepath.Join(dir, blastStopOutboxFileName)
+	phone, lid := "966500000001", "123456789"
+	bad := []string{
+		`{"tenant_id":"` + tenantID + `","key":"lid:` + lid + `","keyword":"stop","fingerprint":"fp-pk-1","phone":"` + phone + `","device_id":"1111111111@s.whatsapp.net","stopped_at_unix":1700000000}`,
+		`{"tenant_id":"` + tenantID + `","key":"` + phone + `","keyword":"stop","fingerprint":"fp-pk-2","lid":"` + lid + `","device_id":"1111111111@s.whatsapp.net","stopped_at_unix":1700000000}`,
+	}
+	for _, line := range bad {
+		if _, ok := parseBlastStopOutboxLine(line); ok {
+			t.Fatalf("unevidenced pair via primary key parsed as valid: %s", line)
+		}
+		require.NoError(t, os.WriteFile(path, []byte(line+"\n"), 0o600))
+		_, err := blastStopOutboxEntries(st)
+		require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable, "decision read refuses")
+		_, err = blastOptedOutConsistent(ctx, st, tenantID, phone, phone+"@s.whatsapp.net")
+		require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable, "suppression check refuses, never matches as linked")
+		applied, unresolved, err := replayBlastStopOutboxFileStatus(ctx, st)
+		require.Zero(t, applied)
+		require.Positive(t, unresolved)
+		require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable)
+		linked, err := st.BlastPhoneForLID(ctx, tenantID, lid)
+		require.NoError(t, err)
+		require.Empty(t, linked, "no link stored from unevidenced pair")
+	}
+	// entryKeys defense: even bypassing parse, both forms are
+	// never emitted without evidence.
+	keys := blastStopOutboxEntry{Key: "lid:" + lid, Phone: phone}.entryKeys()
+	require.Equal(t, []string{"lid:" + lid}, keys)
+	keys = blastStopOutboxEntry{Key: phone, LID: lid}.entryKeys()
+	require.Equal(t, []string{phone}, keys)
+	// Evidenced pair via primary key still parses and matches.
+	good := `{"tenant_id":"` + tenantID + `","key":"lid:` + lid + `","keyword":"stop","fingerprint":"fp-pk-3","phone":"` + phone + `","link_evidence":true,"device_id":"1111111111@s.whatsapp.net","stopped_at_unix":1700000000}`
+	entry, ok := parseBlastStopOutboxLine(good)
+	require.True(t, ok, "evidenced pair parses")
+	require.ElementsMatch(t, []string{"lid:" + lid, phone}, entry.entryKeys())
+}
+
+// Round 9: snapshot state is one atomic composite; a STOP write
+// landing between the decision read and the FINAL verification
+// forces a retry — a stale decision is never accepted after
+// the state changed.
+func TestBlastRound9SnapshotChangeAtFinalVerificationRetries(t *testing.T) {
+	value := 1
+	blastStopSnapshotAfterFnHook = func() {
+		blastStopSnapshotAfterFnHook = nil
+		done := beginBlastStopWrite()
+		value = 2 // suppression state changed at final verification
+		done()
+	}
+	t.Cleanup(func() { blastStopSnapshotAfterFnHook = nil })
+	out, err := withBlastStopSnapshot(func() (int, error) { return value, nil })
+	require.NoError(t, err)
+	require.Equal(t, 2, out, "stale snapshot decision never accepted; retry sees new state")
+
+	// In-flight write at decision start: decision waits/retries
+	// until it completes, then reads the new state.
+	done := beginBlastStopWrite()
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		value = 3
+		done()
+	}()
+	out, err = withBlastStopSnapshot(func() (int, error) { return value, nil })
+	require.NoError(t, err)
+	require.Equal(t, 3, out, "decision never reads across an in-flight STOP write")
+}

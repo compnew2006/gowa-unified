@@ -252,3 +252,40 @@ func TestBlastRound7DailyCapAcrossMidnight(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, got.Counts["pending"], "third recipient still capped on the new day")
 }
+
+// Round 9: STOP state changes DURING the fake gateway call
+// (file STOP for the recipient lands mid-call) — the watcher
+// cancels to outcome_unknown with no resend; a stale
+// pre-change decision never completes the send.
+func TestBlastRound9StopChangeDuringGatewayCallCancels(t *testing.T) {
+	env := newBlastEnv(t)
+	env.enableBlast(t, 100, 300, 200)
+	ctx := context.Background()
+	campaign := env.create(t, "watcher-stopchange-1",
+		blastCSV(blastRowFor("966500000001", "Ali")))
+	sender := &countingBlockingSender{entered: make(chan struct{})}
+	engine := service.NewBlastService(env.st, env.devices, sender,
+		service.WithBlastClock(func() time.Time { return env.now }),
+		service.WithBlastJitter(func() int { return 0 }),
+		service.WithBlastSendPollInterval(10*time.Millisecond))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.RunBlastTick(ctx, env.now)
+	}()
+	<-sender.entered
+	writeStopOutboxRaw(t, env.st, stopEntryJSON(t, env.tenantA.ID,
+		"966500000001", inboxDevA, "", env.now.Add(-time.Hour)))
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("watcher did not cancel on STOP change during gateway call")
+	}
+	_, recipients, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
+	require.NoError(t, err)
+	require.Equal(t, "failed", recipients[0].Status)
+	require.Contains(t, recipients[0].Error, "outcome_unknown")
+	require.Equal(t, 1, sender.calls())
+	engine.RunBlastTick(ctx, env.now.Add(time.Hour))
+	require.Equal(t, 1, sender.calls(), "no resend after mid-call STOP change")
+}
