@@ -10,6 +10,7 @@ type ListChatsRequest struct {
 	Search   string `json:"search" query:"search"`
 	HasMedia bool   `json:"has_media" query:"has_media"`
 	Archived *bool  `json:"archived" query:"archived"`
+	LabelID  string `json:"label_id" query:"label_id"`
 }
 
 type ListChatsResponse struct {
@@ -55,6 +56,8 @@ type ChatInfo struct {
 	CreatedAt           string `json:"created_at"`
 	UpdatedAt           string `json:"updated_at"`
 	Archived            bool   `json:"archived"`
+	// Labels holds the IDs of the chat's labels.
+	Labels []string `json:"labels,omitempty"`
 }
 
 type MessageInfo struct {
@@ -122,6 +125,28 @@ type MarkChatAsReadResponse struct {
 	Read    bool   `json:"read"`
 }
 
+// Mute Chat operations
+type MuteChatRequest struct {
+	ChatJID string `json:"chat_jid" uri:"chat_jid"`
+	// Muted is required: true mutes the chat, false unmutes it. A pointer, so
+	// a request without the field is rejected instead of unmuting.
+	Muted *bool `json:"muted"`
+	// DurationSeconds is how long the chat stays muted: 28800 (8 hours),
+	// 604800 (1 week) or 0 (always). It is not used when unmuting.
+	DurationSeconds int64 `json:"duration_seconds"`
+}
+
+type MuteChatResponse struct {
+	Status          string `json:"status"`
+	Message         string `json:"message"`
+	ChatJID         string `json:"chat_jid"`
+	Muted           bool   `json:"muted"`
+	DurationSeconds int64  `json:"duration_seconds"`
+	// MutedUntil is the RFC3339 end of a timed mute; empty when the chat is
+	// muted until it is unmuted, or when it is unmuted.
+	MutedUntil string `json:"muted_until,omitempty"`
+}
+
 // Archive Chat operations
 type ArchiveChatRequest struct {
 	ChatJID  string `json:"chat_jid" uri:"chat_jid"`
@@ -137,4 +162,42 @@ type ArchiveChatResponse struct {
 
 type DeleteChatRequest struct {
 	ChatJID string `json:"chat_jid" uri:"chat_jid"`
+}
+
+// Label is a WhatsApp label. WhatsApp keeps its chat lists (Unread,
+// Favorites, ...) in the same place; Type tells them apart.
+type Label struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Color int    `json:"color"`
+	Type  string `json:"type"`
+}
+
+type CreateLabelRequest struct {
+	Name  string `json:"name"`
+	Color int    `json:"color"`
+}
+
+// UpdateLabelRequest changes the fields that are set.
+type UpdateLabelRequest struct {
+	LabelID string  `json:"label_id" uri:"label_id"`
+	Name    *string `json:"name"`
+	Color   *int    `json:"color"`
+}
+
+type DeleteLabelRequest struct {
+	LabelID string `json:"label_id" uri:"label_id"`
+}
+
+type LabelChatRequest struct {
+	ChatJID string `json:"chat_jid" uri:"chat_jid"`
+	LabelID string `json:"label_id"`
+	// Labeled is required: true adds the label, false removes it.
+	Labeled *bool `json:"labeled"`
+}
+
+type LabelChatResponse struct {
+	ChatJID string `json:"chat_jid"`
+	LabelID string `json:"label_id"`
+	Labeled bool   `json:"labeled"`
 }

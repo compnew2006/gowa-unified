@@ -37,7 +37,10 @@ This package owns clients, device lifecycle, JIDs, events, presence, and forward
   identity store, privacy tokens and outgoing addressing. Keep the plugin
   independent of whatsmeow. Use the exact client, call and generation when
   admitting media. Revoke pending work on disconnect or replacement. Leave
-  auto-reject, group, video and proxy-routed calls on the native path.
+  auto-reject, group, unsupported video and proxy-routed calls on the native path.
+  Only initial H.264 video calls with a verified video-capable worker can use
+  the two browser sockets. Never activate a camera through an audio-only
+  request or send browser video before the peer has accepted.
   Keep browser tokens and the bounded WAV cache local to their owner.
   See [the IPC contract](../../../docs/voice-plugin.md).
 - Events: register event types in `event_handler.go` and carry
@@ -87,6 +90,14 @@ This package owns clients, device lifecycle, JIDs, events, presence, and forward
   waiting for it; `media_recovery.go` is the recovery shared by stored-media
   download paths. It waits up to `DefaultMediaRetryTimeout` for the phone, so call
   it from request or worker goroutines, never from an event handler.
+- Labels: `labels.go` reads existing labels by decoding `WAPatchRegular` through an
+  in-memory store. Never touch the session's app state versions or MACs in
+  `client.Store.AppState`. Writes hold `LockLabels`, which first applies newer
+  patches through `FetchAppState`. Label edits send without whatsmeow's conflict
+  resend and are rebuilt once from refreshed storage when WhatsApp rejects them.
+  Label writes and the background read are admitted with `BeginSend`, so a purge
+  waits for their storage writes. Keep PN and LID association timestamps
+  independent. A local removal sends both mutations and emits one webhook.
 - History: `history_sync.go` reads group subjects from `Conversation.Name` before
   `DisplayName`. Only a rename event may replace a saved subject. Joins and
   `group_backfill.go` use `FillGroupSubject` for existing placeholders on that account.

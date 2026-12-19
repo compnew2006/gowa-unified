@@ -1,7 +1,7 @@
 openapi: "3.0.0"
 info:
   title: WhatsApp API MultiDevice
-  version: "10.5.0"
+  version: "10.6.0"
   description: |
     This API is used for sending whatsapp via API.
 
@@ -32,7 +32,7 @@ tags:
   - name: message
     description: Message manipulation (revoke/react/update).
   - name: call
-    description: Incoming call logs, rejection and optional experimental voice controls
+    description: Incoming call logs, rejection and optional experimental voice and video controls
   - name: chat
     description: Chat conversations and messaging
   - name: group
@@ -97,7 +97,7 @@ paths:
                   results:
                     type: object
                     properties:
-                      version: { type: string, example: v10.5.0 }
+                      version: { type: string, example: v10.6.0 }
                       session_store: { type: string, enum: [sqlite, postgres] }
                       devices:
                         type: object
@@ -186,7 +186,7 @@ paths:
                     properties:
                       version:
                         type: string
-                        example: 'v10.5.0'
+                        example: 'v10.6.0'
                       os:
                         type: string
                         example: 'GOWA'
@@ -215,6 +215,12 @@ paths:
                       chatwoot_enabled:
                         type: boolean
                         description: Whether Chatwoot integration routes are registered
+                      remove_avatar:
+                        type: boolean
+                        description: Supports removing the selected account's profile photo.
+                      newsletter_management:
+                        type: boolean
+                        description: Supports creating channels and muting or unmuting their notifications.
                       profile_about:
                         type: boolean
                         description: Supports editing profile About text.
@@ -224,6 +230,9 @@ paths:
                       poll_vote:
                         type: boolean
                         description: Supports voting on stored polls.
+                      chat_mute:
+                        type: boolean
+                        description: Supports muting and unmuting chats.
                       delete_chat:
                         type: boolean
                         description: Supports deleting a chat and its local history.
@@ -246,6 +255,12 @@ paths:
                       login_code_body:
                         type: boolean
                         description: Whether the pairing phone number can be sent in the request body.
+                      chatwoot_device_auto_create:
+                        type: boolean
+                        description: Whether PUT /devices/{device_id}/chatwoot/config can use auto_create and inbox_name in place of inbox_id. True only when Chatwoot is enabled and CHATWOOT_WEBHOOK_URL gives an absolute HTTP(S) webhook URL. Unrelated to the CHATWOOT_AUTO_CREATE setting.
+                      labels:
+                        type: boolean
+                        description: Whether the /labels routes, POST /chat/{chat_jid}/label, the label_id chat filter and chat labels are available. Older servers omit this field.
                       voip:
                         type: object
                         description: Optional voice worker status. Native call logs and rejection remain independent.
@@ -259,11 +274,15 @@ paths:
                             enum: [disabled, checking, downloading, available, unavailable, incompatible, failed]
                           version:
                             type: string
-                            example: "0.1.0"
+                            example: "0.2.0"
                       voice_calls:
                         type: boolean
                         default: false
                         description: Direct voice controls and browser audio are available on this server. Each device must also meet the proxy and login requirements.
+                      video_calls:
+                        type: boolean
+                        default: false
+                        description: The server and verified worker support experimental 1:1 browser video. A missing or false flag means video is unavailable.
                       call_media:
                         type: boolean
                         default: false
@@ -1197,6 +1216,33 @@ paths:
                   type: string
                   format: binary
                   description: Non-empty image. GOWA crops a centered square and scales it down to at most 640 pixels per side.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+    delete:
+      operationId: userRemoveAvatar
+      tags:
+        - user
+      summary: Remove profile photo
+      description: Delete the profile photo of the selected account.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
       responses:
         '200':
           description: OK
@@ -2422,8 +2468,12 @@ paths:
               properties:
                 phone:
                   type: string
-                  example: '6289685024051@s.whatsapp.net'
-                  description: Phone number with country code
+                  example: '123456789012345@lid'
+                  description: >-
+                    Use an international phone number, a phone JID (@s.whatsapp.net),
+                    a WhatsApp LID (@lid), or a group JID (@g.us). GOWA keeps explicit
+                    LIDs and group JIDs unchanged. For a number or phone JID, GOWA uses
+                    the known LID if available and otherwise sends to the phone JID.
                 action:
                   type: string
                   enum: [start, stop]
@@ -2948,6 +2998,10 @@ paths:
         the original sender is resolved automatically so a group-admin bot can revoke
         other members' messages (anti-spam use case). The WhatsApp server rejects the
         request if the bot is not a group admin.
+
+        To delete one of your own status posts, set `phone` to `status@broadcast` and use
+        the message ID returned when the status was sent. The deletion reaches the
+        contacts that your current status privacy setting includes.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
         - in: path
@@ -2965,7 +3019,7 @@ paths:
                 phone:
                   type: string
                   example: '6289685024051@s.whatsapp.net'
-                  description: Phone number with country code
+                  description: Phone number with country code, group JID, or `status@broadcast` to delete a status post
       responses:
         '200':
           description: OK
@@ -3162,12 +3216,12 @@ paths:
                 link:
                   type: string
                   example: 'https://example.com/page'
-                  description: Optional URL. When set, the edit is sent with a rich link preview (title, description, thumbnail) like /send/link. Appended to the message if not already present.
+                  description: Optional URL. When set, the edit is sent with a rich link preview (title, description, thumbnail) like /send/link. Appended to the message if not already present. On a channel (@newsletter) the edit replaces the whole post, including any image.
                 media_type:
                   type: string
                   enum: [image, document]
                   example: 'image'
-                  description: Set when message_id is an image or document message; the edit replaces its caption. WhatsApp ignores a plain-text edit of a media message. Rejected when it differs from the stored message's type. Cannot be combined with link.
+                  description: Set when message_id is an image or document message; the edit replaces its caption. WhatsApp ignores a plain-text edit of a media message. Rejected when it differs from the stored message's type. Cannot be combined with link. Optional for channels (@newsletter), where an edit copies the original message from one of the channel's latest 100 messages and replaces only its text or caption.
               required:
                 - phone
                 - message
@@ -3634,6 +3688,9 @@ paths:
         Requires WHATSAPP_VOIP_ENABLED=true and a direct connection.
         Only one call can run per device. A successful response does not
         guarantee acceptance or two-way audio. Check /call/status before retrying.
+        When /app/info reports video_calls=true, set video=true and
+        browser_audio=true to start with video. Attach both /call/audio and
+        /call/video. A voice call cannot switch to video later.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -3652,15 +3709,17 @@ paths:
                   $ref: '#/components/schemas/CallTestTone'
                 browser_audio:
                   $ref: '#/components/schemas/BrowserCallAudio'
+                video:
+                  $ref: '#/components/schemas/BrowserCallVideo'
                 media_control:
                   $ref: '#/components/schemas/CallMediaControl'
       responses:
         '200':
           $ref: '#/components/responses/VoiceCallStatus'
         '400':
-          description: Invalid target or missing device selection
+          description: Invalid target, incompatible media options or missing device selection
         '409':
-          description: Device busy or unavailable for calls
+          description: Device busy or requested call mode unavailable
         '500':
           description: Could not send the offer
 
@@ -3672,7 +3731,9 @@ paths:
       description: |
         Requires WHATSAPP_VOIP_ENABLED=true. Use the call_id from the
         selected device's call.offer webhook or ringing status. Auto-reject
-        takes precedence when enabled.
+        takes precedence when enabled. Match video to the ringing call's
+        video flag in /call/status. For a video offer, explicitly set video=true
+        and browser_audio=true and attach both /call/audio and /call/video.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -3689,17 +3750,19 @@ paths:
                   $ref: '#/components/schemas/CallTestTone'
                 browser_audio:
                   $ref: '#/components/schemas/BrowserCallAudio'
+                video:
+                  $ref: '#/components/schemas/BrowserCallVideo'
                 media_control:
                   $ref: '#/components/schemas/CallMediaControl'
       responses:
         '200':
           $ref: '#/components/responses/VoiceCallStatus'
         '400':
-          description: Invalid call ID or missing device selection
+          description: Invalid call ID, incompatible media options or missing device selection
         '404':
           description: No matching call on this device
         '409':
-          description: Device unavailable or call is no longer ringing
+          description: Device unavailable, call no longer ringing or requested mode does not match the offer
         '500':
           description: Could not send the answer
 
@@ -3740,7 +3803,8 @@ paths:
       summary: Inspect the current or last ended voice call (beta)
       description: |
         Requires WHATSAPP_VOIP_ENABLED=true. Returns idle when no call
-        is known. Call state and audio counters are cleared on disconnect.
+        is known. Check video before answering. Call state and media counters
+        are cleared on device disconnect. Status never includes attach tokens.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       responses:
@@ -3758,6 +3822,7 @@ paths:
       summary: Play audio or control recording on an opted-in call (beta)
       description: |
         Use the media_token from start or answer with media_control=true.
+        Playback and recording only handle audio, including on video calls.
         Send play as multipart with one audio upload. Other actions accept JSON
         or multipart. Recording requires consent=true and starts after acceptance.
         A completed recording can be discarded even after hangup.
@@ -3857,6 +3922,50 @@ paths:
       responses:
         '101':
           description: WebSocket upgraded, waiting for the one-use token
+        '400':
+          description: Missing call or mismatched device selection
+        '401':
+          description: Authentication required
+        '403':
+          description: Browser origin is not trusted
+        '426':
+          description: A WebSocket upgrade is required
+
+  /call/video:
+    get:
+      operationId: openCallVideo
+      tags: [call]
+      summary: Upgrade to a bidirectional video WebSocket (experimental)
+      description: |
+        Use a WebSocket client. Generated HTTP methods only describe the upgrade
+        request and cannot stream video.
+        Requires a start or answer response with video=true and browser_audio=true.
+        Attach within 15 seconds using the same device, call, authentication
+        and trusted origin as /call/audio. Keep the audio socket open.
+        Send the one-use video_token as the first text message within 5 seconds
+        of upgrade. Wait for ready. When GOWA sends the text message keyframe,
+        send a new IDR. After acceptance, send keyframe as text to request a new
+        IDR from the peer. These requests are rate-limited.
+        In both directions each binary message contains one orientation byte
+        (0 to 3 clockwise quarter turns) followed by one H.264 Annex B access
+        unit of at most 184320 bytes. Send at 15 fps after acceptance.
+        Keep the socket open while the camera is paused and respond to
+        WebSocket pings. Closing either socket ends the call.
+      parameters:
+        - in: query
+          name: device_id
+          required: true
+          description: Exact device slot that started or answered this call
+          schema:
+            type: string
+        - in: query
+          name: call_id
+          required: true
+          schema:
+            $ref: '#/components/schemas/VoiceCallID'
+      responses:
+        '101':
+          description: WebSocket upgraded, waiting for the one-use video token
         '400':
           description: Missing call or mismatched device selection
         '401':
@@ -3999,6 +4108,11 @@ paths:
           schema:
             type: boolean
           description: Filter by archived status. true = archived only, false = non-archived only. Omit to return all chats.
+        - name: label_id
+          in: query
+          schema:
+            type: string
+          description: Only chats carrying this label (see GET /labels). Only chats already in chat storage are listed.
       responses:
         '200':
           description: OK
@@ -4403,6 +4517,294 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MarkChatAsReadResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorUnauthorized'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+
+  /chat/{chat_jid}/label:
+    post:
+      operationId: labelChat
+      tags:
+        - chat
+      summary: Add or remove a label on a chat
+      description: |
+        Adds a label to a chat or removes it through an app state update, so the change reaches the
+        phone and the other linked devices. Removal clears both the phone number and LID form of the
+        chat, since the phone may have labeled either one. The label must be in GET /labels with
+        type NONE, CUSTOM or PREDEFINED; built-in lists such as UNREAD return 400.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - in: path
+          name: chat_jid
+          schema:
+            type: string
+          required: true
+          description: Chat JID (e.g., phone@s.whatsapp.net for individual or groupid@g.us for group). Percent-encoded values (e.g., groupid%40g.us) are accepted.
+          example: '6289685028129@s.whatsapp.net'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label_id:
+                  type: string
+                  example: '5'
+                labeled:
+                  type: boolean
+                  example: true
+                  description: true adds the label, false removes it
+              required:
+                - label_id
+                - labeled
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LabelChatResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '404':
+          description: Label Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorNotFound'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+
+  /labels:
+    get:
+      operationId: listLabels
+      tags:
+        - chat
+      summary: List labels
+      description: |
+        Lists the account's labels from local storage. GOWA reads them from WhatsApp once after
+        each start and after full app state syncs, and keeps them current from label events. WhatsApp keeps its
+        chat lists (Unread, Favorites, Groups, ...) in the same place, so they are listed too;
+        `type` tells them apart.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/WholeListLimit'
+        - $ref: '#/components/parameters/PageOffset'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LabelListResponse'
+        '400':
+          description: Invalid pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+    post:
+      operationId: createLabel
+      tags:
+        - chat
+      summary: Create a label
+      description: |
+        Creates a label after fetching newer label changes from WhatsApp. Its ID follows the highest
+        label ID WhatsApp knows, deleted labels included. A label created on another device at the
+        same moment can receive the same ID. Labels are a WhatsApp Business feature; WhatsApp may
+        reject them on other accounts.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  example: VIP
+                color:
+                  $ref: '#/components/schemas/LabelColor'
+              required:
+                - name
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LabelResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+
+  /labels/{label_id}:
+    patch:
+      operationId: updateLabel
+      tags:
+        - chat
+      summary: Rename or recolor a label
+      description: Changes the fields that are sent and keeps the label's other WhatsApp settings. Built-in lists such as UNREAD, and lists that WhatsApp marks as immutable, return 400.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/LabelIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Send name, color or both.
+              anyOf:
+                - required: [name]
+                - required: [color]
+              properties:
+                name:
+                  type: string
+                  example: Paid
+                color:
+                  $ref: '#/components/schemas/LabelColor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LabelResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '404':
+          description: Label Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorNotFound'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+    delete:
+      operationId: deleteLabel
+      tags:
+        - chat
+      summary: Delete a label
+      description: Deletes the label in WhatsApp and removes it and its chat associations from the lists. Built-in lists such as UNREAD, and lists that WhatsApp marks as immutable, return 400.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/LabelIdPath'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericResponse'
+              example:
+                code: SUCCESS
+                message: Label deleted
+        '404':
+          description: Label Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorNotFound'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+
+  /chat/{chat_jid}/mute:
+    post:
+      operationId: muteChat
+      tags:
+        - chat
+      summary: Mute or unmute a chat
+      description: Mute a chat for 8 hours, 1 week or always, or unmute it. The change is sent as an app state update, so it reaches the phone and the other linked devices.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - in: path
+          name: chat_jid
+          schema:
+            type: string
+          required: true
+          description: Chat JID (e.g., phone@s.whatsapp.net for individual or groupid@g.us for group). Percent-encoded values (e.g., groupid%40g.us) are accepted.
+          example: '6289685028129@s.whatsapp.net'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                muted:
+                  type: boolean
+                  example: true
+                  description: Whether to mute (true) or unmute (false) the chat
+                duration_seconds:
+                  type: integer
+                  format: int64
+                  enum: [0, 28800, 604800]
+                  default: 0
+                  example: 28800
+                  description: How long the chat stays muted. 28800 (8 hours), 604800 (1 week) or 0 (always). Not used when muted is false.
+              required:
+                - muted
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MuteChatResponse'
         '400':
           description: Bad Request
           content:
@@ -4945,6 +5347,7 @@ paths:
       tags:
         - group
       summary: Set group photo
+      description: Upload `photo` to replace the group photo. Send only `group_id` to remove the current photo.
       parameters:
         - $ref: '#/components/parameters/DeviceIdHeader'
       requestBody:
@@ -5342,6 +5745,129 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                newsletter_id:
+                  type: string
+                  example: '120363024512399999@newsletter'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+  /newsletter/create:
+    post:
+      operationId: createNewsletter
+      tags:
+        - newsletter
+      summary: Create newsletter
+      description: |
+        Create a channel owned by the selected account. The name cannot be blank.
+        If WhatsApp requires acceptance of the channel terms, accept them in the WhatsApp app first.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  example: 'Store Updates'
+                description:
+                  type: string
+                  example: 'News and offers from our store'
+      responses:
+        '200':
+          description: The new channel. Use results.id as newsletter_id for subsequent requests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NewsletterInfoResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+  /newsletter/mute:
+    post:
+      operationId: muteNewsletter
+      tags:
+        - newsletter
+      summary: Mute newsletter
+      description: Mute notifications from a followed or owned channel.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [newsletter_id]
+              properties:
+                newsletter_id:
+                  type: string
+                  example: '120363024512399999@newsletter'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBadRequest'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInternalServer'
+  /newsletter/unmute:
+    post:
+      operationId: unmuteNewsletter
+      tags:
+        - newsletter
+      summary: Unmute newsletter
+      description: Turn notifications from a followed or owned channel back on.
+      parameters:
+        - $ref: '#/components/parameters/DeviceIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [newsletter_id]
               properties:
                 newsletter_id:
                   type: string
@@ -6293,7 +6819,7 @@ components:
     BlastTimeout:
       description: The request deadline expired (GATEWAY_TIMEOUT). Retry an identical submission with the same key.
     VoiceCallStatus:
-      description: Voice call status for the selected device
+      description: Direct voice or video call status for the selected device
       content:
         application/json:
           schema:
@@ -6327,6 +6853,14 @@ components:
         minimum: 1
         maximum: 100
         default: 25
+    LabelIdPath:
+      name: label_id
+      in: path
+      required: true
+      description: Label ID from GET /labels.
+      schema:
+        type: string
+      example: '5'
     WholeListLimit:
       name: limit
       in: query
@@ -6937,9 +7471,7 @@ components:
             multiline fields are accepted. A `phone` header is required.
             Use international private numbers with 4 to 15 digits, a nonzero
             first digit and an optional leading plus. Duplicate digit strings
-            are invalid. With account validation enabled, if WhatsApp resolves
-            two inputs to the same phone number at send time, the later row
-            fails without another send to that number.
+            are invalid.
             Limits are 100,000 recipient rows, 256 columns, and 256 KiB per record.
         name:
           type: string
@@ -8411,6 +8943,10 @@ components:
       type: boolean
       default: false
       description: Request a one-use audio_token and attach the browser within 15 seconds. Mutually exclusive with test_tone.
+    BrowserCallVideo:
+      type: boolean
+      default: false
+      description: Request experimental browser video and a separate one-use video_token. Requires video_calls, browser_audio=true and test_tone=false. Must match the offer when answering.
     VoiceCallResponse:
       type: object
       properties:
@@ -8429,10 +8965,18 @@ components:
             peer_jid:
               type: string
               description: JID of the other participant
+            video:
+              type: boolean
+              default: false
+              description: Whether this call or incoming offer includes video
             audio_token:
               type: string
               readOnly: true
               description: Only returned on start or answer with browser_audio enabled. Never logged or returned by status.
+            video_token:
+              type: string
+              readOnly: true
+              description: Only returned on start or answer with video enabled. Send once as the first text message on /call/video.
             media_token:
               type: string
               readOnly: true
@@ -8455,11 +8999,15 @@ components:
             state:
               type: string
               enum: [idle, calling, ringing, connecting, active, ended]
-              description: Connecting means acceptance. Active means decoded audio has reached GOWA.
+              description: Connecting means acceptance. Active means GOWA has received decoded audio or an H.264 access unit.
             received_frames:
               type: integer
               minimum: 0
               description: Decoded audio frames delivered after acceptance
+            received_video_frames:
+              type: integer
+              minimum: 0
+              description: Received H.264 access units. This count does not confirm browser decoding or display.
             audio_detected:
               type: boolean
               description: A sample exceeded 1% of full scale. Background noise can also trigger this.
@@ -8586,6 +9134,12 @@ components:
           type: boolean
           example: false
           description: Whether the chat is archived
+        labels:
+          type: array
+          items:
+            type: string
+          example: ['5']
+          description: IDs of the chat's labels (see GET /labels). Omitted when the chat has none.
 
     ChatMessagesResponse:
       type: object
@@ -8850,6 +9404,114 @@ components:
             read:
               type: boolean
               example: false
+    LabelColor:
+      type: integer
+      minimum: 0
+      maximum: 19
+      default: 0
+      description: Index into WhatsApp's 20-color label palette.
+    Label:
+      type: object
+      required: [id, name, color, type]
+      properties:
+        id:
+          type: string
+          example: '5'
+        name:
+          type: string
+          example: VIP
+        color:
+          type: integer
+          example: 1
+          description: Palette index as WhatsApp sends it, not limited to the 0-19 range accepted on requests.
+        type:
+          type: string
+          example: CUSTOM
+          description: WhatsApp list type, such as NONE or CUSTOM for labels, PREDEFINED for Business templates, or UNREAD, GROUPS and FAVORITES for built-in chat lists.
+    LabelResponse:
+      type: object
+      properties:
+        code:
+          type: string
+          example: SUCCESS
+        message:
+          type: string
+          example: Label created
+        results:
+          $ref: '#/components/schemas/Label'
+    LabelListResponse:
+      type: object
+      properties:
+        code:
+          type: string
+          example: SUCCESS
+        message:
+          type: string
+          example: Success get labels
+        results:
+          type: object
+          required: [data, pagination]
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/Label'
+            pagination:
+              $ref: '#/components/schemas/OffsetPagination'
+    LabelChatResponse:
+      type: object
+      properties:
+        code:
+          type: string
+          example: SUCCESS
+        message:
+          type: string
+          example: Label added to chat
+        results:
+          type: object
+          properties:
+            chat_jid:
+              type: string
+              example: '6289685028129@s.whatsapp.net'
+            label_id:
+              type: string
+              example: '5'
+            labeled:
+              type: boolean
+              example: true
+    MuteChatResponse:
+      type: object
+      properties:
+        code:
+          type: string
+          example: SUCCESS
+        message:
+          type: string
+          example: Chat muted successfully
+        results:
+          type: object
+          properties:
+            status:
+              type: string
+              example: success
+            message:
+              type: string
+              example: Chat muted successfully
+            chat_jid:
+              type: string
+              example: '6289685028129@s.whatsapp.net'
+            muted:
+              type: boolean
+              example: true
+            duration_seconds:
+              type: integer
+              format: int64
+              example: 28800
+            muted_until:
+              type: string
+              format: date-time
+              example: '2026-01-02T11:04:05Z'
+              description: End of a timed mute. Omitted when the chat is muted always or unmuted.
     GroupInfoResponse:
       type: object
       properties:
