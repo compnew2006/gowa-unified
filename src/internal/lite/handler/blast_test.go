@@ -3,7 +3,10 @@ package handler_test
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -369,6 +372,38 @@ func TestBlastListAndPlanGateContract(t *testing.T) {
 		require.Equal(t, float64(2), results["limit"], path)
 		require.Equal(t, float64(0), results["offset"], path)
 	}
+
+	// UI side of the same contract: the vendored Lite UI (pin
+	// df6f0da) must read the lists exactly as the server sends
+	// them — results() unwraps {results:{data,total,...}}, then
+	// the Blast panels read page.data / page.total off the query
+	// (minified: .data?.data / .data?.total in the chunk that
+	// queries blast-opt-outs). If either side changes alone —
+	// server shape above, or UI reads here — this test fails.
+	files, err := filepath.Glob(filepath.Join("..", "ui", "dist", "assets", "*.js"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files, "vendored UI dist not found")
+	var blastPanel, blastCalls string
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		if strings.Contains(string(raw), "blast-opt-outs") {
+			blastPanel = string(raw)
+		}
+		if strings.Contains(string(raw), "/admin/blast/campaigns") &&
+			strings.Contains(string(raw), "/admin/blast/opt-outs") {
+			blastCalls = string(raw)
+		}
+	}
+	require.NotEmpty(t, blastCalls,
+		"vendored UI no longer calls the Blast list endpoints (/admin/blast/campaigns, /admin/blast/opt-outs)")
+	require.Contains(t, blastCalls, ".results",
+		"vendored UI no longer unwraps the {results:...} envelope for Blast lists")
+	require.NotEmpty(t, blastPanel, "vendored UI Blast panel chunk not found")
+	require.Contains(t, blastPanel, ".data?.data",
+		"vendored UI no longer reads results.data for Blast lists — server/UI list contract drift")
+	require.Contains(t, blastPanel, ".data?.total",
+		"vendored UI no longer reads results.total for Blast lists — server/UI list contract drift")
 
 	// Plans, gate locked: list level + POST/GET/PUT single plan.
 	st := openTestStore(t)
