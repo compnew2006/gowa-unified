@@ -1157,6 +1157,10 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 	// read-only here (engine tick/start drains it), so a
 	// demotion during the request refuses at the proof
 	// transaction with literally zero writes in the request.
+	// Round 7: that includes the REMOTE sender path — resolving
+	// a remote gateway decrypts its stored password read-only
+	// (no chmod/create of the local settings key file), proven
+	// by TestBlastRound7RemoteAuthorizationRefusalZeroWrite.
 	if err := checkBlastStopOutboxDrained(s.st); err != nil {
 		return nil, err
 	}

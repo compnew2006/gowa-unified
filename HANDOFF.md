@@ -1241,3 +1241,17 @@ inbound stop-word incl. from a real LID chat, daily-cap across
 midnight); needs-browser unchanged (preview/create UI walk in
 a live browser). Instinct re-review owed; Blast is NOT
 accepted and NOT activated.
+
+Round 7 part 1 (2026-12-19, Instinct on #267; PR #268 merged
+b396aa5a, head CI all green): (1) a STOP record that is
+well-formed JSON but whose identity key cannot be canonicalized
+(or contradicts its phone/LID fields) is corrupt and fail-closed
+on every read/check path (ErrBlastStopOutboxUnreadable, replay
+keeps it unresolved, store refuses to record one) — never read
+past while blocking no recipient. (4) Filesystem open/read
+failure of the STOP outbox DURING a gateway call (distinct from
+corrupt content) cancels to outcome_unknown with no resend; a
+request already handed to the gateway cannot be withdrawn or
+recalled (documented in blast.go/blast_engine.go). Blast still
+LOCKED behind LITE_BLAST_FEATURE_GATE; round 7 continues with
+blockers 2+3; Instinct re-review owed at round end.

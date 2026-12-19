@@ -426,13 +426,26 @@ func settingsEncryptionKey(keyPath string, secretsExist func() (bool, error)) ([
 	return generated, nil
 }
 
-// readSettingsKeyFile reads and validates an existing key file.
-// found=false means the path genuinely does not exist. A dangling
-// symlink (Lstat sees it, ReadFile gets ENOENT) and a corrupt file
-// are explicit errors naming the path. The file is tightened to
-// 0600 only when it is a regular file — a symlink's target is never
-// chmodded through the link.
+// readSettingsKeyFile reads and validates an existing key file,
+// tightening a regular file to 0600 (encrypt/generation paths;
+// store open also tightens at startup). See
+// readSettingsKeyFileMode for the read-only variant.
 func readSettingsKeyFile(keyPath string) (key []byte, found bool, err error) {
+	return readSettingsKeyFileMode(keyPath, true)
+}
+
+// readSettingsKeyFileMode reads and validates an existing key
+// file. found=false means the path genuinely does not exist. A
+// dangling symlink (Lstat sees it, ReadFile gets ENOENT) and a
+// corrupt file are explicit errors naming the path. With
+// tighten=true the file is chmodded to 0600 only when it is a
+// regular file — a symlink's target is never chmodded through
+// the link. With tighten=false the read is strictly read-only:
+// no chmod, no write of any kind (round 7 — resolving a remote
+// gateway for a Blast preview/create must not mutate the local
+// key file, so an authorization refusal later in that request
+// is zero-write for the WHOLE request, key file included).
+func readSettingsKeyFileMode(keyPath string, tighten bool) (key []byte, found bool, err error) {
 	raw, err := os.ReadFile(keyPath)
 	if errors.Is(err, os.ErrNotExist) {
 		// Distinguish a dangling symlink from a key published
@@ -464,12 +477,43 @@ func readSettingsKeyFile(keyPath string) (key []byte, found bool, err error) {
 			"restore the original key file from backup — it will not be overwritten, "+
 			"and stored gateway secrets cannot be decrypted without it", keyPath)
 	}
-	if info, lerr := os.Lstat(keyPath); lerr == nil && info.Mode().IsRegular() {
-		if err := os.Chmod(keyPath, 0o600); err != nil {
-			return nil, false, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
+	if tighten {
+		if info, lerr := os.Lstat(keyPath); lerr == nil && info.Mode().IsRegular() {
+			if err := os.Chmod(keyPath, 0o600); err != nil {
+				return nil, false, fmt.Errorf("lite service: chmod settings key file %s: %w", keyPath, err)
+			}
 		}
 	}
 	return buf, true, nil
+}
+
+// settingsDecryptionKey resolves the AES key for decrypting
+// stored secrets READ-ONLY (round 7): env secret, else the
+// existing <dbPath>.key file read without chmod and never
+// generated. A missing key file is the same loud L-04 error as
+// before (the enc:v1: value proves secrets exist) and writes
+// nothing — so remote-gateway resolution inside a Blast
+// preview/create/replay request performs zero local writes,
+// including key-file permissions.
+func settingsDecryptionKey(keyPath string) ([]byte, error) {
+	if envSecret := strings.TrimSpace(os.Getenv("GOWA_SETTINGS_SECRET")); envSecret != "" {
+		sum := sha256.Sum256([]byte(envSecret))
+		return sum[:], nil
+	}
+	if keyPath == "" {
+		return nil, errors.New("lite service: no settings key path configured; stored gateway secrets cannot be decrypted")
+	}
+	key, found, err := readSettingsKeyFileMode(keyPath, false)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("lite service: settings key file %s is missing but the database holds "+
+			"encrypted gateway secrets (enc:v1:); restore the .key file that belongs to this "+
+			"database (backups carry it as <backup>.bak.db.key) or set GOWA_SETTINGS_SECRET to "+
+			"the original secret — refusing to generate a new key that could not decrypt them", keyPath)
+	}
+	return key, nil
 }
 
 func encryptSecret(plain, keyPath string, secretsExist func() (bool, error)) (string, error) {
@@ -529,7 +573,9 @@ func decryptSecret(stored, keyPath string) (string, error) {
 	}
 	// The stored enc:v1: value itself proves encrypted secrets exist:
 	// a missing key file must error, never regenerate (L-04).
-	key, err := settingsEncryptionKey(keyPath, func() (bool, error) { return true, nil })
+	// Read-only resolution (round 7): decrypting never chmods or
+	// creates the local key file.
+	key, err := settingsDecryptionKey(keyPath)
 	if err != nil {
 		return "", err
 	}
