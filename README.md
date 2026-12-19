@@ -121,6 +121,12 @@ restriction, if any, covers that account).
   with ownership tracked per team.
 - 👥 **Groups, handled** — group management with a per-group unread badge,
   kept out of your customer queue.
+- 📣 **Restricted broadcast (Blast)** — plan-gated and off by default,
+  with hard daily caps, paced sending, documented opt-in per recipient
+  and opt-out/stop-word enforcement. It is a controlled tool for
+  messaging people who agreed to hear from you — not a bulk-spam
+  sender, and not a claim of WhatsApp policy compliance: bulk
+  messaging over a linked-device connection always carries ban risk.
 
 ### See what's happening — and prove it
 
@@ -482,7 +488,7 @@ in `src/.env` first — the example values in `.env.example` are public.
   reject it by design.
 - The Lite UI is vendored into `src/internal/lite/ui/dist/` with
   `go:embed`, built from the Gowa-Lite commit pinned in
-  `scripts/rebuild-lite-ui.sh` (currently `f02ef74`). Edit the Gowa-Lite
+  `scripts/rebuild-lite-ui.sh` (currently `7497574`). Edit the Gowa-Lite
   source and re-vendor with the script; never patch the built assets.
 - `AppVersion` is `v0.0.2`.
 

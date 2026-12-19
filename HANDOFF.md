@@ -1078,3 +1078,61 @@ Chatwoot UI, channel management, labels sync and mute sync stay
 owner decisions; poll dashboard + send-link composer remain the
 known Lite UI gaps from §50. No deploy/release/real numbers;
 not production-ready — live trial still deferred.
+
+## 53. Restricted Blast — Lite-only, owner-gated (2026-12-19)
+
+Owner decision trail (EET): 03:49 owner picked restricted exposure
+(paid plan, caps, opt-in/opt-out); 03:50 implementation PAUSED at
+his word («استني اشرحلي هو ايه الاول») before any code/PR — full
+explanation with gain/loss sent; 04:13 owner confirmed
+«{Wasla — Blast} كمّل التنفيذ المقيد». This section records the
+result; nothing here was built on the 03:49 pick alone.
+
+Design: Blast is implemented inside Lite only (engine, routes,
+UI), never by exposing the upstream GOWA `/send/blasts` surface.
+Upstream blast is device-scoped with no tenant isolation, no plan
+gate, no opt-in/opt-out enforcement and no per-tenant caps —
+exposing it would hand every tenant an uncapped bulk sender on a
+shared binary. The Lite engine keeps tenancy, plan limits, RBAC
+and audit in the same store and gate table as the rest of `/api`.
+
+Restrictions (code-verified, `src/internal/lite/service/blast.go`):
+- Plan-gated and OFF by default: a plan must explicitly enable
+  Blast; a cap of zero means forbidden, not unlimited.
+- Hard caps no plan can exceed: 500 sends/device/day, 2000
+  sends/tenant/day, 500 recipients/campaign (CSV input ≤5000 rows,
+  excess recipients are skipped with a recorded reason).
+- Pacing: interval 30–3600s between send attempts, default 60s,
+  plus 0–15s jitter; skips do not consume pacing.
+- Opt-in required with documented evidence (source + date) per
+  recipient; no evidence, no send. Opt-out list enforced before
+  every send, and inbound stop-words record an opt-out.
+- RBAC: `blast:read` / `blast:write` / `blast:manage` gate every
+  `/api/blast/*` route (gate table); granted to system admins
+  only by default, never to tenant roles implicitly.
+- Audit: campaign create/pause/resume/cancel and opt-in/opt-out
+  changes are audit-logged with actor and tenant.
+- Send path: the engine sends via `SendService.SendBlastText`,
+  the one path allowed to start a brand-new chat on an embedded
+  device (after plan/cap/opt-in/opt-out/blocked gates, stable
+  per-recipient idempotency key). R15 stays in force for every
+  other send path — inbox sends still require an existing chat.
+
+PRs: wasla #257 (backend: migration 021, engine, routes, gate
+sweep; merge c70eb671), Gowa-Lite #53 (Blast UI; merge
+749757468cb44e4e28048353437ef7c68d06d290), and this pin PR
+re-vendoring the UI at 7497574 (`scripts/check-lite-pin.sh` +
+`rebuild-lite-ui.sh --check` green; UI calls `/blast/status`,
+`/blast/preview`, `/blast/campaigns[/:id[/pause|resume|cancel]]`,
+`/blast/opt-outs[/:phone]` — all present in the #257 backend,
+which also serves `/blast/opt-ins`).
+
+Limits: no deploy, no release, no real numbers used. Blast is
+NOT production-ready and carries no WhatsApp-policy-compliance
+claim — bulk messaging over the unofficial linked-device
+connection remains ban-risk territory; the restrictions reduce
+abuse and accidents, they do not make it compliant.
+needs-live-test before any real use: a real send on an embedded
+device and on a remote gateway, a real inbound stop-word
+(including from a LID-addressed chat), and daily-cap behaviour
+across midnight.
