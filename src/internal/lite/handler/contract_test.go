@@ -36,7 +36,6 @@ var contractAllowlist = map[string]string{
 	"/account":                 "page route",
 	"/accounts":                "page route",
 	"/admin":                   "page route",
-	"/blast":                   "page route (Blast UI, Lite@df6f0da; API is /blast/*)",
 	"/chats":                   "page route",
 	"/dashboard":               "page route",
 	"/groups":                  "page route",
