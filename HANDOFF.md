@@ -1345,3 +1345,24 @@ fail-closed — proven by mid-decision hook test + race run).
 Blast still LOCKED behind LITE_BLAST_FEATURE_GATE;
 needs-browser (preview/create UI walk) + needs-live-test
 (real send/STOP/LID) owed; no activation claim.
+
+Round 11 (2026-12-19, Instinct on #273): (1) addressing-pair
+removal/replacement on update of an existing cached_messages
+row registers under the snapshot guard — the upsert funnel
+compares the stored canonical pair with the merged pair inside
+the transaction and registers before the UPDATE, with the
+generation bump after commit (incoming-row-only registration
+missed removals whose incoming row carries no pair).
+(2) The engine's initial decision is snapshot-guarded like the
+pre-send recheck: the file-STOP read binds to one snapshot
+generation passed to DecideBlastSend, which rolls back with
+ErrBlastSnapshotChanged and applies no skip/pause/send
+disposition if suppression/identity state moved; the engine
+retries bounded and unclaims fail-closed on exhaustion.
+Proven by generation tests (removal/replacement bump,
+unchanged addressing does not) and a mid-decision pair-removal
+engine test (stale skip rolled back, retry pauses
+unresolved-LID, recipient pending, zero sends, fake sender).
+Blast still LOCKED behind LITE_BLAST_FEATURE_GATE;
+needs-browser (preview/create UI walk) + needs-live-test
+(real send/STOP/LID) owed; no activation claim.

@@ -38,6 +38,16 @@ var (
 	// write refuses, nothing written) or waits for this write to
 	// commit (the write legitimately preceded the revocation).
 	ErrBlastActorNotSuperAdmin = errors.New("lite store: blast actor is not an active platform super-admin")
+	// ErrBlastSnapshotChanged marks a send decision whose
+	// suppression snapshot generation moved (or a registered
+	// suppression/identity write is in flight) between the
+	// caller's file-STOP read and the decision transaction
+	// (round 11): the transaction rolls back with NOTHING
+	// applied — no skip, no pause, no send intent — and the
+	// caller re-reads the file state and retries, so the
+	// initial skip/stop dispositions are decided on the same
+	// consistent snapshot as the final recheck.
+	ErrBlastSnapshotChanged = errors.New("lite store: blast suppression snapshot changed during decision")
 )
 
 // requireBlastSuperAdminTx is the in-transaction authority check
@@ -1481,6 +1491,13 @@ type BlastSendDecisionParams struct {
 	// campaign (blast_gate_locked) even if the stored plan is
 	// enabled — the lock outranks plan data.
 	GateOpen bool
+	// ExpectedSnapshotGeneration, when set, binds this decision
+	// to the suppression snapshot generation the caller read
+	// FileStopAt/FileUnresolvedLID under (round 11). If the
+	// generation moved or a registered write is in flight when
+	// the decision transaction starts, it rolls back with
+	// ErrBlastSnapshotChanged and applies no disposition.
+	ExpectedSnapshotGeneration *uint64
 }
 
 // DecideBlastSend is the single atomic gate between claim and the
@@ -1505,6 +1522,19 @@ func (s *Store) DecideBlastSend(ctx context.Context, p BlastSendDecisionParams) 
 	now := p.Now
 	decision := &BlastSendDecision{}
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// Round 11 snapshot binding: the file-STOP half of this
+		// decision was read under ExpectedSnapshotGeneration;
+		// if suppression/identity state moved since (including
+		// an addressing-pair removal/replacement in the identity
+		// cache), refuse and roll back before any disposition —
+		// the initial skip/pause is snapshot-guarded exactly
+		// like the pre-send recheck.
+		if p.ExpectedSnapshotGeneration != nil {
+			gen, inFlight := BlastSuppressionSnapshotState()
+			if gen != *p.ExpectedSnapshotGeneration || inFlight > 0 {
+				return ErrBlastSnapshotChanged
+			}
+		}
 		// First write takes the SQLite write lock, serializing
 		// concurrent decisions before any of them reads state.
 		if _, err := tx.ExecContext(ctx, `

@@ -67,15 +67,17 @@ type UpsertCachedOptions struct {
 // revoked ("disappeared content"). Returns the stored rows in input
 // order, with their seqs.
 func (s *Store) UpsertCachedMessages(ctx context.Context, tenantID string, msgs []CachedMessage, opts UpsertCachedOptions) ([]CachedMessage, error) {
-	// Round 10: a row carrying a phone<->LID addressing pair is
-	// identity-link cache — register under the suppression
-	// snapshot guard so decisions never read across its change.
-	defer beginBlastSuppressionWriteForCached(msgs...)()
+	// Round 10/11: a row carrying a phone<->LID addressing pair
+	// is identity-link cache — the upsert funnel registers under
+	// the suppression snapshot guard on any addressing change
+	// (create/remove/replace); finish runs after commit.
+	reg := &blastSuppressionWriteReg{}
+	defer reg.finish()
 	now := time.Now().UTC()
 	stored := make([]CachedMessage, 0, len(msgs))
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		for _, msg := range msgs {
-			row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, opts, now)
+			row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, opts, now, reg)
 			if err != nil {
 				return err
 			}
@@ -89,7 +91,7 @@ func (s *Store) UpsertCachedMessages(ctx context.Context, tenantID string, msgs 
 	return stored, nil
 }
 
-func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID string, msg CachedMessage, opts UpsertCachedOptions, now time.Time) (CachedMessage, error) {
+func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID string, msg CachedMessage, opts UpsertCachedOptions, now time.Time, reg *blastSuppressionWriteReg) (CachedMessage, error) {
 	existing, err := s.getCachedMessageTx(ctx, tx, tenantID, msg.ConnectionID, msg.DeviceID, msg.ChatJID, msg.ID)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return CachedMessage{}, err
@@ -144,6 +146,13 @@ func (s *Store) upsertCachedMessageTx(ctx context.Context, tx *sql.Tx, tenantID 
 			merged.IsUnreadCandidate = true
 		}
 		merged.UpdatedAt = unix(now)
+		// Round 11: an update that removes or replaces the
+		// stored addressing pair is an identity-link change
+		// even when the incoming row carries no pair itself —
+		// register before the UPDATE, finish after commit.
+		if reg != nil && cachedPairKeys(existing.ChatJID, existing.SenderJID) != cachedPairKeys(merged.ChatJID, merged.SenderJID) {
+			reg.ensure()
+		}
 		if _, err := tx.ExecContext(ctx, `
 UPDATE cached_messages SET
   sender_jid = ?, sender_display_name = ?, content = ?, timestamp = ?, timestamp_ms = ?,
@@ -164,6 +173,9 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ? AND
 		return merged, nil
 	}
 
+	if reg != nil && cachedIdentityPair(msg.ChatJID, msg.SenderJID) {
+		reg.ensure()
+	}
 	// New row: the next global seq.
 	var maxSeq sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM cached_messages`).Scan(&maxSeq); err != nil {
@@ -755,10 +767,11 @@ ORDER BY timestamp_ms DESC, seq DESC LIMIT 1`,
 // rolls the whole transaction back — losing the cached message while
 // the send itself already succeeded (S4 cache blocker).
 func (s *Store) RecordSentMessage(ctx context.Context, tenantID string, userID int64, msg CachedMessage) (int64, error) {
-	defer beginBlastSuppressionWriteForCached(msg)() // round 10 identity-pair cache
+	reg := &blastSuppressionWriteReg{} // round 10/11 identity-pair cache
+	defer reg.finish()
 	var seq int64
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, UpsertCachedOptions{}, time.Now().UTC())
+		row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, UpsertCachedOptions{}, time.Now().UTC(), reg)
 		if err != nil {
 			return err
 		}
