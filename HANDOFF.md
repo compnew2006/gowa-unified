@@ -974,3 +974,86 @@ path never touches the chat usecase) — no GOWA-owned wiring
 change. Single-end enforce/check behavior unchanged. Tests:
 forward rejected either direction leaves the other end closed;
 direct pair-enforce proof; replay/conflict state unchanged.
+
+## 52. Upstream merge v10.6.0–v10.6.1 + labels/mute + Lite feature analysis (2026-12-19, owner order)
+
+Owner order 2026-12-19 02:17 EET: check gowa-ui updates from
+v1.16 to latest and what they give us, and merge upstream
+multidevice updates. This section is the multidevice half;
+gowa-ui analysis is reported to the owner separately (analysis
+only, D30: no gowa-ui code, Lite UI stays the source of truth).
+
+15 upstream commits `23b6267`→`7116605a`: deps/whatsmeow
+(`fc280ca1`, `b395afa7`), SECURITY.md (`d0f568f1`), v10.6.0
+video calls + channel management (`140dd2da`), registered-number
+spelling on send (`9b5a15e6`), channel-post edit media/stanza
+(`8514761c`), v10.6.1 (`17a99e8e`), sponsors docs (`8d18af01`),
+CI token hardening (`e253f46b`), raw whatsmeow webhook opt-in
+(`4745abea`), LID chat presence (`7c98ca9c`, `d730b6ef`),
+Chatwoot inbox advertise (`4515e484`), mute/unmute REST+MCP
+(`23ea579d`), labels/chat labels (`7116605a`).
+
+Merge conflicts (3): `src/config/settings.go` (AppVersion stays
+Wasla `v0.0.2`, comment now engine v10.6.1+labels/mute),
+`src/go.mod` (upstream whatsmeow/crypto taken; `go mod tidy`
+keeps x/crypto direct for Lite bcrypt), `README.md` (Wasla
+product README kept; v10.6 notes added under Upstream GOWA v10
+notes; upstream sponsor block not adopted into the product
+README). `src/cmd/rest.go` auto-merged: `RegisterCallVideo`
+landed inside `registerDeviceScopedRoutes`, which only mounts
+under `gowaSurface` — F-1 intact, verified in code. Lite tree:
+0 files changed by the merge itself. Licence split
+(NOTICE/README/LICENSE-GOWA-LITE) and empty AppBasePath (L-21)
+verified unchanged.
+
+Per-capability classification (code-verified vs Lite):
+- **Automatic with merge:** deps/whatsmeow; registered-spelling
+  send (Lite embedded sends run the same usecase; unregistered
+  number now rejected `400 INVALID_JID` before send — error
+  surfacing to tenants needs live check); channel-post edit fix
+  (operator/remote benefit; Lite edit is inbox-only); LID chat
+  presence (Lite has no typing presence — operator only until
+  typing exists); CI token hardening; SECURITY.md (points at
+  upstream repo — reports go to them, not us; small docs call).
+- **Breaking:** `--account-validation` removed — server rejects
+  the flag, `WHATSAPP_ACCOUNT_VALIDATION` ignored. Lite never set
+  either; any operator deployment passing the flag fails to boot
+  after upgrade until removed.
+- **Operator/document-only:** video calls (VoIP off by default,
+  signed worker, gowa-ui v1.19+; Lite has no call UI — owner
+  product decision, not built); Chatwoot advertise (F-1 surface);
+  sponsors docs.
+- **Dangerous/documented, not enabled:** raw webhook
+  (`WHATSAPP_WEBHOOK_INCLUDE_RAW`, default off) puts media keys,
+  URLs and `messageSecret` into every message webhook for all
+  devices/tenants with no per-tenant isolation. Never enable on
+  a Wasla deployment. Defensive Lite adaptation queued: strip
+  `payload.raw` in the Lite webhook receiver + test.
+- **Already have local equivalents — sync is an owner decision:**
+  mute (Lite mute is per-user dashboard preference; upstream
+  mute writes WhatsApp app-state for the whole account — one
+  agent would silence the phone for everyone; recommendation:
+  keep local, no sync) and labels (Lite chat-lists are
+  per-user/per-tenant; WhatsApp labels are per-account shared by
+  every agent on the device, breaking current user isolation
+  assumptions; recommendation: keep lists, defer labels).
+- **Clear Lite adaptations (separate PRs):** (1) `/labels` added
+  to SPA `reservedPrefixes` — new upstream first segment was
+  swallowed by the Lite index handler (GET /labels returned HTML
+  even in operator mode); (2) `DELETE /api/devices/:id/user/avatar`
+  (upstream `DELETE /user/avatar`; Lite had set/get only;
+  accounts:write, grant parity, tenant 404, idempotent);
+  (3) raw-webhook strip above.
+- **Owner decisions pending:** channel create/mute/unmute in Lite
+  (upstream added them; Lite lists channels read-only and the UI
+  already calls follow/unfollow/info/messages routes that 404 —
+  completing the tab is S–M but a product surface outside the
+  inbox; channel create is not idempotent upstream); mute sync;
+  labels UI; video calls UI. None built without his word.
+- Chatstorage migrations 65/66 (labels tables) run automatically
+  on upgrade — back up `storages/` before upgrading as usual; no
+  rollback for the new tables (harmless if left).
+
+No deploy/release/rename/real numbers. Live pairing, video,
+labels/mute app-state sync, registered-spelling error surfacing
+and channel effects remain needs-live-test (trial deferred).

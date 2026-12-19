@@ -716,6 +716,36 @@ where noted:
     verified content.
     Photos sent as documents now recover in one download, and
     document filenames from URLs keep spaces and accents.
+- Upstream v10.6.0–v10.6.1 plus labels/mute (merged 2026-12-19,
+  upstream `7116605a`):
+  - **Breaking:** `--account-validation` is removed (the server
+    rejects the flag) and `WHATSAPP_ACCOUNT_VALIDATION` is ignored —
+    delete both from existing setups. A send now looks a number up
+    only when no WhatsApp account is recorded for it, sends to the
+    spelling WhatsApp registered (e.g. Brazil's ninth digit,
+    Mexico's 521/52), and rejects an unregistered number with
+    `400 INVALID_JID`. Lite never set the removed flag/variable.
+  - Experimental 1:1 **video calls** (`WHATSAPP_VOIP_ENABLED`, off by
+    default, signed worker + gowa-ui v1.19.0+ for the operator
+    dashboard) and **channel management** arrive on the GOWA surface
+    only — still off by default with Lite (`LITE_GOWA_SURFACE`).
+    No Lite call/channel UI is added; that is an owner product
+    decision, not part of this merge.
+  - **Labels / chat labels** and **chat mute/unmute** are new GOWA
+    REST/MCP controls on the operator surface. Lite already has its
+    own per-tenant tags and local mute; syncing them with WhatsApp
+    labels/mute is a separate Lite adaptation decision (see
+    HANDOFF §52), not silently enabled by this merge.
+  - **Raw webhook payload** (`WHATSAPP_WEBHOOK_INCLUDE_RAW`, default
+    off) adds whatsmeow message info/protojson — including media
+    keys and message secrets — to message webhook events for **all**
+    devices. Leave it off on any gateway connected to Lite: Lite
+    tenants never receive raw payloads, and enabling it would hand
+    secrets to every configured webhook receiver.
+  - LID-based chat presence, Chatwoot inbox auto-create advertising
+    in `/app/info`, channel-post edit media/stanza fixes, and CI
+    token hardening arrive with the engine; Chatwoot stays
+    operator-only under `LITE_GOWA_SURFACE=operator`.
 
 ## Data and backups
 

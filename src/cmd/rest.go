@@ -437,6 +437,7 @@ func registerDeviceScopedRoutes(r fiber.Router, svc services) {
 	rest.InitRestCall(r, svc.Call)
 	if config.WhatsappVoIPEnabled {
 		websocket.RegisterCallAudio(r, svc.Call)
+		websocket.RegisterCallVideo(r, svc.Call)
 	}
 	rest.InitRestChat(r, svc.Chat)
 	rest.InitRestSend(r, svc.Send)
