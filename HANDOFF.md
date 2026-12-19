@@ -1139,3 +1139,23 @@ across midnight.
 
 Pin update (2026-12-19): Lite re-vendored at df6f0da (Gowa-Lite PR #54 — platform-admin-only Blast section, preview hash binding, list pagination, fail-closed gate_locked), matching the #260 server list contract {results:{data,total,limit,offset}}; a contract test binds the three list responses to the vendored UI's results.data/total reads so either side changing alone fails.
 Blast remains gate-locked (feature gate closed, no activation) and awaits Instinct re-review after the round-2 fixes.
+
+Instinct fix rounds (2026-12-19, all merged; Blast NOT accepted yet):
+#259 feature gate (LITE_BLAST_FEATURE_GATE, fail-closed) + atomic
+fenced engine lease + STOP handling; #260 list contract
+{results:{data,total,limit,offset}} + gate_locked on admin plans;
+#261 pin df6f0da (Gowa-Lite #54) accepted as closing the UI/server
+compatibility blocker only; #262 super-admin only (tenant surface
+refuses, pre-send recheck, STOP tombstone/LID pause); #263 server
+preview proof (preview_token + draft_hash bind tenant, sender
+device pair {connection_id, device_id}, template, CSV, interval,
+schedule; stale proof refuses 409 PREVIEW_STALE) + durable STOP
+outbox. Pin update round 3 (2026-12-19): Lite re-vendored at
+7873354 (Gowa-Lite PR #55 — preview token + sender pair in the UI),
+matching the #263 server; the contract test now binds both sides of
+the preview proof (vendored dist calls /admin/blast/preview and
+sends preview_token + connection_id; server preview returns
+preview_token/draft_hash for the pair) on top of the list contract.
+Blast remains LOCKED behind LITE_BLAST_FEATURE_GATE pending Instinct
+re-review of the round-3 fixes — no activation before Instinct
+accepts, no deploy/release, needs-live-test items above still owed.
