@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -84,6 +85,28 @@ import (
 // unresolved + error, pausing send decisions like an unapplied
 // record.
 //
+// CONSISTENT SNAPSHOT (round 7, Instinct on #267): the round-6
+// file -> DB -> file sandwich alone is NOT one snapshot — a STOP
+// appended to the file, replayed into the DB, and removed from
+// the file entirely between the DB read and the second file read
+// falls between the reads. Every suppression decision therefore
+// also runs under a generation guard: each STOP-writing path
+// (inbound record incl. link learning, file append, replay
+// transfer, finalize, manual opt-out add/remove) registers
+// in-flight before it writes and bumps the generation when it
+// finishes. A decision reads (generation, in-flight) before and
+// after its combined file+DB reads and retries while either
+// moved or a write is in flight; bounded retries exhausted =
+// explicit fail-closed refusal, never a decision on a torn
+// snapshot. A STOP whose write completed before the decision
+// starts is in the DB or the file the decision reads; one that
+// starts or finishes during the decision forces a retry that
+// sees it. The sandwich stays as defense in depth inside the
+// snapshot. Identity is bound BEFORE event comparison (link
+// learned first, identity keys passed to the store), and
+// same-event matching is scoped to the explicit (connection,
+// device) pair — events from different devices never merge.
+//
 // CONSISTENT READ (round 6): a STOP moving file -> DB (replay
 // commits the DB record, then removes the file entry) must never
 // fall between a DB read and a file read. Every combined
@@ -104,6 +127,17 @@ import (
 // ErrBlastStopOutboxUnreadable and replay keeps it unresolved
 // for an operator — it is never silently read past while
 // blocking no recipient.
+//
+// UNTERMINATED INVALID RECORD (round 8, Instinct on #268): a
+// complete-JSON record with invalid meaning and NO trailing
+// newline is NOT quarantined to .corrupt — quarantine preserves
+// the bytes but would lift the fail-closed block. Only a
+// crash-truncated tail (not valid JSON) is quarantined; a
+// complete-but-invalid record stays in the outbox, corrupt and
+// decision-refusing, until an operator resolves it. Likewise a
+// phone+LID pair without link_evidence is corrupt: individually
+// valid identifiers do not prove one person, and replay never
+// links identity on assertion alone.
 //
 // IDENTITY (round 5): every file-STOP check resolves the recipient
 // through the same canonical identity expansion as the DB checks
@@ -127,20 +161,79 @@ func blastStopOutboxUnreadableErr(err error) error {
 
 // blastStopOutboxEntry is one durable STOP record.
 type blastStopOutboxEntry struct {
-	TenantID      string `json:"tenant_id"`
-	Key           string `json:"key"`
-	Keyword       string `json:"keyword"`
-	Fingerprint   string `json:"fingerprint"`
-	DeviceID      string `json:"device_id"`
-	ConnectionID  string `json:"connection_id"`
-	Phone         string `json:"phone,omitempty"`
-	LID           string `json:"lid,omitempty"`
-	StoppedAtUnix int64  `json:"stopped_at_unix"`
+	TenantID     string `json:"tenant_id"`
+	Key          string `json:"key"`
+	Keyword      string `json:"keyword"`
+	Fingerprint  string `json:"fingerprint"`
+	DeviceID     string `json:"device_id"`
+	ConnectionID string `json:"connection_id"`
+	Phone        string `json:"phone,omitempty"`
+	LID          string `json:"lid,omitempty"`
+	// LinkEvidence: Phone+LID were learned as a pair from
+	// addressing/resolver/existing-link evidence (round 8). A
+	// record asserting both without it is corrupt — two
+	// individually valid identifiers are not proof of one
+	// person, and replay must never link on assertion alone.
+	LinkEvidence  bool  `json:"link_evidence,omitempty"`
+	StoppedAtUnix int64 `json:"stopped_at_unix"`
 }
 
 // blastStopOutboxMu serializes appends/replays in-process (the
 // single Lite process owns the storage directory).
 var blastStopOutboxMu sync.Mutex
+
+// blastStopGeneration / blastStopWritesInFlight implement the
+// round-7 consistent-snapshot guard (see header). Process-wide:
+// the single Lite process owns STOP recording and decisions.
+var (
+	blastStopGeneration     atomic.Uint64
+	blastStopWritesInFlight atomic.Int64
+)
+
+// beginBlastStopWrite registers a STOP-writing path; the
+// returned done func bumps the generation and unregisters.
+// Every path that creates/moves/lifts suppression state or
+// learns an identity link must hold this for its whole write.
+func beginBlastStopWrite() func() {
+	blastStopWritesInFlight.Add(1)
+	return func() {
+		blastStopGeneration.Add(1)
+		blastStopWritesInFlight.Add(-1)
+	}
+}
+
+// blastStopSnapshotState is one guard reading.
+func blastStopSnapshotState() (uint64, int64) {
+	return blastStopGeneration.Load(), blastStopWritesInFlight.Load()
+}
+
+// withBlastStopSnapshot runs fn (a combined file+DB suppression
+// decision read) until it completes on a stable snapshot: no
+// STOP write in flight at either end and no generation change
+// across the read. Retries are bounded; exhaustion is an
+// explicit fail-closed error (ErrBlastStopOutboxUnresolved),
+// never a torn-snapshot decision. fn must not itself perform a
+// registered STOP write (decisions only read).
+func withBlastStopSnapshot[T any](fn func() (T, error)) (T, error) {
+	var zero T
+	for attempt := 0; attempt < 50; attempt++ {
+		gen, inFlight := blastStopSnapshotState()
+		if inFlight > 0 {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		out, err := fn()
+		if err != nil {
+			return zero, err
+		}
+		gen2, inFlight2 := blastStopSnapshotState()
+		if gen2 == gen && inFlight2 == 0 {
+			return out, nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return zero, ErrBlastStopOutboxUnresolved
+}
 
 // blastStopOutboxPath is the outbox file next to the Lite DB, or
 // "" for an in-memory DB (no durable storage exists to outbox to;
@@ -160,6 +253,7 @@ func blastStopOutboxPath(st *store.Store) string {
 // appendBlastStopOutbox appends one entry and fsyncs file + dir
 // before returning: once this succeeds the STOP survives a crash.
 func appendBlastStopOutbox(st *store.Store, entry blastStopOutboxEntry) error {
+	defer beginBlastStopWrite()()
 	path := blastStopOutboxPath(st)
 	if path == "" {
 		return os.ErrInvalid
@@ -186,7 +280,13 @@ func appendBlastStopOutbox(st *store.Store, entry blastStopOutboxEntry) error {
 		tailStart := strings.LastIndexByte(string(existing), '\n') + 1
 		tail := strings.TrimSpace(string(existing[tailStart:]))
 		if tail != "" {
-			if _, ok := parseBlastStopOutboxLine(tail); !ok {
+			// Round 8: only a crash-truncated tail (not valid
+			// JSON at all) is quarantined. A complete-JSON record
+			// whose meaning is invalid (non-canonical identity,
+			// unevidenced pair) stays in the outbox so the
+			// fail-closed block remains in force — quarantining
+			// it would preserve the record but lift the block.
+			if _, ok := parseBlastStopOutboxLine(tail); !ok && !json.Valid([]byte(tail)) {
 				// Round 6: any quarantine failure (including
 				// the sidecar directory fsync) aborts the
 				// append — ingestion retries instead of
@@ -315,6 +415,9 @@ func parseBlastStopOutboxLine(text string) (blastStopOutboxEntry, bool) {
 		if !strings.HasPrefix(key, "lid:") && key != phone {
 			return blastStopOutboxEntry{}, false
 		}
+	}
+	if entry.Phone != "" && entry.LID != "" && !entry.LinkEvidence {
+		return blastStopOutboxEntry{}, false
 	}
 	if entry.LID != "" {
 		lidKey, ok := store.CanonicalBlastIdentity("lid:" + entry.LID)
@@ -477,9 +580,13 @@ func (e blastStopOutboxEntry) entryKeys() []string {
 		}
 	}
 	add(e.Key)
-	add(e.Phone)
-	if e.LID != "" {
-		add("lid:" + e.LID)
+	if e.LinkEvidence || e.LID == "" {
+		add(e.Phone)
+	}
+	if e.LinkEvidence || e.Phone == "" {
+		if e.LID != "" {
+			add("lid:" + e.LID)
+		}
 	}
 	return keys
 }
@@ -648,6 +755,12 @@ func blastFileOptedOut(ctx context.Context, st *store.Store, tenantID, phone, ji
 var blastConsistentReadHook func()
 
 func blastOptedOutConsistent(ctx context.Context, st *store.Store, tenantID, phone, jid string) (bool, error) {
+	return withBlastStopSnapshot(func() (bool, error) {
+		return blastOptedOutSandwich(ctx, st, tenantID, phone, jid)
+	})
+}
+
+func blastOptedOutSandwich(ctx context.Context, st *store.Store, tenantID, phone, jid string) (bool, error) {
 	if optedOut, err := blastFileOptedOut(ctx, st, tenantID, phone, jid); err != nil || optedOut {
 		return optedOut, err
 	}
@@ -666,6 +779,13 @@ func blastOptedOutConsistent(ctx context.Context, st *store.Store, tenantID, pho
 // moving file -> DB mid-check cannot slip between the reads.
 // Any error propagates; the watcher cancels the send context.
 func blastWatcherSuppressedConsistent(ctx context.Context, st *store.Store,
+	tenantID, phone, jid, connectionID, deviceID string) (bool, error) {
+	return withBlastStopSnapshot(func() (bool, error) {
+		return blastWatcherSuppressedSandwich(ctx, st, tenantID, phone, jid, connectionID, deviceID)
+	})
+}
+
+func blastWatcherSuppressedSandwich(ctx context.Context, st *store.Store,
 	tenantID, phone, jid, connectionID, deviceID string) (bool, error) {
 	fileSide := func() (bool, error) {
 		if optedOut, err := blastFileOptedOut(ctx, st, tenantID, phone, jid); err != nil || optedOut {
@@ -712,6 +832,7 @@ func replayBlastStopOutboxFile(ctx context.Context, st *store.Store) int {
 // errors with unresolved >= 1: the file state is not what the
 // DB state claims, so decisions pause until a replay drains it.
 func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int, int, error) {
+	defer beginBlastStopWrite()()
 	path := blastStopOutboxPath(st)
 	if path == "" {
 		return 0, 0, nil
@@ -742,7 +863,7 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 	for i, line := range lines {
 		entry, ok := parseBlastStopOutboxLine(line.text)
 		if !ok {
-			if i == len(lines)-1 && !line.terminated {
+			if i == len(lines)-1 && !line.terminated && !json.Valid([]byte(line.text)) {
 				// Crash mid-append: quarantine the partial
 				// tail (audit sidecar), keep applying the
 				// valid entries around it.
@@ -769,7 +890,7 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 		// identity through the link, so a second copy recorded
 		// under the other key form is lowered to this entry's
 		// earlier instant too. A link failure keeps the entry.
-		if entry.Phone != "" && entry.LID != "" {
+		if entry.LinkEvidence && entry.Phone != "" && entry.LID != "" {
 			if err := st.LinkBlastLID(ctx, entry.TenantID, entry.Phone, entry.LID); err != nil {
 				log.Printf("lite blast: STOP outbox replay link failed (kept for retry): %v", err)
 				remaining = append(remaining, line.text)
@@ -777,8 +898,8 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 			}
 		}
 		stoppedAt := entry.stoppedAt()
-		if err := st.RecordBlastOptOutPendingAt(ctx, entry.TenantID, entry.Key, entry.Keyword,
-			entry.Fingerprint, entry.DeviceID, entry.ConnectionID, stoppedAt); err != nil {
+		if err := st.RecordBlastOptOutPendingAtWithKeys(ctx, entry.TenantID, entry.Key, entry.Keyword,
+			entry.Fingerprint, entry.DeviceID, entry.ConnectionID, stoppedAt, entry.entryKeys()); err != nil {
 			log.Printf("lite blast: STOP outbox replay record failed (kept for retry; merged read still blocks): %v", err)
 			remaining = append(remaining, line.text)
 			continue

@@ -292,22 +292,54 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			if s.preSendHook != nil {
 				s.preSendHook()
 			}
-			recheckStopAt, ferr := s.blastFileStopAt(ctx, campaign.TenantID, recipient)
-			recheckUnresolved, ferr2 := blastFileUnresolvedLID(ctx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
-			if ferr != nil || ferr2 != nil {
-				// The file became unreadable between decision and
-				// dispatch: force the recheck blocker so the
-				// recipient terminalizes skipped + campaign pauses
-				// audited, and the gateway is never called.
-				log.Printf("lite blast: STOP outbox read at pre-send recheck for campaign %s failed; cancelling send (fail-closed): %v / %v", campaign.ID, ferr, ferr2)
-				recheckUnresolved = true
+			// Round 7 consistent snapshot at the recheck: file
+			// reads + DB recheck must be one snapshot. If a STOP
+			// write was in flight or landed across them (append ->
+			// replay -> remove entirely inside the window), redo
+			// the recheck on the new state; still unstable after
+			// bounded retries forces the blocker (fail-closed,
+			// gateway never called).
+			var reason string
+			var err error
+			for attempt := 0; ; attempt++ {
+				gen, inFlight := blastStopSnapshotState()
+				recheckStopAt, ferr := s.blastFileStopAt(ctx, campaign.TenantID, recipient)
+				recheckUnresolved, ferr2 := blastFileUnresolvedLID(ctx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+				if ferr != nil || ferr2 != nil {
+					log.Printf("lite blast: STOP outbox read at pre-send recheck for campaign %s failed; cancelling send (fail-closed): %v / %v", campaign.ID, ferr, ferr2)
+					recheckUnresolved = true
+				}
+				if inFlight > 0 && attempt < 20 {
+					time.Sleep(2 * time.Millisecond)
+					continue
+				}
+				if attempt >= 20 {
+					recheckUnresolved = true
+				}
+				reason, err = s.st.RecheckBlastSend(ctx, store.BlastRecheckParams{
+					Recipient: recipient, Now: s.now(), Lease: blastSendingLease,
+					GateOpen:          BlastFeatureGateOpen(),
+					FileStopAt:        recheckStopAt,
+					FileUnresolvedLID: recheckUnresolved,
+				})
+				if err != nil || reason != "" {
+					break
+				}
+				gen2, inFlight2 := blastStopSnapshotState()
+				if gen2 == gen && inFlight2 == 0 {
+					break
+				}
+				if attempt >= 20 {
+					// Snapshot never stabilized: force the
+					// blocker so the recipient terminalizes
+					// skipped + campaign pauses audited.
+					reason, err = s.st.RecheckBlastSend(ctx, store.BlastRecheckParams{
+						Recipient: recipient, Now: s.now(), Lease: blastSendingLease,
+						GateOpen: BlastFeatureGateOpen(), FileUnresolvedLID: true,
+					})
+					break
+				}
 			}
-			reason, err := s.st.RecheckBlastSend(ctx, store.BlastRecheckParams{
-				Recipient: recipient, Now: s.now(), Lease: blastSendingLease,
-				GateOpen:          BlastFeatureGateOpen(),
-				FileStopAt:        recheckStopAt,
-				FileUnresolvedLID: recheckUnresolved,
-			})
 			if err != nil {
 				log.Printf("lite blast: pre-send recheck for campaign %s failed: %v", campaign.ID, err)
 				return

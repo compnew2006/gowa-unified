@@ -1255,3 +1255,13 @@ request already handed to the gateway cannot be withdrawn or
 recalled (documented in blast.go/blast_engine.go). Blast still
 LOCKED behind LITE_BLAST_FEATURE_GATE; round 7 continues with
 blockers 2+3; Instinct re-review owed at round end.
+
+Round 7 part 2 (2026-12-19, Instinct on #267 blocker 2; PR #269
+merged 79c7ce4d, head CI all green): remote-gateway resolution
+decrypts the stored password strictly read-only — no chmod or
+generation of the local settings key file (generation stays 0600,
+store-open tightening unchanged, missing key keeps the loud L-04
+error). Remote-pair preview+create authorization refusals proven
+zero-write for the whole request including key-file mode/content
+(TestBlastRound7RemoteAuthorizationRefusalZeroWrite). Blast still
+LOCKED behind LITE_BLAST_FEATURE_GATE.

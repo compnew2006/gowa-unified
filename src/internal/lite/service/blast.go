@@ -913,6 +913,18 @@ func normalizeBlastInterval(in *int) (int, error) {
 // shows exactly who is in and who is out before anything is sent).
 func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	target *ResolvedDevice, template, csvText string, campaignCap int) ([]blastRow, error) {
+	// Round 7 consistent snapshot: the whole analysis (file +
+	// DB + unresolved-LID + blocked reads) retries while any
+	// STOP write is in flight or lands during it, so preview/
+	// create never decide on a torn file/DB snapshot (a STOP
+	// appended, replayed and removed mid-analysis is seen).
+	return withBlastStopSnapshot(func() ([]blastRow, error) {
+		return s.analyzeBlastRowsSnapshot(ctx, tenantID, target, template, csvText, campaignCap)
+	})
+}
+
+func (s *BlastService) analyzeBlastRowsSnapshot(ctx context.Context, tenantID string,
+	target *ResolvedDevice, template, csvText string, campaignCap int) ([]blastRow, error) {
 	vars, err := blastTemplateVars(template)
 	if err != nil {
 		return nil, err
@@ -1020,15 +1032,22 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	// An unresolved LID STOP on this device excludes every
 	// candidate: the stopper cannot be tied to a phone, so no
 	// recipient on this device is provably not them.
-	unresolvedLID, err := s.st.BlastUnresolvedLIDOptOut(ctx, tenantID, target.ConnectionID, target.StorageID)
-	if err != nil {
-		return nil, err
-	}
+	// Unresolved-LID device pause, file -> DB -> file (round 7:
+	// this path previously read DB before file; unified with
+	// every other suppression read, inside the snapshot guard).
 	fileUnresolved, err := blastFileUnresolvedLID(ctx, s.st, tenantID, target.ConnectionID, target.StorageID)
 	if err != nil {
 		return nil, err
 	}
+	unresolvedLID, err := s.st.BlastUnresolvedLIDOptOut(ctx, tenantID, target.ConnectionID, target.StorageID)
+	if err != nil {
+		return nil, err
+	}
 	if fileUnresolved {
+		unresolvedLID = true
+	} else if fileUnresolved2, ferr := blastFileUnresolvedLID(ctx, s.st, tenantID, target.ConnectionID, target.StorageID); ferr != nil {
+		return nil, ferr
+	} else if fileUnresolved2 {
 		unresolvedLID = true
 	}
 	blocked, err := s.st.BlastBlockedJIDs(ctx, tenantID, target.ConnectionID, target.StorageID, candidateJIDs)
@@ -1717,6 +1736,7 @@ func (s *BlastService) AddOptOut(ctx context.Context, actor *store.SessionUser, 
 	}
 	o := store.BlastOptOut{TenantID: tenantID, Phone: phone, Source: "manual",
 		Reason: reason, CreatedAt: s.now()}
+	defer beginBlastStopWrite()()
 	created, err := s.st.AddBlastOptOut(ctx, o, actor.User.ID)
 	if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
 		return nil, false, ErrBlastForbidden
@@ -1796,6 +1816,7 @@ func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUse
 	if err := checkBlastStopOutboxDrained(s.st); err != nil {
 		return err
 	}
+	defer beginBlastStopWrite()()
 	if err := s.st.DeleteBlastOptOut(ctx, tenantID, key, actor.User.ID); err != nil {
 		if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
 			return ErrBlastForbidden
@@ -1865,6 +1886,12 @@ type blastStopIntent struct {
 	// ordering against opt-in/lift compares this, never ingest
 	// time, so a redelivered old STOP cannot re-block.
 	StoppedAt time.Time
+	// LinkEvidence marks Phone+LID as a pair learned from
+	// addressing/resolver/existing-link evidence (round 8): a
+	// phone and a LID that are each individually valid are NOT
+	// proof they are the same person, so only an evidenced pair
+	// may be linked or travel as a pair in the file outbox.
+	LinkEvidence bool
 	// FileOutboxed marks a STOP durably recorded in the file
 	// outbox because every DB write failed; replay applies it.
 	FileOutboxed bool
@@ -1954,6 +1981,7 @@ func blastStopFromMessage(ctx context.Context, st *store.Store, tenantID string,
 	default:
 		return nil, false // groups/newsletters/status: no 1:1 identity
 	}
+	intent.LinkEvidence = intent.Phone != "" && intent.LID != ""
 	return intent, true
 }
 
@@ -1982,11 +2010,29 @@ func blastStopFingerprintMsgID(fingerprint string) string {
 	return ""
 }
 
+// canonicalBlastDeviceScope normalizes a device id for
+// same-event scope comparison (phone JID / bare digits / LID
+// forms converge; anything else is its trimmed self).
+func canonicalBlastDeviceScope(deviceID string) string {
+	if k, ok := store.CanonicalBlastIdentity(deviceID); ok {
+		return k
+	}
+	return strings.TrimSpace(deviceID)
+}
+
 // blastStopSameEvent reports whether a file entry and a fresh
 // STOP copy are the same event: identical fingerprint, or the
 // same message id under an overlapping identity key (round 6 —
 // addressing-form redelivery).
-func blastStopSameEvent(entryFingerprint, fingerprint string, entryKeys []string, intent *blastStopIntent) bool {
+func blastStopSameEvent(entry blastStopOutboxEntry, fingerprint string, intent *blastStopIntent, deviceID, connectionID string) bool {
+	// Round 7 device/connection scope: identical message ids on
+	// different devices/connections are different events and
+	// never merge (device compared in canonical naming forms).
+	if entry.ConnectionID != connectionID ||
+		canonicalBlastDeviceScope(entry.DeviceID) != canonicalBlastDeviceScope(deviceID) {
+		return false
+	}
+	entryFingerprint, entryKeys := entry.Fingerprint, entry.entryKeys()
 	if entryFingerprint == fingerprint {
 		return true
 	}
@@ -2073,6 +2119,7 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 	if !ok {
 		return nil, nil
 	}
+	defer beginBlastStopWrite()()
 	// Identity-stable STOP fingerprint (round 6): the raw
 	// gateway fingerprint embeds the chat JID as addressed, so
 	// the same STOP event redelivered under a different form
@@ -2100,7 +2147,7 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 		if entries, err := blastStopOutboxEntries(st); err == nil {
 			for _, entry := range entries {
 				if entry.TenantID != tenantID ||
-					!blastStopSameEvent(entry.Fingerprint, fingerprint, entry.entryKeys(), intent) {
+					!blastStopSameEvent(entry, fingerprint, intent, deviceID, connectionID) {
 					continue
 				}
 				// Adopt the first copy's fingerprint so every
@@ -2109,22 +2156,44 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 				if at := entry.stoppedAt(); at.Before(intent.StoppedAt) {
 					intent.StoppedAt = at
 				}
-				if intent.Phone == "" {
-					intent.Phone = entry.Phone
-				}
-				if intent.LID == "" {
-					intent.LID = entry.LID
+				if entry.LinkEvidence {
+					if intent.Phone == "" {
+						intent.Phone = entry.Phone
+					}
+					if intent.LID == "" {
+						intent.LID = entry.LID
+					}
+					intent.LinkEvidence = intent.Phone != "" && intent.LID != ""
 				}
 			}
 		}
+	}
+	// Bind identity BEFORE comparing/recording the event (round
+	// 7): when this redelivery itself reveals the phone<->LID
+	// link for the first time, learn it first (evidenced pair
+	// only, round 8) and pass both identity keys to the store,
+	// so the first instant is found under the other key form
+	// instead of adopting this copy's newer receipt stamp. A
+	// link failure does not block recording: the explicit keys
+	// still bind the comparison.
+	if intent.LinkEvidence {
+		if err := st.LinkBlastLID(ctx, tenantID, intent.Phone, intent.LID); err != nil {
+			log.Printf("lite blast: learn LID link before STOP record failed (explicit identity keys still bind): %v", err)
+		}
+	}
+	identityKeys := []string{intent.Key}
+	if intent.LinkEvidence {
+		identityKeys = append(identityKeys, intent.Phone, "lid:"+intent.LID)
+	} else if intent.LID != "" && intent.Phone == "" {
+		identityKeys = append(identityKeys, "lid:"+intent.LID)
 	}
 	var dbErr error
 	if blastStopRecordHook != nil {
 		dbErr = blastStopRecordHook()
 	}
 	if dbErr == nil {
-		dbErr = st.RecordBlastOptOutPendingAt(ctx, tenantID, intent.Key, intent.Keyword,
-			fingerprint, deviceID, connectionID, intent.StoppedAt)
+		dbErr = st.RecordBlastOptOutPendingAtWithKeys(ctx, tenantID, intent.Key, intent.Keyword,
+			fingerprint, deviceID, connectionID, intent.StoppedAt, identityKeys)
 	}
 	if dbErr != nil {
 		// Every DB write failed: the file outbox is the durable,
@@ -2134,8 +2203,14 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 		entry := blastStopOutboxEntry{
 			TenantID: tenantID, Key: intent.Key, Keyword: intent.Keyword,
 			Fingerprint: fingerprint, DeviceID: deviceID, ConnectionID: connectionID,
-			Phone: intent.Phone, LID: intent.LID,
 			StoppedAtUnix: intent.StoppedAt.Unix(),
+		}
+		if intent.LinkEvidence {
+			entry.Phone, entry.LID, entry.LinkEvidence = intent.Phone, intent.LID, true
+		} else if intent.Phone != "" && intent.LID == "" {
+			entry.Phone = intent.Phone
+		} else if intent.LID != "" && intent.Phone == "" {
+			entry.LID = intent.LID
 		}
 		if ferr := appendBlastStopOutbox(st, entry); ferr != nil {
 			return nil, fmt.Errorf("%w: db: %v; file outbox: %v", errBlastStopRecord, dbErr, ferr)
@@ -2150,13 +2225,6 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 	// the pending row carries the same-event first instant.
 	if at, ok, err := st.BlastPendingStopAt(ctx, tenantID, intent.Key); err == nil && ok && at.Before(intent.StoppedAt) {
 		intent.StoppedAt = at
-	}
-	if intent.Phone != "" && intent.LID != "" {
-		// Best-effort link learning; the pending row already blocks
-		// (and an unlinked LID key pauses the device fail-closed).
-		if err := st.LinkBlastLID(ctx, tenantID, intent.Phone, intent.LID); err != nil {
-			log.Printf("lite blast: learn LID link on STOP failed (pending STOP still blocks): %v", err)
-		}
 	}
 	// Withdraw a queued away reply for this chat (both addressing
 	// forms): a reply scheduled before the STOP must not fire
@@ -2182,6 +2250,7 @@ func finalizeBlastStop(ctx context.Context, st *store.Store, tenantID string, in
 	if intent == nil {
 		return
 	}
+	defer beginBlastStopWrite()()
 	if intent.FileOutboxed {
 		// Applied by outbox replay (engine start/tick, preview,
 		// create) once the DB recovers.
