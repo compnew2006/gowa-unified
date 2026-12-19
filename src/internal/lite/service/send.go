@@ -329,7 +329,7 @@ func (s *SendService) SendSystemText(ctx context.Context, userID int64, deviceID
 // this from anywhere but the Blast engine.
 func (s *SendService) SendBlastText(ctx context.Context, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error) {
 	res, err := s.sendText(ctx, 0, deviceID, chatJID, connectionID, message, "", idempotencyKey,
-		sendTextOptions{allowNewChat: true})
+		sendTextOptions{allowNewChat: true, exactPair: true})
 	if err == nil && res.Status == "unknown" {
 		// Same contract as SendSystemText: unconfirmed outcome is
 		// terminal, the engine must never resend it.
@@ -368,6 +368,15 @@ type sendTextOptions struct {
 	// Set exclusively by SendBlastText for the Blast engine after
 	// its gates; every other caller leaves it false.
 	allowNewChat bool
+	// exactPair (Blast only, round 4) resolves ONLY the campaign's
+	// stored (connection_id, device_id) pair via
+	// ResolveDeviceExactPair: an embedded campaign whose device
+	// disappeared must never fall back to a remote gateway holding
+	// the same storage id, and a remote campaign sends via its own
+	// connection only. The general resolution (embedded-then-remote
+	// for an absent connection_id) is a UI convenience and is
+	// forbidden on the Blast execution path.
+	exactPair bool
 }
 
 // sendText is SendText with variant options: user sends enforce
@@ -379,7 +388,7 @@ func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chat
 	if message == "" {
 		return SendResult{}, &ValidationError{Msg: "message is required"}
 	}
-	tenantID, target, err := s.resolveSendTargetOpts(ctx, deviceID, chatJID, connectionID, opts.allowNewChat)
+	tenantID, target, err := s.resolveSendTargetMode(ctx, deviceID, chatJID, connectionID, opts.allowNewChat, opts.exactPair)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -1087,6 +1096,10 @@ func (s *SendService) resolveSendTarget(ctx context.Context, deviceID, chatJID, 
 // expired-tenant full stop, the unsuitable-chat refusal and
 // tenant-scoped device resolution run identically either way.
 func (s *SendService) resolveSendTargetOpts(ctx context.Context, deviceID, chatJID, connectionID string, allowNewChat bool) (string, *ResolvedDevice, error) {
+	return s.resolveSendTargetMode(ctx, deviceID, chatJID, connectionID, allowNewChat, false)
+}
+
+func (s *SendService) resolveSendTargetMode(ctx context.Context, deviceID, chatJID, connectionID string, allowNewChat, exactPair bool) (string, *ResolvedDevice, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return "", nil, err
@@ -1102,9 +1115,17 @@ func (s *SendService) resolveSendTargetOpts(ctx context.Context, deviceID, chatJ
 	if isUnsuitableChat(chatJID) {
 		return "", nil, &ValidationError{Msg: "messages cannot be sent to this chat"}
 	}
-	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	var target *ResolvedDevice
+	if exactPair {
+		target, err = s.devices.ResolveDeviceExactPair(ctx, deviceID, connectionID)
+	} else {
+		target, err = s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	}
 	if err != nil {
 		return "", nil, err
+	}
+	if exactPair && (target.StorageID != deviceID || target.ConnectionID != connectionID) {
+		return "", nil, store.ErrNotFound
 	}
 	if target.Embedded && !allowNewChat {
 		if err := s.inbox.VerifyEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {

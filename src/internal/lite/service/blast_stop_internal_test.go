@@ -107,3 +107,34 @@ func TestBlastStopFullFailureStillRetries(t *testing.T) {
 	err = ingest.Ingest(ctx, evt)
 	require.ErrorIs(t, err, errBlastStopRecord)
 }
+
+// Append after a crash-truncated partial tail: the new entry must
+// not concatenate onto the partial line; replay applies the new
+// entry and quarantines the partial.
+func TestBlastStopAppendAfterPartialTail(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.OpenLiteDB(filepath.Join(dir, "gowa-lite.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	plan, err := st.CreatePlan(ctx, &store.Plan{Name: "stop-partial"})
+	require.NoError(t, err)
+	tenant, err := st.CreateTenant(ctx, &store.Tenant{Name: "Stop Co", PlanID: plan.ID})
+	require.NoError(t, err)
+	path := filepath.Join(dir, blastStopOutboxFileName)
+	require.NoError(t, os.WriteFile(path, []byte(`{"tenant_id":"x","key":"9665`), 0o600))
+	require.NoError(t, appendBlastStopOutbox(st, blastStopOutboxEntry{
+		TenantID: tenant.ID, Key: "966500000001", Keyword: "stop",
+		Fingerprint: "fp-after-partial", DeviceID: "1111111111@s.whatsapp.net",
+		StoppedAtUnix: time.Now().UTC().Add(-time.Hour).Unix(),
+	}))
+	applied, unresolved := replayBlastStopOutboxFileStatus(ctx, st)
+	require.Equal(t, 1, applied, "appended entry applies despite the partial tail")
+	require.Zero(t, unresolved)
+	ok, err := st.IsBlastOptedOut(ctx, tenant.ID, "966500000001")
+	require.NoError(t, err)
+	require.True(t, ok)
+	corrupt, err := os.ReadFile(path + ".corrupt")
+	require.NoError(t, err)
+	require.Contains(t, string(corrupt), "9665")
+}

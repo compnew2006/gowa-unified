@@ -173,6 +173,38 @@ WHERE tenant_id = ? AND (chat_jid = ? OR sender_jid = ?)
 		_ = crows.Close()
 	}
 	for _, lid := range lids {
+		// Cached addressing pairs, reverse direction (round 4):
+		// a LID chat whose cached messages pair it with a phone
+		// JID names that phone even before a blast_lid_links row
+		// exists — the same identity preview/create/send/away all
+		// resolve, so a phone-keyed STOP blocks the LID chat's
+		// away reply and vice versa.
+		lidJID := lid + "@lid"
+		crows, err := ex.QueryContext(ctx, `
+SELECT DISTINCT chat_jid, sender_jid FROM cached_messages
+WHERE tenant_id = ? AND (chat_jid = ? OR sender_jid = ?)
+  AND (chat_jid LIKE '%@s.whatsapp.net' OR sender_jid LIKE '%@s.whatsapp.net') LIMIT 20`,
+			tenantID, lidJID, lidJID)
+		if err != nil {
+			return nil, err
+		}
+		for crows.Next() {
+			var chat, sender string
+			if err := crows.Scan(&chat, &sender); err != nil {
+				_ = crows.Close()
+				return nil, err
+			}
+			for _, side := range []string{chat, sender} {
+				if k, ok := CanonicalBlastIdentity(side); ok && !strings.HasPrefix(k, "lid:") {
+					add(k)
+				}
+			}
+		}
+		if err := crows.Err(); err != nil {
+			_ = crows.Close()
+			return nil, err
+		}
+		_ = crows.Close()
 		rows, err := ex.QueryContext(ctx,
 			"SELECT phone FROM blast_lid_links WHERE tenant_id = ? AND lid = ?", tenantID, lid)
 		if err != nil {
@@ -195,6 +227,13 @@ WHERE tenant_id = ? AND (chat_jid = ? OR sender_jid = ?)
 		_ = rows.Close()
 	}
 	return keys, nil
+}
+
+// BlastIdentityKeys is blastIdentityKeysTx for callers merging
+// non-DB suppression records (the STOP file outbox) under the
+// same canonical identity expansion.
+func (s *Store) BlastIdentityKeys(ctx context.Context, tenantID, phone, jid string) ([]string, error) {
+	return blastIdentityKeysTx(ctx, s.db, tenantID, phone, jid)
 }
 
 // blastLatestStopTx returns the latest STOP instant naming any of
@@ -314,8 +353,102 @@ WHERE l.tenant_id = ? AND l.phone IN `+in+` GROUP BY l.phone`,
 			return nil, err
 		}
 		_ = lrows.Close()
+		// Cached addressing pairs (round 4 identity parity): a
+		// LID-keyed STOP whose LID is paired with this phone only
+		// in cached_messages (no blast_lid_links row yet) blocks
+		// preview/create exactly like it blocks the engine/away
+		// identity expansion.
+		jidArgs := []any{tenantID}
+		for _, ph := range chunk {
+			jidArgs = append(jidArgs, ph+"@s.whatsapp.net")
+		}
+		jidArgs = append(jidArgs, jidArgs[1:]...)
+		prows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT chat_jid, sender_jid FROM cached_messages
+WHERE tenant_id = ? AND (chat_jid LIKE '%@lid' OR sender_jid LIKE '%@lid')
+  AND (chat_jid IN `+in+` OR sender_jid IN `+in+`)`, jidArgs...)
+		if err != nil {
+			return nil, err
+		}
+		type pair struct{ phone, lid string }
+		var pairs []pair
+		phoneSet := map[string]bool{}
+		for _, ph := range chunk {
+			phoneSet[ph] = true
+		}
+		for prows.Next() {
+			var chat, sender string
+			if err := prows.Scan(&chat, &sender); err != nil {
+				_ = prows.Close()
+				return nil, err
+			}
+			var phone, lid string
+			for _, side := range []string{chat, sender} {
+				k, ok := CanonicalBlastIdentity(side)
+				if !ok {
+					continue
+				}
+				if strings.HasPrefix(k, "lid:") {
+					lid = k
+				} else if phoneSet[k] {
+					phone = k
+				}
+			}
+			if phone != "" && lid != "" {
+				pairs = append(pairs, pair{phone, lid})
+			}
+		}
+		if err := prows.Err(); err != nil {
+			_ = prows.Close()
+			return nil, err
+		}
+		_ = prows.Close()
+		for _, pr := range pairs {
+			var latest sql.NullInt64
+			err := s.db.QueryRowContext(ctx, `
+SELECT MAX(t) FROM (
+  SELECT created_at AS t FROM blast_opt_outs WHERE tenant_id = ? AND phone = ?
+  UNION ALL
+  SELECT CASE WHEN stopped_at > 0 THEN stopped_at ELSE created_at END
+    FROM blast_opt_out_pending WHERE tenant_id = ? AND phone_key = ?
+  UNION ALL
+  SELECT stopped_at FROM blast_stop_history WHERE tenant_id = ? AND phone_key = ?
+)`, tenantID, pr.lid, tenantID, pr.lid, tenantID, pr.lid).Scan(&latest)
+			if err != nil {
+				return nil, err
+			}
+			if latest.Valid {
+				if at := fromUnix(latest.Int64); at.After(out[pr.phone]) {
+					out[pr.phone] = at
+				}
+			}
+		}
 	}
 	return out, nil
+}
+
+// LatestBlastOptInAt returns the latest recorded consent instant
+// for a phone identity (zero when none) — the merged file-STOP
+// suppression check compares it against the file stop instant.
+func (s *Store) LatestBlastOptInAt(ctx context.Context, tenantID, phone string) (time.Time, error) {
+	key, ok := CanonicalBlastIdentity(phone)
+	if !ok || strings.HasPrefix(key, "lid:") {
+		return time.Time{}, nil
+	}
+	var optedIn sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		"SELECT opted_in_at FROM blast_opt_ins WHERE tenant_id = ? AND phone = ?",
+		tenantID, key).Scan(&optedIn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !optedIn.Valid {
+		return time.Time{}, nil
+	}
+	return fromUnix(optedIn.Int64), nil
 }
 
 // --- Server-side preview proof (round 3) ---

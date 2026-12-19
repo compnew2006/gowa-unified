@@ -469,6 +469,47 @@ WHERE campaign_id = ? AND status = 'pending'`, unix(now), id); err != nil {
 	return moved, err
 }
 
+// PauseBlastCampaignSystem pauses a RUNNING campaign for a system
+// reason (round 4: the campaign's exact device pair disappeared —
+// embedded device removed, connection deleted/disabled, or the
+// device gone from that gateway) with an audited reason naming the
+// pair. It never substitutes another sender and never touches
+// recipients: pending rows stay pending for a manual resume once
+// the SAME pair is back (resume re-authorizes the pair). Returns
+// false when the campaign was not running.
+func (s *Store) PauseBlastCampaignSystem(ctx context.Context, tenantID, id, reason string, now time.Time) (bool, error) {
+	moved := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		campaign, err := scanBlastCampaign(tx.QueryRowContext(ctx,
+			"SELECT "+blastCampaignColumns+" FROM blast_campaigns WHERE tenant_id = ? AND id = ?",
+			tenantID, id))
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+UPDATE blast_campaigns SET status = 'paused', updated_at = ?
+WHERE tenant_id = ? AND id = ? AND status = 'running'`, unix(now), tenantID, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		moved = true
+		return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
+			TenantID: tenantID, ActorUserID: 0, Action: "campaign_paused",
+			CampaignID: id, DeviceID: campaign.DeviceID, CreatedAt: now,
+			Detail: map[string]any{"reason": reason,
+				"connection_id": campaign.ConnectionID, "device_id": campaign.DeviceID},
+		})
+	})
+	return moved, err
+}
+
 // CountBlastCampaigns returns a tenant's campaign total (list
 // pagination total — never a silent truncation).
 func (s *Store) CountBlastCampaigns(ctx context.Context, tenantID string) (int, error) {
@@ -1216,7 +1257,8 @@ func (s *Store) BlastDeviceOwnedByTenant(ctx context.Context, tenantID, connecti
 
 // blastUnresolvedLIDOptOutTx reports whether an unresolved LID STOP
 // blocks Blast sends from this device: an opt-out (or pending STOP)
-// keyed 'lid:<digits>' with NO known phone link, attributed to this
+// keyed 'lid:<digits>' with NO known phone link (blast_lid_links
+// or a cached addressing pair — round 4 identity parity), attributed to this
 // (connection, device) — or to an unknown device (” rows from
 // before migration 023, which fail closed for every device). The
 // person who said STOP cannot be tied to a phone number, so sending
@@ -1233,13 +1275,25 @@ SELECT
     AND (o.device_id = '' OR (o.device_id = ? AND o.connection_id = ?))
     AND NOT EXISTS (SELECT 1 FROM blast_lid_links l
                     WHERE l.tenant_id = o.tenant_id
-                      AND 'lid:' || l.lid = o.phone))
+                      AND 'lid:' || l.lid = o.phone)
+    AND NOT EXISTS (SELECT 1 FROM cached_messages cm
+                    WHERE cm.tenant_id = o.tenant_id
+                      AND (cm.chat_jid = substr(o.phone, 5) || '@lid'
+                           OR cm.sender_jid = substr(o.phone, 5) || '@lid')
+                      AND (cm.chat_jid LIKE '%@s.whatsapp.net'
+                           OR cm.sender_jid LIKE '%@s.whatsapp.net')))
 +(SELECT COUNT(*) FROM blast_opt_out_pending pp
   WHERE pp.tenant_id = ? AND pp.phone_key LIKE 'lid:%'
     AND (pp.device_id = '' OR (pp.device_id = ? AND pp.connection_id = ?))
     AND NOT EXISTS (SELECT 1 FROM blast_lid_links l
                     WHERE l.tenant_id = pp.tenant_id
-                      AND 'lid:' || l.lid = pp.phone_key))`,
+                      AND 'lid:' || l.lid = pp.phone_key)
+    AND NOT EXISTS (SELECT 1 FROM cached_messages cm
+                    WHERE cm.tenant_id = pp.tenant_id
+                      AND (cm.chat_jid = substr(pp.phone_key, 5) || '@lid'
+                           OR cm.sender_jid = substr(pp.phone_key, 5) || '@lid')
+                      AND (cm.chat_jid LIKE '%@s.whatsapp.net'
+                           OR cm.sender_jid LIKE '%@s.whatsapp.net')))`,
 		tenantID, deviceID, connectionID, tenantID, deviceID, connectionID).Scan(&n)
 	return n > 0, err
 }
@@ -1313,6 +1367,14 @@ type BlastSendDecisionParams struct {
 	HardTenantCap  int
 	NextPacingAt   time.Time // next_send_at if this attempt proceeds
 	NextUsageDayAt time.Time // next_send_at if the daily cap is full
+	// FileStopAt / FileUnresolvedLID are the durable STOP file
+	// outbox merged into this decision (round 4): a STOP that only
+	// exists in the file (DB replay still failing) blocks exactly
+	// like a DB STOP. The service reads the file at decision time;
+	// the store applies the same timing rule (last STOP wins
+	// unless the recipient opt-in is strictly newer).
+	FileStopAt        time.Time
+	FileUnresolvedLID bool
 	// GateOpen is the LITE_BLAST_FEATURE_GATE activation lock as
 	// read by the engine at decision time. False pauses the
 	// campaign (blast_gate_locked) even if the stored plan is
@@ -1444,7 +1506,7 @@ WHERE id = ? AND status = 'running'`, unix(now), campaign.ID); err != nil {
 		// tombstone, blocked. The post-commit recheck
 		// (RecheckBlastSend) runs the identical checks immediately
 		// before the gateway call.
-		blocker, planDeviceCap, planTenantCap, err := blastSendBlockerTx(ctx, tx, campaign, recipient, now, p.GateOpen)
+		blocker, planDeviceCap, planTenantCap, err := blastSendBlockerTx(ctx, tx, campaign, recipient, now, p.GateOpen, p.FileStopAt, p.FileUnresolvedLID)
 		if err != nil {
 			return err
 		}
@@ -1571,7 +1633,8 @@ WHERE id = ? AND status = 'sending' AND claim_token = ?`,
 // may proceed, "opted_out"/"blocked" for a recipient skip, or a
 // pause reason otherwise.
 func blastSendBlockerTx(ctx context.Context, ex blastQuerier, campaign *BlastCampaign,
-	recipient *BlastRecipient, now time.Time, gateOpen bool) (string, int, int, error) {
+	recipient *BlastRecipient, now time.Time, gateOpen bool,
+	fileStopAt time.Time, fileUnresolvedLID bool) (string, int, int, error) {
 	if !gateOpen {
 		return "blast_gate_locked", 0, 0, nil
 	}
@@ -1621,8 +1684,15 @@ SELECT blast_enabled, blast_daily_cap_per_device, blast_daily_cap_tenant,
 	if err != nil {
 		return "", 0, 0, err
 	}
-	if unresolved {
+	if unresolved || fileUnresolvedLID {
 		return "unresolved_lid_opt_out", 0, 0, nil
+	}
+	// File-outbox STOP merged with the DB state (round 4): the
+	// same last-STOP-wins timing rule — a file STOP at/after the
+	// recipient's opt-in attestation blocks even when its DB
+	// replay has not landed.
+	if !fileStopAt.IsZero() && !recipient.OptInAt.After(fileStopAt) {
+		return "opted_out", planDevice, planTenant, nil
 	}
 	optedOut, err := blastOptedOutTx(ctx, ex, campaign.TenantID, recipient.Phone, recipient.JID, recipient.OptInAt)
 	if err != nil {
@@ -1743,6 +1813,10 @@ type BlastRecheckParams struct {
 	Now       time.Time
 	Lease     time.Duration
 	GateOpen  bool
+	// FileStopAt / FileUnresolvedLID: durable STOP file outbox
+	// merged at recheck time (round 4, see BlastSendDecisionParams).
+	FileStopAt        time.Time
+	FileUnresolvedLID bool
 }
 
 // RecheckBlastSend is the FINAL check immediately before the gateway
@@ -1820,7 +1894,7 @@ WHERE id = ? AND status = 'running'`, unix(now), campaign.ID); err != nil {
 		if campaign.Status != "running" {
 			return skipWith("skipped_cancelled", "campaign_"+campaign.Status, false)
 		}
-		blocker, _, _, err := blastSendBlockerTx(ctx, tx, campaign, recipient, now, p.GateOpen)
+		blocker, _, _, err := blastSendBlockerTx(ctx, tx, campaign, recipient, now, p.GateOpen, p.FileStopAt, p.FileUnresolvedLID)
 		if err != nil {
 			return err
 		}
@@ -1921,6 +1995,27 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 		phoneKey = key
 	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
+		// STOP timing policy (round 4): a missing/invalid/future
+		// message timestamp is treated as the RECEIPT time (the
+		// caller passes it as stoppedAt) — a fresh STOP therefore
+		// blocks. But the SAME STOP event (same fingerprint)
+		// redelivered/replayed later carries no newer time
+		// evidence: its first recorded stop instant is canonical
+		// and a later receipt-time re-record must not move it past
+		// a documented newer opt-in/lift. Only a genuinely new STOP
+		// (new fingerprint, or a valid newer message time on a new
+		// event) can outrank that lift.
+		if fingerprint != "" {
+			var recorded int64
+			err := tx.QueryRowContext(ctx, `
+SELECT stopped_at FROM blast_stop_history
+WHERE tenant_id = ? AND fingerprint = ?`, tenantID, fingerprint).Scan(&recorded)
+			if err == nil && recorded > 0 && fromUnix(recorded).Before(stoppedAt) {
+				stoppedAt = fromUnix(recorded)
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO blast_opt_out_pending
   (tenant_id, phone_key, keyword, fingerprint, created_at, device_id, connection_id, stopped_at)

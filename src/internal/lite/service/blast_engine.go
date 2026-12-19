@@ -43,6 +43,33 @@ import (
 // whose lease expired is fenced: it cannot decide, finish, fail,
 // or send.
 //
+// DEVICE PAIR BINDING (round 4): the campaign's stored
+// (connection_id, device_id) pair is fixed until execution ends.
+// Before any claim/decision the engine live-resolves EXACTLY that
+// pair (embedded only for connection_id == "", that connection
+// only otherwise); if the pair disappeared the campaign pauses
+// (audited device_pair_gone, recipients untouched) and never
+// substitutes a remote gateway or another connection holding the
+// same storage id. SendBlastText re-resolves the same exact pair,
+// so a disappearance between the engine check and dispatch fails
+// the attempt instead of rerouting it. Resume re-authorizes the
+// pair; there is no automatic resume or sender migration.
+//
+// CANCEL/RECOVERY LIMITS (round 4, explicit): pause/cancel/STOP
+// before the decision or at the pre-send recheck prevents the
+// gateway call; during the call the watcher cancels the context
+// and a context-honoring sender aborts, but a message already
+// dispatched cannot be recalled — that recipient terminalizes
+// outcome_unknown and is never resent. Crash recovery reclaims
+// only after the sending lease; a recorded outcome (sent/unknown/
+// failed, recipient row or idempotency record) is terminal however
+// late recovery runs, and durable intent with no outcome record
+// fails closed as unknown. The daily-cap reservation is never
+// refunded, including recheck-cancelled sends. A file-outbox STOP
+// blocks from its fsync via merged read even while DB replay
+// fails; only DB+file double failure leaves a STOP undurable, and
+// ingestion then errors for redelivery instead of swallowing it.
+//
 // Skips (opt-out/blocked) do not consume pacing; they loop within
 // the tick up to a bound. The daily caps — reserved atomically in
 // the decision and never refunded — are the hard bound across
@@ -127,7 +154,14 @@ func (s *BlastService) runBlastTick(ctx context.Context, now time.Time) bool {
 	// Durable STOP file outbox replay first (round 3): a STOP
 	// recorded to file while the DB was down must land before any
 	// send decision this tick.
-	s.replayBlastStopOutbox(ctx)
+	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+		// Fail-closed (Instinct on #264): an unapplied durable
+		// STOP record pauses ALL send decisions this tick — no
+		// campaign sends while suppression state is incomplete.
+		// Campaigns stay running; the next tick retries replay.
+		log.Printf("lite blast: %d STOP outbox record(s) unresolved; send decisions paused (fail-closed)", unresolved)
+		return false
+	}
 	// STOP outbox retry: finalize any pending opt-out whose first
 	// finalize failed. Pending rows already block sends.
 	if _, err := s.st.ProcessBlastOptOutPending(ctx, 100); err != nil {
@@ -164,6 +198,24 @@ func (s *BlastService) runBlastTick(ctx context.Context, now time.Time) bool {
 }
 
 func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.BlastCampaign, now time.Time) {
+	// Exact device-pair binding (round 4): live-resolve ONLY the
+	// campaign's stored pair before claiming anything. Gone pair
+	// (embedded device removed / connection deleted or disabled /
+	// device no longer on that gateway) pauses the campaign
+	// audited, recipients untouched, zero sends, and NEVER falls
+	// back to a same-storage remote gateway or another connection.
+	if s.devices != nil {
+		pairCtx := WithTenant(ctx, campaign.TenantID, false)
+		target, err := s.devices.ResolveDeviceExactPair(pairCtx, campaign.DeviceID, campaign.ConnectionID)
+		if err != nil || target.StorageID != campaign.DeviceID || target.ConnectionID != campaign.ConnectionID {
+			log.Printf("lite blast: campaign %s device pair (%q, %q) gone (%v); pausing, no substitute sender",
+				campaign.ID, campaign.ConnectionID, campaign.DeviceID, err)
+			if _, perr := s.st.PauseBlastCampaignSystem(ctx, campaign.TenantID, campaign.ID, "device_pair_gone", now); perr != nil {
+				log.Printf("lite blast: pause campaign %s for gone device pair failed: %v", campaign.ID, perr)
+			}
+			return
+		}
+	}
 	_, plan, err := s.tenantPlan(ctx, campaign.TenantID)
 	if err != nil {
 		log.Printf("lite blast: plan lookup for campaign %s failed: %v", campaign.ID, err)
@@ -200,6 +252,10 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			NextPacingAt:   now.Add(time.Duration(campaign.IntervalSeconds+s.jitter()) * time.Second),
 			NextUsageDayAt: s.blastNextUsageDayStart(ctx, campaign.TenantID, now).Add(time.Duration(s.jitter()) * time.Second),
 			GateOpen:       BlastFeatureGateOpen(),
+			// Merged file STOP (round 4): read at decision time,
+			// blocks even when DB replay is still failing.
+			FileStopAt:        s.blastFileStopAt(ctx, campaign.TenantID, recipient),
+			FileUnresolvedLID: blastFileUnresolvedLID(s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID),
 		})
 		if err != nil {
 			log.Printf("lite blast: send decision for campaign %s failed: %v", campaign.ID, err)
@@ -218,7 +274,9 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			}
 			reason, err := s.st.RecheckBlastSend(ctx, store.BlastRecheckParams{
 				Recipient: recipient, Now: s.now(), Lease: blastSendingLease,
-				GateOpen: BlastFeatureGateOpen(),
+				GateOpen:          BlastFeatureGateOpen(),
+				FileStopAt:        s.blastFileStopAt(ctx, campaign.TenantID, recipient),
+				FileUnresolvedLID: blastFileUnresolvedLID(s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID),
 			})
 			if err != nil {
 				log.Printf("lite blast: pre-send recheck for campaign %s failed: %v", campaign.ID, err)
@@ -256,6 +314,14 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			return
 		}
 	}
+}
+
+// blastFileStopAt is the merged file-STOP instant for a recipient
+// under its full canonical identity expansion (phone + linked
+// LIDs), read at decision/recheck time (round 4).
+func (s *BlastService) blastFileStopAt(ctx context.Context, tenantID string, recipient *store.BlastRecipient) time.Time {
+	keys, _ := s.st.BlastIdentityKeys(ctx, tenantID, recipient.Phone, recipient.JID)
+	return blastFileStopForRecipient(s.st, tenantID, recipient.Phone, recipient.JID, keys)
 }
 
 // sendBlastRecipient performs the single gateway attempt for a
@@ -345,6 +411,10 @@ func (s *BlastService) watchBlastSend(sendCtx context.Context, cancel context.Ca
 				return
 			}
 			optedOut, err := s.st.IsBlastOptedOutForRecipient(sendCtx, campaign.TenantID, recipient.Phone, recipient.JID)
+			if err == nil && !optedOut {
+				// Merged file STOP (round 4) mid-call too.
+				optedOut = blastFileOptedOut(sendCtx, s.st, campaign.TenantID, recipient.Phone, recipient.JID)
+			}
 			if err == nil && optedOut {
 				log.Printf("lite blast: recipient %s opted out during gateway call; cancelling send", recipient.ID)
 				cancel()
