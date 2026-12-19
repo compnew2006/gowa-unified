@@ -103,8 +103,14 @@ type BlastOptIn struct {
 	// Device the attestation was uploaded for (migration 022).
 	DeviceID     string
 	ConnectionID string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// CSVRowHash + UploadedAt (migration 024): which exact CSV row
+	// attested this consent and when it was uploaded — with Source,
+	// OptedInAt, RecordedBy, device pair and tenant, the full
+	// auditable attestation record.
+	CSVRowHash string
+	UploadedAt time.Time
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 // BlastOptOut is one blast_opt_outs row. An opt-out always wins over
@@ -297,16 +303,21 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, NULL, NULL, ?, ?)`,
 			}
 		}
 		for _, oi := range optIns {
+			if oi.UploadedAt.IsZero() {
+				oi.UploadedAt = now
+			}
 			if _, err := tx.ExecContext(ctx, `
-INSERT INTO blast_opt_ins (tenant_id, phone, source, opted_in_at, recorded_by, created_at, updated_at, device_id, connection_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO blast_opt_ins (tenant_id, phone, source, opted_in_at, recorded_by, created_at, updated_at, device_id, connection_id, csv_row_hash, uploaded_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(tenant_id, phone) DO UPDATE SET
   source = excluded.source, opted_in_at = excluded.opted_in_at,
   recorded_by = excluded.recorded_by, updated_at = excluded.updated_at,
-  device_id = excluded.device_id, connection_id = excluded.connection_id
+  device_id = excluded.device_id, connection_id = excluded.connection_id,
+  csv_row_hash = excluded.csv_row_hash, uploaded_at = excluded.uploaded_at
 WHERE excluded.opted_in_at >= blast_opt_ins.opted_in_at`,
 				c.TenantID, oi.Phone, oi.Source, unix(oi.OptedInAt), oi.RecordedBy,
-				unix(now), unix(now), oi.DeviceID, oi.ConnectionID); err != nil {
+				unix(now), unix(now), oi.DeviceID, oi.ConnectionID,
+				oi.CSVRowHash, unix(oi.UploadedAt)); err != nil {
 				return fmt.Errorf("lite store: upsert blast opt-in: %w", err)
 			}
 		}
@@ -506,14 +517,21 @@ ORDER BY next_send_at, id LIMIT ?`, unix(now), limit)
 //     recipient, ever);
 //   - stale 'pending'    → the claiming process died mid-send; the
 //     outcome is unconfirmed, so unknown/terminal, never resent;
-//   - no record / fresh pending → back to 'pending' for the engine
-//     (the durable key replays through the send path).
+//   - send_outcome='intent' with NO idempotency record at all →
+//     the durable intent was stamped and the gateway may already
+//     have been called (crash during/after the call, before the
+//     outcome was saved, or the record was lost): unknown/terminal,
+//     NEVER resent (round 3). Intent is stamped only immediately
+//     before the gateway call, so this fails closed on exactly the
+//     ambiguous window;
+//   - no record and no intent → back to 'pending' for the engine
+//     (the gateway was provably never called: intent precedes it).
 func (s *Store) ReclaimStaleBlastSending(ctx context.Context, before time.Time) (int64, error) {
 	now := time.Now().UTC()
 	var total int64
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-SELECT r.id, r.send_idempotency_key, i.status, i.result_json, i.created_at
+SELECT r.id, r.send_idempotency_key, r.send_outcome, i.status, i.result_json, i.created_at
 FROM blast_recipients r
 LEFT JOIN sent_message_idempotency i
   ON i.tenant_id = r.tenant_id AND i.idempotency_key = r.send_idempotency_key
@@ -523,19 +541,21 @@ WHERE r.status = 'sending' AND r.claimed_at IS NOT NULL AND r.claimed_at < ?`,
 			return err
 		}
 		type stale struct {
-			id, key, idemStatus, resultJSON string
-			idemCreatedMs                   int64
+			id, key, sendOutcome, idemStatus, resultJSON string
+			idemCreatedMs                                int64
+			hasIdem                                      bool
 		}
 		var staleRows []stale
 		for rows.Next() {
 			var r stale
 			var status, result sql.NullString
 			var created sql.NullInt64
-			if err := rows.Scan(&r.id, &r.key, &status, &result, &created); err != nil {
+			if err := rows.Scan(&r.id, &r.key, &r.sendOutcome, &status, &result, &created); err != nil {
 				_ = rows.Close()
 				return err
 			}
 			r.idemStatus, r.resultJSON, r.idemCreatedMs = status.String, result.String, created.Int64
+			r.hasIdem = status.Valid
 			staleRows = append(staleRows, r)
 		}
 		if err := rows.Err(); err != nil {
@@ -562,6 +582,24 @@ WHERE r.status = 'sending' AND r.claimed_at IS NOT NULL AND r.claimed_at < ?`,
 				if r.idemCreatedMs <= now.Add(-IdempotencyPendingStaleAfter).UnixMilli() {
 					status, outcome = "failed", "unknown"
 					errText = "outcome_unknown: send outcome unconfirmed, not resent"
+				}
+			default:
+				// No idempotency record. A recorded outcome on the
+				// row itself is terminal as recorded. With a stamped
+				// intent the gateway may already have been called:
+				// unknown, terminal, never resent (round 3). Without
+				// intent the call provably never happened: pending.
+				switch {
+				case r.hasIdem:
+					// Fresh pending handled above; nothing to do.
+				case r.sendOutcome == "sent":
+					status, outcome = "sent", "sent"
+				case r.sendOutcome == "unknown" || r.sendOutcome == "intent":
+					status, outcome = "failed", "unknown"
+					errText = "outcome_unknown: send outcome unconfirmed, not resent"
+				case r.sendOutcome == "failed":
+					status, outcome = "failed", "failed"
+					errText = "send_failed: recorded gateway failure, not resent"
 				}
 			}
 			var sentAt sql.NullInt64
@@ -850,22 +888,6 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 	return err
 }
 
-// lastBlastStopAtTx returns the latest STOP tombstone time for one
-// key, or zero when the key never stopped.
-func lastBlastStopAtTx(ctx context.Context, ex blastQuerier, tenantID, phoneKey string) (time.Time, error) {
-	var stopped sql.NullInt64
-	err := ex.QueryRowContext(ctx, `
-SELECT MAX(stopped_at) FROM blast_stop_history WHERE tenant_id = ? AND phone_key = ?`,
-		tenantID, phoneKey).Scan(&stopped)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if !stopped.Valid {
-		return time.Time{}, nil
-	}
-	return fromUnix(stopped.Int64), nil
-}
-
 // AddBlastOptOut records an opt-out (+audit +STOP tombstone) unless
 // one already exists. Returns whether a new row was created. The
 // tombstone is appended even when the opt-out row already exists: a
@@ -877,90 +899,128 @@ func (s *Store) AddBlastOptOut(ctx context.Context, o BlastOptOut, actorUserID i
 	}
 	created := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var existedCount int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM blast_opt_outs WHERE tenant_id = ? AND phone = ?",
+			o.TenantID, o.Phone).Scan(&existedCount); err != nil {
+			return err
+		}
+		existed := existedCount > 0
 		if err := insertBlastStopHistoryTx(ctx, tx, o.TenantID, o.Phone, o.Source,
 			o.Keyword, o.DeviceID, o.ConnectionID, "", o.CreatedAt); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO blast_opt_outs
+INSERT INTO blast_opt_outs
   (tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(tenant_id, phone) DO UPDATE SET
+  source = excluded.source, keyword = excluded.keyword,
+  reason = excluded.reason, created_at = excluded.created_at,
+  device_id = excluded.device_id, connection_id = excluded.connection_id
+WHERE excluded.created_at >= blast_opt_outs.created_at`,
 			o.TenantID, o.Phone, o.Source, o.Keyword, o.Reason, unix(o.CreatedAt),
 			o.DeviceID, o.ConnectionID)
 		if err != nil {
 			return err
 		}
+		// created = the row did not exist before this STOP; a repeat
+		// STOP refreshes the row's stop instant (the tombstone above
+		// already carries it) but is not a new row.
 		n, err := res.RowsAffected()
 		if err != nil || n == 0 {
 			return err
 		}
-		created = true
-		return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
-			TenantID: o.TenantID, ActorUserID: actorUserID, Action: "opt_out_added",
-			Detail:    map[string]any{"phone": o.Phone, "source": o.Source, "keyword": o.Keyword},
-			CreatedAt: now,
-		})
+		if !existed {
+			created = true
+			return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
+				TenantID: o.TenantID, ActorUserID: actorUserID, Action: "opt_out_added",
+				Detail:    map[string]any{"phone": o.Phone, "source": o.Source, "keyword": o.Keyword},
+				CreatedAt: now,
+			})
+		}
+		return nil
 	})
 	return created, err
 }
 
 // DeleteBlastOptOut removes a tenant's opt-out (+audit) ONLY when a
-// recorded opt-in is strictly NEWER than the opt-out
-// (opted_in_at > opt_out.created_at): a STOP can be lifted by fresh
-// consent evidence, never by the old CSV row that predates it.
-// Absent opt-out = ErrNotFound (cross-tenant indistinguishable);
-// present but not liftable = ErrBlastOptOutRemovalRefused (409).
-// The audit row records both timestamps and the attestation source
-// (an uploader attestation, not independent proof — see service).
+// recorded opt-in is strictly NEWER than the latest STOP naming the
+// recipient under ANY of its canonical keys (phone or linked LID —
+// round 3 identity unification: unblocking by phone lifts a
+// LID-keyed STOP once the link is known, and vice versa). Absent
+// opt-out = ErrNotFound (cross-tenant indistinguishable); present
+// but not liftable = ErrBlastOptOutRemovalRefused (409). The
+// tombstones are never deleted: removal lifts the row only when
+// fresh consent postdates every STOP, and a later redelivery of an
+// old STOP (original time at/before that consent) cannot re-block.
 func (s *Store) DeleteBlastOptOut(ctx context.Context, tenantID, phone string, actorUserID int64) error {
 	now := time.Now().UTC()
+	key, ok := CanonicalBlastIdentity(phone)
+	if !ok {
+		return ErrNotFound
+	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		var optOutAt int64
-		err := tx.QueryRowContext(ctx,
-			"SELECT created_at FROM blast_opt_outs WHERE tenant_id = ? AND phone = ?",
-			tenantID, phone).Scan(&optOutAt)
-		if errors.Is(err, sql.ErrNoRows) {
+		keys, err := blastIdentityKeysTx(ctx, tx, tenantID, key, "")
+		if err != nil {
+			return err
+		}
+		placeholders := make([]string, len(keys))
+		args := []any{tenantID}
+		for i, k := range keys {
+			placeholders[i] = "?"
+			args = append(args, k)
+		}
+		in := "(" + strings.Join(placeholders, ",") + ")"
+		var rows int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM blast_opt_outs WHERE tenant_id = ? AND phone IN "+in,
+			args...).Scan(&rows); err != nil {
+			return err
+		}
+		if rows == 0 {
 			return ErrNotFound
 		}
+		lastStop, err := blastLatestStopTx(ctx, tx, tenantID, keys)
 		if err != nil {
 			return err
 		}
-		// The comparison is against the LATEST STOP tombstone, not
-		// just this row: a STOP recorded after the row (or a pending
-		// one) still wins, and the tombstone itself is never deleted
-		// here — removal lifts the row only when fresh consent
-		// postdates every STOP.
-		lastStop, err := lastBlastStopAtTx(ctx, tx, tenantID, phone)
-		if err != nil {
-			return err
-		}
-		if unix(lastStop) > optOutAt {
-			optOutAt = unix(lastStop)
-		}
+		// Consent evidence is keyed by phone; resolve it from any
+		// phone form among the identity keys.
 		var optedInAt int64
 		var source string
-		err = tx.QueryRowContext(ctx,
-			"SELECT opted_in_at, source FROM blast_opt_ins WHERE tenant_id = ? AND phone = ?",
-			tenantID, phone).Scan(&optedInAt, &source)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && optedInAt <= optOutAt) {
+		found := false
+		for _, k := range keys {
+			if strings.HasPrefix(k, "lid:") {
+				continue
+			}
+			err = tx.QueryRowContext(ctx,
+				"SELECT opted_in_at, source FROM blast_opt_ins WHERE tenant_id = ? AND phone = ?",
+				tenantID, k).Scan(&optedInAt, &source)
+			if err == nil {
+				found = true
+				break
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		if !found || optedInAt <= unix(lastStop) {
 			return ErrBlastOptOutRemovalRefused
 		}
-		if err != nil {
+		if _, err := tx.ExecContext(ctx,
+			"DELETE FROM blast_opt_outs WHERE tenant_id = ? AND phone IN "+in, args...); err != nil {
 			return err
 		}
+		// A pending STOP for any of the same keys must not resurrect it.
 		if _, err := tx.ExecContext(ctx,
-			"DELETE FROM blast_opt_outs WHERE tenant_id = ? AND phone = ?", tenantID, phone); err != nil {
-			return err
-		}
-		// A pending STOP for the same key must not resurrect it.
-		if _, err := tx.ExecContext(ctx,
-			"DELETE FROM blast_opt_out_pending WHERE tenant_id = ? AND phone_key = ?", tenantID, phone); err != nil {
+			"DELETE FROM blast_opt_out_pending WHERE tenant_id = ? AND phone_key IN "+in, args...); err != nil {
 			return err
 		}
 		return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
 			TenantID: tenantID, ActorUserID: actorUserID, Action: "opt_out_removed",
-			Detail: map[string]any{"phone": phone,
-				"opt_out_at": unixTime(optOutAt), "opted_in_at": unixTime(optedInAt),
+			Detail: map[string]any{"phone": key,
+				"opt_out_at": unixTime(unix(lastStop)), "opted_in_at": unixTime(optedInAt),
 				"opt_in_source": source},
 			CreatedAt: now,
 		})
@@ -1014,7 +1074,7 @@ func (s *Store) ListBlastOptIns(ctx context.Context, tenantID string, limit, off
 		return nil, 0, err
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT tenant_id, phone, source, opted_in_at, recorded_by, created_at, updated_at, device_id, connection_id
+SELECT tenant_id, phone, source, opted_in_at, recorded_by, created_at, updated_at, device_id, connection_id, csv_row_hash, uploaded_at
 FROM blast_opt_ins WHERE tenant_id = ?
 ORDER BY opted_in_at DESC, phone LIMIT ? OFFSET ?`, tenantID, limit, offset)
 	if err != nil {
@@ -1024,82 +1084,17 @@ ORDER BY opted_in_at DESC, phone LIMIT ? OFFSET ?`, tenantID, limit, offset)
 	var out []BlastOptIn
 	for rows.Next() {
 		var o BlastOptIn
-		var optedIn, created, updated int64
-		if err := rows.Scan(&o.TenantID, &o.Phone, &o.Source, &optedIn, &o.RecordedBy, &created, &updated, &o.DeviceID, &o.ConnectionID); err != nil {
+		var optedIn, created, updated, uploaded int64
+		if err := rows.Scan(&o.TenantID, &o.Phone, &o.Source, &optedIn, &o.RecordedBy, &created, &updated, &o.DeviceID, &o.ConnectionID, &o.CSVRowHash, &uploaded); err != nil {
 			return nil, 0, err
 		}
 		o.OptedInAt, o.CreatedAt, o.UpdatedAt = fromUnix(optedIn), fromUnix(created), fromUnix(updated)
+		if uploaded > 0 {
+			o.UploadedAt = fromUnix(uploaded)
+		}
 		out = append(out, o)
 	}
 	return out, total, rows.Err()
-}
-
-// BlastOptOutPhones returns the subset of phones opted out for a
-// tenant (chunked IN, preview path). A phone also counts as opted
-// out when a LID linked to it (blast_lid_links) carries a
-// 'lid:<digits>' opt-out — a STOP sent under LID addressing must
-// stop phone-addressed Blast too.
-func (s *Store) BlastOptOutPhones(ctx context.Context, tenantID string, phones []string) (map[string]bool, error) {
-	out := map[string]bool{}
-	for start := 0; start < len(phones); start += 400 {
-		end := min(start+400, len(phones))
-		chunk := phones[start:end]
-		placeholders := make([]string, len(chunk))
-		args := []any{tenantID}
-		for i, ph := range chunk {
-			placeholders[i] = "?"
-			args = append(args, ph)
-		}
-		in := "(" + strings.Join(placeholders, ",") + ")"
-		rows, err := s.db.QueryContext(ctx, `
-SELECT phone FROM blast_opt_outs WHERE tenant_id = ? AND phone IN `+in+`
-UNION SELECT phone_key FROM blast_opt_out_pending WHERE tenant_id = ? AND phone_key IN `+in,
-			append(append([]any{}, args...), args...)...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var ph string
-			if err := rows.Scan(&ph); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			out[ph] = true
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		_ = rows.Close()
-		// LID-linked opt-outs for the same chunk.
-		lidArgs := append([]any{tenantID}, args[1:]...)
-		lidArgs = append(lidArgs, tenantID)
-		lrows, err := s.db.QueryContext(ctx, `
-SELECT l.phone FROM blast_lid_links l
-WHERE l.tenant_id = ? AND l.phone IN `+in+`
-  AND (EXISTS (SELECT 1 FROM blast_opt_outs o
-               WHERE o.tenant_id = l.tenant_id AND o.phone = 'lid:' || l.lid)
-    OR EXISTS (SELECT 1 FROM blast_opt_out_pending pp
-               WHERE pp.tenant_id = l.tenant_id AND pp.phone_key = 'lid:' || l.lid))`,
-			lidArgs[:len(lidArgs)-1]...)
-		if err != nil {
-			return nil, err
-		}
-		for lrows.Next() {
-			var ph string
-			if err := lrows.Scan(&ph); err != nil {
-				_ = lrows.Close()
-				return nil, err
-			}
-			out[ph] = true
-		}
-		if err := lrows.Err(); err != nil {
-			_ = lrows.Close()
-			return nil, err
-		}
-		_ = lrows.Close()
-	}
-	return out, nil
 }
 
 // BlastBlockedJIDs returns the subset of chat JIDs blocked on one
@@ -1189,17 +1184,27 @@ WHERE id = ? AND role = 'super_admin' AND tenant_id IS NULL AND is_active = 1`,
 	return n > 0, err
 }
 
-// blastDeviceOwnedTx reports whether the campaign device still
-// belongs to the tenant: an embedded mapping (tenant_devices) or a
-// remote connection-device row for exactly this (connection, device).
-// A device moved to another tenant or deleted fails closed.
+// blastDeviceOwnedTx reports whether the campaign device pair
+// still belongs to the tenant (round 3 pair-exact ownership): a
+// remote pair (connection_id != ”) requires the exact
+// connection_devices row for THAT connection — the same storage id
+// on another connection, or the tenant_devices mapping alone, does
+// not own this pair. The embedded pair (connection_id == ”)
+// requires the tenant_devices mapping. A device moved to another
+// tenant or deleted fails closed.
 func blastDeviceOwnedTx(ctx context.Context, ex blastQuerier, tenantID, connectionID, deviceID string) (bool, error) {
 	var n int
-	err := ex.QueryRowContext(ctx, `
-SELECT (SELECT COUNT(*) FROM tenant_devices WHERE tenant_id = ? AND device_id = ?)
-     + (SELECT COUNT(*) FROM connection_devices
-        WHERE tenant_id = ? AND connection_id = ? AND device_id = ?)`,
-		tenantID, deviceID, tenantID, connectionID, deviceID).Scan(&n)
+	var err error
+	if connectionID != "" {
+		err = ex.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM connection_devices
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
+			tenantID, connectionID, deviceID).Scan(&n)
+	} else {
+		err = ex.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM tenant_devices WHERE tenant_id = ? AND device_id = ?`,
+			tenantID, deviceID).Scan(&n)
+	}
 	return n > 0, err
 }
 
@@ -1243,72 +1248,6 @@ SELECT
 // preview path.
 func (s *Store) BlastUnresolvedLIDOptOut(ctx context.Context, tenantID, connectionID, deviceID string) (bool, error) {
 	return blastUnresolvedLIDOptOutTx(ctx, s.db, tenantID, connectionID, deviceID)
-}
-
-// BlastLastStopTimes returns, per phone, the latest STOP tombstone
-// time naming that phone directly or via a linked LID key. Preview
-// compares each row's opt_in_at against it: the last STOP wins
-// unless the attestation is strictly newer, even when the opt-out
-// row itself was lifted.
-func (s *Store) BlastLastStopTimes(ctx context.Context, tenantID string, phones []string) (map[string]time.Time, error) {
-	out := map[string]time.Time{}
-	for start := 0; start < len(phones); start += 400 {
-		end := min(start+400, len(phones))
-		chunk := phones[start:end]
-		placeholders := make([]string, len(chunk))
-		args := []any{tenantID}
-		for i, ph := range chunk {
-			placeholders[i] = "?"
-			args = append(args, ph)
-		}
-		in := "(" + strings.Join(placeholders, ",") + ")"
-		rows, err := s.db.QueryContext(ctx, `
-SELECT phone_key, MAX(stopped_at) FROM blast_stop_history
-WHERE tenant_id = ? AND phone_key IN `+in+` GROUP BY phone_key`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var phone string
-			var stopped int64
-			if err := rows.Scan(&phone, &stopped); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			out[phone] = fromUnix(stopped)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		_ = rows.Close()
-		// Linked-LID tombstones for the same chunk.
-		lrows, err := s.db.QueryContext(ctx, `
-SELECT l.phone, MAX(h.stopped_at) FROM blast_lid_links l
-JOIN blast_stop_history h
-  ON h.tenant_id = l.tenant_id AND h.phone_key = 'lid:' || l.lid
-WHERE l.tenant_id = ? AND l.phone IN `+in+` GROUP BY l.phone`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for lrows.Next() {
-			var phone string
-			var stopped int64
-			if err := lrows.Scan(&phone, &stopped); err != nil {
-				_ = lrows.Close()
-				return nil, err
-			}
-			if at := fromUnix(stopped); at.After(out[phone]) {
-				out[phone] = at
-			}
-		}
-		if err := lrows.Err(); err != nil {
-			_ = lrows.Close()
-			return nil, err
-		}
-		_ = lrows.Close()
-	}
-	return out, nil
 }
 
 // deviceIDFormsTx returns every id form a scoped device is known
@@ -1736,7 +1675,15 @@ func terminalizeRecordedBlastOutcomeTx(ctx context.Context, tx *sql.Tx,
 SELECT status, result_json, created_at FROM sent_message_idempotency
 WHERE tenant_id = ? AND idempotency_key = ?`,
 			recipient.TenantID, recipient.SendIdempotencyKey).Scan(&idemStatus, &result, &createdMs)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) && recipient.SendOutcome == "intent" {
+			// Round 3: durable intent stamped, idempotency record
+			// missing (crash during/after the gateway call before
+			// the outcome was saved, or the record was lost). The
+			// gateway may already have the message: unknown,
+			// terminal, NEVER resent.
+			status, outcome = "failed", "unknown"
+			errText = "outcome_unknown: send outcome unconfirmed, not resent"
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
 		if err == nil {
@@ -1891,97 +1838,54 @@ WHERE id = ? AND status = 'running'`, unix(now), campaign.ID); err != nil {
 	return reason, err
 }
 
-// blastOptedOutTx checks every opt-out key that can name this
-// recipient: the phone itself, 'lid:<digits>' for any LID linked
-// to the phone (blast_lid_links or a cached_messages addressing
-// pair), a still-pending STOP for any of those keys (the outbox row
-// is authoritative even before finalization), and the STOP
-// tombstone history against the recipient's opt-in time (the last
-// STOP wins unless the attestation is strictly newer).
+// blastOptedOutTx decides opt-out for one recipient under the
+// round-3 timing policy, shared by preview/creation analysis (via
+// BlastLatestStopTimes), the engine decision/recheck, and the
+// away-reply guard: expand the recipient to every canonical
+// identity key (phone + linked LIDs), take the LATEST stop instant
+// across opt-out row / pending STOP (original message time) /
+// tombstone, and block unless the consent attestation is STRICTLY
+// newer than that instant. A redelivered old STOP therefore never
+// re-blocks past a newer attestation/lift, and a STOP newer than
+// the attestation always blocks. optInAt zero (away-reply caller)
+// compares against the latest recorded opt-in instead, so a lifted
+// STOP with fresh consent does not block replies forever, while a
+// STOP with no newer consent still does.
 func blastOptedOutTx(ctx context.Context, ex blastQuerier, tenantID, phone, jid string, optInAt time.Time) (bool, error) {
-	keys := []string{phone}
-	rows, err := ex.QueryContext(ctx,
-		"SELECT lid FROM blast_lid_links WHERE tenant_id = ? AND phone = ?", tenantID, phone)
+	keys, err := blastIdentityKeysTx(ctx, ex, tenantID, phone, jid)
 	if err != nil {
 		return false, err
 	}
-	for rows.Next() {
-		var lid string
-		if err := rows.Scan(&lid); err != nil {
-			_ = rows.Close()
-			return false, err
-		}
-		keys = append(keys, "lid:"+lid)
+	if len(keys) == 0 {
+		return false, nil
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return false, err
-	}
-	_ = rows.Close()
-	// Cached addressing pairs: a chat/sender pair where one side is
-	// this phone JID and the other is a @lid names the same person.
-	crows, err := ex.QueryContext(ctx, `
-SELECT DISTINCT chat_jid, sender_jid FROM cached_messages
-WHERE tenant_id = ? AND (chat_jid = ? OR sender_jid = ?)
-  AND (chat_jid LIKE '%@lid' OR sender_jid LIKE '%@lid') LIMIT 20`,
-		tenantID, jid, jid)
+	lastStop, err := blastLatestStopTx(ctx, ex, tenantID, keys)
 	if err != nil {
 		return false, err
 	}
-	for crows.Next() {
-		var chat, sender string
-		if err := crows.Scan(&chat, &sender); err != nil {
-			_ = crows.Close()
-			return false, err
-		}
-		for _, side := range []string{chat, sender} {
-			if strings.HasSuffix(side, "@lid") {
-				keys = append(keys, "lid:"+strings.TrimSuffix(side, "@lid"))
+	if lastStop.IsZero() {
+		return false, nil
+	}
+	if optInAt.IsZero() {
+		// Latest recorded consent for any phone form of the identity.
+		for _, k := range keys {
+			if strings.HasPrefix(k, "lid:") {
+				continue
+			}
+			var optedIn sql.NullInt64
+			err := ex.QueryRowContext(ctx,
+				"SELECT opted_in_at FROM blast_opt_ins WHERE tenant_id = ? AND phone = ?",
+				tenantID, k).Scan(&optedIn)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+			if optedIn.Valid && fromUnix(optedIn.Int64).After(optInAt) {
+				optInAt = fromUnix(optedIn.Int64)
 			}
 		}
 	}
-	if err := crows.Err(); err != nil {
-		_ = crows.Close()
-		return false, err
-	}
-	_ = crows.Close()
-	placeholders := make([]string, len(keys))
-	args := []any{tenantID}
-	for i, k := range keys {
-		placeholders[i] = "?"
-		args = append(args, k)
-	}
-	in := "(" + strings.Join(placeholders, ",") + ")"
-	var n int
-	if err := ex.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM blast_opt_outs WHERE tenant_id = ? AND phone IN "+in, args...).
-		Scan(&n); err != nil {
-		return false, err
-	}
-	if n > 0 {
-		return true, nil
-	}
-	if err := ex.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM blast_opt_out_pending WHERE tenant_id = ? AND phone_key IN "+in, args...).
-		Scan(&n); err != nil {
-		return false, err
-	}
-	if n > 0 {
-		return true, nil
-	}
-	// STOP tombstone: the latest STOP wins over any opt-in that is
-	// not strictly newer, even when the opt-out row was lifted.
-	// (optInAt zero = no attestation to compare — the away-reply
-	// caller, which checks only the CURRENT opt-out/pending above:
-	// a lifted STOP with fresh consent must not block replies to
-	// the customer's own messages forever.)
-	var lastStop sql.NullInt64
-	if err := ex.QueryRowContext(ctx,
-		"SELECT MAX(stopped_at) FROM blast_stop_history WHERE tenant_id = ? AND phone_key IN "+in, args...).
-		Scan(&lastStop); err != nil {
-		return false, err
-	}
-	return !optInAt.IsZero() && lastStop.Valid && lastStop.Int64 >= unix(optInAt), nil
+	// Last STOP wins unless consent is strictly newer.
+	return !optInAt.After(lastStop), nil
 }
 
 // IsBlastOptedOutForRecipient is blastOptedOutTx for callers
@@ -1992,61 +1896,80 @@ func (s *Store) IsBlastOptedOutForRecipient(ctx context.Context, tenantID, phone
 
 // --- STOP outbox + LID links ---
 
-// RecordBlastOptOutPending durably records an inbound STOP intent
+// RecordBlastOptOutPending records a STOP with ingest time as its
+// stop instant (legacy callers/tests); production ingest uses
+// RecordBlastOptOutPendingAt with the ORIGINAL message time.
+func (s *Store) RecordBlastOptOutPending(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string) error {
+	return s.RecordBlastOptOutPendingAt(ctx, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID, time.Now().UTC())
+}
+
+// RecordBlastOptOutPendingAt durably records an inbound STOP intent
 // BEFORE the message dedup claim (idempotent per tenant+key), with
-// the device it arrived on and its STOP tombstone, in one
-// transaction. The pending row alone already blocks sends
-// (blastOptedOutTx, and an unresolved LID pending pauses the
-// device); FinalizeBlastOptOutPending moves it into blast_opt_outs.
+// the device it arrived on, its ORIGINAL message time (stoppedAt,
+// round 3), and its STOP tombstone, in one transaction. The pending
+// row blocks sends by stop-time comparison (blastOptedOutTx), so a
+// redelivered old STOP does not re-block past a newer attestation.
+// A repeat STOP while one is pending keeps the NEWER stop instant.
 // The tombstone is fingerprint-deduplicated: a redelivery of the
 // same STOP message never moves the STOP time.
-func (s *Store) RecordBlastOptOutPending(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string) error {
+func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string, stoppedAt time.Time) error {
 	now := time.Now().UTC()
+	if stoppedAt.IsZero() {
+		stoppedAt = now
+	}
+	if key, ok := CanonicalBlastIdentity(phoneKey); ok {
+		phoneKey = key
+	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO blast_opt_out_pending
-  (tenant_id, phone_key, keyword, fingerprint, created_at, device_id, connection_id)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			tenantID, phoneKey, keyword, fingerprint, unix(now), deviceID, connectionID); err != nil {
+INSERT INTO blast_opt_out_pending
+  (tenant_id, phone_key, keyword, fingerprint, created_at, device_id, connection_id, stopped_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(tenant_id, phone_key) DO UPDATE SET
+  keyword = excluded.keyword, fingerprint = excluded.fingerprint,
+  device_id = excluded.device_id, connection_id = excluded.connection_id,
+  stopped_at = excluded.stopped_at
+WHERE excluded.stopped_at > blast_opt_out_pending.stopped_at`,
+			tenantID, phoneKey, keyword, fingerprint, unix(now), deviceID, connectionID, unix(stoppedAt)); err != nil {
 			return err
 		}
 		return insertBlastStopHistoryTx(ctx, tx, tenantID, phoneKey, "inbound_keyword",
-			keyword, deviceID, connectionID, fingerprint, now)
+			keyword, deviceID, connectionID, fingerprint, stoppedAt)
 	})
 }
 
 // FinalizeBlastOptOutPending moves one pending STOP into
-// blast_opt_outs (+audit, device attribution carried over) and
-// drops the pending row, atomically. The tombstone was already
-// appended at record time and is re-asserted here (fingerprint
-// dedup) for rows recorded before migration 023. Returns false
-// when no pending row exists (already finalized).
+// blast_opt_outs (+audit, device attribution and ORIGINAL stop time
+// carried over) and drops the pending row, atomically. When a
+// recorded opt-in is STRICTLY newer than the stop instant, the STOP
+// is superseded: no opt-out row is (re)created — a redelivered old
+// STOP never re-blocks past a newer attestation/lift — the
+// tombstone stays as history, and the supersede is audited. Returns
+// false when no pending row exists (already finalized).
 func (s *Store) FinalizeBlastOptOutPending(ctx context.Context, tenantID, phoneKey string) (bool, error) {
 	now := time.Now().UTC()
+	if key, ok := CanonicalBlastIdentity(phoneKey); ok {
+		phoneKey = key
+	}
 	done := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var keyword, fingerprint, deviceID, connectionID string
-		var created int64
+		var created, stopped int64
 		err := tx.QueryRowContext(ctx, `
-SELECT keyword, created_at, fingerprint, device_id, connection_id FROM blast_opt_out_pending
+SELECT keyword, created_at, fingerprint, device_id, connection_id, stopped_at FROM blast_opt_out_pending
 WHERE tenant_id = ? AND phone_key = ?`, tenantID, phoneKey).
-			Scan(&keyword, &created, &fingerprint, &deviceID, &connectionID)
+			Scan(&keyword, &created, &fingerprint, &deviceID, &connectionID, &stopped)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if err := insertBlastStopHistoryTx(ctx, tx, tenantID, phoneKey, "inbound_keyword",
-			keyword, deviceID, connectionID, fingerprint, fromUnix(created)); err != nil {
-			return err
+		if stopped == 0 {
+			stopped = created
 		}
-		res, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO blast_opt_outs
-  (tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id)
-VALUES (?, ?, 'inbound_keyword', ?, '', ?, ?, ?)`,
-			tenantID, phoneKey, keyword, created, deviceID, connectionID)
-		if err != nil {
+		if err := insertBlastStopHistoryTx(ctx, tx, tenantID, phoneKey, "inbound_keyword",
+			keyword, deviceID, connectionID, fingerprint, fromUnix(stopped)); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -2055,10 +1978,51 @@ VALUES (?, ?, 'inbound_keyword', ?, '', ?, ?, ?)`,
 			return err
 		}
 		done = true
+		// Superseded by strictly newer consent? Consent is keyed by
+		// phone; resolve every phone form of this identity.
+		keys, err := blastIdentityKeysTx(ctx, tx, tenantID, phoneKey, "")
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if strings.HasPrefix(k, "lid:") {
+				continue
+			}
+			var optedIn sql.NullInt64
+			err := tx.QueryRowContext(ctx,
+				"SELECT opted_in_at FROM blast_opt_ins WHERE tenant_id = ? AND phone = ?",
+				tenantID, k).Scan(&optedIn)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if optedIn.Valid && optedIn.Int64 > stopped {
+				return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
+					TenantID: tenantID, ActorUserID: 0, Action: "opt_out_superseded",
+					DeviceID: deviceID,
+					Detail: map[string]any{"phone": phoneKey, "source": "inbound_keyword",
+						"keyword": keyword, "stopped_at": unixTime(stopped),
+						"opted_in_at": unixTime(optedIn.Int64)},
+					CreatedAt: now,
+				})
+			}
+		}
+		res, err := tx.ExecContext(ctx, `
+INSERT INTO blast_opt_outs
+  (tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id)
+VALUES (?, ?, 'inbound_keyword', ?, '', ?, ?, ?)
+ON CONFLICT(tenant_id, phone) DO UPDATE SET
+  source = excluded.source, keyword = excluded.keyword,
+  created_at = excluded.created_at,
+  device_id = excluded.device_id, connection_id = excluded.connection_id
+WHERE excluded.created_at > blast_opt_outs.created_at`,
+			tenantID, phoneKey, keyword, stopped, deviceID, connectionID)
+		if err != nil {
+			return err
+		}
 		if n, err := res.RowsAffected(); err != nil {
 			return err
 		} else if n == 0 {
-			return nil // opt-out already existed; pending dropped
+			return nil // a newer opt-out row already stands
 		}
 		return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
 			TenantID: tenantID, ActorUserID: 0, Action: "opt_out_added",

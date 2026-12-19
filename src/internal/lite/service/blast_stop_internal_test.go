@@ -3,21 +3,25 @@ package service
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"github.com/stretchr/testify/require"
 )
 
-// STOP outbox guarantee under storage failure (round 2): the first
-// pending-write fails (injected), ingestion errors so the caller
-// retries/redelivers (embedded worker retry / webhook 503), and
-// the retry records the opt-out — message dedup never swallows it
-// because nothing was persisted before the STOP record.
-func TestBlastStopFirstWriteFailureThenRedelivery(t *testing.T) {
+// STOP durable file outbox (round 3): when every DB write for a
+// STOP fails (injected), the STOP lands in the append+fsync file
+// outbox in the Lite storage directory and ingestion proceeds;
+// replay after recovery registers the opt-out and clears the file.
+// A second scenario proves the full-failure path: DB down AND file
+// unwritable still fails ingestion for retry/redelivery.
+func TestBlastStopDBFailureFileOutboxThenReplay(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.OpenLiteDB(filepath.Join(t.TempDir(), "gowa-lite.db"))
+	dir := t.TempDir()
+	st, err := store.OpenLiteDB(filepath.Join(dir, "gowa-lite.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	plan, err := st.CreatePlan(ctx, &store.Plan{Name: "stop-retry"})
@@ -29,39 +33,77 @@ func TestBlastStopFirstWriteFailureThenRedelivery(t *testing.T) {
 
 	ingest := NewEventIngest(st, NewTenantService(st), nil)
 	chatJID := "966500000001@s.whatsapp.net"
+	stopAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	evt := IngestEvent{
 		DeviceID: deviceID, Code: "MESSAGE_RECEIVED", ChatJID: chatJID,
 		Message: &store.CachedMessage{
 			DeviceID: deviceID, ChatJID: chatJID, ID: "stop-retry-1",
 			SenderJID: chatJID, Content: "stop",
+			TimestampMs: stopAt.UnixMilli(),
 		},
 	}
 
-	failures := 1
-	blastStopRecordHook = func() error {
-		if failures > 0 {
-			failures--
-			return errors.New("injected storage failure")
-		}
-		return nil
-	}
+	// DB writes fail for the STOP record.
+	blastStopRecordHook = func() error { return errors.New("injected DB failure") }
 	t.Cleanup(func() { blastStopRecordHook = nil })
 
-	// First delivery: STOP write fails -> ingestion errors, no
-	// opt-out yet, and crucially the message was not deduplicated.
-	err = ingest.Ingest(ctx, evt)
-	require.Error(t, err)
-	require.ErrorIs(t, err, errBlastStopRecord)
+	// Ingestion succeeds: the STOP is durable in the file outbox.
+	require.NoError(t, ingest.Ingest(ctx, evt))
+	outboxPath := filepath.Join(dir, blastStopOutboxFileName)
+	raw, err := os.ReadFile(outboxPath)
+	require.NoError(t, err, "STOP must be in the durable file outbox")
+	require.Contains(t, string(raw), "966500000001")
 	ok, err := st.IsBlastOptedOut(ctx, tenant.ID, "966500000001")
 	require.NoError(t, err)
-	require.False(t, ok)
+	require.False(t, ok, "not yet applied to the DB")
 
-	// Redelivery of the SAME message succeeds and records it.
-	require.NoError(t, ingest.Ingest(ctx, evt))
+	// DB recovers: replay (engine tick / startup path) registers
+	// the opt-out with the ORIGINAL stop time and clears the file.
+	blastStopRecordHook = nil
+	applied := replayBlastStopOutboxFile(ctx, st)
+	require.Equal(t, 1, applied)
 	ok, err = st.IsBlastOptedOut(ctx, tenant.ID, "966500000001")
 	require.NoError(t, err)
-	require.True(t, ok, "STOP recorded after retry, dedup did not swallow it")
+	require.True(t, ok, "STOP registered after replay")
+	row, err := st.GetBlastOptOut(ctx, tenant.ID, "966500000001")
+	require.NoError(t, err)
+	require.Equal(t, stopAt.Unix(), row.CreatedAt.Unix(), "original message time, not replay time")
+	_, err = os.Stat(outboxPath)
+	require.True(t, os.IsNotExist(err), "drained outbox file removed")
 
-	// A further duplicate redelivery stays a no-op success.
+	// Replay again: no-op. Duplicate redelivery: no-op success.
+	require.Equal(t, 0, replayBlastStopOutboxFile(ctx, st))
 	require.NoError(t, ingest.Ingest(ctx, evt))
+}
+
+// Full failure: DB write fails AND the file outbox cannot be
+// written (a directory squats on the outbox path) — ingestion must
+// error so the caller retries/redelivers, never dedup-swallow.
+func TestBlastStopFullFailureStillRetries(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.OpenLiteDB(filepath.Join(dir, "gowa-lite.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	plan, err := st.CreatePlan(ctx, &store.Plan{Name: "stop-full-fail"})
+	require.NoError(t, err)
+	tenant, err := st.CreateTenant(ctx, &store.Tenant{Name: "Stop Co", PlanID: plan.ID})
+	require.NoError(t, err)
+	deviceID := "1111111111@s.whatsapp.net"
+	require.NoError(t, st.MapDevice(ctx, deviceID, tenant.ID, "Line"))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, blastStopOutboxFileName), 0o700))
+
+	ingest := NewEventIngest(st, NewTenantService(st), nil)
+	chatJID := "966500000002@s.whatsapp.net"
+	evt := IngestEvent{
+		DeviceID: deviceID, Code: "MESSAGE_RECEIVED", ChatJID: chatJID,
+		Message: &store.CachedMessage{
+			DeviceID: deviceID, ChatJID: chatJID, ID: "stop-full-1",
+			SenderJID: chatJID, Content: "stop",
+		},
+	}
+	blastStopRecordHook = func() error { return errors.New("injected DB failure") }
+	t.Cleanup(func() { blastStopRecordHook = nil })
+	err = ingest.Ingest(ctx, evt)
+	require.ErrorIs(t, err, errBlastStopRecord)
 }

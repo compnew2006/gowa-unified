@@ -389,6 +389,7 @@ func TestBlastIdempotentReplayAfterScheduleAndOptOutRemoval(t *testing.T) {
 		CSVText:     blastCSV(blastRowFor("966500000001", "A")),
 		ScheduledAt: &scheduled, IdempotencyKey: "replay-1",
 	}
+	in = env.withPreview(t, in)
 	first, created, err := env.svc.CreateCampaign(env.ctxA, env.actorA, in)
 	require.NoError(t, err)
 	require.True(t, created)
@@ -408,13 +409,13 @@ func TestBlastIdempotentReplayAfterScheduleAndOptOutRemoval(t *testing.T) {
 	// Fresh attestation dated now (after the opt-out).
 	env.now = env.now.Add(time.Hour)
 	fresh := env.now.Format(time.RFC3339)
-	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, service.BlastCampaignInput{
+	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, env.withPreview(t, service.BlastCampaignInput{
 		Name: "Promo2", DeviceID: inboxDevA, Template: "Hi {{name}}",
 		CSVText: blastCSV(
 			fmt.Sprintf("966500000001,signup-form,%s,A", fresh),
 			blastRowFor("966500000002", "B")),
 		IdempotencyKey: "replay-2",
-	})
+	}))
 	require.NoError(t, err)
 	require.NoError(t, env.svc.RemoveOptOut(env.ctxA, env.actorA, "966500000001"))
 }
@@ -532,10 +533,10 @@ func TestBlastFeatureGateLockOutranksStoredPlan(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, status.Enabled)
 	require.True(t, status.GateLocked)
-	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, service.BlastCampaignInput{
+	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, env.withPreview(t, service.BlastCampaignInput{
 		Name: "X", DeviceID: inboxDevA, Template: "Hi {{name}}",
 		CSVText: blastCSV(blastRowFor("966500000002", "B")), IdempotencyKey: "gate-2",
-	})
+	}))
 	require.ErrorIs(t, err, service.ErrBlastGateLocked)
 	plans := service.NewPlanService(env.st)
 	plan, err := plans.GetPlan(context.Background(), env.tenantA.PlanID)

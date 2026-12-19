@@ -250,6 +250,10 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"code": "BLAST_NOT_ENABLED", "message": "blast is not enabled on this plan",
 		})
+	case errors.Is(err, service.ErrBlastPreviewStale):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "PREVIEW_STALE", "message": err.Error(),
+		})
 	case errors.Is(err, service.ErrBlastIdempotencyConflict):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),

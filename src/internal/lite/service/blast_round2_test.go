@@ -39,6 +39,7 @@ func TestBlastReplayReauthorizesDeviceAndTenant(t *testing.T) {
 		Name: "Promo", DeviceID: inboxDevA, Template: "Hi {{name}}",
 		CSVText: blastCSV(blastRowFor("966500000001", "A")), IdempotencyKey: "replay-auth",
 	}
+	in = env.withPreview(t, in)
 	first, created, err := env.svc.CreateCampaign(env.ctxA, env.actorA, in)
 	require.NoError(t, err)
 	require.True(t, created)

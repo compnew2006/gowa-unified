@@ -53,6 +53,23 @@ func TestBlastHTTPFlow(t *testing.T) {
 	superToken := setupSuperAdmin(t, app, "blast-super-passcode")
 	admin := "/api/admin/blast"
 	qA := "?tenant_id=" + tenantA
+	// previewToken previews a draft and returns the server proof
+	// token creation requires (round 3).
+	previewToken := func(csvText, scheduledAt string) string {
+		t.Helper()
+		status, body, _ := doReq(t, app, "POST", admin+"/preview"+qA, map[string]any{
+			"device_id": hInboxDevA, "connection_id": "",
+			"message_template": "Hi {{name}}", "csv_text": csvText,
+			"scheduled_at": scheduledAt,
+		}, superToken)
+		require.Equal(t, http.StatusOK, status, "preview body: %v", body)
+		results, _ := body["results"].(map[string]any)
+		token, _ := results["preview_token"].(string)
+		require.NotEmpty(t, token)
+		require.NotEmpty(t, results["draft_hash"])
+		require.NotEmpty(t, results["preview_expires_at"])
+		return token
+	}
 
 	// Unauthenticated: 401. Tenant admin + agent: 403 on BOTH the
 	// admin surface (gate) and the tenant surface (refusal).
@@ -105,8 +122,12 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.NotEmpty(t, devices)
 	found := false
 	for _, d := range devices {
-		if d.(map[string]any)["id"] == hInboxDevA {
+		row := d.(map[string]any)
+		if row["id"] == hInboxDevA {
 			found = true
+			// Sender pair (round 3): device_id + connection_id.
+			require.Equal(t, hInboxDevA, row["device_id"])
+			require.Equal(t, "", row["connection_id"], "embedded pair")
 		}
 	}
 	require.True(t, found, "tenant A device in picker: %v", devices)
@@ -119,6 +140,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	// plan while locked is refused too.
 	createBody := blastCampaignBody("hk1")
 	createBody["tenant_id"] = tenantA
+	createBody["preview_token"] = previewToken(blastTestCSV, createBody["scheduled_at"].(string))
 	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", createBody, superToken)
 	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
 	require.Equal(t, "BLAST_GATE_LOCKED", body["code"])
@@ -150,7 +172,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, false, body["results"].(map[string]any)["enabled"])
 
-	// Preview: both rows valid, sample rendered, nothing written.
+	// Preview: both rows valid, sample rendered, proof issued.
 	status, body, _ = doReq(t, app, "POST", admin+"/preview"+qA, map[string]any{
 		"device_id":        hInboxDevA,
 		"message_template": "Hi {{name}}", "csv_text": blastTestCSV,
@@ -160,6 +182,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, true, results["blast_enabled"])
 	require.Equal(t, float64(2), results["valid_count"])
 	require.Equal(t, float64(0), results["excluded_count"])
+	require.Equal(t, float64(60), results["interval_seconds"], "normalized default interval bound in proof")
 
 	// Create (scheduled future) + idempotent replay + conflict.
 	// CSV carries one invalid row too: counts identity must hold
@@ -168,6 +191,12 @@ func TestBlastHTTPFlow(t *testing.T) {
 	createBody = blastCampaignBody("hk1")
 	createBody["tenant_id"] = tenantA
 	createBody["csv_text"] = blastTestCSV + "bad,signup-form,2026-01-01,Bad\n"
+	// Draft modified after the earlier preview without a fresh
+	// proof: 409 PREVIEW_STALE.
+	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", createBody, superToken)
+	require.Equal(t, http.StatusConflict, status, "body: %v", body)
+	require.Equal(t, "PREVIEW_STALE", body["code"])
+	createBody["preview_token"] = previewToken(createBody["csv_text"].(string), createBody["scheduled_at"].(string))
 	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", createBody, superToken)
 	require.Equal(t, http.StatusCreated, status, "body: %v", body)
 	results, _ = body["results"].(map[string]any)
@@ -187,6 +216,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 
 	replayBody := blastCampaignBody("hk2")
 	replayBody["tenant_id"] = tenantA
+	replayBody["preview_token"] = previewToken(blastTestCSV, replayBody["scheduled_at"].(string))
 	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", replayBody, superToken)
 	require.Equal(t, http.StatusCreated, status, "body: %v", body)
 	replayID, _ := body["results"].(map[string]any)["id"].(string)
@@ -196,6 +226,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	conflictBody := blastCampaignBody("hk2")
 	conflictBody["tenant_id"] = tenantA
 	conflictBody["name"] = "Different"
+	conflictBody["preview_token"] = previewToken(blastTestCSV, conflictBody["scheduled_at"].(string))
 	status, body, _ = doReq(t, app, "POST", admin+"/campaigns", conflictBody, superToken)
 	require.Equal(t, http.StatusConflict, status, "body: %v", body)
 	require.Equal(t, "IDEMPOTENCY_KEY_CONFLICT", body["code"])

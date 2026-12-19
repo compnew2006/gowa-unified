@@ -31,9 +31,15 @@ import (
 // the post-commit window as far as technically possible: a STOP or
 // revocation landing after the decision commit cancels the send
 // (recipient skipped with reason, reserved cap stays consumed and
-// audited). The residual window between the recheck commit and the
-// network dispatch itself cannot be intercepted from this side —
-// documented in store.RecheckBlastSend, not hidden. A stale worker
+// audited). During the gateway call itself a watcher polls
+// campaign/opt-out state and cancels the send context on
+// pause/cancel/STOP (round 3), so a sender honoring its context
+// aborts mid-call; a cancelled-after-dispatch outcome is unknown
+// and never resent. RESIDUAL WINDOW, documented not hidden: a
+// change landing between the recheck commit and the network
+// dispatch, or after dispatch inside a sender that ignores
+// context cancellation, cannot be intercepted from this side —
+// that is the technically unclosable remainder. A stale worker
 // whose lease expired is fenced: it cannot decide, finish, fail,
 // or send.
 //
@@ -68,6 +74,10 @@ func (s *BlastService) StartEngine() {
 		return
 	}
 	s.startOnce.Do(func() {
+		// Startup replay of the durable STOP file outbox (round
+		// 3): STOPs recorded while the DB was down apply before
+		// the first tick can send anything.
+		s.replayBlastStopOutbox(context.Background())
 		go func() {
 			defer close(s.doneCh)
 			ticker := time.NewTicker(blastEngineTick)
@@ -114,6 +124,10 @@ func (s *BlastService) RunBlastTick(ctx context.Context, now time.Time) {
 // runBlastTick returns true when the engine should stop (store
 // closed underneath it).
 func (s *BlastService) runBlastTick(ctx context.Context, now time.Time) bool {
+	// Durable STOP file outbox replay first (round 3): a STOP
+	// recorded to file while the DB was down must land before any
+	// send decision this tick.
+	s.replayBlastStopOutbox(ctx)
 	// STOP outbox retry: finalize any pending opt-out whose first
 	// finalize failed. Pending rows already block sends.
 	if _, err := s.st.ProcessBlastOptOutPending(ctx, 100); err != nil {
@@ -265,9 +279,20 @@ func (s *BlastService) sendBlastRecipient(ctx context.Context, campaign *store.B
 		vars = map[string]string{}
 	}
 	message := renderBlastTemplate(campaign.Template, vars)
-	sendCtx := WithTenant(ctx, campaign.TenantID, false)
+	sendCtx, cancelSend := context.WithCancel(WithTenant(ctx, campaign.TenantID, false))
+	// Mid-call watcher (round 3): poll campaign + opt-out state
+	// during the gateway call; a pause/cancel/STOP landing
+	// mid-call cancels the send context so a context-honoring
+	// sender aborts before dispatch. The residual window (change
+	// after dispatch, or a sender ignoring cancellation) is
+	// documented at the top of this file.
+	watcherDone := make(chan struct{})
+	go s.watchBlastSend(sendCtx, cancelSend, campaign, recipient, watcherDone)
 	res, err := s.sender.SendBlastText(sendCtx, campaign.DeviceID, recipient.JID,
 		campaign.ConnectionID, message, idempotencyKey)
+	cancelledMidCall := sendCtx.Err() != nil
+	cancelSend()
+	<-watcherDone
 	finish := func(status, messageID, errText string) {
 		if ferr := s.st.FinishBlastRecipient(ctx, recipient, status, messageID, errText, s.now(), blastSendingLease, nil); ferr != nil {
 			if errors.Is(ferr, store.ErrBlastFenced) {
@@ -278,6 +303,11 @@ func (s *BlastService) sendBlastRecipient(ctx context.Context, campaign *store.B
 		}
 	}
 	switch {
+	case cancelledMidCall && err != nil:
+		// Cancelled mid-call (pause/cancel/STOP): dispatch may or
+		// may not have happened, so the outcome is unknown and the
+		// recipient is NEVER resent.
+		finish("failed", "", "outcome_unknown: send cancelled mid-call (pause/cancel/STOP), not resent")
 	case err == nil && res.Status == "sent":
 		finish("sent", res.MessageID, "")
 	case err == nil && res.Status == "unknown" || errors.Is(err, ErrSendOutcomeUnknown):
@@ -288,6 +318,40 @@ func (s *BlastService) sendBlastRecipient(ctx context.Context, campaign *store.B
 		finish("failed", "", err.Error())
 	}
 	_ = now
+}
+
+// watchBlastSend polls campaign status and recipient opt-out
+// during one gateway call and cancels the send context when the
+// campaign leaves 'running' or the recipient opts out. It exits
+// when the send context ends (call finished or cancelled).
+func (s *BlastService) watchBlastSend(sendCtx context.Context, cancel context.CancelFunc,
+	campaign *store.BlastCampaign, recipient *store.BlastRecipient, done chan<- struct{}) {
+	defer close(done)
+	interval := s.sendPollInterval
+	if interval <= 0 {
+		interval = 200 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sendCtx.Done():
+			return
+		case <-ticker.C:
+			current, err := s.st.GetBlastCampaign(sendCtx, campaign.TenantID, campaign.ID)
+			if err == nil && current.Status != "running" {
+				log.Printf("lite blast: campaign %s left running (%s) during gateway call; cancelling send", campaign.ID, current.Status)
+				cancel()
+				return
+			}
+			optedOut, err := s.st.IsBlastOptedOutForRecipient(sendCtx, campaign.TenantID, recipient.Phone, recipient.JID)
+			if err == nil && optedOut {
+				log.Printf("lite blast: recipient %s opted out during gateway call; cancelling send", recipient.ID)
+				cancel()
+				return
+			}
+		}
+	}
 }
 
 // Blast returns the SendService's BlastService, constructing it

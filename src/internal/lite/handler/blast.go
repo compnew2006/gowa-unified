@@ -177,8 +177,10 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		}})
 	})
 
-	// Sender picker for the selected tenant (UI contract):
-	// {results:{devices:[{id,display_name?,phone_number?,state?}]}}.
+	// Sender picker for the selected tenant: each row carries the
+	// sender PAIR {connection_id, device_id} (id repeats device_id
+	// for older clients); preview/create take the pair back, and
+	// absent connection_id means embedded only.
 	blast.Get("/devices", func(c fiber.Ctx) error {
 		ctx, err := blastTenantContext(c, "")
 		if err != nil {
@@ -202,6 +204,8 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			ConnectionID    string `json:"connection_id"`
 			MessageTemplate string `json:"message_template"`
 			CSVText         string `json:"csv_text"`
+			ScheduledAt     string `json:"scheduled_at"`
+			IntervalSeconds *int   `json:"interval_seconds"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
 			return writeError(c, err)
@@ -210,18 +214,42 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		if err != nil {
 			return writeError(c, err)
 		}
-		preview, err := svc.Preview(ctx, service.SessionUserFromLocals(c),
-			body.DeviceID, body.ConnectionID, body.MessageTemplate, body.CSVText)
+		var scheduledAt *time.Time
+		if strings.TrimSpace(body.ScheduledAt) != "" {
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(body.ScheduledAt))
+			if err != nil {
+				return writeError(c, &service.ValidationError{Msg: "scheduled_at must be an RFC3339 timestamp"})
+			}
+			scheduledAt = &t
+		}
+		preview, err := svc.PreviewDraft(ctx, service.SessionUserFromLocals(c),
+			service.BlastPreviewInput{
+				DeviceID: body.DeviceID, ConnectionID: body.ConnectionID,
+				Template: body.MessageTemplate, CSVText: body.CSVText,
+				ScheduledAt: scheduledAt, IntervalSeconds: body.IntervalSeconds,
+			})
 		if err != nil {
 			return writeError(c, err)
 		}
+		// Server preview proof (round 3): creation must present
+		// preview_token for exactly this draft (tenant, device
+		// pair, template, csv_text, scheduled_at,
+		// interval_seconds) before preview_expires_at, or it
+		// refuses 409 PREVIEW_STALE.
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
-			"blast_enabled":  preview.Enabled,
-			"total_rows":     preview.TotalRows,
-			"valid_count":    preview.ValidCount,
-			"excluded_count": preview.ExcludedCount,
-			"excluded":       preview.Excluded,
-			"sample":         preview.Sample,
+			"blast_enabled":      preview.Enabled,
+			"total_rows":         preview.TotalRows,
+			"valid_count":        preview.ValidCount,
+			"excluded_count":     preview.ExcludedCount,
+			"excluded":           preview.Excluded,
+			"sample":             preview.Sample,
+			"preview_token":      preview.PreviewToken,
+			"draft_hash":         preview.DraftHash,
+			"preview_expires_at": formatTime(preview.ExpiresAt),
+			"device_id":          preview.DeviceID,
+			"connection_id":      preview.ConnectionID,
+			"scheduled_at":       formatTimePtr(preview.ScheduledAt),
+			"interval_seconds":   preview.IntervalSeconds,
 		}})
 	})
 
@@ -236,6 +264,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			ScheduledAt     string `json:"scheduled_at"`
 			IntervalSeconds *int   `json:"interval_seconds"`
 			IdempotencyKey  string `json:"idempotency_key"`
+			PreviewToken    string `json:"preview_token"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
 			return writeError(c, err)
@@ -257,7 +286,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 				Name: body.Name, DeviceID: body.DeviceID, ConnectionID: body.ConnectionID,
 				Template: body.MessageTemplate, CSVText: body.CSVText,
 				ScheduledAt: scheduledAt, IntervalSeconds: body.IntervalSeconds,
-				IdempotencyKey: body.IdempotencyKey,
+				IdempotencyKey: body.IdempotencyKey, PreviewToken: body.PreviewToken,
 			})
 		if err != nil {
 			return writeError(c, err)
@@ -405,6 +434,8 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			out = append(out, fiber.Map{
 				"phone": row.Phone, "source": row.Source,
 				"opted_in_at": formatTime(row.OptedInAt), "recorded_by": row.RecordedBy,
+				"device_id": row.DeviceID, "connection_id": row.ConnectionID,
+				"csv_row_hash": row.CSVRowHash, "uploaded_at": formatTime(row.UploadedAt),
 			})
 		}
 		return blastListResponse(c, out, total, limit, offset)

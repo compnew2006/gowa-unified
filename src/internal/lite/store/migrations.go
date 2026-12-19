@@ -1517,6 +1517,52 @@ SELECT tenant_id, phone_key, 'inbound_keyword', keyword, device_id, connection_i
 FROM blast_opt_out_pending;
 `,
 	},
+	{
+		version: 24,
+		name:    "024_blast_round3_preview_stop_timing",
+		sql: `
+-- Blast round 3 (Instinct on #262). Blast stays gate-locked.
+-- 1) Server-side preview proof: POST /preview stores a short-lived
+--    record keyed by the SHA-256 of the issued token (the raw token
+--    is never stored) bound to tenant + actor + the server-computed
+--    draft hash (tenant, device pair, template, csv_text,
+--    scheduled_at, interval_seconds). Campaign
+--    creation requires a live token whose hash matches the create
+--    draft exactly, else 409 PREVIEW_STALE.
+CREATE TABLE IF NOT EXISTS blast_previews (
+  token_hash TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  actor_user_id INTEGER NOT NULL,
+  draft_hash TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL DEFAULT '',
+  -- The proof binds scheduling too: creation with a different
+  -- scheduled_at / interval_seconds than previewed is stale.
+  scheduled_at INTEGER,
+  interval_seconds INTEGER NOT NULL DEFAULT 60,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blast_previews_tenant_expiry
+  ON blast_previews(tenant_id, expires_at);
+
+-- 2) Auditable opt-in attestation: the CSV row hash and the upload
+--    instant join source/opted_in_at/recorded_by/device/tenant, so
+--    every recorded consent claim names exactly which row attested
+--    it, who uploaded it, and when. (Still an attestation, never
+--    independent proof — see service policy.)
+ALTER TABLE blast_opt_ins ADD COLUMN csv_row_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_opt_ins ADD COLUMN uploaded_at INTEGER NOT NULL DEFAULT 0;
+
+-- 3) STOP events carry the ORIGINAL message time, not the ingest
+--    time: a redelivered old STOP must not outrank a newer opt-in /
+--    lift, and a STOP newer than the lift still blocks. Pending rows
+--    recorded before this migration backfill stopped_at = created_at
+--    (their best known time).
+ALTER TABLE blast_opt_out_pending ADD COLUMN stopped_at INTEGER NOT NULL DEFAULT 0;
+UPDATE blast_opt_out_pending SET stopped_at = created_at WHERE stopped_at = 0;
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending
