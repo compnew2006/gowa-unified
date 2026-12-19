@@ -1136,3 +1136,6 @@ needs-live-test before any real use: a real send on an embedded
 device and on a remote gateway, a real inbound stop-word
 (including from a LID-addressed chat), and daily-cap behaviour
 across midnight.
+
+Pin update (2026-12-19): Lite re-vendored at df6f0da (Gowa-Lite PR #54 — platform-admin-only Blast section, preview hash binding, list pagination, fail-closed gate_locked), matching the #260 server list contract {results:{data,total,limit,offset}}; a contract test binds the three list responses to the vendored UI's results.data/total reads so either side changing alone fails.
+Blast remains gate-locked (feature gate closed, no activation) and awaits Instinct re-review after the round-2 fixes.
