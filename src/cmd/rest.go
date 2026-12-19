@@ -256,6 +256,21 @@ func buildApp(ctx context.Context, svc services, optFns ...func(*buildOptions)) 
 	// opts in with LITE_GOWA_SURFACE=operator — see
 	// internal/lite/surface. The shared Basic Auth middleware below
 	// is part of that surface: it must not gate Lite tenants.
+	//
+	// Raw webhook payloads are forced off whenever Lite is enabled
+	// (Instinct 71588 privacy blocker; grandfathered F-1 seam,
+	// explicit owner coverage): upstream's
+	// WHATSAPP_WEBHOOK_INCLUDE_RAW puts whatsmeow info + protojson —
+	// media keys, messageSecret — into message events for ALL
+	// devices with no per-tenant isolation, so receiver-side
+	// filtering alone is not enough; block at the source. GOWA-only
+	// (Lite off) keeps the operator's value untouched. The Lite
+	// webhook receiver also strips payload.raw defensively, for
+	// remote gateways outside this process's control.
+	if opts.lite && config.WhatsappWebhookIncludeRaw {
+		logrus.Warn("WHATSAPP_WEBHOOK_INCLUDE_RAW forced off: Lite is enabled and raw webhook payloads carry media keys/messageSecret for all devices with no per-tenant isolation")
+		config.WhatsappWebhookIncludeRaw = false
+	}
 	gowaSurface := litesurface.Enabled(opts.lite)
 	if opts.lite && !gowaSurface {
 		if raw := litesurface.RawValue(); raw != "" {
