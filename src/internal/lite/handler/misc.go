@@ -127,6 +127,15 @@ func RegisterMiscRoutes(r fiber.Router, svc *service.MiscService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم تحديث الصورة الشخصية"})
 	})
 
+	r.Delete("/devices/:deviceId/user/avatar", accountsWrite, func(c fiber.Ctx) error {
+		if err := svc.RemoveAccountAvatar(c.Context(),
+			service.SessionUserFromLocals(c),
+			decodedParam(c, "deviceId"), requestConnectionID(c)); err != nil {
+			return writeError(c, err)
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "تم حذف الصورة الشخصية"})
+	})
+
 	r.Get("/devices/:deviceId/user/avatar", accountsRead, func(c fiber.Ctx) error {
 		res, err := svc.LookupAccountAvatar(service.WithAcceptLanguage(c.Context(), c.Get("Accept-Language")),
 			service.SessionUserFromLocals(c),
