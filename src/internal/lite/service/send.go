@@ -226,7 +226,7 @@ type SendService struct {
 	policyPair *LifecycleService
 
 	// blastSvc is the restricted-Blast service built lazily over
-	// this SendService (its system-send path is the engine's
+	// this SendService (its SendBlastText path is the engine's
 	// sender); see Blast() in blast_engine.go.
 	blastOnce sync.Once
 	blastSvc  *BlastService
@@ -299,13 +299,40 @@ func (s *SendService) sessionUserForID(ctx context.Context, userID int64) (*stor
 // per attempt (the away reply passes its pending-row key, so a
 // retried fire replays instead of double-sending).
 func (s *SendService) SendSystemText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error) {
-	res, err := s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, "", idempotencyKey, false)
+	res, err := s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, "", idempotencyKey, sendTextOptions{})
 	if err == nil && res.Status == "unknown" {
 		// Unconfirmed: signal it as an error so retry queues stop
 		// instead of resending a prompt/reply that may already
 		// have gone out (the rating prompt passes no stable
 		// idempotency key through the rest.go closure, so the
 		// queue itself is the resend risk).
+		return res, ErrSendOutcomeUnknown
+	}
+	return res, err
+}
+
+// SendBlastText sends one restricted-Blast message. It is ONLY for
+// the Blast engine, after that engine's gates have all passed for
+// this recipient (plan enabled, daily caps reserved, recorded
+// opt-in, not opted out, chat not blocked — see blast_engine.go).
+// An opted-in Blast recipient may have no prior conversation on
+// the device, so this is the single send path allowed to start a
+// new chat: it skips ONLY the embedded existing-chat verification
+// (R15). Every other guarantee is unchanged — tenant from context,
+// expired-tenant refusal, tenant-scoped device resolution,
+// unsuitable-chat refusal, idempotency (the engine's stable
+// "blast:<recipient_id>" key), outcome-unknown terminality, and
+// from-me caching with userID 0 (no inbox policy, no assignment,
+// no read-state, like every system send). User sends and the
+// other system sends (rating prompt, away reply) keep the R15
+// existing-chat check via SendText/SendSystemText; do not call
+// this from anywhere but the Blast engine.
+func (s *SendService) SendBlastText(ctx context.Context, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error) {
+	res, err := s.sendText(ctx, 0, deviceID, chatJID, connectionID, message, "", idempotencyKey,
+		sendTextOptions{allowNewChat: true})
+	if err == nil && res.Status == "unknown" {
+		// Same contract as SendSystemText: unconfirmed outcome is
+		// terminal, the engine must never resend it.
 		return res, ErrSendOutcomeUnknown
 	}
 	return res, err
@@ -325,17 +352,34 @@ func NewSendService(st *store.Store, tenants *TenantService, devices *DeviceServ
 // A gateway timeout returns status "unknown" with no error (the
 // message may already have gone out).
 func (s *SendService) SendText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey string) (SendResult, error) {
-	return s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey, true)
+	return s.sendText(ctx, userID, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey,
+		sendTextOptions{enforcePolicy: true})
 }
 
-// sendText is SendText with the policy switch: user sends enforce
-// the inbox policy (PR15), system sends do not.
-func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey string, enforcePolicy bool) (SendResult, error) {
+// sendTextOptions selects the sendText variant. The zero value is
+// the plain system send (rating prompt, away reply): no inbox
+// policy, R15 existing-chat verification kept.
+type sendTextOptions struct {
+	// enforcePolicy runs the grant re-check + inbox policy (user
+	// sends only, PR15/S2).
+	enforcePolicy bool
+	// allowNewChat skips ONLY the embedded existing-chat
+	// verification (R15) so the send may start a new conversation.
+	// Set exclusively by SendBlastText for the Blast engine after
+	// its gates; every other caller leaves it false.
+	allowNewChat bool
+}
+
+// sendText is SendText with variant options: user sends enforce
+// the inbox policy (PR15), system sends do not, and only the
+// Blast variant may start a new chat (see SendBlastText).
+func (s *SendService) sendText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, replyTo, idempotencyKey string, opts sendTextOptions) (SendResult, error) {
+	enforcePolicy := opts.enforcePolicy
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return SendResult{}, &ValidationError{Msg: "message is required"}
 	}
-	tenantID, target, err := s.resolveSendTarget(ctx, deviceID, chatJID, connectionID)
+	tenantID, target, err := s.resolveSendTargetOpts(ctx, deviceID, chatJID, connectionID, opts.allowNewChat)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -1034,6 +1078,15 @@ func (s *SendService) verifyOwnMessage(ctx context.Context, tenantID string, tar
 // the verification for remote devices). Newsletter/status JIDs are
 // never sendable.
 func (s *SendService) resolveSendTarget(ctx context.Context, deviceID, chatJID, connectionID string) (string, *ResolvedDevice, error) {
+	return s.resolveSendTargetOpts(ctx, deviceID, chatJID, connectionID, false)
+}
+
+// resolveSendTargetOpts is resolveSendTarget with the Blast-only
+// allowNewChat escape: when true it skips ONLY the embedded
+// existing-chat verification below. Tenant-from-context, the
+// expired-tenant full stop, the unsuitable-chat refusal and
+// tenant-scoped device resolution run identically either way.
+func (s *SendService) resolveSendTargetOpts(ctx context.Context, deviceID, chatJID, connectionID string, allowNewChat bool) (string, *ResolvedDevice, error) {
 	tenantID, _, err := TenantFromSession(ctx)
 	if err != nil {
 		return "", nil, err
@@ -1053,7 +1106,7 @@ func (s *SendService) resolveSendTarget(ctx context.Context, deviceID, chatJID, 
 	if err != nil {
 		return "", nil, err
 	}
-	if target.Embedded {
+	if target.Embedded && !allowNewChat {
 		if err := s.inbox.VerifyEmbeddedChat(ctx, target.StorageID, chatJID); err != nil {
 			return "", nil, err
 		}

@@ -188,8 +188,10 @@ func (s *BlastService) skipBlastRecipient(ctx context.Context, campaign *store.B
 }
 
 // sendBlastRecipient performs the single send attempt for a claimed
-// recipient through the system-send path (no inbox policy, no
-// assignment, userID 0). Outcome mapping:
+// recipient through SendService.SendBlastText (no inbox policy, no
+// assignment, userID 0; may start a new chat — the plan/cap/
+// opt-in/opt-out/blocked gates above have all passed for this
+// recipient). Outcome mapping:
 //   - sent: recipient sent + message_id.
 //   - outcome unknown: recipient failed with outcome_unknown and is
 //     NEVER resent (the message may already have gone out; the
@@ -205,7 +207,7 @@ func (s *BlastService) sendBlastRecipient(ctx context.Context, campaign *store.B
 	}
 	message := renderBlastTemplate(campaign.Template, vars)
 	sendCtx := WithTenant(ctx, campaign.TenantID, false)
-	res, err := s.sender.SendSystemText(sendCtx, 0, campaign.DeviceID, recipient.JID,
+	res, err := s.sender.SendBlastText(sendCtx, campaign.DeviceID, recipient.JID,
 		campaign.ConnectionID, message, "blast:"+recipient.ID)
 	switch {
 	case err == nil && res.Status == "sent":

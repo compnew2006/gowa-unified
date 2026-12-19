@@ -24,17 +24,21 @@ import (
 //
 // Deliberate boundaries:
 //   - The upstream /send/blasts surface is NOT exposed (F-1); this
-//     engine is Lite-owned and sends through SendService.SendSystemText
-//     (enforcePolicy=false, the away-reply/rating-prompt path) with a
-//     stable per-recipient idempotency key "blast:<recipient_id>".
-//     A blast send therefore does not open or assign a conversation
-//     as an agent would (no inbox policy, no claim, no read-state:
-//     userID 0), but it is cached as a from-me message like every
-//     system send, and the embedded path inherits SendService's
-//     existing-chat verification — on an embedded device a blast
-//     recipient with no existing chat fails that recipient instead
-//     of creating a chat. Remote-gateway devices have no such
-//     pre-check in SendService.
+//     engine is Lite-owned and sends through the dedicated
+//     SendService.SendBlastText path with a stable per-recipient
+//     idempotency key "blast:<recipient_id>". A blast send does
+//     not open or assign a conversation as an agent would (no
+//     inbox policy, no claim, no read-state: userID 0), but it is
+//     cached as a from-me message like every system send. An
+//     opted-in recipient may have no prior conversation on the
+//     device, so SendBlastText — callable only by this engine,
+//     after its plan/cap/opt-in/opt-out/blocked gates — skips ONLY
+//     the embedded existing-chat verification (R15) and may start
+//     a new chat; tenant-from-context, expired-tenant refusal,
+//     tenant-scoped device resolution, idempotency and
+//     outcome-unknown terminality are unchanged. User sends and
+//     the other system sends (rating prompt, away reply) keep the
+//     R15 check.
 //   - Blast is OFF unless the tenant's plan enables it with positive
 //     caps. A blast cap of 0 means FORBIDDEN, never unlimited — the
 //     opposite of the quota columns. Hard ceilings below bound even
@@ -129,9 +133,11 @@ func blastPlanEnabled(p *store.Plan) bool {
 }
 
 // BlastSender is the send surface the engine needs: SendService's
-// system path. Tests inject a fake; nothing here sends for real.
+// dedicated Blast path (SendBlastText — see its contract: the
+// R15 existing-chat skip is valid only behind this engine's
+// gates). Tests inject a fake; nothing here sends for real.
 type BlastSender interface {
-	SendSystemText(ctx context.Context, userID int64, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error)
+	SendBlastText(ctx context.Context, deviceID, chatJID, connectionID, message, idempotencyKey string) (SendResult, error)
 }
 
 // BlastService owns the Blast API logic and the engine worker.

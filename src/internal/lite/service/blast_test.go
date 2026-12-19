@@ -29,7 +29,7 @@ func newFakeBlastSender() *fakeBlastSender {
 	return &fakeBlastSender{unique: map[string]string{}}
 }
 
-func (f *fakeBlastSender) SendSystemText(_ context.Context, _ int64, _, _, _, _, key string) (service.SendResult, error) {
+func (f *fakeBlastSender) SendBlastText(_ context.Context, _, _, _, _, key string) (service.SendResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, key)
