@@ -947,3 +947,60 @@ func TestStaleReactionRedeliveryDoesNotRegress(t *testing.T) {
 	require.Equal(t, "❤️", result["emoji"],
 		"stale redelivery must broadcast the persisted emoji, not its own payload")
 }
+
+// TestIngestWebhookStripsRawPayload is the service-layer half of the
+// defensive strip: even a direct IngestWebhook caller cannot carry
+// payload.raw (upstream WHATSAPP_WEBHOOK_INCLUDE_RAW: media keys,
+// messageSecret, no tenant isolation) into storage or WS broadcast.
+// The envelope map itself is cleaned, other fields ingest as before,
+// and a no-raw event is unaffected.
+func TestIngestWebhookStripsRawPayload(t *testing.T) {
+	env := newIngestEnv(t)
+	ctx := context.Background()
+	const sentinel = "FAKE-RAW-SECRET-DO-NOT-LEAK"
+
+	payload := map[string]any{
+		"id": "wh-raw", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+		"sender_display_name": "N", "timestamp": time.Now().UTC().Format(time.RFC3339),
+		"is_from_me": false, "body": "via webhook",
+		"raw": map[string]any{
+			"info": map[string]any{"ID": "wh-raw"},
+			"message": map[string]any{
+				"imageMessage":  map[string]any{"mediaKey": sentinel},
+				"messageSecret": sentinel,
+			},
+		},
+	}
+	err := env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{
+		Event: "message", DeviceID: inboxDevA, Payload: payload,
+	})
+	require.NoError(t, err)
+	_, hasRaw := payload["raw"]
+	require.False(t, hasRaw, "payload.raw must be stripped from the envelope")
+
+	got, err := env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "wh-raw")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+	require.NotContains(t, fmt.Sprintf("%+v", got), sentinel)
+
+	frames := env.framesFor(env.tenantA.ID)
+	require.Len(t, frames, 1)
+	require.Equal(t, "MESSAGE_RECEIVED", frames[0].Code)
+	require.NotContains(t, fmt.Sprintf("%+v", frames), sentinel)
+	require.Empty(t, env.framesFor(env.tenantB.ID))
+
+	// An event without raw ingests exactly as before.
+	err = env.ingest.IngestWebhook(ctx, "", service.GowaWebhookEnvelope{
+		Event: "message", DeviceID: inboxDevA,
+		Payload: map[string]any{
+			"id": "wh-plain", "chat_id": inboxChatA1, "from": "999@s.whatsapp.net",
+			"timestamp":  time.Now().UTC().Format(time.RFC3339),
+			"is_from_me": false, "body": "plain",
+		},
+	})
+	require.NoError(t, err)
+	got, err = env.st.GetCachedMessage(ctx, env.tenantA.ID, "", inboxDevA, inboxChatA1, "wh-plain")
+	require.NoError(t, err)
+	require.Equal(t, "plain", got.Content)
+	require.Len(t, env.framesFor(env.tenantA.ID), 2)
+}

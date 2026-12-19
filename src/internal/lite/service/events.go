@@ -114,6 +114,17 @@ type GowaWebhookEnvelope struct {
 	Payload   map[string]any `json:"payload"`
 }
 
+// StripRawPayload removes payload.raw from the envelope. Upstream's
+// WHATSAPP_WEBHOOK_INCLUDE_RAW (default off) puts whatsmeow message
+// info + protojson — media keys, messageSecret — into message events
+// for every device with no per-tenant isolation. Lite must never
+// store, log or broadcast it, so the receiver strips it defensively
+// on arrival even if an operator enables the flag by mistake on a
+// Wasla deployment. No other payload field is touched.
+func (env *GowaWebhookEnvelope) StripRawPayload() {
+	delete(env.Payload, "raw")
+}
+
 // CanonicalDeviceID resolves the envelope's device identity (storage
 // JID) across GOWA v9 and v10 senders; "" when none is present.
 func (env GowaWebhookEnvelope) CanonicalDeviceID() string {
@@ -1233,6 +1244,10 @@ var ErrWebhookMalformed = errors.New("lite events: malformed webhook envelope")
 // onto the normalized path. Unknown event codes are a no-op (the
 // route answers 204).
 func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, env GowaWebhookEnvelope) error {
+	// Defense in depth: the route already stripped payload.raw right
+	// after decoding; strip again so no caller can carry it into
+	// storage, logs or WS broadcast (see StripRawPayload).
+	env.StripRawPayload()
 	deviceID := env.CanonicalDeviceID()
 	if deviceID == "" {
 		return fmt.Errorf("%w: webhook envelope has no device_jid, device_id or session_id", ErrWebhookMalformed)

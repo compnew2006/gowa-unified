@@ -739,9 +739,13 @@ where noted:
   - **Raw webhook payload** (`WHATSAPP_WEBHOOK_INCLUDE_RAW`, default
     off) adds whatsmeow message info/protojson — including media
     keys and message secrets — to message webhook events for **all**
-    devices. Leave it off on any gateway connected to Lite: Lite
-    tenants never receive raw payloads, and enabling it would hand
-    secrets to every configured webhook receiver.
+    devices. With Lite enabled Wasla forces it off at the source
+    (env/flag cannot turn it on; a warning is logged) and the Lite
+    webhook receiver also strips `payload.raw` defensively on
+    arrival, so Lite tenants never receive raw payloads. A shared
+    remote gateway is outside Wasla's control — never enable raw
+    there either, or it hands secrets to every configured webhook
+    receiver.
   - LID-based chat presence, Chatwoot inbox auto-create advertising
     in `/app/info`, channel-post edit media/stanza fixes, and CI
     token hardening arrive with the engine; Chatwoot stays
