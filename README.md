@@ -741,7 +741,8 @@ where noted:
     keys and message secrets — to message webhook events for **all**
     devices. Leave it off on any gateway connected to Lite: Lite
     tenants never receive raw payloads, and enabling it would hand
-    secrets to every configured webhook receiver.
+    secrets to every configured webhook receiver; the Lite webhook
+    receiver also strips `payload.raw` defensively on arrival.
   - LID-based chat presence, Chatwoot inbox auto-create advertising
     in `/app/info`, channel-post edit media/stanza fixes, and CI
     token hardening arrive with the engine; Chatwoot stays

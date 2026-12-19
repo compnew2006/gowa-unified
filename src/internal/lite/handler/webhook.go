@@ -84,6 +84,12 @@ func handleGowaWebhook(c fiber.Ctx, ingest *service.EventIngest, gateways *servi
 			"code": "INVALID_WEBHOOK_PAYLOAD", "message": "invalid webhook payload",
 		})
 	}
+	// Strip payload.raw immediately after decoding, before any
+	// storage, logging or WS broadcast: upstream's opt-in raw
+	// payload carries media keys/messageSecret for all devices with
+	// no tenant isolation, and must never reach Lite even if an
+	// operator enables WHATSAPP_WEBHOOK_INCLUDE_RAW by mistake.
+	env.StripRawPayload()
 	if strings.TrimSpace(env.Event) == "" ||
 		env.CanonicalDeviceID() == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{

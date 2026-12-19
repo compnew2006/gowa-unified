@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -48,10 +49,17 @@ func signWebhook(t *testing.T, secret string, body []byte) string {
 
 func webhookApp(t *testing.T, st *store.Store) (*fiber.App, *service.GatewayService, *service.EventIngest, string) {
 	t.Helper()
+	app, gateways, ingest, tenantID, _ := webhookAppWithHub(t, st)
+	return app, gateways, ingest, tenantID
+}
+
+func webhookAppWithHub(t *testing.T, st *store.Store) (*fiber.App, *service.GatewayService, *service.EventIngest, string, *handlerFakeHub) {
+	t.Helper()
 	ctx := context.Background()
 	tenants := service.NewTenantService(st)
 	gateways := service.NewGatewayService(st)
-	ingest := service.NewEventIngest(st, tenants, &handlerFakeHub{})
+	hub := &handlerFakeHub{}
+	ingest := service.NewEventIngest(st, tenants, hub)
 	auth := service.NewAuthService(st, tenants)
 	app := fiber.New()
 	api := app.Group("/api")
@@ -74,7 +82,7 @@ func webhookApp(t *testing.T, st *store.Store) (*fiber.App, *service.GatewayServ
 	token := mustTenantAdmin(t, app, st, 0, "hook")
 	tenantID := tenantIDForToken(t, app, token)
 	require.NoError(t, st.MapDevice(ctx, hInboxDevA, tenantID, "Line A"))
-	return app, gateways, ingest, tenantID
+	return app, gateways, ingest, tenantID, hub
 }
 
 func postWebhook(t *testing.T, app *fiber.App, path string, body []byte, sig string) int {
@@ -411,4 +419,66 @@ func TestWebhookMessageWithoutIDIs400(t *testing.T) {
 		signWebhook(t, "hook-secret", raw))
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Equal(t, "INVALID_WEBHOOK_PAYLOAD", code)
+}
+
+// TestWebhookRawPayloadIsStripped is the defensive-strip regression
+// test: if an operator enables upstream WHATSAPP_WEBHOOK_INCLUDE_RAW
+// by mistake, payload.raw (whatsmeow info + protojson with media
+// keys/messageSecret, all devices, no tenant isolation) must be
+// deleted by the Lite receiver right after decoding — it reaches
+// neither storage, nor the WS broadcast, nor the log — while every
+// other field ingests exactly as before.
+func TestWebhookRawPayloadIsStripped(t *testing.T) {
+	st := openTestStore(t)
+	app, gateways, _, tenantID, hub := webhookAppWithHub(t, st)
+	ctx := service.WithTenant(context.Background(), tenantID, false)
+	connID := mustConnection(t, ctx, st, gateways, "Remote 1", "hook-secret", false)
+
+	var logBuf bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevLog)
+
+	const sentinel = "FAKE-RAW-SECRET-DO-NOT-LEAK"
+	body, err := json.Marshal(map[string]any{
+		"event": "message", "device_id": hInboxDevA,
+		"payload": map[string]any{
+			"id": "wh-raw", "chat_id": hInboxChatA1, "from": "999@s.whatsapp.net",
+			"body": "via webhook", "is_from_me": false,
+			"timestamp": "2026-12-11T10:00:00Z",
+			"raw": map[string]any{
+				"info": map[string]any{"ID": "wh-raw"},
+				"message": map[string]any{
+					"imageMessage":  map[string]any{"mediaKey": sentinel},
+					"messageSecret": sentinel,
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// HMAC/tenant routing unchanged: valid signature over the raw
+	// body (raw included) still verifies and ingests.
+	status := postWebhook(t, app, "/api/webhooks/gowa/"+connID, body,
+		signWebhook(t, "hook-secret", body))
+	require.Equal(t, http.StatusOK, status)
+
+	// Stored exactly as a no-raw event, with no trace of raw.
+	got, err := st.GetCachedMessage(ctx, tenantID, connID, hInboxDevA, hInboxChatA1, "wh-raw")
+	require.NoError(t, err)
+	require.Equal(t, "via webhook", got.Content)
+	storedJSON, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(storedJSON), sentinel)
+	require.NotContains(t, string(storedJSON), `"raw"`)
+
+	// Broadcast happened, with no trace of raw.
+	require.NotEmpty(t, hub.events)
+	framesJSON, err := json.Marshal(hub.events)
+	require.NoError(t, err)
+	require.NotContains(t, string(framesJSON), sentinel)
+	require.NotContains(t, string(framesJSON), `"raw"`)
+
+	// Nothing raw reached the log.
+	require.NotContains(t, logBuf.String(), sentinel)
 }
