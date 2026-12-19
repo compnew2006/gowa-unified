@@ -94,6 +94,8 @@ func TestLiteUIDoesNotCaptureReservedPaths(t *testing.T) {
 		"/call",
 		"/chat",
 		"/group",
+		"/labels",
+		"/labels/123",
 		"/message",
 		"/newsletter",
 		"/send/schedules",

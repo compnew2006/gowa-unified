@@ -14,11 +14,12 @@
 // device-scoped group (which must stay last — see
 // TestDeviceGroupIsRegisteredLast), so it also passes through every
 // first segment owned by GOWA's own REST API (/app, /call, /chat,
-// /group, /message, /newsletter, /send, /user, /ws, /chatwoot,
-// /devices). Otherwise a GET to e.g. /app/login would be answered with
-// the SPA instead of the API (spec D11: GOWA REST stays). Lite has no
-// SPA route under any of those segments, so reserving them costs the UI
-// nothing. If a future GOWA route adds a new first segment, add it here.
+// /group, /labels, /message, /newsletter, /send, /user, /ws,
+// /chatwoot, /devices). Otherwise a GET to e.g. /app/login would be
+// answered with the SPA instead of the API (spec D11: GOWA REST
+// stays). Lite has no SPA route under any of those segments, so
+// reserving them costs the UI nothing. If a future GOWA route adds a
+// new first segment, add it here.
 //
 // The one genuine collision is exact GET /chats: GOWA's ListChats API
 // and Lite's /chats page (its default landing route after login) share
@@ -53,7 +54,8 @@ var distRoot, _ = fs.Sub(distFS, "dist")
 // REST API first segments (see the package doc — route-order note).
 var reservedPrefixes = []string{
 	"/api", "/health", "/gowa", "/statics", "/mcp",
-	"/app", "/call", "/chat", "/group", "/message", "/newsletter", "/send",
+	"/app", "/call", "/chat", "/group", "/labels", "/message", "/newsletter",
+	"/send",
 	"/user", "/ws", "/chatwoot", "/devices",
 }
 
