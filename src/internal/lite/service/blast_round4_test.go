@@ -198,10 +198,12 @@ BEGIN SELECT RAISE(ABORT, 'injected stop write failure'); END`)
 	env.svc.RunBlastTick(ctx, env.now)
 	require.Zero(t, env.sender.uniqueSends(), "engine fail-closed on unresolved STOP apply")
 
-	// Apply recovers: replay lands the STOP, preview excludes the
-	// stopped recipient, engine skips them.
+	// Apply recovers: engine-tick replay lands the STOP (round
+	// 6: actor requests never perform STOP maintenance), preview
+	// excludes the stopped recipient, engine skips them.
 	_, err = env.st.ExecForTest(ctx, `DROP TRIGGER blast_stop_write_fail`)
 	require.NoError(t, err)
+	env.svc.RunBlastTick(ctx, env.now)
 	preview, err := env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
 		blastCSV(blastRowFor("966500000001", "Ali")))
 	require.NoError(t, err)
@@ -225,9 +227,18 @@ func TestBlastRound4StopFilePartialLastLineQuarantined(t *testing.T) {
 		"966500000001", inboxDevA, "", env.now.Add(-time.Hour)))
 	path := writeStopOutboxRaw(t, env.st, `{"tenant_id":"`+env.tenantA.ID+`","key":"9665000`)
 
+	// Round 6: preview refuses read-only while the partial tail
+	// is unquarantined (no maintenance write in an actor
+	// request); the engine tick quarantines it and applies the
+	// valid entry, then preview decides on the landed state.
+	_, err := env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
+		blastCSV(blastRowFor("966500000001", "Ali"), blastRowFor("966500000002", "Sara")))
+	require.ErrorIs(t, err, service.ErrBlastStopOutboxUnreadable,
+		"unquarantined partial tail fails preview closed")
+	env.svc.RunBlastTick(context.Background(), env.now)
 	preview, err := env.svc.Preview(env.ctxA, env.actorA, inboxDevA, "", "Hi {{name}}",
 		blastCSV(blastRowFor("966500000001", "Ali"), blastRowFor("966500000002", "Sara")))
-	require.NoError(t, err, "partial tail must not fail the whole outbox")
+	require.NoError(t, err, "partial tail quarantined by tick must not fail the whole outbox")
 	require.Equal(t, 1, preview.ValidCount, "valid STOP entry applied and blocks")
 	require.Equal(t, "opted_out", preview.Excluded[0].Reason)
 

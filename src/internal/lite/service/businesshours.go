@@ -626,21 +626,17 @@ func (s *BusinessHoursService) MaybeScheduleAwayReply(ctx context.Context, tenan
 	// Identity is canonical (round 4): a LID chat resolves through
 	// linked/cached phone pairs, and a STOP durable only in the
 	// file outbox blocks exactly like a DB STOP.
-	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
+	// Consistent read (round 6): file -> DB -> file sandwich
+	// under the shared identity expansion, so a STOP durable
+	// only in the outbox under a linked LID blocks the phone
+	// chat (and vice versa), a STOP replaying file -> DB during
+	// this check is seen by at least one side, and an
+	// unreadable/corrupt outbox propagates as an error — never
+	// read as "no STOP" and never schedules the reply.
+	if optedOut, err := blastOptedOutConsistent(ctx, s.st, tenantID,
 		blastPhoneFromChatJID(chatJID), chatJID); err != nil {
 		return nil, err
 	} else if optedOut {
-		return nil, nil
-	}
-	// File-only STOP under the shared identity expansion (round
-	// 5): a STOP durable only in the outbox under a linked LID
-	// blocks the phone chat (and vice versa); an unreadable/
-	// corrupt outbox propagates as an error — never read as
-	// "no STOP" and never schedules the reply.
-	if fileOptedOut, err := blastFileOptedOut(ctx, s.st, tenantID,
-		blastPhoneFromChatJID(chatJID), chatJID); err != nil {
-		return nil, err
-	} else if fileOptedOut {
 		return nil, nil
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, deviceID)
@@ -737,21 +733,18 @@ func (s *BusinessHoursService) FirePendingAwayReply(ctx context.Context, pending
 	// Blast STOP after scheduling withdraws the reply: the pending
 	// row is deleted at STOP-record time, and this fire-time
 	// re-check is the backstop if that withdrawal raced/failed.
-	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
-		blastPhoneFromChatJID(pending.JID), pending.JID); err != nil {
-		return AwayReplyFailed, err
-	} else if optedOut {
-		return s.cancelPending(ctx, tenantID, pendingID)
-	}
-	// File-only STOP (shared LID identity expansion, round 5) at
-	// fire time: cancel the reply. An unreadable/corrupt outbox
-	// also cancels (fail-closed, no send) AND propagates the
-	// error so the failure is visible, never a silent send.
-	if fileOptedOut, err := blastFileOptedOut(ctx, s.st, tenantID,
+	// Consistent read (round 6) at fire time: file -> DB ->
+	// file sandwich under the shared LID identity expansion, so
+	// a file-only STOP cancels the reply and a STOP replaying
+	// file -> DB during this check cannot slip between reads.
+	// An unreadable/corrupt outbox also cancels (fail-closed, no
+	// send) AND propagates the error so the failure is visible,
+	// never a silent send.
+	if optedOut, err := blastOptedOutConsistent(ctx, s.st, tenantID,
 		blastPhoneFromChatJID(pending.JID), pending.JID); err != nil {
 		_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
 		return AwayReplyFailed, err
-	} else if fileOptedOut {
+	} else if optedOut {
 		return s.cancelPending(ctx, tenantID, pendingID)
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, pending.DeviceID)

@@ -22,8 +22,12 @@ import (
 // STOP is appended to a JSONL file in the Lite storage directory
 // (next to gowa-lite.db) with fsync before ingestion proceeds —
 // the opt-out is durable and retryable even with the DB down.
-// Replay runs at engine start, on every engine tick, and before
-// preview/create: each entry is recorded as a pending STOP with
+// Replay runs at engine start and on every engine tick ONLY
+// (round 6: actor requests never perform STOP maintenance —
+// preview/create/opt-out-removal refuse read-only while an
+// entry is undrained, so an authorization refusal there is
+// zero-write for the whole request): each entry is recorded
+// as a pending STOP with
 // its ORIGINAL message time and finalized; applied entries are
 // removed from the file (rewrite via temp file + rename + fsync),
 // unapplied entries are kept, never silently dropped. Replay is
@@ -36,10 +40,13 @@ import (
 // engine send decision and pre-send recheck, the mid-call watcher,
 // and the away-reply guard — merges the file entries with the DB
 // state at check time, so a STOP whose DB replay is still failing
-// blocks exactly like a DB STOP. Reads are cached by
-// (path, size, mtime) and the cache is invalidated on every
-// append/replay rewrite in this process; an external change is
-// picked up by the size/mtime check on the next read.
+// blocks exactly like a DB STOP. Round 6: reads are NEVER cached
+// by (size, mtime) — every check opens and reads the file in
+// full, so a file that becomes unreadable (or is replaced with
+// different content) at the same size and mtime is detected on
+// the very next watcher/away/decision check. The outbox holds at
+// most a handful of undrained STOP records, so a full read per
+// check is cheap; correctness (fail-closed) wins over caching.
 //
 // PARTIAL LAST LINE (round 4): a crash mid-append can leave a
 // truncated final line (no trailing newline, unparseable). It
@@ -76,6 +83,17 @@ import (
 // the same cases: missing = nothing to do; unreadable =
 // unresolved + error, pausing send decisions like an unapplied
 // record.
+//
+// CONSISTENT READ (round 6): a STOP moving file -> DB (replay
+// commits the DB record, then removes the file entry) must never
+// fall between a DB read and a file read. Every combined
+// DB+file suppression check therefore sandwiches the DB read
+// between two file reads (file -> DB -> file): a STOP present in
+// the file at check start is seen by the first file read unless
+// replay already removed it, in which case its DB commit already
+// landed and the DB read sees it; the second file read catches
+// an entry appended during the check. The same sandwich wraps
+// preview/create analysis and opt-out removal.
 //
 // IDENTITY (round 5): every file-STOP check resolves the recipient
 // through the same canonical identity expansion as the DB checks
@@ -159,10 +177,16 @@ func appendBlastStopOutbox(st *store.Store, entry blastStopOutboxEntry) error {
 		tail := strings.TrimSpace(string(existing[tailStart:]))
 		if tail != "" {
 			if _, ok := parseBlastStopOutboxLine(tail); !ok {
-				if quarantineBlastStopPartial(path, tail) {
-					if err := os.Truncate(path, int64(tailStart)); err != nil {
-						return err
-					}
+				// Round 6: any quarantine failure (including
+				// the sidecar directory fsync) aborts the
+				// append — ingestion retries instead of
+				// concatenating onto, or silently dropping,
+				// the partial tail.
+				if err := quarantineBlastStopPartial(path, tail); err != nil {
+					return err
+				}
+				if err := os.Truncate(path, int64(tailStart)); err != nil {
+					return err
 				}
 			}
 		}
@@ -199,8 +223,7 @@ func appendBlastStopOutbox(st *store.Store, entry blastStopOutboxEntry) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	invalidateBlastStopOutboxCache(path)
-	return syncDir(filepath.Dir(path))
+	return blastSyncDir(filepath.Dir(path))
 }
 
 func syncDir(dir string) error {
@@ -256,67 +279,68 @@ func parseBlastStopOutboxLine(text string) (blastStopOutboxEntry, bool) {
 	return entry, true
 }
 
+// blastSyncDir is the directory-fsync seam (tests inject a
+// failure to prove quarantine sync errors fail closed).
+var blastSyncDir = syncDir
+
 // quarantineBlastStopPartial appends a crash-truncated partial
-// line to the .corrupt sidecar (fsync) as its audit record.
-// Best-effort: on failure the caller keeps the line in the outbox.
-func quarantineBlastStopPartial(path, line string) bool {
+// line to the .corrupt sidecar (fsync file + fsync directory) as
+// its audit record. Round 6: EVERY failure — open, write, file
+// fsync, close, and the directory fsync after writing the
+// sidecar — is returned as an error and the caller keeps the
+// line in the outbox / refuses the decision (fail-closed). A
+// quarantine whose directory entry is not durably synced must
+// never be reported as done: after a crash the sidecar could
+// vanish while the outbox line was already removed, losing the
+// only audit record of the partial STOP.
+func quarantineBlastStopPartial(path, line string) error {
 	sidecar := path + ".corrupt"
 	f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		log.Printf("lite blast: quarantine partial STOP outbox line failed (kept in outbox): %v", err)
-		return false
+		return err
 	}
 	if _, err := f.WriteString(line + "\n"); err != nil {
 		_ = f.Close()
 		log.Printf("lite blast: quarantine partial STOP outbox line failed (kept in outbox): %v", err)
-		return false
+		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		log.Printf("lite blast: quarantine partial STOP outbox line fsync failed (kept in outbox): %v", err)
-		return false
+		return err
 	}
 	if err := f.Close(); err != nil {
 		log.Printf("lite blast: quarantine partial STOP outbox line close failed (kept in outbox): %v", err)
-		return false
+		return err
 	}
-	_ = syncDir(filepath.Dir(path))
+	if err := blastSyncDir(filepath.Dir(path)); err != nil {
+		log.Printf("lite blast: quarantine partial STOP outbox line dir-sync failed (kept in outbox, decision refused): %v", err)
+		return err
+	}
 	log.Printf("lite blast: quarantined partial STOP outbox line to %s: %q", sidecar, line)
-	return true
+	return nil
 }
 
 // --- Merged read (round 4): file entries at suppression time ---
 
-type blastStopOutboxCache struct {
-	path    string
-	size    int64
-	modTime time.Time
-	entries []blastStopOutboxEntry
-}
-
-var blastStopOutboxCacheMu sync.Mutex
-var blastStopOutboxCached blastStopOutboxCache
-
-func invalidateBlastStopOutboxCache(path string) {
-	blastStopOutboxCacheMu.Lock()
-	defer blastStopOutboxCacheMu.Unlock()
-	if blastStopOutboxCached.path == path {
-		blastStopOutboxCached = blastStopOutboxCache{}
-	}
-}
-
-// blastStopOutboxEntries returns the valid file entries, cached by
-// (path, size, mtime) with invalidation on in-process writes.
-// Round 5 error contract: a MISSING file is (nil, nil) — no file
-// STOPs, normal. A file that exists but cannot be stat'ed/opened/
-// read completely, is a directory, or contains a corrupt or
-// crash-truncated (partial) line replay has not quarantined yet,
-// is an explicit ErrBlastStopOutboxUnreadable — the valid entries
-// read so far are returned alongside it, but every caller must
-// refuse the decision on the error, never read it as "empty".
-// Errors are never cached, so fixing permissions/corruption is
-// picked up on the next check. The read runs under the outbox
-// mutex so it can never observe a torn append/replay rewrite.
+// blastStopOutboxEntries returns the valid file entries by
+// OPENING AND READING THE FILE IN FULL on every call (round 6:
+// no (size, mtime) cache — a file that becomes unreadable, or is
+// replaced with different content at the same size and mtime,
+// must be detected by the next watcher/away/decision check, and
+// only an actual open/read proves readability). The outbox holds
+// at most a handful of undrained records, so the full read is
+// cheap even at the watcher's poll interval.
+// Error contract (round 5): a MISSING file is (nil, nil) — no
+// file STOPs, normal. A file that exists but cannot be stat'ed/
+// opened/read completely, is a directory, or contains a corrupt
+// or crash-truncated (partial) line replay has not quarantined
+// yet, is an explicit ErrBlastStopOutboxUnreadable — the valid
+// entries read so far are returned alongside it, but every
+// caller must refuse the decision on the error, never read it as
+// "empty". The read runs under the outbox mutex so it can never
+// observe a torn append/replay rewrite.
 func blastStopOutboxEntries(st *store.Store) ([]blastStopOutboxEntry, error) {
 	path := blastStopOutboxPath(st)
 	if path == "" {
@@ -324,29 +348,23 @@ func blastStopOutboxEntries(st *store.Store) ([]blastStopOutboxEntry, error) {
 	}
 	blastStopOutboxMu.Lock()
 	defer blastStopOutboxMu.Unlock()
+	return blastStopOutboxEntriesLocked(path)
+}
+
+// blastStopOutboxEntriesLocked is blastStopOutboxEntries with the
+// outbox mutex already held (replay/append paths).
+func blastStopOutboxEntriesLocked(path string) ([]blastStopOutboxEntry, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		invalidateBlastStopOutboxCache(path)
 		return nil, nil
 	}
 	if err != nil {
-		invalidateBlastStopOutboxCache(path)
 		return nil, blastStopOutboxUnreadableErr(err)
 	}
 	if info.IsDir() {
-		invalidateBlastStopOutboxCache(path)
 		return nil, blastStopOutboxUnreadableErr(
 			errors.New("STOP outbox path is a directory"))
 	}
-	blastStopOutboxCacheMu.Lock()
-	if blastStopOutboxCached.path == path &&
-		blastStopOutboxCached.size == info.Size() &&
-		blastStopOutboxCached.modTime.Equal(info.ModTime()) {
-		entries := blastStopOutboxCached.entries
-		blastStopOutboxCacheMu.Unlock()
-		return entries, nil
-	}
-	blastStopOutboxCacheMu.Unlock()
 	lines, err := readBlastStopOutboxLines(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil // drained between stat and open: no records
@@ -354,7 +372,6 @@ func blastStopOutboxEntries(st *store.Store) ([]blastStopOutboxEntry, error) {
 	if err != nil {
 		// Open/read failure or partial read: the entries read so
 		// far are NOT a complete suppression state.
-		invalidateBlastStopOutboxCache(path)
 		return nil, blastStopOutboxUnreadableErr(err)
 	}
 	var entries []blastStopOutboxEntry
@@ -372,16 +389,31 @@ func blastStopOutboxEntries(st *store.Store) ([]blastStopOutboxEntry, error) {
 		// anyone, so no decision may proceed on the valid subset.
 		// Replay quarantines a partial tail (then this clears);
 		// a corrupt complete line stays until an operator acts.
-		invalidateBlastStopOutboxCache(path)
 		return entries, blastStopOutboxUnreadableErr(fmt.Errorf(
 			"%d corrupt/partial STOP outbox line(s)", corrupt))
 	}
-	blastStopOutboxCacheMu.Lock()
-	blastStopOutboxCached = blastStopOutboxCache{
-		path: path, size: info.Size(), modTime: info.ModTime(), entries: entries,
-	}
-	blastStopOutboxCacheMu.Unlock()
 	return entries, nil
+}
+
+// checkBlastStopOutboxDrained is the READ-ONLY unresolved check
+// actor-driven requests (preview/create/opt-out removal) run
+// instead of performing STOP maintenance themselves (round 6):
+// any undrained valid entry refuses with
+// ErrBlastStopOutboxUnresolved, an unreadable/corrupt file with
+// ErrBlastStopOutboxUnreadable. Draining is engine maintenance
+// (start + every tick), never a side write inside an actor
+// request — so an authorization refusal in that request is
+// provably zero-write (no campaign, no proof, no STOP
+// maintenance, no device cache).
+func checkBlastStopOutboxDrained(st *store.Store) error {
+	entries, err := blastStopOutboxEntries(st)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return ErrBlastStopOutboxUnresolved
+	}
+	return nil
 }
 
 // entryKeys is every canonical identity key a file entry names
@@ -547,6 +579,55 @@ func blastFileOptedOut(ctx context.Context, st *store.Store, tenantID, phone, ji
 	return true, nil
 }
 
+// blastOptedOutConsistent is THE combined DB+file recipient
+// suppression check for callers outside a store transaction
+// (away schedule/fire, round 6): file -> DB -> file sandwich, so
+// a STOP replaying file -> DB during the check is seen by at
+// least one side (see CONSISTENT READ in the file header). Any
+// error on either side propagates — the caller fails closed.
+// blastConsistentReadHook is a test seam (white-box tests move
+// a STOP file -> DB, or append one, between the DB read and the
+// second file read); nil in production.
+var blastConsistentReadHook func()
+
+func blastOptedOutConsistent(ctx context.Context, st *store.Store, tenantID, phone, jid string) (bool, error) {
+	if optedOut, err := blastFileOptedOut(ctx, st, tenantID, phone, jid); err != nil || optedOut {
+		return optedOut, err
+	}
+	if optedOut, err := st.IsBlastOptedOutForRecipient(ctx, tenantID, phone, jid); err != nil || optedOut {
+		return optedOut, err
+	}
+	if blastConsistentReadHook != nil {
+		blastConsistentReadHook()
+	}
+	return blastFileOptedOut(ctx, st, tenantID, phone, jid)
+}
+
+// blastWatcherSuppressedConsistent is the mid-call watcher's
+// combined check (round 6): recipient opt-out AND unresolved-LID
+// device pause, each side read as file -> DB -> file so a STOP
+// moving file -> DB mid-check cannot slip between the reads.
+// Any error propagates; the watcher cancels the send context.
+func blastWatcherSuppressedConsistent(ctx context.Context, st *store.Store,
+	tenantID, phone, jid, connectionID, deviceID string) (bool, error) {
+	fileSide := func() (bool, error) {
+		if optedOut, err := blastFileOptedOut(ctx, st, tenantID, phone, jid); err != nil || optedOut {
+			return optedOut, err
+		}
+		return blastFileUnresolvedLID(ctx, st, tenantID, connectionID, deviceID)
+	}
+	if suppressed, err := fileSide(); err != nil || suppressed {
+		return suppressed, err
+	}
+	if optedOut, err := st.IsBlastOptedOutForRecipient(ctx, tenantID, phone, jid); err != nil || optedOut {
+		return optedOut, err
+	}
+	if unresolved, err := st.BlastUnresolvedLIDOptOut(ctx, tenantID, connectionID, deviceID); err != nil || unresolved {
+		return unresolved, err
+	}
+	return fileSide()
+}
+
 // replayBlastStopOutboxFile applies every file-outboxed STOP to
 // the DB and removes the applied entries. Quiet when no file
 // exists; failures keep their entries for the next replay
@@ -600,6 +681,7 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 	applied := 0
 	changed := false
 	corruptRemaining := 0
+	var quarantineErr error
 	for i, line := range lines {
 		entry, ok := parseBlastStopOutboxLine(line.text)
 		if !ok {
@@ -607,9 +689,15 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 				// Crash mid-append: quarantine the partial
 				// tail (audit sidecar), keep applying the
 				// valid entries around it.
-				if quarantineBlastStopPartial(path, line.text) {
+				if qerr := quarantineBlastStopPartial(path, line.text); qerr == nil {
 					changed = true
 					continue
+				} else {
+					// Round 6: quarantine failure (incl. the
+					// sidecar directory fsync) is an explicit
+					// unresolved error — the line stays and
+					// decisions refuse until it lands.
+					quarantineErr = blastStopOutboxUnreadableErr(qerr)
 				}
 			}
 			// Corrupt entry: keep it (never silently drop a
@@ -649,6 +737,9 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 		changed = true
 	}
 	corruptErr := func() error {
+		if quarantineErr != nil {
+			return quarantineErr
+		}
 		if corruptRemaining == 0 {
 			return nil
 		}
@@ -658,7 +749,6 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 	if !changed {
 		return 0, len(remaining), corruptErr()
 	}
-	defer invalidateBlastStopOutboxCache(path)
 	// Rewrite with only the remaining entries (or remove the file
 	// when all applied), atomically: temp file + fsync + rename +
 	// dir fsync. A crash before the rename replays applied entries
@@ -675,7 +765,7 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return rewriteErr(err)
 		}
-		if err := syncDir(filepath.Dir(path)); err != nil {
+		if err := blastSyncDir(filepath.Dir(path)); err != nil {
 			return rewriteErr(err)
 		}
 		return applied, 0, corruptErr()
@@ -701,15 +791,15 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 	if err := os.Rename(tmp, path); err != nil {
 		return rewriteErr(err)
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := blastSyncDir(filepath.Dir(path)); err != nil {
 		return rewriteErr(err)
 	}
 	return applied, len(remaining), corruptErr()
 }
 
 // replayBlastStopOutbox is the BlastService seam (engine
-// start/tick, preview, create, opt-out removal). Callers must
-// refuse the decision on unresolved > 0 OR err != nil.
+// start/tick only, round 6). Callers must refuse the decision
+// on unresolved > 0 OR err != nil.
 func (s *BlastService) replayBlastStopOutbox(ctx context.Context) (int, error) {
 	if s == nil || s.st == nil {
 		return 0, nil

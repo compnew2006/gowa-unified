@@ -1193,3 +1193,51 @@ re-review of the round-5 fixes — no activation, no
 deploy/release/rename, no real numbers/sends; fake-gateway tests
 only; needs-live-test and needs-browser (preview/create UI walk)
 items still owed.
+
+Round 6 (2026-12-19, Instinct refused activation on #266 with
+four partial blockers; this change addresses all four, Blast
+still LOCKED behind LITE_BLAST_FEATURE_GATE, no activation/
+deploy/release/rename, no real numbers/sends, fake-gateway
+tests only): (1) STOP outbox reads are never (size, mtime)-
+cached — every watcher/away/decision check opens and reads the
+file in full, so an unreadable or replaced file at the same
+size+mtime is detected on the next check; quarantine of a
+crash-truncated partial line now propagates EVERY failure
+including the .corrupt sidecar directory fsync as an explicit
+unresolved/unreadable error (line kept, decision refused,
+append aborted for ingestion retry). (2) Authorization refusal
+is zero-write for the whole actor request: preview/create/
+replay/conflict/opt-out-removal perform NO STOP maintenance
+and NO device-cache write before their atomic authorized
+write — an undrained/unreadable outbox refuses read-only
+(draining is engine start/tick maintenance only), the sender
+pair resolves read-only, and the remote device-cache refresh
+runs only after a successful authorized campaign insert;
+opt-out add/remove now also verify the role inside their
+BEGIN IMMEDIATE write transactions. Demotion AFTER an
+authorized commit no longer refuses the response (documented
+linearization: the write transaction verified the role, the
+write is audited, and the engine creator check pauses sends;
+refusing the response would leave a write the caller was told
+never happened) — campaign create and transitions both.
+(3) STOP event fingerprint is identity-stable: canonicalized
+over (connection, canonical device, sorted BlastIdentityKeys
+identity set, message id), the store additionally matches the
+same message-id suffix under any identity key, and file-entry
+matching adopts the first copy's fingerprint — a redelivery
+under LID vs phone addressing keeps the first instant. Every
+combined DB+file suppression read (watcher, away schedule/
+fire, preview/create analysis, opt-out removal) is a
+file -> DB -> file sandwich, so a STOP replaying file -> DB
+during the check cannot fall between the reads. (4) Tests:
+DB read failure and unreadable/corrupt outbox during a fake
+gateway call cancel to outcome_unknown with no resend; a real
+child process SIGKILLed inside the fake gateway call, store
+reopened from the same disk file, ticks past the sending lease
+terminalize outcome_unknown with zero further gateway calls
+(TestBlastRound6KillProcessUnknownOutcomeNeverResends).
+needs-live-test unchanged (real embedded/remote send, real
+inbound stop-word incl. from a real LID chat, daily-cap across
+midnight); needs-browser unchanged (preview/create UI walk in
+a live browser). Instinct re-review owed; Blast is NOT
+accepted and NOT activated.
