@@ -383,12 +383,17 @@ type planResponse struct {
 	SortOrder        int    `json:"sort_order"`
 	IsTrial          bool   `json:"is_trial"`
 	// Restricted-Blast knobs (migration 021). Cap 0 = forbidden.
-	BlastEnabled                  bool   `json:"blast_enabled"`
-	BlastDailyCapPerDevice        int    `json:"blast_daily_cap_per_device"`
-	BlastDailyCapTenant           int    `json:"blast_daily_cap_tenant"`
-	BlastMaxRecipientsPerCampaign int    `json:"blast_max_recipients_per_campaign"`
-	CreatedAt                     string `json:"created_at"`
-	UpdatedAt                     string `json:"updated_at"`
+	BlastEnabled                  bool `json:"blast_enabled"`
+	BlastDailyCapPerDevice        int  `json:"blast_daily_cap_per_device"`
+	BlastDailyCapTenant           int  `json:"blast_daily_cap_tenant"`
+	BlastMaxRecipientsPerCampaign int  `json:"blast_max_recipients_per_campaign"`
+	// GateLocked is the LITE_BLAST_FEATURE_GATE activation lock
+	// (not a stored plan field): true while Blast cannot be
+	// enabled/started regardless of blast_enabled. Carried on every
+	// plan response so admin clients fail closed.
+	GateLocked bool   `json:"gate_locked"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 func toPlanResponse(p *store.Plan) planResponse {
@@ -401,6 +406,7 @@ func toPlanResponse(p *store.Plan) planResponse {
 		BlastEnabled: p.BlastEnabled, BlastDailyCapPerDevice: p.BlastDailyCapPerDevice,
 		BlastDailyCapTenant:           p.BlastDailyCapTenant,
 		BlastMaxRecipientsPerCampaign: p.BlastMaxRecipientsPerCampaign,
+		GateLocked:                    !service.BlastFeatureGateOpen(),
 		CreatedAt:                     formatTime(p.CreatedAt), UpdatedAt: formatTime(p.UpdatedAt),
 	}
 }

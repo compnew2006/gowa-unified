@@ -3,6 +3,7 @@ package handler_test
 import (
 	"context"
 	"net/http"
+	"sort"
 	"testing"
 	"time"
 
@@ -175,12 +176,14 @@ func TestBlastHTTPFlow(t *testing.T) {
 	// List + detail with recipients.
 	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns?limit=1&offset=0", nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
-	require.Len(t, body["results"].([]any), 1)
-	require.Equal(t, float64(2), body["total"], "explicit pagination total, no silent cap")
+	page, _ := body["results"].(map[string]any)
+	require.Len(t, page["data"].([]any), 1)
+	require.Equal(t, float64(2), page["total"], "explicit pagination total, no silent cap")
 	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns?limit=1&offset=1", nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
-	require.Len(t, body["results"].([]any), 1)
-	require.Equal(t, float64(2), body["total"])
+	page, _ = body["results"].(map[string]any)
+	require.Len(t, page["data"].([]any), 1)
+	require.Equal(t, float64(2), page["total"])
 	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns/"+campaignID, nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, float64(2), body["results"].(map[string]any)["recipients_total"])
@@ -193,7 +196,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, status)
 	status, body, _ = doReq(t, app, "GET", "/api/blast/opt-outs", nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, float64(1), body["total"])
+	require.Equal(t, float64(1), body["results"].(map[string]any)["total"])
 	// Removal without a NEWER opt-in attestation is refused (409):
 	// an opt-out cannot be silently lifted.
 	status, body, _ = doReq(t, app, "DELETE", "/api/blast/opt-outs/966500000099", nil, tokenA)
@@ -203,7 +206,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 	// Opt-ins audit list carries the CSV evidence.
 	status, body, _ = doReq(t, app, "GET", "/api/blast/opt-ins", nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, float64(2), body["total"])
+	require.Equal(t, float64(2), body["results"].(map[string]any)["total"])
 }
 
 func TestBlastAdminPlanFields(t *testing.T) {
@@ -257,4 +260,98 @@ func TestBlastAdminPlanFields(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	require.Equal(t, true, body["blast_enabled"])
 	require.Equal(t, float64(100), body["blast_daily_cap_per_device"])
+}
+
+// TestBlastListAndPlanGateContract pins the exact wire shapes the
+// Lite UI (Gowa-Lite #54) consumes: Blast lists are
+// {code,message,results:{data,total,limit,offset}} (pagination
+// inside results, never siblings of it), and admin plans carry
+// gate_locked — at the list response level and on every single-plan
+// response — reflecting LITE_BLAST_FEATURE_GATE.
+func TestBlastListAndPlanGateContract(t *testing.T) {
+	requireExactKeys := func(m map[string]any, keys ...string) {
+		t.Helper()
+		got := make([]string, 0, len(m))
+		for k := range m {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		want := append([]string(nil), keys...)
+		sort.Strings(want)
+		require.Equal(t, want, got)
+	}
+
+	// Gate locked (env not "open"): lists still answer, empty page.
+	t.Setenv(service.BlastFeatureGateEnv, "")
+	_, _, _, _, app, tokenA, _ := seedSendEnv(t)
+	for _, path := range []string{
+		"/api/blast/campaigns?limit=2&offset=0",
+		"/api/blast/opt-outs?limit=2&offset=0",
+		"/api/blast/opt-ins?limit=2&offset=0",
+	} {
+		status, body, _ := doReq(t, app, "GET", path, nil, tokenA)
+		require.Equal(t, http.StatusOK, status, "%s body: %v", path, body)
+		requireExactKeys(body, "code", "message", "results")
+		require.Equal(t, "SUCCESS", body["code"], path)
+		require.Equal(t, "ok", body["message"], path)
+		results, ok := body["results"].(map[string]any)
+		require.True(t, ok, "%s results must be an object, body: %v", path, body)
+		requireExactKeys(results, "data", "total", "limit", "offset")
+		data, ok := results["data"].([]any)
+		require.True(t, ok, "%s data must be an array, body: %v", path, body)
+		require.Empty(t, data, path)
+		require.Equal(t, float64(0), results["total"], path)
+		require.Equal(t, float64(2), results["limit"], path)
+		require.Equal(t, float64(0), results["offset"], path)
+	}
+
+	// Plans, gate locked: list level + POST/GET/PUT single plan.
+	st := openTestStore(t)
+	adminApp := testApp(st)
+	token := setupSuperAdmin(t, adminApp, "passcode123")
+	planBody := map[string]any{
+		"name": "Contract", "max_devices": 0, "max_users": 0,
+		"storage_quota_bytes": 0, "disk_quota_bytes": 0, "duration_days": 0,
+	}
+	status, body := doJSONAs(t, adminApp, "POST", "/api/admin/plans", planBody, token)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+	require.Equal(t, true, body["gate_locked"], "POST single plan, gate locked")
+	planID, _ := body["id"].(string)
+	require.NotEmpty(t, planID)
+
+	status, body = doJSONAs(t, adminApp, "GET", "/api/admin/plans", nil, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	requireExactKeys(body, "plans", "gate_locked")
+	require.Equal(t, true, body["gate_locked"], "plans list, gate locked")
+	plans, ok := body["plans"].([]any)
+	require.True(t, ok, "plans must be an array, body: %v", body)
+	require.Len(t, plans, 1)
+	require.Equal(t, true, plans[0].(map[string]any)["gate_locked"], "plan row, gate locked")
+
+	status, body = doJSONAs(t, adminApp, "GET", "/api/admin/plans/"+planID, nil, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.Equal(t, true, body["gate_locked"], "GET single plan, gate locked")
+	status, body = doJSONAs(t, adminApp, "PUT", "/api/admin/plans/"+planID, planBody, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.Equal(t, true, body["gate_locked"], "PUT single plan, gate locked")
+
+	// Gate open: the same surfaces flip to false.
+	t.Setenv(service.BlastFeatureGateEnv, "open")
+	status, body = doJSONAs(t, adminApp, "GET", "/api/admin/plans", nil, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	requireExactKeys(body, "plans", "gate_locked")
+	require.Equal(t, false, body["gate_locked"], "plans list, gate open")
+	plans, _ = body["plans"].([]any)
+	require.Len(t, plans, 1)
+	require.Equal(t, false, plans[0].(map[string]any)["gate_locked"], "plan row, gate open")
+	status, body = doJSONAs(t, adminApp, "GET", "/api/admin/plans/"+planID, nil, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.Equal(t, false, body["gate_locked"], "GET single plan, gate open")
+	status, body = doJSONAs(t, adminApp, "PUT", "/api/admin/plans/"+planID, planBody, token)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	require.Equal(t, false, body["gate_locked"], "PUT single plan, gate open")
+	planBody["name"] = "ContractOpen"
+	status, body = doJSONAs(t, adminApp, "POST", "/api/admin/plans", planBody, token)
+	require.Equal(t, http.StatusCreated, status, "body: %v", body)
+	require.Equal(t, false, body["gate_locked"], "POST single plan, gate open")
 }
