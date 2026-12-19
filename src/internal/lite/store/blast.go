@@ -2089,9 +2089,15 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 	if stoppedAt.IsZero() {
 		stoppedAt = now
 	}
-	if key, ok := CanonicalBlastIdentity(phoneKey); ok {
-		phoneKey = key
+	key, ok := CanonicalBlastIdentity(phoneKey)
+	if !ok {
+		// Round 7: a STOP whose identity key cannot be
+		// canonicalized would block nobody — refuse to record
+		// it as if it were suppression state (fail-closed;
+		// callers keep/retry the durable record instead).
+		return errors.New("lite store: blast STOP identity key is not canonicalizable")
 	}
+	phoneKey = key
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		// STOP timing policy (round 4, completed round 5): a
 		// missing/invalid/future message timestamp is treated as

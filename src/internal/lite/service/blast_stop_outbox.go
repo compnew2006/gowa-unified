@@ -95,6 +95,16 @@ import (
 // an entry appended during the check. The same sandwich wraps
 // preview/create analysis and opt-out removal.
 //
+// NON-CANONICAL IDENTITY (round 7, Instinct on #267): a record
+// that is well-formed JSON but whose identity key cannot be
+// canonicalized (key/phone/LID not a plausible phone or numeric
+// LID, or key contradicting its phone/LID fields) is CORRUPT,
+// not "a STOP for nobody": parseBlastStopOutboxLine rejects it,
+// so every read path above refuses with
+// ErrBlastStopOutboxUnreadable and replay keeps it unresolved
+// for an operator — it is never silently read past while
+// blocking no recipient.
+//
 // IDENTITY (round 5): every file-STOP check resolves the recipient
 // through the same canonical identity expansion as the DB checks
 // (store.BlastIdentityKeys: phone + linked/cached LIDs, and
@@ -243,10 +253,18 @@ type blastStopOutboxLine struct {
 	terminated bool
 }
 
+// blastStopOutboxOpen is the file-open seam (white-box tests
+// inject an open/read failure DURING a gateway call — round 7:
+// distinct from corrupt content, the watcher must cancel to
+// outcome_unknown and never resend; a request already handed to
+// the gateway cannot be recalled, only cancelled if the sender
+// honors its context). Production is os.Open.
+var blastStopOutboxOpen = os.Open
+
 // readBlastStopOutboxLines reads every line without a scanner
 // length cap silently truncating the tail.
 func readBlastStopOutboxLines(path string) ([]blastStopOutboxLine, error) {
-	f, err := os.Open(path)
+	f, err := blastStopOutboxOpen(path)
 	if err != nil {
 		return nil, err
 	}
@@ -270,11 +288,42 @@ func readBlastStopOutboxLines(path string) ([]blastStopOutboxLine, error) {
 	}
 }
 
+// parseBlastStopOutboxLine parses AND identity-validates one
+// record (round 7): well-formed JSON whose identity key cannot
+// be canonicalized is corrupt (fail-closed everywhere), never a
+// STOP that silently blocks nobody. The key must canonicalize
+// (phone digits or lid:<digits>); a present phone must be a
+// canonicalizable phone, a present LID numeric, and neither may
+// contradict the key's own form. Keyword must be present and
+// the stop instant non-negative (0 = legacy receipt-time).
 func parseBlastStopOutboxLine(text string) (blastStopOutboxEntry, bool) {
 	var entry blastStopOutboxEntry
 	if err := json.Unmarshal([]byte(text), &entry); err != nil ||
-		entry.TenantID == "" || entry.Key == "" {
+		entry.TenantID == "" || entry.Key == "" ||
+		entry.Keyword == "" || entry.StoppedAtUnix < 0 {
 		return blastStopOutboxEntry{}, false
+	}
+	key, ok := store.CanonicalBlastIdentity(entry.Key)
+	if !ok {
+		return blastStopOutboxEntry{}, false
+	}
+	if entry.Phone != "" {
+		phone, ok := store.CanonicalBlastPhone(entry.Phone)
+		if !ok {
+			return blastStopOutboxEntry{}, false
+		}
+		if !strings.HasPrefix(key, "lid:") && key != phone {
+			return blastStopOutboxEntry{}, false
+		}
+	}
+	if entry.LID != "" {
+		lidKey, ok := store.CanonicalBlastIdentity("lid:" + entry.LID)
+		if !ok {
+			return blastStopOutboxEntry{}, false
+		}
+		if strings.HasPrefix(key, "lid:") && key != lidKey {
+			return blastStopOutboxEntry{}, false
+		}
 	}
 	return entry, true
 }
@@ -487,7 +536,15 @@ func blastFileUnresolvedLID(ctx context.Context, st *store.Store, tenantID, conn
 			continue
 		}
 		key, ok := store.CanonicalBlastIdentity(entry.Key)
-		if !ok || !strings.HasPrefix(key, "lid:") {
+		if !ok {
+			// Round 7 defense in depth: parse validation makes
+			// this unreachable; if it ever happens, refuse the
+			// decision instead of skipping a STOP that names
+			// nobody canonical.
+			return false, blastStopOutboxUnreadableErr(
+				errors.New("STOP outbox entry identity key is not canonicalizable"))
+		}
+		if !strings.HasPrefix(key, "lid:") {
 			continue
 		}
 		phone, err := st.BlastPhoneForLID(ctx, tenantID, strings.TrimPrefix(key, "lid:"))
