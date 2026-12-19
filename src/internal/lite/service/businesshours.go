@@ -621,12 +621,16 @@ func (s *BusinessHoursService) MaybeScheduleAwayReply(ctx context.Context, tenan
 	if blocked {
 		return nil, nil
 	}
-	// A Blast STOP (opt-out / pending / tombstone) never gets an
-	// away reply, even for a later non-STOP message.
+	// A Blast STOP (opt-out / pending / tombstone / file outbox)
+	// never gets an away reply, even for a later non-STOP message.
+	// Identity is canonical (round 4): a LID chat resolves through
+	// linked/cached phone pairs, and a STOP durable only in the
+	// file outbox blocks exactly like a DB STOP.
 	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
 		blastPhoneFromChatJID(chatJID), chatJID); err != nil {
 		return nil, err
-	} else if optedOut {
+	} else if optedOut ||
+		blastFileOptedOut(ctx, s.st, tenantID, blastPhoneFromChatJID(chatJID), chatJID) {
 		return nil, nil
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, deviceID)
@@ -726,7 +730,8 @@ func (s *BusinessHoursService) FirePendingAwayReply(ctx context.Context, pending
 	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
 		blastPhoneFromChatJID(pending.JID), pending.JID); err != nil {
 		return AwayReplyFailed, err
-	} else if optedOut {
+	} else if optedOut ||
+		blastFileOptedOut(ctx, s.st, tenantID, blastPhoneFromChatJID(pending.JID), pending.JID) {
 		return s.cancelPending(ctx, tenantID, pendingID)
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, pending.DeviceID)

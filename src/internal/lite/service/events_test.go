@@ -557,15 +557,21 @@ func TestEventIngestPurgeLifecycle(t *testing.T) {
 		claimed, err := env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-purge-a")
 		return err == nil && claimed
 	}, 5*time.Second, 10*time.Millisecond)
-	claimed, err := env.st.ClaimGatewayEvent(ctx, env.tenantB.ID, "fp-purge-b")
-	require.NoError(t, err)
-	require.True(t, claimed)
+	// Tenant B too — Eventually, not immediately: the purge walks
+	// tenants sequentially (not one atomic delete), so tenant A
+	// becoming claimable does not prove tenant B's row is gone
+	// yet. The immediate claim was the merge-CI flake on #263
+	// (TestEventIngestPurgeLifecycle, events_test.go:562).
+	require.Eventually(t, func() bool {
+		claimed, err := env.st.ClaimGatewayEvent(ctx, env.tenantB.ID, "fp-purge-b")
+		return err == nil && claimed
+	}, 5*time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool {
 		outcome, _, err := env.st.ClaimIdempotencyKey(ctx, env.tenantA.ID, "k-purge", meta)
 		return err == nil && outcome == store.ClaimClaimed
 	}, 5*time.Second, 10*time.Millisecond)
 	// The fresh fingerprint survived the purge.
-	claimed, err = env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-keep-a")
+	claimed, err := env.st.ClaimGatewayEvent(ctx, env.tenantA.ID, "fp-keep-a")
 	require.NoError(t, err)
 	require.False(t, claimed)
 

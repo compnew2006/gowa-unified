@@ -108,6 +108,31 @@ import (
 //     creator deactivation/demotion/deletion pauses it (audited).
 //   - A send ATTEMPT consumes the daily cap even when it fails; the
 //     reservation is never refunded.
+//   - DEVICE PAIR FIXED TO EXECUTION (round 4): the campaign stores
+//     (connection_id, device_id) and the engine live-resolves
+//     exactly that pair before every decision; SendBlastText
+//     re-resolves the same exact pair. If the pair disappears the
+//     campaign pauses audited (device_pair_gone) with zero sends —
+//     it never substitutes a remote gateway or another connection
+//     holding the same storage id, and there is no automatic
+//     resume/migration: resume re-authorizes the same pair.
+//   - STOP FILE MERGED READ (round 4): a STOP durable only in the
+//     file outbox (DB replay failing) blocks preview/create, the
+//     engine decision/recheck/watcher, and away replies exactly
+//     like a DB STOP, under the same identity expansion and
+//     last-STOP-wins timing. A crash-truncated partial last line
+//     is quarantined to a .corrupt sidecar; valid entries apply.
+//   - STOP TIMING POLICY (round 4): a missing/invalid/future
+//     message timestamp is treated as the RECEIPT time, so a fresh
+//     STOP blocks; the same STOP event redelivered/replayed later
+//     (same fingerprint) keeps its first recorded instant and
+//     cannot flip a documented newer opt-in/lift — only a new STOP
+//     event with a newer time can.
+//   - CANCEL/RECOVERY LIMITS (round 4): pause/cancel/STOP before
+//     dispatch prevents the call; after dispatch nothing can
+//     recall the message (outcome_unknown, never resent). Crash
+//     recovery is lease-bound and outcome-terminal; intent with
+//     no outcome record fails closed. See blast_engine.go.
 
 const (
 	// Hard ceilings: no plan may exceed these, whatever the admin UI
@@ -149,6 +174,11 @@ var (
 	// proof for exactly this draft (409 PREVIEW_STALE) — missing,
 	// expired, another tenant's/actor's, or draft changed.
 	ErrBlastPreviewStale = errors.New("lite blast: preview is stale or missing; preview the draft again")
+	// ErrBlastStopOutboxUnresolved: a durable STOP file record
+	// could not be applied to the DB (503 BLAST_STOP_OUTBOX_UNRESOLVED).
+	// Fail-closed: no preview/create/send decision succeeds while
+	// suppression state is not provably complete.
+	ErrBlastStopOutboxUnresolved = errors.New("lite blast: a recorded STOP could not be applied yet; decisions are paused until it lands")
 )
 
 const (
@@ -855,12 +885,31 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	if err != nil {
 		return nil, err
 	}
+	// Merged file STOPs (round 4): entries whose DB replay has not
+	// landed block preview/create exactly like DB STOPs, including
+	// LID-keyed entries linked to a candidate phone.
+	blastFileStopTimes(s.st, tenantID, lastStops)
+	for _, phone := range candidatePhones {
+		if len(blastStopOutboxEntries(s.st)) == 0 {
+			break // no file STOPs: skip per-row identity expansion
+		}
+		keys, kerr := s.st.BlastIdentityKeys(ctx, tenantID, phone, phone+"@s.whatsapp.net")
+		if kerr != nil {
+			return nil, kerr
+		}
+		if at := blastFileStopForRecipient(s.st, tenantID, phone, phone+"@s.whatsapp.net", keys); at.After(lastStops[phone]) {
+			lastStops[phone] = at
+		}
+	}
 	// An unresolved LID STOP on this device excludes every
 	// candidate: the stopper cannot be tied to a phone, so no
 	// recipient on this device is provably not them.
 	unresolvedLID, err := s.st.BlastUnresolvedLIDOptOut(ctx, tenantID, target.ConnectionID, target.StorageID)
 	if err != nil {
 		return nil, err
+	}
+	if blastFileUnresolvedLID(s.st, tenantID, target.ConnectionID, target.StorageID) {
+		unresolvedLID = true
 	}
 	blocked, err := s.st.BlastBlockedJIDs(ctx, tenantID, target.ConnectionID, target.StorageID, candidateJIDs)
 	if err != nil {
@@ -982,7 +1031,9 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 	if in.ScheduledAt != nil && !in.ScheduledAt.After(s.now()) {
 		return nil, &ValidationError{Msg: "scheduled_at must be in the future"}
 	}
-	s.replayBlastStopOutbox(ctx)
+	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+		return nil, ErrBlastStopOutboxUnresolved
+	}
 	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
@@ -1119,6 +1170,18 @@ func blastContentHash(in BlastCampaignInput, interval int, target *ResolvedDevic
 // preview proof was validated before either path is reached.)
 func (s *BlastService) blastReplayCampaign(ctx context.Context, actor *store.SessionUser,
 	tenantID string, existing *store.BlastCampaign, in BlastCampaignInput, hash string) (*store.BlastCampaign, bool, error) {
+	// Re-authorize at RETURN time on every path that hands an
+	// existing campaign back (round 4): the actor must still be an
+	// active platform super-admin in the DB right now (a demotion/
+	// deactivation landing after entry refuses the return), the
+	// campaign must belong to the explicit tenant, and below the
+	// exact device pair must still be owned and resolvable.
+	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
+		return nil, false, err
+	}
+	if existing.TenantID != tenantID {
+		return nil, false, store.ErrNotFound
+	}
 	if existing.ContentHash != hash {
 		return nil, false, ErrBlastIdempotencyConflict
 	}
@@ -1162,7 +1225,9 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 		return nil, false, err
 	}
 	now := s.now()
-	s.replayBlastStopOutbox(ctx)
+	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+		return nil, false, ErrBlastStopOutboxUnresolved
+	}
 
 	// Resolve the sender pair first: the preview draft hash and
 	// the content hash both bind the RESOLVED pair.
@@ -1317,6 +1382,12 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	if err != nil {
 		return nil, false, err
 	}
+	// Re-authorize at return (round 4, every return path): a
+	// demotion landing during creation refuses the hand-back; the
+	// campaign itself is governed by the engine's creator check.
+	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
+		return nil, false, err
+	}
 	return created, true, nil
 }
 
@@ -1387,6 +1458,34 @@ func (s *BlastService) PauseCampaign(ctx context.Context, actor *store.SessionUs
 }
 
 func (s *BlastService) ResumeCampaign(ctx context.Context, actor *store.SessionUser, id string) (*store.BlastCampaign, error) {
+	// Resume re-authorizes the campaign's exact device pair
+	// (round 4): a campaign paused because its pair disappeared
+	// stays paused (404) until the SAME pair is back — resume
+	// never migrates it to a same-storage substitute sender.
+	tenantID, err := s.assertBlastSuperAdmin(ctx, actor)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.st.GetBlastCampaign(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	owned, err := s.st.BlastDeviceOwnedByTenant(ctx, tenantID, existing.ConnectionID, existing.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	if !owned {
+		return nil, store.ErrNotFound
+	}
+	if s.devices != nil {
+		target, err := s.devices.ResolveDeviceExactPair(ctx, existing.DeviceID, existing.ConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		if target.StorageID != existing.DeviceID || target.ConnectionID != existing.ConnectionID {
+			return nil, store.ErrNotFound
+		}
+	}
 	now := s.now()
 	return s.transition(ctx, actor, id, []string{"paused"}, "running", "campaign_resumed", &now, true)
 }
@@ -1413,6 +1512,9 @@ func (s *BlastService) transition(ctx context.Context, actor *store.SessionUser,
 	}
 	if !moved {
 		return nil, ErrBlastInvalidTransition
+	}
+	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
+		return nil, err
 	}
 	return s.st.GetBlastCampaign(ctx, tenantID, id)
 }
@@ -1469,6 +1571,13 @@ func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUse
 	key, ok := store.CanonicalBlastIdentity(rawPhone)
 	if !ok {
 		return store.ErrNotFound
+	}
+	// Land any file-outbox STOP first so the lift decision sees
+	// the full stop history (round 4 merged read); if replay
+	// still fails the file entry keeps blocking suppression
+	// until a strictly newer consent supersedes it at replay.
+	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+		return ErrBlastStopOutboxUnresolved
 	}
 	return s.st.DeleteBlastOptOut(ctx, tenantID, key, actor.User.ID)
 }
@@ -1718,9 +1827,15 @@ func finalizeBlastStop(ctx context.Context, st *store.Store, tenantID string, in
 }
 
 // blastMessageTime is the STOP event's original message time:
-// TimestampMs when present, else the RFC3339 Timestamp, else now.
-// A future-skewed timestamp is clamped to now (a STOP cannot
-// outrank consent given after it was actually received).
+// TimestampMs when present, else the RFC3339 Timestamp. STOP
+// TIMING POLICY (round 4): a missing/invalid timestamp is treated
+// as the RECEIPT time (now), and a future-skewed timestamp is
+// clamped to receipt — a fresh STOP therefore blocks, and cannot
+// outrank consent given after it was actually received. The same
+// event redelivered later (same fingerprint) keeps its first
+// recorded instant in the store, so a receipt-time STOP cannot
+// flip a documented newer opt-in/lift on redelivery/replay; only
+// a new STOP event with a newer time can.
 func blastMessageTime(msg *store.CachedMessage) time.Time {
 	now := time.Now().UTC()
 	var t time.Time

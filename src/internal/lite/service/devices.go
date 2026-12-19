@@ -371,6 +371,15 @@ func (s *DeviceService) resolveRemoteClient(ctx context.Context, id, connectionI
 // under a colliding id. The matched gateway id (not the caller's
 // canonical id) is what remote calls must pass on.
 func (s *DeviceService) resolveRemoteOnConnection(ctx context.Context, id, connectionID string) (*remoteTarget, error) {
+	return s.resolveRemoteOnConnectionMode(ctx, id, connectionID, false)
+}
+
+// resolveRemoteOnConnectionMode is resolveRemoteOnConnection with
+// liveOnly for Blast execution (round 4): the per-connection cache
+// row alone never proves the pair still exists — the gateway's
+// live device list must still hold exactly this storage id, else
+// the campaign pauses instead of attempting a send.
+func (s *DeviceService) resolveRemoteOnConnectionMode(ctx context.Context, id, connectionID string, liveOnly bool) (*remoteTarget, error) {
 	client, err := s.resolveRemoteClient(ctx, id, connectionID)
 	if err != nil {
 		return nil, err
@@ -380,7 +389,9 @@ func (s *DeviceService) resolveRemoteOnConnection(ctx context.Context, id, conne
 		return nil, err
 	}
 	var cached []store.ConnectionDevice
-	if isSuper {
+	if liveOnly {
+		cached = nil
+	} else if isSuper {
 		cached, err = s.store.ListAllConnectionDevices(ctx, connectionID)
 	} else {
 		cached, err = s.store.ListConnectionDevices(ctx, tenantID, connectionID)
@@ -895,6 +906,57 @@ func (s *DeviceService) ResolveDevice(ctx context.Context, id, connectionID stri
 		GatewayID: target.remote.remoteID,
 		StorageID: storageID,
 		Client:    target.remote.client,
+	}, nil
+}
+
+// ResolveDeviceExactPair resolves ONLY the named sender pair
+// (connection_id, device_id=storage id) — round 4 Blast execution
+// binding. Unlike ResolveDevice (the general UI resolution, where
+// an absent connection_id tries embedded then a remote gateway),
+// this NEVER substitutes another sender: connection_id == ""
+// means the embedded device with exactly that storage id, and a
+// non-empty connection_id means that connection only, holding
+// exactly that storage id. A pair that no longer exists (embedded
+// device removed, connection deleted/disabled, device gone from
+// that gateway) is an error, so the Blast engine pauses the
+// campaign instead of sending from a same-storage remote gateway
+// or another connection.
+func (s *DeviceService) ResolveDeviceExactPair(ctx context.Context, deviceID, connectionID string) (*ResolvedDevice, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	connectionID = strings.TrimSpace(connectionID)
+	if deviceID == "" {
+		return nil, store.ErrNotFound
+	}
+	if connectionID == "" {
+		dev, slotID, err := s.resolveEmbedded(ctx, deviceID)
+		if err != nil {
+			return nil, err
+		}
+		if canonicalID(dev) != deviceID {
+			// The slot exists under an alias but its storage
+			// identity is not the campaign's device (logged out /
+			// re-paired as someone else): not this pair.
+			return nil, store.ErrNotFound
+		}
+		return &ResolvedDevice{
+			Embedded: true, ConnectionID: EmbeddedConnectionID, ConnectionName: EmbeddedConnectionName,
+			StorageID: deviceID, SlotID: slotID,
+		}, nil
+	}
+	rt, err := s.resolveRemoteOnConnectionMode(ctx, deviceID, connectionID, true)
+	if err != nil {
+		return nil, err
+	}
+	storageID := deviceID
+	if rt.device != nil {
+		storageID = remoteCanonical(*rt.device)
+	}
+	if storageID != deviceID || rt.connID != connectionID {
+		return nil, store.ErrNotFound
+	}
+	return &ResolvedDevice{
+		Embedded: false, ConnectionID: rt.connID,
+		GatewayID: rt.remoteID, StorageID: storageID, Client: rt.client,
 	}, nil
 }
 
