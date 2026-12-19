@@ -18,13 +18,24 @@ import (
 // per due campaign per pacing interval. Safety rests on the store's
 // atomic final decision (DecideBlastSend): claim fencing (worker id
 // + lease token + epoch), campaign running+due, tenant expiry, plan
-// enabled with hard-clamped caps, creator still tenant system admin
-// with device grant, opt-out (phone/linked LID/pending STOP),
-// blocked, the pacing-slot CAS (two workers can never send inside
-// one interval), and the daily-cap reservation are ALL re-decided
-// in one transaction that stamps the durable send intent before
-// the gateway call. A stale worker whose lease expired is fenced:
-// it cannot decide, finish, fail, or send.
+// enabled with hard-clamped caps, creator still platform
+// super-admin (logout does not stop a campaign; deactivation /
+// demotion / deletion pauses it), device still the tenant's, no
+// unresolved LID STOP on the device, opt-out (phone/linked
+// LID/pending STOP/STOP tombstone vs opt-in), blocked, the
+// pacing-slot CAS (two workers can never send inside one interval),
+// and the daily-cap reservation are ALL re-decided in one
+// transaction that stamps the durable send intent before the
+// gateway call. Immediately before the gateway call,
+// RecheckBlastSend re-decides the same blockers once more, closing
+// the post-commit window as far as technically possible: a STOP or
+// revocation landing after the decision commit cancels the send
+// (recipient skipped with reason, reserved cap stays consumed and
+// audited). The residual window between the recheck commit and the
+// network dispatch itself cannot be intercepted from this side —
+// documented in store.RecheckBlastSend, not hidden. A stale worker
+// whose lease expired is fenced: it cannot decide, finish, fail,
+// or send.
 //
 // Skips (opt-out/blocked) do not consume pacing; they loop within
 // the tick up to a bound. The daily caps — reserved atomically in
@@ -184,6 +195,28 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 
 		switch decision.Outcome {
 		case "send":
+			// Post-commit window: anything that changed since the
+			// decision committed (STOP, revocation, gate, plan,
+			// device, fencing) cancels this send at the final
+			// recheck — the gateway is never called.
+			if s.preSendHook != nil {
+				s.preSendHook()
+			}
+			reason, err := s.st.RecheckBlastSend(ctx, store.BlastRecheckParams{
+				Recipient: recipient, Now: s.now(), Lease: blastSendingLease,
+				GateOpen: BlastFeatureGateOpen(),
+			})
+			if err != nil {
+				log.Printf("lite blast: pre-send recheck for campaign %s failed: %v", campaign.ID, err)
+				return
+			}
+			if reason != "" {
+				log.Printf("lite blast: campaign %s send cancelled at pre-send recheck (%s); reserved cap stays consumed", campaign.ID, reason)
+				if _, err := s.st.CompleteBlastCampaignIfDone(ctx, campaign); err != nil {
+					log.Printf("lite blast: complete campaign %s failed: %v", campaign.ID, err)
+				}
+				return
+			}
 			s.sendBlastRecipient(ctx, campaign, recipient, decision.IdempotencyKey, now)
 			if _, err := s.st.CompleteBlastCampaignIfDone(ctx, campaign); err != nil {
 				log.Printf("lite blast: complete campaign %s failed: %v", campaign.ID, err)
@@ -203,7 +236,9 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			// cap_reached (deferred to next usage day),
 			// pacing_lost (another worker owns this interval),
 			// not_due, skipped_cancelled, unknown_outcome,
-			// fenced: disposition already applied atomically.
+			// sent / failed_outcome (recorded outcome
+			// terminalized, no gateway call), fenced:
+			// disposition already applied atomically.
 			return
 		}
 	}

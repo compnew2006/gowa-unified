@@ -109,13 +109,18 @@ type BlastOptIn struct {
 
 // BlastOptOut is one blast_opt_outs row. An opt-out always wins over
 // an opt-in at send time; the opt-in row is kept as evidence.
+// DeviceID/ConnectionID attribute an inbound STOP to the device it
+// arrived on (migration 023): an unresolved 'lid:<digits>' opt-out
+// pauses Blast sends from that device until resolved/reviewed.
 type BlastOptOut struct {
-	TenantID  string
-	Phone     string
-	Source    string // manual | inbound_keyword
-	Keyword   string
-	Reason    string
-	CreatedAt time.Time
+	TenantID     string
+	Phone        string
+	Source       string // manual | inbound_keyword
+	Keyword      string
+	Reason       string
+	DeviceID     string
+	ConnectionID string
+	CreatedAt    time.Time
 }
 
 // BlastUsageRow is one blast_daily_usage row (per device per date).
@@ -484,24 +489,106 @@ ORDER BY next_send_at, id LIMIT ?`, unix(now), limit)
 	return out, rows.Err()
 }
 
-// ReclaimStaleBlastSending returns recipients stuck in 'sending'
-// since before `before` (worker crash / lease expiry) to 'pending',
-// clearing the claim identity so the old worker is fenced out. The
-// durable send_idempotency_key / send_outcome stay on the row: the
-// retry reuses the same key, so a message that actually went out
-// replays instead of doubling, and an 'unknown' outcome is never
-// resent (the send decision terminalizes it).
+// ReclaimStaleBlastSending recovers recipients stuck in 'sending'
+// since before `before` (worker crash / lease expiry), clearing the
+// claim identity so the old worker is fenced out. Recovery is
+// outcome-aware (round 2): the send idempotency record is consulted
+// FIRST, however old it is (blast keys are never purged while a
+// recipient is non-terminal, and ClaimIdempotencyKey never reclaims
+// one either) —
+//   - recorded 'sent'    → recipient 'sent' with the stored
+//     message_id, NO new gateway call (the success Finish that was
+//     lost in the crash is reconstructed from the idempotency
+//     record, even after the 24h result TTL);
+//   - recorded 'unknown' → recipient failed/outcome_unknown, never
+//     resent;
+//   - recorded 'failed'  → recipient failed (one attempt per
+//     recipient, ever);
+//   - stale 'pending'    → the claiming process died mid-send; the
+//     outcome is unconfirmed, so unknown/terminal, never resent;
+//   - no record / fresh pending → back to 'pending' for the engine
+//     (the durable key replays through the send path).
 func (s *Store) ReclaimStaleBlastSending(ctx context.Context, before time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `
+	now := time.Now().UTC()
+	var total int64
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+SELECT r.id, r.send_idempotency_key, i.status, i.result_json, i.created_at
+FROM blast_recipients r
+LEFT JOIN sent_message_idempotency i
+  ON i.tenant_id = r.tenant_id AND i.idempotency_key = r.send_idempotency_key
+WHERE r.status = 'sending' AND r.claimed_at IS NOT NULL AND r.claimed_at < ?`,
+			unix(before))
+		if err != nil {
+			return err
+		}
+		type stale struct {
+			id, key, idemStatus, resultJSON string
+			idemCreatedMs                   int64
+		}
+		var staleRows []stale
+		for rows.Next() {
+			var r stale
+			var status, result sql.NullString
+			var created sql.NullInt64
+			if err := rows.Scan(&r.id, &r.key, &status, &result, &created); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			r.idemStatus, r.resultJSON, r.idemCreatedMs = status.String, result.String, created.Int64
+			staleRows = append(staleRows, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		for _, r := range staleRows {
+			status, outcome, messageID, errText := "pending", "", "", ""
+			switch r.idemStatus {
+			case "sent":
+				status, outcome = "sent", "sent"
+				var res IdempotencyResult
+				if r.resultJSON != "" && json.Unmarshal([]byte(r.resultJSON), &res) == nil {
+					messageID = res.MessageID
+				}
+			case "unknown":
+				status, outcome = "failed", "unknown"
+				errText = "outcome_unknown: send outcome unconfirmed, not resent"
+			case "failed":
+				status, outcome = "failed", "failed"
+				errText = "send_failed: recorded gateway failure, not resent"
+			case "pending":
+				if r.idemCreatedMs <= now.Add(-IdempotencyPendingStaleAfter).UnixMilli() {
+					status, outcome = "failed", "unknown"
+					errText = "outcome_unknown: send outcome unconfirmed, not resent"
+				}
+			}
+			var sentAt sql.NullInt64
+			if status == "sent" {
+				sentAt = sql.NullInt64{Int64: unix(now), Valid: true}
+			}
+			res, err := tx.ExecContext(ctx, `
 UPDATE blast_recipients
-SET status = 'pending', claimed_at = NULL, claim_worker = '', claim_token = '',
-    updated_at = ?
-WHERE status = 'sending' AND claimed_at IS NOT NULL AND claimed_at < ?`,
-		unix(time.Now().UTC()), unix(before))
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+SET status = ?, message_id = CASE WHEN ? != '' THEN ? ELSE message_id END,
+    error = CASE WHEN ? != '' THEN ? ELSE error END, sent_at = ?,
+    send_outcome = CASE WHEN ? != '' THEN ? ELSE send_outcome END,
+    claimed_at = NULL, claim_worker = '', claim_token = '', updated_at = ?
+WHERE id = ? AND status = 'sending'`,
+				status, messageID, messageID, errText, errText, sentAt,
+				outcome, outcome, unix(now), r.id)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			total += n
+		}
+		return nil
+	})
+	return total, err
 }
 
 // ClaimNextBlastRecipient atomically claims the oldest pending
@@ -747,8 +834,42 @@ WHERE tenant_id = ? AND usage_date = ? ORDER BY device_id`, tenantID, usageDate)
 	return out, total, rows.Err()
 }
 
-// AddBlastOptOut records an opt-out (+audit) unless one already
-// exists. Returns whether a new row was created.
+// insertBlastStopHistoryTx appends the STOP tombstone (migration
+// 023). It is NEVER deleted by an opt-out removal: the latest STOP
+// keeps winning over any opt-in that is not strictly newer. A
+// non-empty fingerprint (inbound message identity) deduplicates
+// redeliveries so a late redelivery cannot move the STOP time past
+// a newer opt-in.
+func insertBlastStopHistoryTx(ctx context.Context, ex execer, tenantID, phoneKey,
+	source, keyword, deviceID, connectionID, fingerprint string, stoppedAt time.Time) error {
+	_, err := ex.ExecContext(ctx, `
+INSERT OR IGNORE INTO blast_stop_history
+  (tenant_id, phone_key, source, keyword, device_id, connection_id, fingerprint, stopped_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		tenantID, phoneKey, source, keyword, deviceID, connectionID, fingerprint, unix(stoppedAt))
+	return err
+}
+
+// lastBlastStopAtTx returns the latest STOP tombstone time for one
+// key, or zero when the key never stopped.
+func lastBlastStopAtTx(ctx context.Context, ex blastQuerier, tenantID, phoneKey string) (time.Time, error) {
+	var stopped sql.NullInt64
+	err := ex.QueryRowContext(ctx, `
+SELECT MAX(stopped_at) FROM blast_stop_history WHERE tenant_id = ? AND phone_key = ?`,
+		tenantID, phoneKey).Scan(&stopped)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !stopped.Valid {
+		return time.Time{}, nil
+	}
+	return fromUnix(stopped.Int64), nil
+}
+
+// AddBlastOptOut records an opt-out (+audit +STOP tombstone) unless
+// one already exists. Returns whether a new row was created. The
+// tombstone is appended even when the opt-out row already exists: a
+// fresh manual STOP is a fresh STOP for opt-in comparison.
 func (s *Store) AddBlastOptOut(ctx context.Context, o BlastOptOut, actorUserID int64) (bool, error) {
 	now := time.Now().UTC()
 	if o.CreatedAt.IsZero() {
@@ -756,10 +877,16 @@ func (s *Store) AddBlastOptOut(ctx context.Context, o BlastOptOut, actorUserID i
 	}
 	created := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := insertBlastStopHistoryTx(ctx, tx, o.TenantID, o.Phone, o.Source,
+			o.Keyword, o.DeviceID, o.ConnectionID, "", o.CreatedAt); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO blast_opt_outs (tenant_id, phone, source, keyword, reason, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			o.TenantID, o.Phone, o.Source, o.Keyword, o.Reason, unix(o.CreatedAt))
+INSERT OR IGNORE INTO blast_opt_outs
+  (tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			o.TenantID, o.Phone, o.Source, o.Keyword, o.Reason, unix(o.CreatedAt),
+			o.DeviceID, o.ConnectionID)
 		if err != nil {
 			return err
 		}
@@ -797,6 +924,18 @@ func (s *Store) DeleteBlastOptOut(ctx context.Context, tenantID, phone string, a
 		}
 		if err != nil {
 			return err
+		}
+		// The comparison is against the LATEST STOP tombstone, not
+		// just this row: a STOP recorded after the row (or a pending
+		// one) still wins, and the tombstone itself is never deleted
+		// here — removal lifts the row only when fresh consent
+		// postdates every STOP.
+		lastStop, err := lastBlastStopAtTx(ctx, tx, tenantID, phone)
+		if err != nil {
+			return err
+		}
+		if unix(lastStop) > optOutAt {
+			optOutAt = unix(lastStop)
 		}
 		var optedInAt int64
 		var source string
@@ -847,7 +986,7 @@ func (s *Store) ListBlastOptOuts(ctx context.Context, tenantID string, limit, of
 		return nil, 0, err
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT tenant_id, phone, source, keyword, reason, created_at FROM blast_opt_outs
+SELECT tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id FROM blast_opt_outs
 WHERE tenant_id = ? ORDER BY created_at DESC, phone LIMIT ? OFFSET ?`, tenantID, limit, offset)
 	if err != nil {
 		return nil, 0, err
@@ -857,7 +996,7 @@ WHERE tenant_id = ? ORDER BY created_at DESC, phone LIMIT ? OFFSET ?`, tenantID,
 	for rows.Next() {
 		var o BlastOptOut
 		var created int64
-		if err := rows.Scan(&o.TenantID, &o.Phone, &o.Source, &o.Keyword, &o.Reason, &created); err != nil {
+		if err := rows.Scan(&o.TenantID, &o.Phone, &o.Source, &o.Keyword, &o.Reason, &created, &o.DeviceID, &o.ConnectionID); err != nil {
 			return nil, 0, err
 		}
 		o.CreatedAt = fromUnix(created)
@@ -1005,9 +1144,9 @@ func (s *Store) GetBlastOptOut(ctx context.Context, tenantID, phone string) (*Bl
 	var o BlastOptOut
 	var created int64
 	err := s.db.QueryRowContext(ctx, `
-SELECT tenant_id, phone, source, keyword, reason, created_at FROM blast_opt_outs
+SELECT tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id FROM blast_opt_outs
 WHERE tenant_id = ? AND phone = ?`, tenantID, phone).
-		Scan(&o.TenantID, &o.Phone, &o.Source, &o.Keyword, &o.Reason, &created)
+		Scan(&o.TenantID, &o.Phone, &o.Source, &o.Keyword, &o.Reason, &created, &o.DeviceID, &o.ConnectionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1025,30 +1164,151 @@ type blastQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// --- System-admin authority (non-delegable Blast) ---
+// --- Platform super-admin authority (round 2) ---
 
-// IsSystemAdminUser reports whether userID is an ACTIVE user of
-// tenantID whose role is the tenant SYSTEM admin role
-// (slug 'admin' AND is_system=1). This is the tenant system
-// administrator — deliberately NOT the platform super-admin, who
-// owns no tenant and stays blocked from tenant routes (R20), and
-// NOT any custom role, whatever keys it somehow holds. The legacy
-// users.role='admin' fallback (no role_id) resolves through the
-// system admin role row, mirroring resolveRole.
-func (s *Store) IsSystemAdminUser(ctx context.Context, tenantID string, userID int64) (bool, error) {
-	if tenantID == "" || userID == 0 {
+// IsSuperAdminUser reports whether userID is, in the DB right now,
+// an ACTIVE platform super-admin (role 'super_admin', no tenant).
+// This is the ONLY Blast authority: no tenant role — not even the
+// tenant system admin — qualifies, and no blast:* permission key
+// exists anymore (migration 023). A deleted, deactivated, or demoted
+// creator fails this check; a mere logout does not (sessions are
+// never consulted for campaign continuation).
+func (s *Store) IsSuperAdminUser(ctx context.Context, userID int64) (bool, error) {
+	return isSuperAdminUserTx(ctx, s.db, userID)
+}
+
+func isSuperAdminUserTx(ctx context.Context, ex blastQuerier, userID int64) (bool, error) {
+	if userID == 0 {
 		return false, nil
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM users u
-WHERE u.id = ? AND u.tenant_id = ? AND u.is_active = 1 AND (
-  EXISTS (SELECT 1 FROM roles r WHERE r.id = u.role_id
-            AND r.slug = 'admin' AND r.is_system = 1)
-  OR (u.role_id IS NULL AND u.role = 'admin'
-      AND EXISTS (SELECT 1 FROM roles r WHERE r.slug = 'admin' AND r.is_system = 1))
-)`, userID, tenantID).Scan(&n)
+	err := ex.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM users
+WHERE id = ? AND role = 'super_admin' AND tenant_id IS NULL AND is_active = 1`,
+		userID).Scan(&n)
 	return n > 0, err
+}
+
+// blastDeviceOwnedTx reports whether the campaign device still
+// belongs to the tenant: an embedded mapping (tenant_devices) or a
+// remote connection-device row for exactly this (connection, device).
+// A device moved to another tenant or deleted fails closed.
+func blastDeviceOwnedTx(ctx context.Context, ex blastQuerier, tenantID, connectionID, deviceID string) (bool, error) {
+	var n int
+	err := ex.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM tenant_devices WHERE tenant_id = ? AND device_id = ?)
+     + (SELECT COUNT(*) FROM connection_devices
+        WHERE tenant_id = ? AND connection_id = ? AND device_id = ?)`,
+		tenantID, deviceID, tenantID, connectionID, deviceID).Scan(&n)
+	return n > 0, err
+}
+
+// BlastDeviceOwnedByTenant is blastDeviceOwnedTx for the service
+// layer (idempotent-replay re-authorization).
+func (s *Store) BlastDeviceOwnedByTenant(ctx context.Context, tenantID, connectionID, deviceID string) (bool, error) {
+	return blastDeviceOwnedTx(ctx, s.db, tenantID, connectionID, deviceID)
+}
+
+// blastUnresolvedLIDOptOutTx reports whether an unresolved LID STOP
+// blocks Blast sends from this device: an opt-out (or pending STOP)
+// keyed 'lid:<digits>' with NO known phone link, attributed to this
+// (connection, device) — or to an unknown device (” rows from
+// before migration 023, which fail closed for every device). The
+// person who said STOP cannot be tied to a phone number, so sending
+// from that device could message exactly them; the campaign pauses
+// until the link is learned or an operator removes/reviews the
+// opt-out. A LID opt-out WITH a known link is recipient-scoped
+// instead (blastOptedOutTx) and does not pause the device.
+func blastUnresolvedLIDOptOutTx(ctx context.Context, ex blastQuerier, tenantID, connectionID, deviceID string) (bool, error) {
+	var n int
+	err := ex.QueryRowContext(ctx, `
+SELECT
+ (SELECT COUNT(*) FROM blast_opt_outs o
+  WHERE o.tenant_id = ? AND o.phone LIKE 'lid:%'
+    AND (o.device_id = '' OR (o.device_id = ? AND o.connection_id = ?))
+    AND NOT EXISTS (SELECT 1 FROM blast_lid_links l
+                    WHERE l.tenant_id = o.tenant_id
+                      AND 'lid:' || l.lid = o.phone))
++(SELECT COUNT(*) FROM blast_opt_out_pending pp
+  WHERE pp.tenant_id = ? AND pp.phone_key LIKE 'lid:%'
+    AND (pp.device_id = '' OR (pp.device_id = ? AND pp.connection_id = ?))
+    AND NOT EXISTS (SELECT 1 FROM blast_lid_links l
+                    WHERE l.tenant_id = pp.tenant_id
+                      AND 'lid:' || l.lid = pp.phone_key))`,
+		tenantID, deviceID, connectionID, tenantID, deviceID, connectionID).Scan(&n)
+	return n > 0, err
+}
+
+// BlastUnresolvedLIDOptOut is blastUnresolvedLIDOptOutTx for the
+// preview path.
+func (s *Store) BlastUnresolvedLIDOptOut(ctx context.Context, tenantID, connectionID, deviceID string) (bool, error) {
+	return blastUnresolvedLIDOptOutTx(ctx, s.db, tenantID, connectionID, deviceID)
+}
+
+// BlastLastStopTimes returns, per phone, the latest STOP tombstone
+// time naming that phone directly or via a linked LID key. Preview
+// compares each row's opt_in_at against it: the last STOP wins
+// unless the attestation is strictly newer, even when the opt-out
+// row itself was lifted.
+func (s *Store) BlastLastStopTimes(ctx context.Context, tenantID string, phones []string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	for start := 0; start < len(phones); start += 400 {
+		end := min(start+400, len(phones))
+		chunk := phones[start:end]
+		placeholders := make([]string, len(chunk))
+		args := []any{tenantID}
+		for i, ph := range chunk {
+			placeholders[i] = "?"
+			args = append(args, ph)
+		}
+		in := "(" + strings.Join(placeholders, ",") + ")"
+		rows, err := s.db.QueryContext(ctx, `
+SELECT phone_key, MAX(stopped_at) FROM blast_stop_history
+WHERE tenant_id = ? AND phone_key IN `+in+` GROUP BY phone_key`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var phone string
+			var stopped int64
+			if err := rows.Scan(&phone, &stopped); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[phone] = fromUnix(stopped)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+		// Linked-LID tombstones for the same chunk.
+		lrows, err := s.db.QueryContext(ctx, `
+SELECT l.phone, MAX(h.stopped_at) FROM blast_lid_links l
+JOIN blast_stop_history h
+  ON h.tenant_id = l.tenant_id AND h.phone_key = 'lid:' || l.lid
+WHERE l.tenant_id = ? AND l.phone IN `+in+` GROUP BY l.phone`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for lrows.Next() {
+			var phone string
+			var stopped int64
+			if err := lrows.Scan(&phone, &stopped); err != nil {
+				_ = lrows.Close()
+				return nil, err
+			}
+			if at := fromUnix(stopped); at.After(out[phone]) {
+				out[phone] = at
+			}
+		}
+		if err := lrows.Err(); err != nil {
+			_ = lrows.Close()
+			return nil, err
+		}
+		_ = lrows.Close()
+	}
+	return out, nil
 }
 
 // deviceIDFormsTx returns every id form a scoped device is known
@@ -1083,50 +1343,6 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ?`,
 // on an already-stored campaign (connection, device) pair.
 func (s *Store) DeviceIDForms(ctx context.Context, tenantID, connectionID, deviceID string) ([]string, error) {
 	return deviceIDFormsTx(ctx, s.db, tenantID, connectionID, deviceID)
-}
-
-// userDeviceGrantAllowsTx mirrors deviceGrantAllows against the DB:
-// no grant rows = unrestricted; a bare row (connection_id=”) names
-// the device on any connection; a scoped row must match exactly.
-// Any known id form of the device matches.
-func userDeviceGrantAllowsTx(ctx context.Context, ex blastQuerier, tenantID string, userID int64, connectionID, deviceID string) (bool, error) {
-	var total int
-	if err := ex.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM user_device_access WHERE user_id = ?", userID).Scan(&total); err != nil {
-		return false, err
-	}
-	if total == 0 {
-		return true, nil
-	}
-	forms, err := deviceIDFormsTx(ctx, ex, tenantID, connectionID, deviceID)
-	if err != nil {
-		return false, err
-	}
-	placeholders := make([]string, len(forms))
-	args := []any{userID, connectionID}
-	for i, f := range forms {
-		placeholders[i] = "?"
-		args = append(args, f)
-	}
-	var n int
-	err = ex.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM user_device_access
-WHERE user_id = ? AND (connection_id = '' OR connection_id = ?)
-  AND device_id IN (`+strings.Join(placeholders, ",")+`)`, args...).Scan(&n)
-	return n > 0, err
-}
-
-// BlastCreatorAuthorized re-checks, from the DB (never a stale
-// session), that a campaign's creator is still the tenant system
-// admin and still holds a device grant on the campaign device.
-// Returns (isAdmin, grantOK).
-func (s *Store) BlastCreatorAuthorized(ctx context.Context, tenantID string, userID int64, connectionID, deviceID string) (bool, bool, error) {
-	admin, err := s.IsSystemAdminUser(ctx, tenantID, userID)
-	if err != nil || !admin {
-		return admin, false, err
-	}
-	grant, err := userDeviceGrantAllowsTx(ctx, s.db, tenantID, userID, connectionID, deviceID)
-	return true, grant, err
 }
 
 // --- Atomic final send decision ---
@@ -1254,19 +1470,17 @@ WHERE id = ? AND status = 'running'`, unix(now), campaign.ID); err != nil {
 			})
 		}
 
-		// A durable 'unknown' outcome is terminal: never resend,
-		// however late the recovery (the idempotency row may have
-		// been purged long ago; this row is the record).
-		if recipient.SendOutcome == "unknown" {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE blast_recipients
-SET status = 'failed', error = 'outcome_unknown: send outcome unconfirmed, not resent',
-    claimed_at = NULL, claim_worker = '', claim_token = '', updated_at = ?
-WHERE id = ? AND status = 'sending' AND claim_token = ?`,
-				unix(now), r.ID, r.ClaimToken); err != nil {
-				return err
-			}
-			decision.Outcome, decision.Reason = "unknown_outcome", "outcome_unknown"
+		// A recorded outcome is terminal: never resend, however
+		// late the recovery. The recipient row's send_outcome is
+		// the durable record; when the crash lost the Finish write,
+		// the send idempotency record (never purged for blast keys,
+		// never reclaimed by ClaimIdempotencyKey) reconstructs it —
+		// 'sent' marks the recipient sent with the stored message
+		// id and NO new gateway call, even after the 24h TTL.
+		if done, err := terminalizeRecordedBlastOutcomeTx(ctx, tx, recipient, now); err != nil {
+			return err
+		} else if done != "" {
+			decision.Outcome, decision.Reason = done, done
 			return nil
 		}
 
@@ -1284,22 +1498,16 @@ WHERE id = ? AND status = 'sending' AND claim_token = ?`,
 			return nil
 		}
 
-		// Activation lock first: a locked gate pauses the
-		// campaign and sends nothing, whatever the plan says.
-		if !p.GateOpen {
-			return pauseSystem("blast_gate_locked")
-		}
-
-		// Tenant expiry + plan, from current rows.
-		var expiresAt sql.NullInt64
-		var planID sql.NullString
-		if err := tx.QueryRowContext(ctx,
-			"SELECT expires_at, plan_id FROM tenants WHERE id = ?", r.TenantID).
-			Scan(&expiresAt, &planID); err != nil {
+		// Shared pre-send blockers, re-decided from current DB
+		// state: activation lock, tenant expiry, plan, creator
+		// still platform super-admin, device still the tenant's,
+		// no unresolved LID STOP on this device, opt-out/STOP
+		// tombstone, blocked. The post-commit recheck
+		// (RecheckBlastSend) runs the identical checks immediately
+		// before the gateway call.
+		blocker, planDeviceCap, planTenantCap, err := blastSendBlockerTx(ctx, tx, campaign, recipient, now, p.GateOpen)
+		if err != nil {
 			return err
-		}
-		if expiresAt.Valid && expiresAt.Int64 <= unix(now) {
-			return pauseSystem("tenant_expired")
 		}
 		deviceCap, tenantCap := p.DeviceCap, p.TenantCap
 		if p.HardDeviceCap > 0 && deviceCap > p.HardDeviceCap {
@@ -1308,71 +1516,24 @@ WHERE id = ? AND status = 'sending' AND claim_token = ?`,
 		if p.HardTenantCap > 0 && tenantCap > p.HardTenantCap {
 			tenantCap = p.HardTenantCap
 		}
-		planEnabled := false
-		if planID.Valid && planID.String != "" {
-			var enabled, planDevice, planTenant, planCampaign int
-			err := tx.QueryRowContext(ctx, `
-SELECT blast_enabled, blast_daily_cap_per_device, blast_daily_cap_tenant,
-       blast_max_recipients_per_campaign FROM plans WHERE id = ?`, planID.String).
-				Scan(&enabled, &planDevice, &planTenant, &planCampaign)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if err == nil && enabled == 1 && planDevice > 0 && planTenant > 0 && planCampaign > 0 {
-				planEnabled = true
-				// The engine enforces min(plan, hard) itself: a
-				// stored plan above the ceilings (or a caller
-				// passing wider caps) cannot widen the bound.
-				if planDevice < deviceCap {
-					deviceCap = planDevice
-				}
-				if planTenant < tenantCap {
-					tenantCap = planTenant
-				}
-			}
+		// The engine enforces min(plan, hard) itself: a stored
+		// plan above the ceilings (or a caller passing wider caps)
+		// cannot widen the bound.
+		if planDeviceCap > 0 && planDeviceCap < deviceCap {
+			deviceCap = planDeviceCap
 		}
-		if !planEnabled {
-			return pauseSystem("blast_not_enabled")
+		if planTenantCap > 0 && planTenantCap < tenantCap {
+			tenantCap = planTenantCap
 		}
-
-		// Creator authority, re-checked from the DB: still tenant
-		// system admin, still granted on this device. Revocation
-		// pauses the campaign (audited) and sends nothing.
-		admin, err := isSystemAdminUserTx(ctx, tx, r.TenantID, campaign.CreatedBy)
-		if err != nil {
-			return err
-		}
-		if !admin {
-			return pauseSystem("creator_not_system_admin")
-		}
-		grant, err := userDeviceGrantAllowsTx(ctx, tx, r.TenantID, campaign.CreatedBy,
-			campaign.ConnectionID, campaign.DeviceID)
-		if err != nil {
-			return err
-		}
-		if !grant {
-			return pauseSystem("creator_device_grant_revoked")
-		}
-
-		// Opt-out (phone, linked LID, or a still-pending STOP) and
-		// blocked, immediately before the send.
-		optedOut, err := blastOptedOutTx(ctx, tx, r.TenantID, recipient.Phone, recipient.JID)
-		if err != nil {
-			return err
-		}
-		if optedOut {
+		switch blocker {
+		case "":
+			// proceed to pacing + cap reservation below
+		case "opted_out":
 			return skip("skipped_optout", "opted_out")
-		}
-		var blocked int
-		err = tx.QueryRowContext(ctx, `
-SELECT is_blocked FROM chat_device_states
-WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
-			r.TenantID, campaign.ConnectionID, campaign.DeviceID, recipient.JID).Scan(&blocked)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if blocked == 1 {
+		case "blocked":
 			return skip("skipped_blocked", "blocked")
+		default:
+			return pauseSystem(blocker)
 		}
 
 		// Pacing slot CAS: exactly one worker advances next_send_at
@@ -1458,28 +1619,286 @@ WHERE id = ? AND status = 'sending' AND claim_token = ?`,
 	return decision, nil
 }
 
-func isSystemAdminUserTx(ctx context.Context, ex blastQuerier, tenantID string, userID int64) (bool, error) {
-	if tenantID == "" || userID == 0 {
-		return false, nil
+// blastSendBlockerTx is the shared pre-send blocker check run by
+// BOTH the atomic decision (DecideBlastSend, before pacing/cap
+// reservation) and the post-commit final recheck (RecheckBlastSend,
+// immediately before the gateway call). It re-reads current DB
+// state: activation lock, tenant expiry, plan enablement (returning
+// the stored plan caps for the caller's clamping), creator still an
+// active platform super-admin (logout never blocks; deactivation /
+// demotion / deletion does), device still owned by the tenant, no
+// unresolved LID STOP on this device, recipient opt-out/STOP
+// tombstone, and the lifecycle block list. Returns "" when the send
+// may proceed, "opted_out"/"blocked" for a recipient skip, or a
+// pause reason otherwise.
+func blastSendBlockerTx(ctx context.Context, ex blastQuerier, campaign *BlastCampaign,
+	recipient *BlastRecipient, now time.Time, gateOpen bool) (string, int, int, error) {
+	if !gateOpen {
+		return "blast_gate_locked", 0, 0, nil
 	}
-	var n int
-	err := ex.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM users u
-WHERE u.id = ? AND u.tenant_id = ? AND u.is_active = 1 AND (
-  EXISTS (SELECT 1 FROM roles r WHERE r.id = u.role_id
-            AND r.slug = 'admin' AND r.is_system = 1)
-  OR (u.role_id IS NULL AND u.role = 'admin'
-      AND EXISTS (SELECT 1 FROM roles r WHERE r.slug = 'admin' AND r.is_system = 1))
-)`, userID, tenantID).Scan(&n)
-	return n > 0, err
+	var expiresAt sql.NullInt64
+	var planID sql.NullString
+	if err := ex.QueryRowContext(ctx,
+		"SELECT expires_at, plan_id FROM tenants WHERE id = ?", campaign.TenantID).
+		Scan(&expiresAt, &planID); err != nil {
+		return "", 0, 0, err
+	}
+	if expiresAt.Valid && expiresAt.Int64 <= unix(now) {
+		return "tenant_expired", 0, 0, nil
+	}
+	planDevice, planTenant := 0, 0
+	planEnabled := false
+	if planID.Valid && planID.String != "" {
+		var enabled, planCampaign int
+		err := ex.QueryRowContext(ctx, `
+SELECT blast_enabled, blast_daily_cap_per_device, blast_daily_cap_tenant,
+       blast_max_recipients_per_campaign FROM plans WHERE id = ?`, planID.String).
+			Scan(&enabled, &planDevice, &planTenant, &planCampaign)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", 0, 0, err
+		}
+		if err == nil && enabled == 1 && planDevice > 0 && planTenant > 0 && planCampaign > 0 {
+			planEnabled = true
+		}
+	}
+	if !planEnabled {
+		return "blast_not_enabled", 0, 0, nil
+	}
+	creator, err := isSuperAdminUserTx(ctx, ex, campaign.CreatedBy)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if !creator {
+		return "creator_not_super_admin", 0, 0, nil
+	}
+	owned, err := blastDeviceOwnedTx(ctx, ex, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if !owned {
+		return "device_not_in_tenant", 0, 0, nil
+	}
+	unresolved, err := blastUnresolvedLIDOptOutTx(ctx, ex, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if unresolved {
+		return "unresolved_lid_opt_out", 0, 0, nil
+	}
+	optedOut, err := blastOptedOutTx(ctx, ex, campaign.TenantID, recipient.Phone, recipient.JID, recipient.OptInAt)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if optedOut {
+		return "opted_out", planDevice, planTenant, nil
+	}
+	var blocked int
+	err = ex.QueryRowContext(ctx, `
+SELECT is_blocked FROM chat_device_states
+WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
+		campaign.TenantID, campaign.ConnectionID, campaign.DeviceID, recipient.JID).Scan(&blocked)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", 0, 0, err
+	}
+	if blocked == 1 {
+		return "blocked", planDevice, planTenant, nil
+	}
+	return "", planDevice, planTenant, nil
+}
+
+// terminalizeRecordedBlastOutcomeTx applies a recorded send outcome
+// to a claimed recipient and reports the disposition ("sent" |
+// "unknown_outcome" | "failed_outcome"), or "" when no outcome is
+// recorded and the send decision may proceed. Sources, in order:
+// the recipient row's durable send_outcome, then the send
+// idempotency record for the recipient's key (the crash-lost-Finish
+// reconstruction; blast keys are never purged and never reclaimed,
+// so this holds after the 24h TTL too). A stale idempotency
+// 'pending' is an unconfirmed outcome: unknown, never resent.
+func terminalizeRecordedBlastOutcomeTx(ctx context.Context, tx *sql.Tx,
+	recipient *BlastRecipient, now time.Time) (string, error) {
+	status, outcome, messageID, errText := "", "", "", ""
+	switch recipient.SendOutcome {
+	case "sent":
+		status, outcome = "sent", "sent"
+	case "unknown":
+		status, outcome = "failed", "unknown"
+		errText = "outcome_unknown: send outcome unconfirmed, not resent"
+	case "failed":
+		status, outcome = "failed", "failed"
+		errText = "send_failed: recorded gateway failure, not resent"
+	}
+	if status == "" && recipient.SendIdempotencyKey != "" {
+		var idemStatus string
+		var result sql.NullString
+		var createdMs int64
+		err := tx.QueryRowContext(ctx, `
+SELECT status, result_json, created_at FROM sent_message_idempotency
+WHERE tenant_id = ? AND idempotency_key = ?`,
+			recipient.TenantID, recipient.SendIdempotencyKey).Scan(&idemStatus, &result, &createdMs)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if err == nil {
+			switch idemStatus {
+			case "sent":
+				status, outcome = "sent", "sent"
+				var res IdempotencyResult
+				if result.Valid && result.String != "" &&
+					json.Unmarshal([]byte(result.String), &res) == nil {
+					messageID = res.MessageID
+				}
+			case "unknown":
+				status, outcome = "failed", "unknown"
+				errText = "outcome_unknown: send outcome unconfirmed, not resent"
+			case "failed":
+				status, outcome = "failed", "failed"
+				errText = "send_failed: recorded gateway failure, not resent"
+			case "pending":
+				if createdMs <= now.Add(-IdempotencyPendingStaleAfter).UnixMilli() {
+					status, outcome = "failed", "unknown"
+					errText = "outcome_unknown: send outcome unconfirmed, not resent"
+				}
+			}
+		}
+	}
+	if status == "" {
+		return "", nil
+	}
+	var sentAt sql.NullInt64
+	if status == "sent" {
+		sentAt = sql.NullInt64{Int64: unix(now), Valid: true}
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE blast_recipients
+SET status = ?, message_id = CASE WHEN ? != '' THEN ? ELSE message_id END,
+    error = CASE WHEN ? != '' THEN ? ELSE error END, sent_at = ?,
+    send_outcome = ?, claimed_at = NULL, claim_worker = '', claim_token = '',
+    updated_at = ?
+WHERE id = ? AND status = 'sending' AND claim_token = ?`,
+		status, messageID, messageID, errText, errText, sentAt, outcome,
+		unix(now), recipient.ID, recipient.ClaimToken); err != nil {
+		return "", err
+	}
+	switch outcome {
+	case "sent":
+		return "sent", nil
+	case "unknown":
+		return "unknown_outcome", nil
+	default:
+		return "failed_outcome", nil
+	}
+}
+
+// BlastRecheckParams carries the post-commit final recheck inputs.
+type BlastRecheckParams struct {
+	Recipient *BlastRecipient
+	Now       time.Time
+	Lease     time.Duration
+	GateOpen  bool
+}
+
+// RecheckBlastSend is the FINAL check immediately before the gateway
+// call, closing the post-commit window as far as technically
+// possible: DecideBlastSend committed (pacing slot + daily cap
+// reserved, durable intent stamped), and anything that changed
+// since — STOP/opt-out, creator super-admin revoked, gate locked,
+// plan disabled, tenant expired, device moved, unresolved LID STOP,
+// blocked, campaign paused/cancelled, lease fencing lost — cancels
+// this send. The recipient is terminalized skipped with the reason
+// (error + audit, phase=pre_send_recheck); the reserved daily cap
+// stays consumed (never refunded, documented) and system reasons
+// also pause the campaign. Returns ("", nil) when the gateway call
+// may proceed.
+//
+// HONEST LIMIT: a change landing between this recheck's commit and
+// the gateway network call itself cannot be intercepted — that
+// residual window (one DB commit → one network dispatch) is
+// technically unclosable from this side; it is documented, not
+// hidden. Everything before it is re-decided here.
+func (s *Store) RecheckBlastSend(ctx context.Context, p BlastRecheckParams) (string, error) {
+	r := p.Recipient
+	now := p.Now
+	reason := ""
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// First write takes the SQLite write lock, serializing the
+		// recheck against a concurrent STOP/revocation write.
+		if _, err := tx.ExecContext(ctx, `
+UPDATE blast_recipients SET updated_at = updated_at WHERE id = ?`, r.ID); err != nil {
+			return err
+		}
+		campaign, err := scanBlastCampaign(tx.QueryRowContext(ctx,
+			"SELECT "+blastCampaignColumns+" FROM blast_campaigns WHERE tenant_id = ? AND id = ?",
+			r.TenantID, r.CampaignID))
+		if err != nil {
+			return err
+		}
+		recipient, err := scanBlastRecipient(tx.QueryRowContext(ctx,
+			"SELECT "+blastRecipientColumns+" FROM blast_recipients WHERE tenant_id = ? AND id = ?",
+			r.TenantID, r.ID))
+		if err != nil {
+			return err
+		}
+		skipWith := func(status, why string, pause bool) error {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE blast_recipients
+SET status = ?, error = ?, claimed_at = NULL, claim_worker = '', claim_token = '', updated_at = ?
+WHERE id = ? AND status = 'sending' AND claim_token = ?`,
+				status, "pre_send_recheck:"+why, unix(now), r.ID, r.ClaimToken); err != nil {
+				return err
+			}
+			if pause {
+				if _, err := tx.ExecContext(ctx, `
+UPDATE blast_campaigns SET status = 'paused', updated_at = ?
+WHERE id = ? AND status = 'running'`, unix(now), campaign.ID); err != nil {
+					return err
+				}
+			}
+			reason = why
+			return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
+				TenantID: r.TenantID, ActorUserID: 0, Action: "recipient_skipped",
+				CampaignID: campaign.ID, DeviceID: campaign.DeviceID, CreatedAt: now,
+				Detail: map[string]any{"phone": recipient.Phone, "reason": why,
+					"phase": "pre_send_recheck", "cap_consumed": true,
+					"campaign_paused": pause},
+			})
+		}
+		// Fencing: only the current lease holder may send.
+		if recipient.Status != "sending" || recipient.ClaimToken == "" ||
+			recipient.ClaimToken != r.ClaimToken || recipient.ClaimedAt == nil ||
+			recipient.ClaimedAt.Before(now.Add(-p.Lease)) {
+			reason = "fenced"
+			return nil
+		}
+		if campaign.Status != "running" {
+			return skipWith("skipped_cancelled", "campaign_"+campaign.Status, false)
+		}
+		blocker, _, _, err := blastSendBlockerTx(ctx, tx, campaign, recipient, now, p.GateOpen)
+		if err != nil {
+			return err
+		}
+		switch blocker {
+		case "":
+			return nil
+		case "opted_out":
+			return skipWith("skipped_optout", blocker, false)
+		case "blocked":
+			return skipWith("skipped_blocked", blocker, false)
+		default:
+			return skipWith("skipped_cancelled", blocker, true)
+		}
+	})
+	return reason, err
 }
 
 // blastOptedOutTx checks every opt-out key that can name this
 // recipient: the phone itself, 'lid:<digits>' for any LID linked
 // to the phone (blast_lid_links or a cached_messages addressing
-// pair), and a still-pending STOP for any of those keys (the
-// outbox row is authoritative even before finalization).
-func blastOptedOutTx(ctx context.Context, ex blastQuerier, tenantID, phone, jid string) (bool, error) {
+// pair), a still-pending STOP for any of those keys (the outbox row
+// is authoritative even before finalization), and the STOP
+// tombstone history against the recipient's opt-in time (the last
+// STOP wins unless the attestation is strictly newer).
+func blastOptedOutTx(ctx context.Context, ex blastQuerier, tenantID, phone, jid string, optInAt time.Time) (bool, error) {
 	keys := []string{phone}
 	rows, err := ex.QueryContext(ctx,
 		"SELECT lid FROM blast_lid_links WHERE tenant_id = ? AND phone = ?", tenantID, phone)
@@ -1547,49 +1966,86 @@ WHERE tenant_id = ? AND (chat_jid = ? OR sender_jid = ?)
 		Scan(&n); err != nil {
 		return false, err
 	}
-	return n > 0, nil
+	if n > 0 {
+		return true, nil
+	}
+	// STOP tombstone: the latest STOP wins over any opt-in that is
+	// not strictly newer, even when the opt-out row was lifted.
+	// (optInAt zero = no attestation to compare — the away-reply
+	// caller, which checks only the CURRENT opt-out/pending above:
+	// a lifted STOP with fresh consent must not block replies to
+	// the customer's own messages forever.)
+	var lastStop sql.NullInt64
+	if err := ex.QueryRowContext(ctx,
+		"SELECT MAX(stopped_at) FROM blast_stop_history WHERE tenant_id = ? AND phone_key IN "+in, args...).
+		Scan(&lastStop); err != nil {
+		return false, err
+	}
+	return !optInAt.IsZero() && lastStop.Valid && lastStop.Int64 >= unix(optInAt), nil
 }
 
 // IsBlastOptedOutForRecipient is blastOptedOutTx for callers
 // outside a transaction.
 func (s *Store) IsBlastOptedOutForRecipient(ctx context.Context, tenantID, phone, jid string) (bool, error) {
-	return blastOptedOutTx(ctx, s.db, tenantID, phone, jid)
+	return blastOptedOutTx(ctx, s.db, tenantID, phone, jid, time.Time{})
 }
 
 // --- STOP outbox + LID links ---
 
 // RecordBlastOptOutPending durably records an inbound STOP intent
-// BEFORE the message dedup claim (idempotent per tenant+key). The
-// pending row alone already blocks sends (blastOptedOutTx);
-// FinalizeBlastOptOutPending moves it into blast_opt_outs.
-func (s *Store) RecordBlastOptOutPending(ctx context.Context, tenantID, phoneKey, keyword, fingerprint string) error {
-	_, err := s.db.ExecContext(ctx, `
-INSERT OR IGNORE INTO blast_opt_out_pending (tenant_id, phone_key, keyword, fingerprint, created_at)
-VALUES (?, ?, ?, ?, ?)`, tenantID, phoneKey, keyword, fingerprint, unix(time.Now().UTC()))
-	return err
+// BEFORE the message dedup claim (idempotent per tenant+key), with
+// the device it arrived on and its STOP tombstone, in one
+// transaction. The pending row alone already blocks sends
+// (blastOptedOutTx, and an unresolved LID pending pauses the
+// device); FinalizeBlastOptOutPending moves it into blast_opt_outs.
+// The tombstone is fingerprint-deduplicated: a redelivery of the
+// same STOP message never moves the STOP time.
+func (s *Store) RecordBlastOptOutPending(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string) error {
+	now := time.Now().UTC()
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO blast_opt_out_pending
+  (tenant_id, phone_key, keyword, fingerprint, created_at, device_id, connection_id)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			tenantID, phoneKey, keyword, fingerprint, unix(now), deviceID, connectionID); err != nil {
+			return err
+		}
+		return insertBlastStopHistoryTx(ctx, tx, tenantID, phoneKey, "inbound_keyword",
+			keyword, deviceID, connectionID, fingerprint, now)
+	})
 }
 
 // FinalizeBlastOptOutPending moves one pending STOP into
-// blast_opt_outs (+audit) and drops the pending row, atomically.
-// Returns false when no pending row exists (already finalized).
+// blast_opt_outs (+audit, device attribution carried over) and
+// drops the pending row, atomically. The tombstone was already
+// appended at record time and is re-asserted here (fingerprint
+// dedup) for rows recorded before migration 023. Returns false
+// when no pending row exists (already finalized).
 func (s *Store) FinalizeBlastOptOutPending(ctx context.Context, tenantID, phoneKey string) (bool, error) {
 	now := time.Now().UTC()
 	done := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		var keyword string
+		var keyword, fingerprint, deviceID, connectionID string
 		var created int64
 		err := tx.QueryRowContext(ctx, `
-SELECT keyword, created_at FROM blast_opt_out_pending
-WHERE tenant_id = ? AND phone_key = ?`, tenantID, phoneKey).Scan(&keyword, &created)
+SELECT keyword, created_at, fingerprint, device_id, connection_id FROM blast_opt_out_pending
+WHERE tenant_id = ? AND phone_key = ?`, tenantID, phoneKey).
+			Scan(&keyword, &created, &fingerprint, &deviceID, &connectionID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		if err := insertBlastStopHistoryTx(ctx, tx, tenantID, phoneKey, "inbound_keyword",
+			keyword, deviceID, connectionID, fingerprint, fromUnix(created)); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO blast_opt_outs (tenant_id, phone, source, keyword, reason, created_at)
-VALUES (?, ?, 'inbound_keyword', ?, '', ?)`, tenantID, phoneKey, keyword, created)
+INSERT OR IGNORE INTO blast_opt_outs
+  (tenant_id, phone, source, keyword, reason, created_at, device_id, connection_id)
+VALUES (?, ?, 'inbound_keyword', ?, '', ?, ?, ?)`,
+			tenantID, phoneKey, keyword, created, deviceID, connectionID)
 		if err != nil {
 			return err
 		}
@@ -1606,6 +2062,7 @@ VALUES (?, ?, 'inbound_keyword', ?, '', ?)`, tenantID, phoneKey, keyword, create
 		}
 		return insertBlastAuditTx(ctx, tx, BlastAuditEntry{
 			TenantID: tenantID, ActorUserID: 0, Action: "opt_out_added",
+			DeviceID:  deviceID,
 			Detail:    map[string]any{"phone": phoneKey, "source": "inbound_keyword", "keyword": keyword},
 			CreatedAt: now,
 		})

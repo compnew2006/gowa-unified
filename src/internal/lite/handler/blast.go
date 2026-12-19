@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
@@ -10,25 +11,43 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-// Restricted-Blast routes (migration 021), mounted from
+// Restricted-Blast routes (migrations 021-023), mounted from
 // RegisterSendRoutes so cmd/rest.go (GOWA-owned, D30) is untouched.
-// Every route is auth + blast permission gated (gate table), tenant
-// comes from the session, cross-tenant ids answer 404, and device
-// use carries the same grant parity as the send routes.
+//
+// Authority (round 2): PLATFORM SUPER-ADMIN ONLY. Management lives
+// under /api/admin/blast/* (GateSuperAdmin in the gate table —
+// RequireAuth/RequireSuperAdmin enforce it regardless of group
+// registration order) with an EXPLICIT tenant_id on every request
+// (query parameter, or JSON body field on POSTs; both accepted).
+// The tenant surface /api/blast/* stays mounted only to refuse
+// everyone with 403 BLAST_SUPER_ADMIN_ONLY: no tenant role — not
+// even the tenant system admin — has Blast, and no blast:*
+// permission key exists. Cross-tenant ids answer 404.
 
 // blastCampaignResponse is the ONE public campaign contract
 // (shared with the Lite UI): counts = {total, pending, sent,
-// failed, skipped} — sending folds into pending, every skipped_*
-// folds into skipped, total is the CSV row total. No
-// total_count/excluded_count duplicates in the public surface.
+// failed, skipped} — sending folds into pending, total is the CSV
+// row total, and skipped is DEFINED as every row that is not
+// pending/sent/failed: opt-out, blocked, over-cap, cancelled and
+// pre-send-recheck skips, plus creation-time exclusions with no
+// recipient row (invalid_phone, duplicate, missing_opt_in,
+// missing_variable, unresolved_lid_opt_out). Failed is separate
+// (an attempt was made). The identity
+// total = pending + sent + failed + skipped therefore always
+// holds. No total_count/excluded_count duplicates in the surface.
 func blastCampaignResponse(c *store.BlastCampaign) fiber.Map {
-	skipped := c.Counts["skipped_optout"] + c.Counts["skipped_blocked"] +
-		c.Counts["skipped_cap"] + c.Counts["skipped_cancelled"]
+	pending := c.Counts["pending"] + c.Counts["sending"]
+	sent := c.Counts["sent"]
+	failed := c.Counts["failed"]
+	skipped := c.TotalCount - pending - sent - failed
+	if skipped < 0 {
+		skipped = 0
+	}
 	counts := fiber.Map{
 		"total":   c.TotalCount,
-		"pending": c.Counts["pending"] + c.Counts["sending"],
-		"sent":    c.Counts["sent"],
-		"failed":  c.Counts["failed"],
+		"pending": pending,
+		"sent":    sent,
+		"failed":  failed,
 		"skipped": skipped,
 	}
 	return fiber.Map{
@@ -52,10 +71,14 @@ func blastRecipientResponse(r *store.BlastRecipient) fiber.Map {
 	}
 }
 
+// blastPageParams parses and NORMALIZES limit/offset before any
+// query: the values echoed in the list contract are the applied
+// values (absent limit → default 100, never 0; over-ceiling → 500;
+// negative offset → 0).
 func blastPageParams(c fiber.Ctx) (limit, offset int) {
 	limit, _ = strconv.Atoi(c.Query("limit"))
 	offset, _ = strconv.Atoi(c.Query("offset"))
-	return limit, offset
+	return service.NormalizeBlastPage(limit, offset)
 }
 
 // blastListResponse is the ONE paged-list contract shared with the
@@ -68,13 +91,62 @@ func blastListResponse(c fiber.Ctx, data []fiber.Map, total, limit, offset int) 
 	}})
 }
 
-// RegisterBlastRoutes mounts /api/blast/* on the authed group.
+// blastTenantContext resolves the explicit tenant_id (query first,
+// then the JSON body's tenant_id when the handler already decoded
+// one) and returns a context carrying it as the target tenant. The
+// super-admin session itself carries no tenant; this explicit
+// value is the only tenant a Blast operation can touch. Missing
+// tenant_id is a 400; an unknown one is a 404 from the service.
+func blastTenantContext(c fiber.Ctx, bodyTenantID string) (context.Context, error) {
+	tenantID := strings.TrimSpace(c.Query("tenant_id"))
+	if tenantID == "" {
+		tenantID = strings.TrimSpace(bodyTenantID)
+	}
+	if tenantID == "" {
+		return nil, &service.ValidationError{Msg: "tenant_id is required"}
+	}
+	return service.WithTenant(c.Context(), tenantID, false), nil
+}
+
+// blastForbidden is the tenant-surface refusal: 403 for every
+// tenant caller, whatever their role (the gate table already
+// denies the super-admin on these GateTenant routes).
+func blastForbidden(c fiber.Ctx) error {
+	return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+		"code":    "BLAST_SUPER_ADMIN_ONLY",
+		"message": "blast is restricted to the platform super-admin",
+	})
+}
+
+// RegisterBlastRoutes mounts /api/admin/blast/* (super-admin) and
+// the refusing /api/blast/* tenant surface on the authed group.
 func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 	r = gated(r) // F-14: every route must declare its gate
-	blast := r.Group("/blast")
 
-	blast.Get("/status", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
-		status, err := svc.Status(c.Context(), service.SessionUserFromLocals(c))
+	// Tenant surface: mounted only to refuse (403 always).
+	tenant := r.Group("/blast")
+	tenant.Get("/status", blastForbidden)
+	tenant.Get("/devices", blastForbidden)
+	tenant.Post("/preview", blastForbidden)
+	tenant.Post("/campaigns", blastForbidden)
+	tenant.Get("/campaigns", blastForbidden)
+	tenant.Get("/campaigns/:id", blastForbidden)
+	tenant.Post("/campaigns/:id/pause", blastForbidden)
+	tenant.Post("/campaigns/:id/resume", blastForbidden)
+	tenant.Post("/campaigns/:id/cancel", blastForbidden)
+	tenant.Get("/opt-outs", blastForbidden)
+	tenant.Post("/opt-outs", blastForbidden)
+	tenant.Delete("/opt-outs/:phone", blastForbidden)
+	tenant.Get("/opt-ins", blastForbidden)
+
+	blast := r.Group("/admin/blast")
+
+	blast.Get("/status", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
+		status, err := svc.Status(ctx, service.SessionUserFromLocals(c))
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -105,8 +177,27 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		}})
 	})
 
-	blast.Post("/preview", service.RequirePermission("blast", "write"), func(c fiber.Ctx) error {
+	// Sender picker for the selected tenant (UI contract):
+	// {results:{devices:[{id,display_name?,phone_number?,state?}]}}.
+	blast.Get("/devices", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
+		devices, err := svc.ListDevices(ctx, service.SessionUserFromLocals(c))
+		if err != nil {
+			return writeError(c, err)
+		}
+		if devices == nil {
+			devices = []service.BlastDeviceOption{}
+		}
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": fiber.Map{"devices": devices}})
+	})
+
+	blast.Post("/preview", func(c fiber.Ctx) error {
 		var body struct {
+			TenantID        string `json:"tenant_id"`
 			DeviceID        string `json:"device_id"`
 			ConnectionID    string `json:"connection_id"`
 			MessageTemplate string `json:"message_template"`
@@ -115,7 +206,11 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return writeError(c, err)
 		}
-		preview, err := svc.Preview(c.Context(), service.SessionUserFromLocals(c),
+		ctx, err := blastTenantContext(c, body.TenantID)
+		if err != nil {
+			return writeError(c, err)
+		}
+		preview, err := svc.Preview(ctx, service.SessionUserFromLocals(c),
 			body.DeviceID, body.ConnectionID, body.MessageTemplate, body.CSVText)
 		if err != nil {
 			return writeError(c, err)
@@ -130,8 +225,9 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		}})
 	})
 
-	blast.Post("/campaigns", service.RequirePermission("blast", "write"), func(c fiber.Ctx) error {
+	blast.Post("/campaigns", func(c fiber.Ctx) error {
 		var body struct {
+			TenantID        string `json:"tenant_id"`
 			Name            string `json:"name"`
 			DeviceID        string `json:"device_id"`
 			ConnectionID    string `json:"connection_id"`
@@ -144,6 +240,10 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		if err := decodeJSON(c, &body); err != nil {
 			return writeError(c, err)
 		}
+		ctx, err := blastTenantContext(c, body.TenantID)
+		if err != nil {
+			return writeError(c, err)
+		}
 		var scheduledAt *time.Time
 		if strings.TrimSpace(body.ScheduledAt) != "" {
 			t, err := time.Parse(time.RFC3339, strings.TrimSpace(body.ScheduledAt))
@@ -152,7 +252,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			}
 			scheduledAt = &t
 		}
-		campaign, created, err := svc.CreateCampaign(c.Context(), service.SessionUserFromLocals(c),
+		campaign, created, err := svc.CreateCampaign(ctx, service.SessionUserFromLocals(c),
 			service.BlastCampaignInput{
 				Name: body.Name, DeviceID: body.DeviceID, ConnectionID: body.ConnectionID,
 				Template: body.MessageTemplate, CSVText: body.CSVText,
@@ -171,9 +271,13 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		})
 	})
 
-	blast.Get("/campaigns", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
+	blast.Get("/campaigns", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
 		limit, offset := blastPageParams(c)
-		campaigns, total, err := svc.ListCampaigns(c.Context(), service.SessionUserFromLocals(c), limit, offset)
+		campaigns, total, err := svc.ListCampaigns(ctx, service.SessionUserFromLocals(c), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -184,9 +288,13 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		return blastListResponse(c, out, total, limit, offset)
 	})
 
-	blast.Get("/campaigns/:id", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
+	blast.Get("/campaigns/:id", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
 		limit, offset := blastPageParams(c)
-		campaign, recipients, total, err := svc.GetCampaign(c.Context(), service.SessionUserFromLocals(c), c.Params("id"), limit, offset)
+		campaign, recipients, total, err := svc.GetCampaign(ctx, service.SessionUserFromLocals(c), c.Params("id"), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -200,31 +308,35 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": resp})
 	})
 
-	blast.Post("/campaigns/:id/pause", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
-		campaign, err := svc.PauseCampaign(c.Context(), service.SessionUserFromLocals(c), c.Params("id"))
-		if err != nil {
-			return writeError(c, err)
+	transition := func(fn func(context.Context, *store.SessionUser, string) (*store.BlastCampaign, error)) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			var body struct {
+				TenantID string `json:"tenant_id"`
+			}
+			// Body is optional (tenant_id may ride the query).
+			_ = decodeJSON(c, &body)
+			ctx, err := blastTenantContext(c, body.TenantID)
+			if err != nil {
+				return writeError(c, err)
+			}
+			campaign, err := fn(ctx, service.SessionUserFromLocals(c), c.Params("id"))
+			if err != nil {
+				return writeError(c, err)
+			}
+			return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": blastCampaignResponse(campaign)})
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": blastCampaignResponse(campaign)})
-	})
-	blast.Post("/campaigns/:id/resume", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
-		campaign, err := svc.ResumeCampaign(c.Context(), service.SessionUserFromLocals(c), c.Params("id"))
-		if err != nil {
-			return writeError(c, err)
-		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": blastCampaignResponse(campaign)})
-	})
-	blast.Post("/campaigns/:id/cancel", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
-		campaign, err := svc.CancelCampaign(c.Context(), service.SessionUserFromLocals(c), c.Params("id"))
-		if err != nil {
-			return writeError(c, err)
-		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": blastCampaignResponse(campaign)})
-	})
+	}
+	blast.Post("/campaigns/:id/pause", transition(svc.PauseCampaign))
+	blast.Post("/campaigns/:id/resume", transition(svc.ResumeCampaign))
+	blast.Post("/campaigns/:id/cancel", transition(svc.CancelCampaign))
 
-	blast.Get("/opt-outs", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
+	blast.Get("/opt-outs", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
 		limit, offset := blastPageParams(c)
-		rows, total, err := svc.ListOptOuts(c.Context(), service.SessionUserFromLocals(c), limit, offset)
+		rows, total, err := svc.ListOptOuts(ctx, service.SessionUserFromLocals(c), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -233,20 +345,26 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			out = append(out, fiber.Map{
 				"phone": row.Phone, "source": row.Source, "keyword": row.Keyword,
 				"reason": row.Reason, "created_at": formatTime(row.CreatedAt),
+				"device_id": row.DeviceID, "connection_id": row.ConnectionID,
 			})
 		}
 		return blastListResponse(c, out, total, limit, offset)
 	})
 
-	blast.Post("/opt-outs", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
+	blast.Post("/opt-outs", func(c fiber.Ctx) error {
 		var body struct {
-			Phone  string `json:"phone"`
-			Reason string `json:"reason"`
+			TenantID string `json:"tenant_id"`
+			Phone    string `json:"phone"`
+			Reason   string `json:"reason"`
 		}
 		if err := decodeJSON(c, &body); err != nil {
 			return writeError(c, err)
 		}
-		row, created, err := svc.AddOptOut(c.Context(), service.SessionUserFromLocals(c), body.Phone, body.Reason)
+		ctx, err := blastTenantContext(c, body.TenantID)
+		if err != nil {
+			return writeError(c, err)
+		}
+		row, created, err := svc.AddOptOut(ctx, service.SessionUserFromLocals(c), body.Phone, body.Reason)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -257,19 +375,28 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		return c.Status(status).JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
 			"phone": row.Phone, "source": row.Source, "keyword": row.Keyword,
 			"reason": row.Reason, "created_at": formatTime(row.CreatedAt),
+			"device_id": row.DeviceID, "connection_id": row.ConnectionID,
 		}})
 	})
 
-	blast.Delete("/opt-outs/:phone", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
-		if err := svc.RemoveOptOut(c.Context(), service.SessionUserFromLocals(c), decodedParam(c, "phone")); err != nil {
+	blast.Delete("/opt-outs/:phone", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
+		if err := svc.RemoveOptOut(ctx, service.SessionUserFromLocals(c), decodedParam(c, "phone")); err != nil {
 			return writeError(c, err)
 		}
 		return c.SendStatus(fiber.StatusNoContent)
 	})
 
-	blast.Get("/opt-ins", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
+	blast.Get("/opt-ins", func(c fiber.Ctx) error {
+		ctx, err := blastTenantContext(c, "")
+		if err != nil {
+			return writeError(c, err)
+		}
 		limit, offset := blastPageParams(c)
-		rows, total, err := svc.ListOptIns(c.Context(), service.SessionUserFromLocals(c), limit, offset)
+		rows, total, err := svc.ListOptIns(ctx, service.SessionUserFromLocals(c), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}

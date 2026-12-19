@@ -39,8 +39,9 @@ func TestBlastNonDelegableCustomRoleAndNonAdminRefused(t *testing.T) {
 	ctx := context.Background()
 	roles := service.NewRoleService(env.st)
 
-	// Creating a custom role with any blast key is refused, even
-	// by the tenant system admin who holds the keys.
+	// Creating a custom role with any blast key is refused: the
+	// keys no longer exist and cannot be delegated to any tenant
+	// role, by anyone.
 	for _, key := range []string{"blast:read", "blast:write", "blast:manage"} {
 		_, err := roles.CreateRole(env.ctxA, env.actorA, service.RoleInput{
 			Name: "Delegates " + key, Permissions: []string{"chats:read", key},
@@ -56,11 +57,19 @@ func TestBlastNonDelegableCustomRoleAndNonAdminRefused(t *testing.T) {
 	_, err = roles.UpdateRole(env.ctxA, env.actorA, custom.ID, service.RolePatch{Permissions: &perms})
 	require.ErrorIs(t, err, service.ErrBlastPermissionNotDelegable)
 
-	// Manager and agent are refused on every Blast surface.
+	// Tenant admin, manager, agent and custom-role users are ALL
+	// refused on every Blast surface: super-admin only.
 	campaign := env.create(t, "nondeleg-1", blastCSV(blastRowFor("966500000001", "A")))
+	customUser, err := env.st.CreateUser(ctx, &store.User{
+		TenantID: &env.tenantA.ID, Username: "blast-custom", Role: "agent",
+		RoleID: &custom.ID, PasswordHash: "x", IsActive: true,
+	})
+	require.NoError(t, err)
 	for _, actor := range []*store.SessionUser{
+		mustSessionUser(t, env.st, env.userA), // tenant system admin
 		blastMkUser(t, env, "blast-manager", "manager"),
 		blastMkUser(t, env, "blast-agent", "agent"),
+		mustSessionUser(t, env.st, customUser),
 	} {
 		_, err := env.svc.Status(env.ctxA, actor)
 		require.ErrorIs(t, err, service.ErrBlastForbidden, actor.RoleSlug)
@@ -96,75 +105,101 @@ func TestBlastNonDelegableCustomRoleAndNonAdminRefused(t *testing.T) {
 	})
 	require.NoError(t, err)
 	rogueSU := mustSessionUser(t, env.st, rogueUser)
-	require.Contains(t, rogueSU.Permissions, "blast:manage")
+	require.NotContains(t, rogueSU.Permissions, "blast:manage",
+		"blast keys are not in the catalog; a stale role row grants nothing")
 	_, err = env.svc.Status(env.ctxA, rogueSU)
 	require.ErrorIs(t, err, service.ErrBlastForbidden)
 	_, err = env.svc.PauseCampaign(env.ctxA, rogueSU, campaign.ID)
 	require.ErrorIs(t, err, service.ErrBlastForbidden)
+
+	// The tenant system admin role itself holds no blast keys
+	// (migration 023 stripped every role).
+	adminRole, err := env.st.GetRoleBySlug(ctx, "admin")
+	require.NoError(t, err)
+	adminPerms, err := env.st.GetRolePermissions(ctx, adminRole.ID)
+	require.NoError(t, err)
+	for _, key := range adminPerms {
+		require.NotContains(t, key, "blast:")
+	}
+	// The platform super-admin succeeds on the same surfaces.
+	_, err = env.svc.Status(env.ctxA, env.actorA)
+	require.NoError(t, err)
 }
 
-func TestBlastDeviceGrantOnCampaignManagement(t *testing.T) {
+func TestBlastSuperAdminManagesCampaignTenantAdminRefused(t *testing.T) {
 	env := newBlastEnv(t)
 	env.enableBlast(t, 10, 20, 5)
-	ctx := context.Background()
-	campaign := env.create(t, "grant-1", blastCSV(blastRowFor("966500000001", "A")))
+	campaign := env.create(t, "manage-1", blastCSV(blastRowFor("966500000001", "A")))
 
-	// Restrict the admin's grant to a different device: get/list/
-	// pause/resume/cancel must all refuse (not preview/create only).
-	require.NoError(t, env.st.SetUserDeviceAccess(ctx, env.tenantA.ID, env.userA.ID,
-		[]store.DeviceAccessPair{{ConnectionID: "", DeviceID: "some-other-device"}}))
-	restricted := mustSessionUser(t, env.st, env.userA)
-	_, _, _, err := env.svc.GetCampaign(env.ctxA, restricted, campaign.ID, 10, 0)
-	require.ErrorIs(t, err, service.ErrDeviceForbidden)
-	list, _, err := env.svc.ListCampaigns(env.ctxA, restricted, 10, 0)
-	require.NoError(t, err)
-	require.Empty(t, list)
-	_, err = env.svc.PauseCampaign(env.ctxA, restricted, campaign.ID)
-	require.ErrorIs(t, err, service.ErrDeviceForbidden)
-	_, err = env.svc.ResumeCampaign(env.ctxA, restricted, campaign.ID)
-	require.ErrorIs(t, err, service.ErrDeviceForbidden)
-	_, err = env.svc.CancelCampaign(env.ctxA, restricted, campaign.ID)
-	require.ErrorIs(t, err, service.ErrDeviceForbidden)
+	// Tenant system admin: get/list/pause/resume/cancel all refuse.
+	tenantAdmin := mustSessionUser(t, env.st, env.userA)
+	_, _, _, err := env.svc.GetCampaign(env.ctxA, tenantAdmin, campaign.ID, 10, 0)
+	require.ErrorIs(t, err, service.ErrBlastForbidden)
+	_, _, err = env.svc.ListCampaigns(env.ctxA, tenantAdmin, 10, 0)
+	require.ErrorIs(t, err, service.ErrBlastForbidden)
+	_, err = env.svc.PauseCampaign(env.ctxA, tenantAdmin, campaign.ID)
+	require.ErrorIs(t, err, service.ErrBlastForbidden)
+	_, err = env.svc.ResumeCampaign(env.ctxA, tenantAdmin, campaign.ID)
+	require.ErrorIs(t, err, service.ErrBlastForbidden)
+	_, err = env.svc.CancelCampaign(env.ctxA, tenantAdmin, campaign.ID)
+	require.ErrorIs(t, err, service.ErrBlastForbidden)
 
-	// Grant covering the campaign device restores access.
-	require.NoError(t, env.st.SetUserDeviceAccess(ctx, env.tenantA.ID, env.userA.ID,
-		[]store.DeviceAccessPair{{ConnectionID: "", DeviceID: inboxDevA}}))
-	granted := mustSessionUser(t, env.st, env.userA)
-	_, _, _, err = env.svc.GetCampaign(env.ctxA, granted, campaign.ID, 10, 0)
+	// Platform super-admin manages the same campaign.
+	_, _, _, err = env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 	require.NoError(t, err)
-	_, err = env.svc.PauseCampaign(env.ctxA, granted, campaign.ID)
+	_, err = env.svc.PauseCampaign(env.ctxA, env.actorA, campaign.ID)
+	require.NoError(t, err)
+	_, err = env.svc.ResumeCampaign(env.ctxA, env.actorA, campaign.ID)
+	require.NoError(t, err)
+	_, err = env.svc.CancelCampaign(env.ctxA, env.actorA, campaign.ID)
 	require.NoError(t, err)
 }
 
 func TestBlastCreatorRevocationPausesBeforeSend(t *testing.T) {
-	// Role revoked while campaign pending.
+	ctx := context.Background()
+	// Creator super-admin deactivated while campaign pending
+	// (a second active super-admin exists, so deactivation is
+	// allowed): engine pauses, sends nothing, recipient stays
+	// pending for a future super-admin resume.
 	env := newBlastEnv(t)
 	env.enableBlast(t, 10, 20, 5)
-	campaign := env.create(t, "revoke-role", blastCSV(blastRowFor("966500000001", "A")))
-	agentRole, err := env.st.GetRoleBySlug(context.Background(), "agent")
+	campaign := env.create(t, "revoke-super", blastCSV(blastRowFor("966500000001", "A")))
+	_, err := env.st.ExecForTest(ctx, `
+INSERT INTO users (tenant_id, username, display_name, role, password_hash, is_active, created_at)
+VALUES (NULL, 'blast-super-2', 'Second', 'super_admin', 'x', 1, 0)`)
 	require.NoError(t, err)
-	demoted := *env.userA
-	demoted.Role, demoted.RoleID = "agent", &agentRole.ID
-	_, err = env.st.UpdateUser(context.Background(), env.tenantA.ID, env.userA.ID, &demoted)
-	require.NoError(t, err)
-	env.svc.RunBlastTick(context.Background(), env.now)
-	require.Zero(t, env.sender.uniqueSends(), "revoked creator must not send")
-	got, err := env.st.GetBlastCampaign(context.Background(), env.tenantA.ID, campaign.ID)
+	require.NoError(t, env.st.SetUserActive(ctx, env.superUser.ID, false))
+	env.svc.RunBlastTick(ctx, env.now)
+	require.Zero(t, env.sender.uniqueSends(), "deactivated creator must not send")
+	got, err := env.st.GetBlastCampaign(ctx, env.tenantA.ID, campaign.ID)
 	require.NoError(t, err)
 	require.Equal(t, "paused", got.Status)
-	require.Equal(t, 1, got.Counts["pending"], "recipient stays pending for a future admin")
+	require.Equal(t, 1, got.Counts["pending"], "recipient stays pending")
 
-	// Device grant revoked while campaign pending.
+	// Creator account deleted outright: same pause.
 	env2 := newBlastEnv(t)
 	env2.enableBlast(t, 10, 20, 5)
-	campaign2 := env2.create(t, "revoke-grant", blastCSV(blastRowFor("966500000001", "A")))
-	require.NoError(t, env2.st.SetUserDeviceAccess(context.Background(), env2.tenantA.ID, env2.userA.ID,
-		[]store.DeviceAccessPair{{ConnectionID: "", DeviceID: "some-other-device"}}))
-	env2.svc.RunBlastTick(context.Background(), env2.now)
-	require.Zero(t, env2.sender.uniqueSends(), "grant-revoked creator must not send")
-	got2, err := env2.st.GetBlastCampaign(context.Background(), env2.tenantA.ID, campaign2.ID)
+	campaign2 := env2.create(t, "revoke-delete", blastCSV(blastRowFor("966500000001", "A")))
+	_, err = env2.st.ExecForTest(ctx, "DELETE FROM users WHERE id = ?", env2.superUser.ID)
+	require.NoError(t, err)
+	env2.svc.RunBlastTick(ctx, env2.now)
+	require.Zero(t, env2.sender.uniqueSends(), "deleted creator must not send")
+	got2, err := env2.st.GetBlastCampaign(ctx, env2.tenantA.ID, campaign2.ID)
 	require.NoError(t, err)
 	require.Equal(t, "paused", got2.Status)
+
+	// Device moved to another tenant while campaign pending.
+	env3 := newBlastEnv(t)
+	env3.enableBlast(t, 10, 20, 5)
+	campaign3 := env3.create(t, "revoke-device", blastCSV(blastRowFor("966500000001", "A")))
+	_, err = env3.st.ExecForTest(ctx,
+		"UPDATE tenant_devices SET tenant_id = ? WHERE device_id = ?", env3.tenantB.ID, inboxDevA)
+	require.NoError(t, err)
+	env3.svc.RunBlastTick(ctx, env3.now)
+	require.Zero(t, env3.sender.uniqueSends(), "moved device must not send")
+	got3, err := env3.st.GetBlastCampaign(ctx, env3.tenantA.ID, campaign3.ID)
+	require.NoError(t, err)
+	require.Equal(t, "paused", got3.Status)
 }
 
 func TestBlastTwoWorkersOnePacingSlotNoDoubleSend(t *testing.T) {
@@ -415,7 +450,7 @@ func TestBlastStopRedeliveryLIDAndAwaySuppression(t *testing.T) {
 
 	// Simulate a finalize failure: pending row exists, opt-out row
 	// deleted; redelivery of the (deduplicated) message heals it.
-	require.NoError(t, env.st.RecordBlastOptOutPending(ctx, env.tenantA.ID, "966500000009", "stop", "fp"))
+	require.NoError(t, env.st.RecordBlastOptOutPending(ctx, env.tenantA.ID, "966500000009", "stop", "fp", inboxDevA, ""))
 	ingest("s3", "966500000009@s.whatsapp.net", "966500000009@s.whatsapp.net", "", "stop")
 	ingest("s3", "966500000009@s.whatsapp.net", "966500000009@s.whatsapp.net", "", "stop")
 	ok, err = env.st.IsBlastOptedOut(ctx, env.tenantA.ID, "966500000009")

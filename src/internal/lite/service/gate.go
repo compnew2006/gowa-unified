@@ -95,19 +95,38 @@ var routeGateTable = []RouteGate{
 	{Method: "POST", Pattern: "/api/auth/change-password", Kind: GateSelf},
 	{Method: "PUT", Pattern: "/api/me/preferences", Kind: GateSelf},
 
-	// blast.go (restricted Blast, migration 021)
-	{Method: "GET", Pattern: "/api/blast/status", Kind: GatePermission, Keys: []string{"blast:read"}},
-	{Method: "POST", Pattern: "/api/blast/preview", Kind: GatePermission, Keys: []string{"blast:write"}},
-	{Method: "POST", Pattern: "/api/blast/campaigns", Kind: GatePermission, Keys: []string{"blast:write"}},
-	{Method: "GET", Pattern: "/api/blast/campaigns", Kind: GatePermission, Keys: []string{"blast:read"}},
-	{Method: "GET", Pattern: "/api/blast/campaigns/:id", Kind: GatePermission, Keys: []string{"blast:read"}},
-	{Method: "POST", Pattern: "/api/blast/campaigns/:id/pause", Kind: GatePermission, Keys: []string{"blast:manage"}},
-	{Method: "POST", Pattern: "/api/blast/campaigns/:id/resume", Kind: GatePermission, Keys: []string{"blast:manage"}},
-	{Method: "POST", Pattern: "/api/blast/campaigns/:id/cancel", Kind: GatePermission, Keys: []string{"blast:manage"}},
-	{Method: "GET", Pattern: "/api/blast/opt-outs", Kind: GatePermission, Keys: []string{"blast:read"}},
-	{Method: "POST", Pattern: "/api/blast/opt-outs", Kind: GatePermission, Keys: []string{"blast:manage"}},
-	{Method: "DELETE", Pattern: "/api/blast/opt-outs/:phone", Kind: GatePermission, Keys: []string{"blast:manage"}},
-	{Method: "GET", Pattern: "/api/blast/opt-ins", Kind: GatePermission, Keys: []string{"blast:read"}},
+	// blast.go (restricted Blast, migrations 021-023): management is
+	// PLATFORM SUPER-ADMIN ONLY under /api/admin/blast/* with an
+	// explicit tenant_id per request. The tenant surface /api/blast/*
+	// remains mounted only to refuse everyone with 403 (GateTenant
+	// denies the super-admin at the gate; the handler denies tenant
+	// users) — no tenant role, not even the system admin, has Blast.
+	{Method: "GET", Pattern: "/api/admin/blast/status", Kind: GateSuperAdmin},
+	{Method: "GET", Pattern: "/api/admin/blast/devices", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/blast/preview", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/blast/campaigns", Kind: GateSuperAdmin},
+	{Method: "GET", Pattern: "/api/admin/blast/campaigns", Kind: GateSuperAdmin},
+	{Method: "GET", Pattern: "/api/admin/blast/campaigns/:id", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/blast/campaigns/:id/pause", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/blast/campaigns/:id/resume", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/blast/campaigns/:id/cancel", Kind: GateSuperAdmin},
+	{Method: "GET", Pattern: "/api/admin/blast/opt-outs", Kind: GateSuperAdmin},
+	{Method: "POST", Pattern: "/api/admin/blast/opt-outs", Kind: GateSuperAdmin},
+	{Method: "DELETE", Pattern: "/api/admin/blast/opt-outs/:phone", Kind: GateSuperAdmin},
+	{Method: "GET", Pattern: "/api/admin/blast/opt-ins", Kind: GateSuperAdmin},
+	{Method: "GET", Pattern: "/api/blast/status", Kind: GateTenant},
+	{Method: "GET", Pattern: "/api/blast/devices", Kind: GateTenant},
+	{Method: "POST", Pattern: "/api/blast/preview", Kind: GateTenant},
+	{Method: "POST", Pattern: "/api/blast/campaigns", Kind: GateTenant},
+	{Method: "GET", Pattern: "/api/blast/campaigns", Kind: GateTenant},
+	{Method: "GET", Pattern: "/api/blast/campaigns/:id", Kind: GateTenant},
+	{Method: "POST", Pattern: "/api/blast/campaigns/:id/pause", Kind: GateTenant},
+	{Method: "POST", Pattern: "/api/blast/campaigns/:id/resume", Kind: GateTenant},
+	{Method: "POST", Pattern: "/api/blast/campaigns/:id/cancel", Kind: GateTenant},
+	{Method: "GET", Pattern: "/api/blast/opt-outs", Kind: GateTenant},
+	{Method: "POST", Pattern: "/api/blast/opt-outs", Kind: GateTenant},
+	{Method: "DELETE", Pattern: "/api/blast/opt-outs/:phone", Kind: GateTenant},
+	{Method: "GET", Pattern: "/api/blast/opt-ins", Kind: GateTenant},
 
 	// businesshours.go
 	{Method: "GET", Pattern: "/api/accounts/:deviceId/business-hours", Kind: GatePermission, Keys: []string{"accounts:read"}},

@@ -40,6 +40,7 @@ var tenantScopeAllowlist = map[string]string{
 	"GetTenant": "platform", "ListTenants": "platform",
 	"UpdateTenant": "platform", "DeleteTenant": "platform",
 	"CreateSuperAdmin": "platform", "CountSuperAdmins": "platform",
+	"IsSuperAdminUser": "platform", // platform identity, no tenant
 	"GetTrialSettings": "platform", "UpdateTrialSettings": "platform",
 	"CreateTrialPlanSnapshot": "platform", "CreateTrialSignup": "platform",
 	"ListSystemRoles": "platform", "RoleSlugExists": "platform",
@@ -87,8 +88,9 @@ var tenantScopeAllowlist = map[string]string{
 	// all carry TenantID inside the parameter struct.
 	"CreateBlastCampaign": "struct", "CompleteBlastCampaignIfDone": "struct",
 	"FinishBlastRecipient": "struct", "AddBlastOptOut": "struct",
-	"DecideBlastSend": "struct", "UnclaimBlastRecipient": "struct",
-	"InsertBlastAudit": "struct",
+	"DecideBlastSend": "struct", "RecheckBlastSend": "struct",
+	"UnclaimBlastRecipient": "struct",
+	"InsertBlastAudit":      "struct",
 }
 
 // tenantGuardViolations reports every breach of the guard for a set
