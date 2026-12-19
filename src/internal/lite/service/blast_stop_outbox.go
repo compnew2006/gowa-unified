@@ -138,6 +138,24 @@ import (
 // valid identifiers do not prove one person, and replay never
 // links identity on assertion alone.
 //
+// IDENTITY RESTORE + LINK CACHE (round 10, Instinct on #272):
+// an evidenced pair may name one identity ONLY in the primary
+// key (key=lid:X + phone field, or key=phone + lid field — the
+// reader's validated identity set). Replay therefore learns the
+// link from that validated set (entry.identityPair), never from
+// the two optional fields alone: after the file drains, the
+// learned blast_lid_links row keeps suppression binding BOTH
+// forms in preview/create/send/watcher even with no prior link
+// or cached pair. And every identity-link cache mutation —
+// blast_lid_links and cached_messages addressing pairs alike —
+// registers under the same generation/in-flight snapshot state
+// at the store funnel (store.BeginBlastSuppressionWrite), so a
+// link learned/pruned by ordinary ingest can no longer change
+// identity expansion outside the guard mid-decision. The
+// watcher reads recipient suppression + unresolved-LID as ONE
+// decision: one file pass per side, DB reads inside the same
+// snapshot, retry-or-refuse on any registered change.
+//
 // IDENTITY (round 5): every file-STOP check resolves the recipient
 // through the same canonical identity expansion as the DB checks
 // (store.BlastIdentityKeys: phone + linked/cached LIDs, and
@@ -181,43 +199,22 @@ type blastStopOutboxEntry struct {
 // single Lite process owns the storage directory).
 var blastStopOutboxMu sync.Mutex
 
-// blastStopSnapshot implements the round-7 consistent-snapshot
-// guard (see header). Process-wide: the single Lite process
-// owns STOP recording and decisions. Round 9 (Instinct on
-// #270): generation and in-flight count are ONE mutex-guarded
-// composite state, read and updated atomically — two separate
-// atomic reads could represent two different instants and let
-// a stale decision be accepted after the state changed (the
-// engine's final recheck uses this same state).
-var blastStopSnapshot = struct {
-	mu         sync.Mutex
-	generation uint64
-	inFlight   int64
-}{}
-
-// beginBlastStopWrite registers a STOP-writing path; the
-// returned done func bumps the generation and unregisters,
-// both under the snapshot lock. Every path that creates/moves/
-// lifts suppression state or learns an identity link must hold
-// this for its whole write.
+// The consistent-snapshot guard (round 7; one atomic composite
+// state round 9) lives in the store since round 10, because the
+// identity-link cache it must also cover (blast_lid_links +
+// cached_messages addressing pairs) is store state mutated by
+// ordinary ingest — see store/blast_snapshot.go. These are the
+// service-layer names for the same state; registration is
+// nestable, so service paths wrapping a store write simply nest
+// inside the store funnel's own registration.
 func beginBlastStopWrite() func() {
-	blastStopSnapshot.mu.Lock()
-	blastStopSnapshot.inFlight++
-	blastStopSnapshot.mu.Unlock()
-	return func() {
-		blastStopSnapshot.mu.Lock()
-		blastStopSnapshot.generation++
-		blastStopSnapshot.inFlight--
-		blastStopSnapshot.mu.Unlock()
-	}
+	return store.BeginBlastSuppressionWrite()
 }
 
 // blastStopSnapshotState reads (generation, inFlight) as one
 // atomic composite state.
 func blastStopSnapshotState() (uint64, int64) {
-	blastStopSnapshot.mu.Lock()
-	defer blastStopSnapshot.mu.Unlock()
-	return blastStopSnapshot.generation, blastStopSnapshot.inFlight
+	return store.BlastSuppressionSnapshotState()
 }
 
 // blastStopSnapshotAfterFnHook is a test seam (white-box tests
@@ -641,6 +638,28 @@ func (e blastStopOutboxEntry) entryKeys() []string {
 	return keys
 }
 
+// identityPair returns the evidenced phone<->LID pair from the
+// entry's VALIDATED identity set (round 10): entryKeys already
+// includes the primary key itself, so key=lid:X with only a
+// Phone field, and key=phone with only a LID field, both yield
+// the pair. ok=false without link evidence or when the set
+// names a single form — replay/adoption must use this, never
+// the two optional fields alone, or the link (and with it
+// suppression on the other form) is lost when the file drains.
+func (e blastStopOutboxEntry) identityPair() (phone, lid string, ok bool) {
+	if !e.LinkEvidence {
+		return "", "", false
+	}
+	for _, k := range e.entryKeys() {
+		if strings.HasPrefix(k, "lid:") {
+			lid = strings.TrimPrefix(k, "lid:")
+		} else {
+			phone = k
+		}
+	}
+	return phone, lid, phone != "" && lid != ""
+}
+
 func (e blastStopOutboxEntry) stoppedAt() time.Time {
 	if e.StoppedAtUnix == 0 {
 		// Legacy entry without a stop instant: receipt-time
@@ -676,20 +695,21 @@ func blastFileStopTimes(st *store.Store, tenantID string, into map[string]time.T
 	return nil
 }
 
-// blastFileUnresolvedLID reports whether a file entry is an
-// unresolved LID STOP attributed to this device pair (or unknown
-// device, fail closed like the DB rule). Identity resolution is
-// the shared one (round 5): a LID paired with a phone in
-// blast_lid_links/cached_messages (BlastPhoneForLID) is resolved
-// and recipient-scoped, matching the DB rule; a lookup or file
-// error propagates so the caller fails closed instead of guessing.
-func blastFileUnresolvedLID(ctx context.Context, st *store.Store, tenantID, connectionID, deviceID string) (bool, error) {
-	entries, err := blastStopOutboxEntries(st)
-	if err != nil {
-		return false, err
-	}
+// blastFileUnresolvedLIDInEntries is the unresolved-LID
+// predicate over ONE already-read entries slice (round 10: the
+// watcher/engine decision computes recipient suppression and
+// unresolved-LID from the same file pass, never two reads that
+// could straddle a link-cache change).
+func blastFileUnresolvedLIDInEntries(ctx context.Context, st *store.Store,
+	entries []blastStopOutboxEntry, tenantID, connectionID, deviceID string) (bool, error) {
 	for _, entry := range entries {
-		if entry.TenantID != tenantID || entry.Phone != "" {
+		if entry.TenantID != tenantID {
+			continue
+		}
+		// Round 10: an evidenced pair in the validated identity
+		// set (primary key included) is resolved/recipient-scoped
+		// even when the Phone field itself is empty.
+		if _, _, paired := entry.identityPair(); paired {
 			continue
 		}
 		key, ok := store.CanonicalBlastIdentity(entry.Key)
@@ -719,17 +739,25 @@ func blastFileUnresolvedLID(ctx context.Context, st *store.Store, tenantID, conn
 	return false, nil
 }
 
-// blastFileStopForRecipient returns the latest file STOP instant
-// naming this recipient under any identity form the caller knows
-// (phone, JID, plus DB-expanded linked keys passed in extraKeys —
-// the shared BlastIdentityKeys expansion, round 5, so a file STOP
-// under a linked LID names the phone recipient and vice versa).
-// A file read error propagates.
-func blastFileStopForRecipient(st *store.Store, tenantID, phone, jid string, extraKeys []string) (time.Time, error) {
+// blastFileUnresolvedLID reports whether a file entry is an
+// unresolved LID STOP attributed to this device pair (or unknown
+// device, fail closed like the DB rule). Identity resolution is
+// the shared one (round 5): a LID paired with a phone in
+// blast_lid_links/cached_messages (BlastPhoneForLID) is resolved
+// and recipient-scoped, matching the DB rule; a lookup or file
+// error propagates so the caller fails closed instead of guessing.
+func blastFileUnresolvedLID(ctx context.Context, st *store.Store, tenantID, connectionID, deviceID string) (bool, error) {
 	entries, err := blastStopOutboxEntries(st)
 	if err != nil {
-		return time.Time{}, err
+		return false, err
 	}
+	return blastFileUnresolvedLIDInEntries(ctx, st, entries, tenantID, connectionID, deviceID)
+}
+
+// blastFileStopForRecipientInEntries is blastFileStopForRecipient
+// over one already-read entries slice (round 10 single pass).
+func blastFileStopForRecipientInEntries(entries []blastStopOutboxEntry,
+	tenantID, phone, jid string, extraKeys []string) time.Time {
 	want := map[string]bool{}
 	for _, raw := range append([]string{phone, jid}, extraKeys...) {
 		if k, ok := store.CanonicalBlastIdentity(raw); ok {
@@ -750,7 +778,43 @@ func blastFileStopForRecipient(st *store.Store, tenantID, phone, jid string, ext
 			}
 		}
 	}
-	return latest, nil
+	return latest
+}
+
+// blastFileStopForRecipient returns the latest file STOP instant
+// naming this recipient under any identity form the caller knows
+// (phone, JID, plus DB-expanded linked keys passed in extraKeys —
+// the shared BlastIdentityKeys expansion, round 5, so a file STOP
+// under a linked LID names the phone recipient and vice versa).
+// A file read error propagates.
+func blastFileStopForRecipient(st *store.Store, tenantID, phone, jid string, extraKeys []string) (time.Time, error) {
+	entries, err := blastStopOutboxEntries(st)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return blastFileStopForRecipientInEntries(entries, tenantID, phone, jid, extraKeys), nil
+}
+
+// blastFileSuppressionState is the file side of ONE suppression
+// decision (round 10): the recipient's latest file STOP instant
+// AND the unresolved-LID device state from a SINGLE outbox read
+// under a single identity expansion — the two halves can never
+// come from different file/link states. Callers still run it
+// inside the snapshot guard (or the engine's generation-checked
+// recheck loop) so the DB half joins the same snapshot.
+func blastFileSuppressionState(ctx context.Context, st *store.Store,
+	tenantID, phone, jid, connectionID, deviceID string) (stopAt time.Time, unresolved bool, err error) {
+	keys, err := st.BlastIdentityKeys(ctx, tenantID, phone, jid)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	entries, err := blastStopOutboxEntries(st)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	stopAt = blastFileStopForRecipientInEntries(entries, tenantID, phone, jid, keys)
+	unresolved, err = blastFileUnresolvedLIDInEntries(ctx, st, entries, tenantID, connectionID, deviceID)
+	return stopAt, unresolved, err
 }
 
 // blastFileOptedOut is the merged-read suppression predicate for
@@ -823,11 +887,26 @@ func blastOptedOutSandwich(ctx context.Context, st *store.Store, tenantID, phone
 	return blastFileOptedOut(ctx, st, tenantID, phone, jid)
 }
 
+// blastWatcherMidDecisionHook is a test seam (white-box tests
+// land an identity-link cache change between the watcher's DB
+// recipient read and its DB unresolved-LID read); nil in
+// production.
+var blastWatcherMidDecisionHook func()
+
 // blastWatcherSuppressedConsistent is the mid-call watcher's
-// combined check (round 6): recipient opt-out AND unresolved-LID
-// device pause, each side read as file -> DB -> file so a STOP
-// moving file -> DB mid-check cannot slip between the reads.
-// Any error propagates; the watcher cancels the send context.
+// combined check: recipient suppression AND unresolved-LID
+// device pause as ONE consistent decision (round 10). Each file
+// side is a single outbox pass (blastFileSuppressionState), the
+// DB recipient + unresolved reads sit between the two file
+// passes, and the whole sandwich runs inside the snapshot
+// guard — which since round 10 also covers every identity-link
+// cache mutation (blast_lid_links + cached_messages pairs, at
+// the store funnel). Any registered change landing mid-decision
+// (STOP write, link learned/pruned, consent) moves the
+// generation and forces a retry on the new state; exhaustion
+// refuses fail-closed. A stale "not suppressed" verdict from
+// mixed identity states is never accepted. Any error
+// propagates; the watcher cancels the send context.
 func blastWatcherSuppressedConsistent(ctx context.Context, st *store.Store,
 	tenantID, phone, jid, connectionID, deviceID string) (bool, error) {
 	return withBlastStopSnapshot(func() (bool, error) {
@@ -838,16 +917,41 @@ func blastWatcherSuppressedConsistent(ctx context.Context, st *store.Store,
 func blastWatcherSuppressedSandwich(ctx context.Context, st *store.Store,
 	tenantID, phone, jid, connectionID, deviceID string) (bool, error) {
 	fileSide := func() (bool, error) {
-		if optedOut, err := blastFileOptedOut(ctx, st, tenantID, phone, jid); err != nil || optedOut {
-			return optedOut, err
+		stopAt, unresolved, err := blastFileSuppressionState(ctx, st, tenantID, phone, jid, connectionID, deviceID)
+		if err != nil || unresolved {
+			return unresolved, err
 		}
-		return blastFileUnresolvedLID(ctx, st, tenantID, connectionID, deviceID)
+		if stopAt.IsZero() {
+			return false, nil
+		}
+		// File STOP stands unless strictly newer consent (same
+		// timing rule as blastFileOptedOut).
+		keys, err := st.BlastIdentityKeys(ctx, tenantID, phone, jid)
+		if err != nil {
+			return false, err
+		}
+		for _, k := range keys {
+			if strings.HasPrefix(k, "lid:") {
+				continue
+			}
+			optedInAt, err := st.LatestBlastOptInAt(ctx, tenantID, k)
+			if err != nil {
+				return false, err
+			}
+			if optedInAt.After(stopAt) {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 	if suppressed, err := fileSide(); err != nil || suppressed {
 		return suppressed, err
 	}
 	if optedOut, err := st.IsBlastOptedOutForRecipient(ctx, tenantID, phone, jid); err != nil || optedOut {
 		return optedOut, err
+	}
+	if blastWatcherMidDecisionHook != nil {
+		blastWatcherMidDecisionHook()
 	}
 	if unresolved, err := st.BlastUnresolvedLIDOptOut(ctx, tenantID, connectionID, deviceID); err != nil || unresolved {
 		return unresolved, err
@@ -940,8 +1044,10 @@ func replayBlastStopOutboxFileStatus(ctx context.Context, st *store.Store) (int,
 		// identity through the link, so a second copy recorded
 		// under the other key form is lowered to this entry's
 		// earlier instant too. A link failure keeps the entry.
-		if entry.LinkEvidence && entry.Phone != "" && entry.LID != "" {
-			if err := st.LinkBlastLID(ctx, entry.TenantID, entry.Phone, entry.LID); err != nil {
+		// Round 10: learn from the validated identity set
+		// (primary key included), not the optional fields alone.
+		if phone, lid, ok := entry.identityPair(); ok {
+			if err := st.LinkBlastLID(ctx, entry.TenantID, phone, lid); err != nil {
 				log.Printf("lite blast: STOP outbox replay link failed (kept for retry): %v", err)
 				remaining = append(remaining, line.text)
 				continue

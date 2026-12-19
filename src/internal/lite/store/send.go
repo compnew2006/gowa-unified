@@ -401,6 +401,7 @@ const (
 // time (0/unparseable counts as late, Lite semantics). Returns the
 // stored row only on GatewayMessagePersisted.
 func (s *Store) ClaimAndPersistGatewayMessage(ctx context.Context, tenantID, fingerprint string, msg CachedMessage, opts UpsertCachedOptions, eventMs int64) (GatewayMessageOutcome, *CachedMessage, error) {
+	defer beginBlastSuppressionWriteForCached(msg)() // round 10 identity-pair cache
 	outcome := GatewayMessageDuplicate
 	var stored *CachedMessage
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
