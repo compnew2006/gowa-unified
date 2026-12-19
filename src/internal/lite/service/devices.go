@@ -413,10 +413,11 @@ func (s *DeviceService) resolveRemoteOnConnection(ctx context.Context, id, conne
 		if remoteCanonical(*d) != id && d.ID != id && d.JID != id {
 			continue
 		}
-		if !isSuper {
+		if !isSuper && !readOnlyDeviceResolve(ctx) {
 			// Cache the verified membership so later explicit (and
 			// connection-less) calls resolve locally. Best-effort,
-			// like the list refresh.
+			// like the list refresh. Suppressed on read-only
+			// resolves (Blast preview writes nothing).
 			_ = s.store.UpsertConnectionDevice(ctx, store.ConnectionDevice{
 				TenantID: tenantID, ConnectionID: connectionID,
 				DeviceID: remoteCanonical(*d), GatewayDeviceID: d.ID, JID: d.JID,
@@ -742,6 +743,9 @@ func (s *DeviceService) listEmbeddedDevices(ctx context.Context) ([]DeviceInfo, 
 // longer lists is pruned). Best-effort — errors are ignored so a cache
 // write can never fail a list call.
 func (s *DeviceService) refreshConnectionDevices(ctx context.Context, tenantID string, conn *store.GatewayConnection, devices []GowaDevice) {
+	if readOnlyDeviceResolve(ctx) {
+		return // Blast preview: resolution must write nothing.
+	}
 	// Preserve the known JID link: after logout the gateway lists
 	// the slot with JID="" (registryOnly), and a replace-all refresh
 	// would erase the gateway-id→JID cache row adoption ownership
@@ -851,6 +855,21 @@ type ResolvedDevice struct {
 	SlotID string
 	// Client is the remote gateway client (remote only).
 	Client *GowaClient
+}
+
+// readOnlyResolveKey suppresses connection-device cache writes
+// during device resolution (Blast preview must write nothing).
+type readOnlyResolveKey struct{}
+
+// WithReadOnlyDeviceResolve marks ctx so ResolveDevice performs no
+// cache upserts while resolving (live gateway reads still happen).
+func WithReadOnlyDeviceResolve(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyResolveKey{}, true)
+}
+
+func readOnlyDeviceResolve(ctx context.Context) bool {
+	v, _ := ctx.Value(readOnlyResolveKey{}).(bool)
+	return v
 }
 
 // ResolveDevice resolves a device id to where it lives, with the

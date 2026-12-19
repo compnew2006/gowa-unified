@@ -242,6 +242,10 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 			"code": "UNAUTHORIZED", "message": "authentication required",
 		})
+	case errors.Is(err, service.ErrBlastGateLocked):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "BLAST_GATE_LOCKED", "message": err.Error(),
+		})
 	case errors.Is(err, service.ErrBlastNotEnabled):
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"code": "BLAST_NOT_ENABLED", "message": "blast is not enabled on this plan",
@@ -253,6 +257,15 @@ func writeError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrBlastInvalidTransition):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "BLAST_INVALID_TRANSITION", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrBlastForbidden), errors.Is(err, service.ErrBlastPermissionNotDelegable):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "FORBIDDEN", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrBlastOptOutRemovalRefused):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code":    "BLAST_OPT_OUT_REMOVAL_REFUSED",
+			"message": "opt-out can only be removed with an opt-in newer than the opt-out",
 		})
 	case errors.Is(err, service.ErrIdempotencyConflict):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{

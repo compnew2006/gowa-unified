@@ -44,6 +44,43 @@ import (
 // logic on permission keys — no role names (R21).
 var ErrPrivilegeEscalation = errors.New("lite service: caller cannot grant permissions it does not hold")
 
+// ErrBlastPermissionNotDelegable: blast:* keys are NON-DELEGABLE.
+// Only the tenant system admin role (slug 'admin', is_system=1 —
+// the tenant system administrator) may hold them; creating or
+// editing a custom role containing any blast key is refused, and
+// the middleware/service layers refuse blast access to any caller
+// whose role is not that system admin role, even if a stale
+// session somehow carries the key. The platform super-admin is
+// NOT the tenant system admin: it stays blocked from tenant
+// routes (R20) and gains no Blast access.
+var ErrBlastPermissionNotDelegable = errors.New("lite service: blast permissions belong to the tenant system admin role only and cannot be delegated")
+
+// isBlastPermissionKey reports whether key is a blast:* key.
+func isBlastPermissionKey(key string) bool {
+	return key == "blast:read" || key == "blast:write" || key == "blast:manage"
+}
+
+// assertNoBlastKeys refuses a custom-role permission list carrying
+// any blast key (create + update).
+func assertNoBlastKeys(permissions []string) error {
+	for _, key := range permissions {
+		if isBlastPermissionKey(key) {
+			return ErrBlastPermissionNotDelegable
+		}
+	}
+	return nil
+}
+
+// blastCallerAllowed is the middleware defense-in-depth: a blast
+// key only counts for the tenant system admin role. Custom role
+// slugs are always prefixed (custom-/role-), so slug 'admin' can
+// only be the system role (or the legacy admin fallback resolving
+// through it); the service layer additionally verifies
+// is_system=1 in the DB on every Blast operation.
+func blastCallerAllowed(su *store.SessionUser) bool {
+	return su != nil && !su.IsSuperAdmin && su.RoleSlug == "admin"
+}
+
 // ErrCannotDeleteSelf is returned when a user deletes its own account
 // (Lite: CANNOT_DELETE_SELF).
 var ErrCannotDeleteSelf = errors.New("lite service: cannot delete your own account")
@@ -126,7 +163,8 @@ func RequirePermission(resource, action string) fiber.Handler {
 		// at the gate — its session carries all 31 keys, but passing
 		// the gate on those merits would be implicit tenant
 		// permission. Its authority is /api/admin only.
-		if su.IsSuperAdmin || !HasPermission(su, key) {
+		if su.IsSuperAdmin || !HasPermission(su, key) ||
+			(isBlastPermissionKey(key) && !blastCallerAllowed(su)) {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 				"code": "FORBIDDEN", "message": "you do not have permission to perform this action",
 			})
@@ -148,7 +186,14 @@ func RequireAnyPermission(keys ...string) fiber.Handler {
 		}
 		// R20 (fix round 1, I1): the platform super-admin is denied
 		// at the gate, as in RequirePermission.
-		if su.IsSuperAdmin || !HasAnyPermission(su, keys...) {
+		blastOnly := len(keys) > 0
+		for _, k := range keys {
+			if !isBlastPermissionKey(k) {
+				blastOnly = false
+			}
+		}
+		if su.IsSuperAdmin || !HasAnyPermission(su, keys...) ||
+			(blastOnly && !blastCallerAllowed(su)) {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 				"code": "FORBIDDEN", "message": "you do not have permission to access this resource",
 			})
@@ -228,8 +273,9 @@ var permissionGroups = []PermissionGroup{
 	{Resource: "analytics", Permissions: []PermissionDefinition{
 		{Key: "analytics:read", Resource: "analytics", Action: "read"},
 	}},
-	// Restricted Blast (migration 021): not a Lite resource — bulk
-	// sending is admin-grade, seeded to the system admin role only.
+	// Restricted Blast (migration 021, hardened 022): not a Lite
+	// resource — bulk sending is tenant-system-admin only and the
+	// keys are non-delegable (custom roles cannot carry them).
 	{Resource: "blast", Permissions: []PermissionDefinition{
 		{Key: "blast:read", Resource: "blast", Action: "read"},
 		{Key: "blast:write", Resource: "blast", Action: "write"},
@@ -347,6 +393,9 @@ func (s *RoleService) CreateRole(ctx context.Context, caller *store.SessionUser,
 	if err != nil {
 		return nil, err
 	}
+	if err := assertNoBlastKeys(normalized); err != nil {
+		return nil, err
+	}
 	if err := s.assertMayGrant(caller, normalized); err != nil {
 		return nil, err
 	}
@@ -387,6 +436,9 @@ func (s *RoleService) UpdateRole(ctx context.Context, caller *store.SessionUser,
 	if patch.Permissions != nil {
 		normalized, err := NormalizePermissions(*patch.Permissions)
 		if err != nil {
+			return nil, err
+		}
+		if err := assertNoBlastKeys(normalized); err != nil {
 			return nil, err
 		}
 		if err := s.assertMayGrant(caller, normalized); err != nil {

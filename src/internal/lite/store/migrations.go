@@ -1392,6 +1392,73 @@ SELECT r.id, p.column1 FROM roles r, (VALUES
 WHERE r.slug = 'admin';
 `,
 	},
+	{
+		version: 22,
+		name:    "022_blast_instinct_blockers",
+		sql: `
+-- Blast stays OFF by default (plan flags untouched). Instinct
+-- external-review blockers, round 2:
+-- 1) Blast permission keys are NON-DELEGABLE: only the tenant's
+--    system admin role (slug 'admin', is_system=1 — the tenant
+--    system administrator, NOT the platform super-admin, who stays
+--    blocked from tenant routes per R20) may hold them. Strip any
+--    blast key a custom/manager/agent role was granted under 021.
+DELETE FROM role_permissions
+WHERE permission_key IN ('blast:read', 'blast:write', 'blast:manage')
+  AND role_id NOT IN (SELECT id FROM roles WHERE slug = 'admin' AND is_system = 1);
+-- Re-assert the system admin holds them (idempotent).
+INSERT OR IGNORE INTO role_permissions (role_id, permission_key)
+SELECT r.id, p.column1 FROM roles r, (VALUES
+('blast:read'), ('blast:write'), ('blast:manage')) AS p
+WHERE r.slug = 'admin' AND r.is_system = 1;
+
+-- 2) Recipient claim fencing: every claim carries worker id, a
+--    random lease token and a monotonic epoch; the durable send
+--    intent/outcome lives on the recipient row itself so it
+--    survives idempotency-key purge and late (>24h) recovery.
+ALTER TABLE blast_recipients ADD COLUMN claim_worker TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_recipients ADD COLUMN claim_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_recipients ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blast_recipients ADD COLUMN send_idempotency_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_recipients ADD COLUMN send_outcome TEXT NOT NULL DEFAULT '';
+
+-- 3) Opt-in evidence binds to the device it was uploaded for
+--    (tenant was already the PK scope). It remains an uploader
+--    attestation (source + timestamp), never independent proof.
+ALTER TABLE blast_opt_ins ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE blast_opt_ins ADD COLUMN connection_id TEXT NOT NULL DEFAULT '';
+
+-- 4) STOP outbox: an inbound stop keyword is recorded here BEFORE
+--    the message dedup claim, then finalized into blast_opt_outs.
+--    A finalize failure leaves the pending row for the engine tick
+--    / redelivery to retry — the opt-out can no longer be lost
+--    behind a persisted, deduplicated message.
+CREATE TABLE IF NOT EXISTS blast_opt_out_pending (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  phone_key TEXT NOT NULL,
+  keyword TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, phone_key)
+);
+
+-- 5) LID <-> phone links learned from inbound addressing
+--    (whatsmeow SenderAlt / sender fields). A STOP that arrives
+--    under a @lid chat with no resolvable phone is stored in
+--    blast_opt_outs under phone='lid:<digits>'; this link table
+--    lets the engine match that opt-out to a phone recipient (and
+--    vice versa) whenever a link is known.
+CREATE TABLE IF NOT EXISTS blast_lid_links (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  phone TEXT NOT NULL,
+  lid TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, phone, lid)
+);
+CREATE INDEX IF NOT EXISTS idx_blast_lid_links_lid
+  ON blast_lid_links(tenant_id, lid);
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending

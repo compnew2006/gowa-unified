@@ -2,97 +2,152 @@ package service
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 )
 
 // Blast engine worker. One short tick claims at most one recipient
-// per due campaign (pacing is per campaign: next_send_at advances
-// by interval + 0–15s jitter after every send ATTEMPT; skips do not
-// wait, they loop within the tick up to a bound). The daily caps —
-// reserved atomically before each attempt and never refunded — are
-// the hard bound across campaigns sharing a device or tenant.
+// per due campaign per pacing interval. Safety rests on the store's
+// atomic final decision (DecideBlastSend): claim fencing (worker id
+// + lease token + epoch), campaign running+due, tenant expiry, plan
+// enabled with hard-clamped caps, creator still tenant system admin
+// with device grant, opt-out (phone/linked LID/pending STOP),
+// blocked, the pacing-slot CAS (two workers can never send inside
+// one interval), and the daily-cap reservation are ALL re-decided
+// in one transaction that stamps the durable send intent before
+// the gateway call. A stale worker whose lease expired is fenced:
+// it cannot decide, finish, fail, or send.
 //
-// Before every send the engine re-checks, in order: campaign still
-// running and due (the claim query), tenant not expired, plan
-// still Blast-enabled, recipient not opted out, chat not blocked.
-// Expiry or a disabled plan PAUSES the campaign with an audited
-// reason (resumable after renewal/re-enable) and sends nothing.
+// Skips (opt-out/blocked) do not consume pacing; they loop within
+// the tick up to a bound. The daily caps — reserved atomically in
+// the decision and never refunded — are the hard bound across
+// campaigns sharing a device or tenant.
 
 func blastRandomJitter() int {
 	return rand.IntN(blastMaxJitterSeconds + 1)
 }
 
+// newBlastWorkerID identifies one engine instance in claims.
+func newBlastWorkerID() string {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return "blast-worker"
+	}
+	return "blast-" + hex.EncodeToString(b[:])
+}
+
 // StartEngine starts the worker goroutine exactly once (lazy
 // wiring from RegisterSendRoutes; there is no Lite start hook in
-// cmd/rest.go and D30 forbids adding one there). The loop runs for
-// the process lifetime like the schedule guard.
+// cmd/rest.go and D30 forbids adding one there). StopEngine stops
+// it; the loop also stops itself, silently, when the store is
+// closed underneath it (test teardown / shutdown) instead of
+// logging forever from a leaked goroutine — the merge-CI race:
+// a leaked engine ticking on a closed DB wrote into a later test's
+// captured log buffer.
 func (s *BlastService) StartEngine() {
 	if s == nil || s.st == nil || s.sender == nil {
 		return
 	}
 	s.startOnce.Do(func() {
 		go func() {
+			defer close(s.doneCh)
 			ticker := time.NewTicker(blastEngineTick)
 			defer ticker.Stop()
-			for range ticker.C {
-				runBackgroundTick("blast-engine", func() {
-					s.RunBlastTick(context.Background(), s.now())
-				})
+			for {
+				select {
+				case <-s.stopCh:
+					return
+				case <-ticker.C:
+					stopped := false
+					runBackgroundTick("blast-engine", func() {
+						stopped = s.runBlastTick(context.Background(), s.now())
+					})
+					if stopped {
+						return
+					}
+				}
 			}
 		}()
 	})
 }
 
+// StopEngine stops the engine goroutine and waits for it. Safe to
+// call when never started (returns immediately after signalling;
+// a later StartEngine would exit at once).
+func (s *BlastService) StopEngine() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() { close(s.stopCh) })
+}
+
+// isClosedStoreErr reports the sql.DB-closed error family.
+func isClosedStoreErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "database is closed")
+}
+
 // RunBlastTick is one engine pass. Exported for tests; production
 // runs it every blastEngineTick.
 func (s *BlastService) RunBlastTick(ctx context.Context, now time.Time) {
+	s.runBlastTick(ctx, now)
+}
+
+// runBlastTick returns true when the engine should stop (store
+// closed underneath it).
+func (s *BlastService) runBlastTick(ctx context.Context, now time.Time) bool {
+	// STOP outbox retry: finalize any pending opt-out whose first
+	// finalize failed. Pending rows already block sends.
+	if _, err := s.st.ProcessBlastOptOutPending(ctx, 100); err != nil {
+		if isClosedStoreErr(err) {
+			return true
+		}
+		log.Printf("lite blast: process pending opt-outs failed: %v", err)
+	}
 	// Crash recovery first: a recipient claimed by a dead worker
-	// returns to pending. The stable idempotency key
-	// (blast:<recipient_id>) makes the retry replay a send that
-	// actually went out instead of doubling it.
+	// returns to pending (claim identity cleared = old worker
+	// fenced). The durable idempotency key/outcome on the row
+	// makes the retry replay a send that actually went out — or
+	// terminalize an 'unknown' — instead of doubling it, however
+	// late the recovery.
 	if _, err := s.st.ReclaimStaleBlastSending(ctx, now.Add(-blastSendingLease)); err != nil {
+		if isClosedStoreErr(err) {
+			return true
+		}
 		log.Printf("lite blast: reclaim stale sending failed: %v", err)
-		return
+		return false
 	}
 	due, err := s.st.ListDueBlastCampaigns(ctx, now, 50)
 	if err != nil {
+		if isClosedStoreErr(err) {
+			return true
+		}
 		log.Printf("lite blast: list due campaigns failed: %v", err)
-		return
+		return false
 	}
 	for _, campaign := range due {
 		s.runBlastCampaign(ctx, campaign, now)
 	}
+	return false
 }
 
 func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.BlastCampaign, now time.Time) {
-	// Tenant expiry full stop: pause, never send, audited reason.
-	if err := checkTenantNotExpired(ctx, s.st, campaign.TenantID); err != nil {
-		var expErr *TenantExpiredError
-		if errors.As(err, &expErr) {
-			s.pauseBlastCampaignSystem(ctx, campaign, "tenant_expired", now)
-		} else {
-			log.Printf("lite blast: tenant expiry check for campaign %s failed: %v", campaign.ID, err)
-		}
-		return
-	}
 	_, plan, err := s.tenantPlan(ctx, campaign.TenantID)
 	if err != nil {
 		log.Printf("lite blast: plan lookup for campaign %s failed: %v", campaign.ID, err)
 		return
 	}
-	if !blastPlanEnabled(plan) {
-		s.pauseBlastCampaignSystem(ctx, campaign, "blast_not_enabled", now)
-		return
-	}
+	deviceCap, tenantCap, _ := blastEffectiveCaps(plan)
 
 	for skips := 0; ; skips++ {
-		recipient, err := s.st.ClaimNextBlastRecipient(ctx, campaign.TenantID, campaign.ID, now)
+		recipient, err := s.st.ClaimNextBlastRecipient(ctx, campaign.TenantID, campaign.ID, s.workerID, now)
 		if errors.Is(err, store.ErrNotFound) {
 			// Nothing pending: complete if nothing is in flight.
 			if _, err := s.st.CompleteBlastCampaignIfDone(ctx, campaign); err != nil {
@@ -105,102 +160,71 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			return
 		}
 
-		// Re-check opt-out / blocked immediately before sending: an
-		// opt-out recorded after creation must stop this send.
-		if optedOut, err := s.st.IsBlastOptedOut(ctx, campaign.TenantID, recipient.Phone); err != nil {
-			log.Printf("lite blast: opt-out check failed: %v", err)
-			_ = s.st.UnclaimBlastRecipient(ctx, campaign.TenantID, recipient.ID)
-			return
-		} else if optedOut {
-			s.skipBlastRecipient(ctx, campaign, recipient, "skipped_optout", "opted_out", now)
-			if skips >= blastMaxSkipsPerTick {
-				return
-			}
-			continue
-		}
-		if blocked, err := s.st.IsChatBlocked(ctx, campaign.TenantID,
-			campaign.ConnectionID, campaign.DeviceID, recipient.JID); err != nil {
-			log.Printf("lite blast: blocked check failed: %v", err)
-			_ = s.st.UnclaimBlastRecipient(ctx, campaign.TenantID, recipient.ID)
-			return
-		} else if blocked {
-			s.skipBlastRecipient(ctx, campaign, recipient, "skipped_blocked", "blocked", now)
-			if skips >= blastMaxSkipsPerTick {
-				return
-			}
-			continue
-		}
-
-		// Reserve the daily cap atomically (device + tenant, current
-		// plan caps). The attempt consumes the reservation even if
-		// the send then fails.
-		usageDate := s.blastUsageDate(ctx, campaign.TenantID, now)
-		reserved, err := s.st.ReserveBlastDailyCap(ctx, campaign.TenantID, campaign.DeviceID,
-			usageDate, plan.BlastDailyCapPerDevice, plan.BlastDailyCapTenant)
+		// THE atomic final decision. Everything that can stop this
+		// send is re-decided inside it, from current DB state,
+		// before any gateway call.
+		decision, err := s.st.DecideBlastSend(ctx, store.BlastSendDecisionParams{
+			Recipient:      recipient,
+			Now:            now,
+			Lease:          blastSendingLease,
+			UsageDate:      s.blastUsageDate(ctx, campaign.TenantID, now),
+			DeviceCap:      deviceCap,
+			TenantCap:      tenantCap,
+			HardDeviceCap:  BlastHardCapDeviceDaily,
+			HardTenantCap:  BlastHardCapTenantDaily,
+			NextPacingAt:   now.Add(time.Duration(campaign.IntervalSeconds+s.jitter()) * time.Second),
+			NextUsageDayAt: s.blastNextUsageDayStart(ctx, campaign.TenantID, now).Add(time.Duration(s.jitter()) * time.Second),
+			GateOpen:       BlastFeatureGateOpen(),
+		})
 		if err != nil {
-			log.Printf("lite blast: cap reservation failed: %v", err)
-			_ = s.st.UnclaimBlastRecipient(ctx, campaign.TenantID, recipient.ID)
+			log.Printf("lite blast: send decision for campaign %s failed: %v", campaign.ID, err)
+			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
 			return
 		}
-		if !reserved {
-			// Daily ceiling reached: recipient stays pending, the
-			// campaign waits for the next usage day. A manual
-			// pause/resume can re-arm it sooner if caps are raised.
-			_ = s.st.UnclaimBlastRecipient(ctx, campaign.TenantID, recipient.ID)
-			next := s.blastNextUsageDayStart(ctx, campaign.TenantID, now).
-				Add(time.Duration(s.jitter()) * time.Second)
-			if err := s.st.SetBlastCampaignNextSend(ctx, campaign.TenantID, campaign.ID, next); err != nil {
-				log.Printf("lite blast: defer campaign %s to next day failed: %v", campaign.ID, err)
+
+		switch decision.Outcome {
+		case "send":
+			s.sendBlastRecipient(ctx, campaign, recipient, decision.IdempotencyKey, now)
+			if _, err := s.st.CompleteBlastCampaignIfDone(ctx, campaign); err != nil {
+				log.Printf("lite blast: complete campaign %s failed: %v", campaign.ID, err)
 			}
-			_ = s.st.InsertBlastAudit(ctx, store.BlastAuditEntry{
-				TenantID: campaign.TenantID, Action: "campaign_daily_cap_reached",
-				CampaignID: campaign.ID, DeviceID: campaign.DeviceID, CreatedAt: now,
-				Detail: map[string]any{"usage_date": usageDate},
-			})
+			return
+		case "skipped_optout", "skipped_blocked":
+			// Skips do not consume pacing; keep claiming within
+			// the tick, bounded.
+			if skips >= blastMaxSkipsPerTick {
+				return
+			}
+			continue
+		case "paused_system":
+			log.Printf("lite blast: campaign %s paused (%s)", campaign.ID, decision.Reason)
+			return
+		default:
+			// cap_reached (deferred to next usage day),
+			// pacing_lost (another worker owns this interval),
+			// not_due, skipped_cancelled, unknown_outcome,
+			// fenced: disposition already applied atomically.
 			return
 		}
-
-		s.sendBlastRecipient(ctx, campaign, recipient, now)
-
-		// Pace: next attempt after interval + jitter, only while
-		// still running (a pause/cancel during the send wins).
-		next := now.Add(time.Duration(campaign.IntervalSeconds+s.jitter()) * time.Second)
-		if err := s.st.SetBlastCampaignNextSend(ctx, campaign.TenantID, campaign.ID, next); err != nil {
-			log.Printf("lite blast: pace campaign %s failed: %v", campaign.ID, err)
-		}
-		if _, err := s.st.CompleteBlastCampaignIfDone(ctx, campaign); err != nil {
-			log.Printf("lite blast: complete campaign %s failed: %v", campaign.ID, err)
-		}
-		return
 	}
 }
 
-func (s *BlastService) skipBlastRecipient(ctx context.Context, campaign *store.BlastCampaign,
-	recipient *store.BlastRecipient, status, reason string, now time.Time) {
-	audit := &store.BlastAuditEntry{
-		ActorUserID: 0, Action: "recipient_skipped", DeviceID: campaign.DeviceID,
-		CreatedAt: now,
-		Detail:    map[string]any{"phone": recipient.Phone, "reason": reason, "phase": "send"},
-	}
-	if err := s.st.FinishBlastRecipient(ctx, recipient, status, "", reason, now, audit); err != nil {
-		log.Printf("lite blast: skip recipient %s failed: %v", recipient.ID, err)
-	}
-}
-
-// sendBlastRecipient performs the single send attempt for a claimed
-// recipient through SendService.SendBlastText (no inbox policy, no
-// assignment, userID 0; may start a new chat — the plan/cap/
-// opt-in/opt-out/blocked gates above have all passed for this
-// recipient). Outcome mapping:
+// sendBlastRecipient performs the single gateway attempt for a
+// recipient whose atomic decision returned "send" (durable intent
+// + idempotency key already stamped). Outcome mapping:
 //   - sent: recipient sent + message_id.
-//   - outcome unknown: recipient failed with outcome_unknown and is
-//     NEVER resent (the message may already have gone out; the
-//     idempotency key is terminal 'unknown' in SendService too).
+//   - outcome unknown: recipient failed with outcome_unknown and
+//     is NEVER resent (durable send_outcome='unknown').
+//   - in progress: back to pending; the same key replays.
 //   - any other error: recipient failed + error. No automatic
-//     retry: the attempt already consumed the daily cap, and a
-//     blind retry loop is exactly what the caps exist to prevent.
+//     retry: the attempt already consumed the daily cap.
+//
+// Finish is fenced: if this worker's lease expired during a long
+// gateway call, Finish is refused and the recipient stays for
+// reclaim + idempotent replay — never a double send, never a
+// stale completion.
 func (s *BlastService) sendBlastRecipient(ctx context.Context, campaign *store.BlastCampaign,
-	recipient *store.BlastRecipient, now time.Time) {
+	recipient *store.BlastRecipient, idempotencyKey string, now time.Time) {
 	vars := map[string]string{}
 	if err := json.Unmarshal([]byte(recipient.VariablesJSON), &vars); err != nil {
 		vars = map[string]string{}
@@ -208,43 +232,27 @@ func (s *BlastService) sendBlastRecipient(ctx context.Context, campaign *store.B
 	message := renderBlastTemplate(campaign.Template, vars)
 	sendCtx := WithTenant(ctx, campaign.TenantID, false)
 	res, err := s.sender.SendBlastText(sendCtx, campaign.DeviceID, recipient.JID,
-		campaign.ConnectionID, message, "blast:"+recipient.ID)
+		campaign.ConnectionID, message, idempotencyKey)
+	finish := func(status, messageID, errText string) {
+		if ferr := s.st.FinishBlastRecipient(ctx, recipient, status, messageID, errText, s.now(), blastSendingLease, nil); ferr != nil {
+			if errors.Is(ferr, store.ErrBlastFenced) {
+				log.Printf("lite blast: finish recipient %s fenced (lease expired during send); reclaim will replay idempotently", recipient.ID)
+				return
+			}
+			log.Printf("lite blast: finish recipient %s as %s failed: %v", recipient.ID, status, ferr)
+		}
+	}
 	switch {
 	case err == nil && res.Status == "sent":
-		if ferr := s.st.FinishBlastRecipient(ctx, recipient, "sent", res.MessageID, "", now, nil); ferr != nil {
-			log.Printf("lite blast: finish recipient %s as sent failed: %v", recipient.ID, ferr)
-		}
+		finish("sent", res.MessageID, "")
 	case err == nil && res.Status == "unknown" || errors.Is(err, ErrSendOutcomeUnknown):
-		if ferr := s.st.FinishBlastRecipient(ctx, recipient, "failed", "",
-			"outcome_unknown: send outcome unconfirmed, not resent", now, nil); ferr != nil {
-			log.Printf("lite blast: finish recipient %s as unknown failed: %v", recipient.ID, ferr)
-		}
+		finish("failed", "", "outcome_unknown: send outcome unconfirmed, not resent")
 	case errors.Is(err, ErrSendInProgress):
-		// The original claim is still in flight (lease reclaim raced
-		// a live send): back to pending, the idempotency key keeps
-		// the eventual retry a replay. The cap reservation for this
-		// attempt is already consumed (documented, conservative).
-		_ = s.st.UnclaimBlastRecipient(ctx, campaign.TenantID, recipient.ID)
+		_ = s.st.UnclaimBlastRecipient(ctx, recipient)
 	default:
-		if ferr := s.st.FinishBlastRecipient(ctx, recipient, "failed", "", err.Error(), now, nil); ferr != nil {
-			log.Printf("lite blast: finish recipient %s as failed failed: %v", recipient.ID, ferr)
-		}
+		finish("failed", "", err.Error())
 	}
-}
-
-// pauseBlastCampaignSystem pauses a running campaign for a system
-// reason (tenant expired / plan disabled) with an audit row.
-func (s *BlastService) pauseBlastCampaignSystem(ctx context.Context, campaign *store.BlastCampaign, reason string, now time.Time) {
-	moved, err := s.st.TransitionBlastCampaign(ctx, campaign.TenantID, campaign.ID,
-		[]string{"running"}, "paused", nil, false,
-		store.BlastAuditEntry{ActorUserID: 0, Action: "campaign_paused",
-			DeviceID: campaign.DeviceID, CreatedAt: now,
-			Detail: map[string]any{"reason": reason}})
-	if err != nil {
-		log.Printf("lite blast: system-pause campaign %s failed: %v", campaign.ID, err)
-	} else if moved {
-		log.Printf("lite blast: campaign %s paused (%s)", campaign.ID, reason)
-	}
+	_ = now
 }
 
 // Blast returns the SendService's BlastService, constructing it

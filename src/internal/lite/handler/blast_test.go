@@ -56,20 +56,53 @@ func TestBlastHTTPFlow(t *testing.T) {
 	status, body, _ := doReq(t, app, "GET", "/api/blast/status", nil, agentToken)
 	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
 
-	// Status: closed by default.
+	// Status: feature gate LOCKED by default (separate activation
+	// lock, not merely default-off) + exact public contract names.
 	status, body, _ = doReq(t, app, "GET", "/api/blast/status", nil, tokenA)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	results, _ := body["results"].(map[string]any)
 	require.Equal(t, false, results["enabled"])
+	require.Equal(t, true, results["gate_locked"])
 	require.Equal(t, float64(30), results["min_interval_seconds"])
 	require.Equal(t, float64(3600), results["max_interval_seconds"])
+	caps, _ := results["caps"].(map[string]any)
+	require.Contains(t, caps, "daily_per_device")
+	require.Contains(t, caps, "daily_tenant")
+	require.Contains(t, caps, "max_recipients_per_campaign")
+	require.NotContains(t, caps, "daily_cap_per_device")
+	require.NotContains(t, caps, "daily_cap_tenant")
+	usage, _ := results["usage_today"].(map[string]any)
+	require.Contains(t, usage, "tenant")
+	require.Contains(t, usage, "per_device")
 
-	// Create while closed: 403 BLAST_NOT_ENABLED.
+	// Create while gate locked: 403 BLAST_GATE_LOCKED. Enabling a
+	// plan while locked is refused too.
 	status, body, _ = doReq(t, app, "POST", "/api/blast/campaigns", blastCampaignBody("hk1"), tokenA)
 	require.Equal(t, http.StatusForbidden, status, "body: %v", body)
-	require.Equal(t, "BLAST_NOT_ENABLED", body["code"])
+	require.Equal(t, "BLAST_GATE_LOCKED", body["code"])
+	plans := service.NewPlanService(st)
+	tenantRow, err := st.GetTenant(context.Background(), tenantA)
+	require.NoError(t, err)
+	planRow, err := plans.GetPlan(context.Background(), tenantRow.PlanID)
+	require.NoError(t, err)
+	planRow.BlastEnabled = true
+	planRow.BlastDailyCapPerDevice, planRow.BlastDailyCapTenant, planRow.BlastMaxRecipientsPerCampaign = 10, 20, 5
+	_, err = plans.UpdatePlan(context.Background(), planRow.ID, planRow)
+	require.ErrorIs(t, err, service.ErrBlastGateLocked)
 
+	// Open the gate (operations decision, test-only here), then the
+	// normal plan-enable path works.
+	t.Setenv(service.BlastFeatureGateEnv, "open")
 	enableBlastForTenant(t, st, tenantA)
+	status, body, _ = doReq(t, app, "GET", "/api/blast/status", nil, tokenA)
+	require.Equal(t, http.StatusOK, status, "body: %v", body)
+	results, _ = body["results"].(map[string]any)
+	require.Equal(t, true, results["enabled"])
+	require.Equal(t, false, results["gate_locked"])
+	caps, _ = results["caps"].(map[string]any)
+	require.Equal(t, float64(100), caps["daily_per_device"])
+	require.Equal(t, float64(300), caps["daily_tenant"])
+	require.Equal(t, float64(200), caps["max_recipients_per_campaign"])
 
 	// Preview: both rows valid, sample rendered, nothing written.
 	status, body, _ = doReq(t, app, "POST", "/api/blast/preview", map[string]any{
@@ -90,6 +123,12 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, "running", results["status"])
 	counts, _ := results["counts"].(map[string]any)
 	require.Equal(t, float64(2), counts["pending"])
+	require.Equal(t, float64(2), counts["total"])
+	require.Equal(t, float64(0), counts["sent"])
+	require.Equal(t, float64(0), counts["failed"])
+	require.Equal(t, float64(0), counts["skipped"])
+	require.NotContains(t, results, "total_count")
+	require.NotContains(t, results, "excluded_count")
 
 	// Replay needs the identical body (same scheduled_at second is
 	// not guaranteed), so replay with a fresh key-body pair instead:
@@ -134,9 +173,14 @@ func TestBlastHTTPFlow(t *testing.T) {
 	require.Equal(t, "cancelled", body["results"].(map[string]any)["status"])
 
 	// List + detail with recipients.
-	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns", nil, tokenA)
+	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns?limit=1&offset=0", nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
-	require.Len(t, body["results"].([]any), 2)
+	require.Len(t, body["results"].([]any), 1)
+	require.Equal(t, float64(2), body["total"], "explicit pagination total, no silent cap")
+	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns?limit=1&offset=1", nil, tokenA)
+	require.Equal(t, http.StatusOK, status)
+	require.Len(t, body["results"].([]any), 1)
+	require.Equal(t, float64(2), body["total"])
 	status, body, _ = doReq(t, app, "GET", "/api/blast/campaigns/"+campaignID, nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, float64(2), body["results"].(map[string]any)["recipients_total"])
@@ -150,10 +194,11 @@ func TestBlastHTTPFlow(t *testing.T) {
 	status, body, _ = doReq(t, app, "GET", "/api/blast/opt-outs", nil, tokenA)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, float64(1), body["total"])
-	status, _, _ = doReq(t, app, "DELETE", "/api/blast/opt-outs/966500000099", nil, tokenA)
-	require.Equal(t, http.StatusNoContent, status)
-	status, _, _ = doReq(t, app, "DELETE", "/api/blast/opt-outs/966500000099", nil, tokenA)
-	require.Equal(t, http.StatusNotFound, status)
+	// Removal without a NEWER opt-in attestation is refused (409):
+	// an opt-out cannot be silently lifted.
+	status, body, _ = doReq(t, app, "DELETE", "/api/blast/opt-outs/966500000099", nil, tokenA)
+	require.Equal(t, http.StatusConflict, status, "body: %v", body)
+	require.Equal(t, "BLAST_OPT_OUT_REMOVAL_REFUSED", body["code"])
 
 	// Opt-ins audit list carries the CSV evidence.
 	status, body, _ = doReq(t, app, "GET", "/api/blast/opt-ins", nil, tokenA)
@@ -162,6 +207,7 @@ func TestBlastHTTPFlow(t *testing.T) {
 }
 
 func TestBlastAdminPlanFields(t *testing.T) {
+	t.Setenv(service.BlastFeatureGateEnv, "open")
 	st := openTestStore(t)
 	app := testApp(st)
 	token := setupSuperAdmin(t, app, "passcode123")

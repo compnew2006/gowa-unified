@@ -52,6 +52,11 @@ type IngestEvent struct {
 	DeviceID     string
 	Code         string
 	ChatJID      string
+	// SenderAltJID is the alternative addressing of the sender
+	// (whatsmeow MessageInfo.SenderAlt): when ChatJID is a @lid,
+	// this usually carries the phone JID (and vice versa). Used
+	// only to resolve Blast STOP identity; never stored as-is.
+	SenderAltJID string
 	Message      *store.CachedMessage
 	Reaction     *ReactionChange
 	Revoke       *RevokeChange
@@ -693,6 +698,21 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 				msg.EditedAt = time.Now().UTC().Format(time.RFC3339)
 			}
 		}
+		// Restricted Blast STOP: record the opt-out intent in the
+		// outbox BEFORE the dedup claim/persist. A failure here
+		// fails ingestion (503/redelivery) while nothing is stored
+		// or deduplicated yet, so the retry can succeed; the
+		// pending row alone already blocks Blast sends, and
+		// finalization is retried by redelivery + the engine tick.
+		var stopIntent *blastStopIntent
+		if evt.Code == "MESSAGE_RECEIVED" {
+			fingerprint := evt.ConnectionID + "::" + evt.DeviceID + "::" + evt.ChatJID + "::" + msg.ID
+			intent, err := recordBlastStopPending(ctx, e.st, tenantID, fingerprint, &msg, evt.SenderAltJID)
+			if err != nil {
+				return fmt.Errorf("lite events: record blast stop pending: %w", err)
+			}
+			stopIntent = intent
+		}
 		var stored store.CachedMessage
 		if evt.Code == "MESSAGE_RECEIVED" && msg.ID != "" {
 			// L-03: claim + tombstone guard + upsert in one
@@ -712,6 +732,11 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 				return err
 			}
 			if outcome != store.GatewayMessagePersisted {
+				// Duplicate/tombstone redelivery: still finalize a
+				// STOP recorded above (idempotent) — a first
+				// finalize failure is healed by redelivery even
+				// though the message itself is deduplicated.
+				finalizeBlastStop(ctx, e.st, tenantID, stopIntent)
 				return nil
 			}
 			stored = *row
@@ -733,18 +758,17 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			stored = rows[0]
 		}
 		e.broadcast(tenantID, evt, messageResult(stored))
-		// Restricted Blast: an inbound 1:1 stop keyword records an
-		// opt-out for the sender (no automatic reply). Only a
-		// freshly persisted MESSAGE_RECEIVED reaches here, so a
-		// redelivery cannot double-record.
+		// Restricted Blast: finalize the STOP opt-out recorded
+		// before persist (no automatic reply, ever).
 		if evt.Code == "MESSAGE_RECEIVED" {
-			recordInboundBlastOptOut(ctx, e.st, tenantID, &stored)
+			finalizeBlastStop(ctx, e.st, tenantID, stopIntent)
 		}
 		// PR13: the business-hours away-reply hook runs after the
 		// message was persisted (Lite upstream-relay.ts:591 — WS and
 		// webhook alike flow through Ingest). The hook itself only
 		// acts on MESSAGE_RECEIVED, and is fail-silent by contract.
-		if e.BusinessHoursHook != nil {
+		// A Blast STOP never receives an away reply.
+		if e.BusinessHoursHook != nil && !isBlastStopMessage(&msg) {
 			e.BusinessHoursHook(ctx, tenantID, evt)
 		}
 		// PR15: the close-rating capture hook runs after the message
@@ -1137,7 +1161,8 @@ func (e *EventIngest) normalizeWhatsmeowMessage(deviceID string, evt *events.Mes
 	if msg == nil {
 		return IngestEvent{}, false
 	}
-	base := IngestEvent{DeviceID: deviceID, ChatJID: chatJID}
+	base := IngestEvent{DeviceID: deviceID, ChatJID: chatJID,
+		SenderAltJID: evt.Info.SenderAlt.ToNonAD().String()}
 
 	// Poll vote (upstream v10.5): encrypted update; names resolve
 	// in the worker via the device client (see
@@ -1313,6 +1338,7 @@ func (e *EventIngest) IngestWebhook(ctx context.Context, connectionID string, en
 		return e.Ingest(ctx, IngestEvent{
 			ConnectionID: connectionID, DeviceID: deviceID,
 			Code: "MESSAGE_RECEIVED", ChatJID: chatJID, Message: msg,
+			SenderAltJID: webhookString(payload, "sender_alt_jid", "sender_alt", "from_alt"),
 		})
 	case "message.edited":
 		msg := webhookCachedMessage(deviceID, chatJID, payload)
