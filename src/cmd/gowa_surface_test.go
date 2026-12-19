@@ -41,7 +41,7 @@ func TestGowaSurfaceDisabledByDefaultWithLite(t *testing.T) {
 	for _, path := range []string{
 		"/devices", "/devices/dev-1/status", "/app/info", "/mcp",
 		"/gowa", "/statics/media/x.jpg", "/ws",
-		"/send/message", "/chat/dev-1", "/user/info",
+		"/send/message", "/chat/dev-1", "/user/info", "/labels",
 	} {
 		require.Equal(t, fiber.StatusNotFound, surfaceStatus(t, app, path, false), path)
 		require.Equal(t, fiber.StatusNotFound, surfaceStatus(t, app, path, true), path+" with shared credential")
@@ -55,6 +55,7 @@ func TestGowaSurfaceOperatorOptIn(t *testing.T) {
 
 	// Surface routes exist again and demand the shared credential.
 	require.Equal(t, fiber.StatusUnauthorized, surfaceStatus(t, app, "/devices", false))
+	require.Equal(t, fiber.StatusUnauthorized, surfaceStatus(t, app, "/labels", false))
 	require.Equal(t, fiber.StatusUnauthorized, surfaceStatus(t, app, "/gowa", false))
 	require.Equal(t, fiber.StatusOK, surfaceStatus(t, app, "/gowa", true))
 
