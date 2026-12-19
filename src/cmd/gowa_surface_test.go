@@ -63,6 +63,35 @@ func TestGowaSurfaceOperatorOptIn(t *testing.T) {
 	require.Equal(t, fiber.StatusOK, surfaceStatus(t, app, "/api/auth/status", true))
 }
 
+// TestLabelsNotSwallowedBySPA pins the upstream v10.6 labels route
+// against the Lite SPA fallback for both GET and HEAD, by status
+// AND response type (Instinct 71588): /labels must never answer
+// 200 text/html index.html — 404 with the GOWA surface off, 401
+// behind Basic Auth with the operator opt-in.
+func TestLabelsNotSwallowedBySPA(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		surfaceEnv string
+		wantStatus int
+	}{
+		{"surface off", "", fiber.StatusNotFound},
+		{"operator opt-in", litesurface.OperatorValue, fiber.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := buildLiteAppForSurfaceTest(t, tc.surfaceEnv)
+			for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+				req := httptest.NewRequest(method, "/labels", nil)
+				req.Header.Set(fiber.HeaderAccept, "application/json")
+				resp, err := app.Test(req)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantStatus, resp.StatusCode, method)
+				require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "text/html", method)
+				require.NoError(t, resp.Body.Close())
+			}
+		})
+	}
+}
+
 func buildLiteAppForSurfaceTest(t *testing.T, surfaceEnv string) *fiber.App {
 	t.Helper()
 	t.Setenv(litesurface.EnvVar, surfaceEnv)
