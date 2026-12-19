@@ -36,11 +36,16 @@ const (
 	bodyLimitWebhook = 4 << 20
 	bodyLimitImage   = 8 << 20
 	bodyLimitMedia   = 22 << 20
+	// Blast preview/campaign bodies carry csv_text (capped at
+	// 1 MiB in the service) plus JSON overhead.
+	bodyLimitBlast = 2 << 20
 )
 
 func bodyLimitFor(pattern string) fiber.Handler {
 	limit := bodyLimitDefault
 	switch {
+	case strings.HasPrefix(pattern, "/api/blast/"):
+		limit = bodyLimitBlast
 	case strings.HasPrefix(pattern, "/api/webhooks/"):
 		limit = bodyLimitWebhook
 	case strings.HasSuffix(pattern, "/groups/photo"),

@@ -124,7 +124,7 @@ func TestSuperAdminSweepDeniedOnTenantSurfaces(t *testing.T) {
 	paramValue := map[string]string{
 		":deviceId": "dev-x", ":jid": "123456789@s.whatsapp.net",
 		":id": "1", ":noteId": "1", ":messageId": "msg-1",
-		":action": "pause", ":decision": "approve",
+		":action": "pause", ":decision": "approve", ":phone": "966500000001",
 	}
 	swept := 0
 	for _, gate := range service.RouteGateTable() {

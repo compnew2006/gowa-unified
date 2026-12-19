@@ -72,7 +72,8 @@ type SessionUser struct {
 	AllowedDevicePairs []string
 }
 
-// AllPermissionKeys is Lite's ALL_PERMISSION_KEYS (server/rbac.ts): the
+// AllPermissionKeys is Lite's ALL_PERMISSION_KEYS (server/rbac.ts)
+// plus the restricted-Blast keys (migration 021): the
 // full key set the admin system role — and the platform super-admin —
 // hold. Kept as a literal so the seed in migration 002 and this list
 // cannot drift silently; a test asserts the seeded admin role holds
@@ -89,6 +90,9 @@ var AllPermissionKeys = []string{
 	"roles:read", "roles:write", "roles:delete",
 	"settings:read", "settings:write",
 	"analytics:read",
+	// Restricted Blast (migration 021): appended after Lite's 31
+	// keys; seeded to the system admin role only.
+	"blast:read", "blast:write", "blast:manage",
 }
 
 // HashSessionToken hashes a raw session token the way Lite does

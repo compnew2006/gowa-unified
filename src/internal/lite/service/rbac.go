@@ -173,7 +173,9 @@ type PermissionGroup struct {
 	Permissions []PermissionDefinition `json:"permissions"`
 }
 
-// permissionGroups is Lite's PERMISSION_GROUPS (server/rbac.ts).
+// permissionGroups is Lite's PERMISSION_GROUPS (server/rbac.ts)
+// plus the restricted-Blast group (migration 021) appended last, so
+// the flat key order stays AllPermissionKeys order.
 var permissionGroups = []PermissionGroup{
 	{Resource: "chats", Permissions: []PermissionDefinition{
 		{Key: "chats:read", Resource: "chats", Action: "read"},
@@ -225,6 +227,13 @@ var permissionGroups = []PermissionGroup{
 	}},
 	{Resource: "analytics", Permissions: []PermissionDefinition{
 		{Key: "analytics:read", Resource: "analytics", Action: "read"},
+	}},
+	// Restricted Blast (migration 021): not a Lite resource — bulk
+	// sending is admin-grade, seeded to the system admin role only.
+	{Resource: "blast", Permissions: []PermissionDefinition{
+		{Key: "blast:read", Resource: "blast", Action: "read"},
+		{Key: "blast:write", Resource: "blast", Action: "write"},
+		{Key: "blast:manage", Resource: "blast", Action: "manage"},
 	}},
 }
 

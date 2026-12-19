@@ -1257,6 +1257,141 @@ ALTER TABLE tenant_devices ADD COLUMN expiry_disconnected INTEGER NOT NULL DEFAU
 ALTER TABLE sent_message_idempotency ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 21,
+		name:    "021_blast_restricted",
+		sql: `
+-- Restricted Blast (owner decision 2026-12-19): a Lite-owned bulk
+-- send engine, gated per plan with hard daily caps and recorded
+-- opt-in/opt-out. It deliberately does NOT expose the upstream
+-- /send/blasts surface (F-1); sends go through SendService's system
+-- path with a per-recipient idempotency key.
+--
+-- Plan knobs default OFF/0 for every existing and trial plan.
+-- WARNING, opposite convention: a blast cap of 0 means FORBIDDEN
+-- (no sends at all), never unlimited — unlike the quota columns
+-- above where 0 = unlimited. Blast is opt-in per plan, so the safe
+-- default must be closed.
+ALTER TABLE plans ADD COLUMN blast_enabled INTEGER NOT NULL DEFAULT 0
+  CHECK(blast_enabled IN (0, 1));
+ALTER TABLE plans ADD COLUMN blast_daily_cap_per_device INTEGER NOT NULL DEFAULT 0
+  CHECK(blast_daily_cap_per_device >= 0);
+ALTER TABLE plans ADD COLUMN blast_daily_cap_tenant INTEGER NOT NULL DEFAULT 0
+  CHECK(blast_daily_cap_tenant >= 0);
+ALTER TABLE plans ADD COLUMN blast_max_recipients_per_campaign INTEGER NOT NULL DEFAULT 0
+  CHECK(blast_max_recipients_per_campaign >= 0);
+
+CREATE TABLE IF NOT EXISTS blast_campaigns (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  -- Device storage id + connection id ('' = embedded), the same
+  -- scoped-device identity the rest of Lite keys on.
+  device_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  template TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft'
+    CHECK(status IN ('draft','running','paused','cancelled','completed','failed')),
+  interval_seconds INTEGER NOT NULL DEFAULT 60 CHECK(interval_seconds >= 30),
+  scheduled_at INTEGER,
+  next_send_at INTEGER,
+  created_by INTEGER NOT NULL DEFAULT 0,
+  idempotency_key TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  total_count INTEGER NOT NULL DEFAULT 0,
+  excluded_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(tenant_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_blast_campaigns_tenant
+  ON blast_campaigns(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_blast_campaigns_due
+  ON blast_campaigns(status, next_send_at);
+
+CREATE TABLE IF NOT EXISTS blast_recipients (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES blast_campaigns(id) ON DELETE CASCADE,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  phone TEXT NOT NULL,
+  jid TEXT NOT NULL,
+  variables_json TEXT NOT NULL DEFAULT '{}',
+  opt_in_source TEXT NOT NULL DEFAULT '',
+  opt_in_at INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN ('pending','sending','sent','failed',
+      'skipped_optout','skipped_blocked','skipped_cap','skipped_cancelled')),
+  message_id TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  claimed_at INTEGER,
+  sent_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(campaign_id, phone)
+);
+CREATE INDEX IF NOT EXISTS idx_blast_recipients_campaign
+  ON blast_recipients(campaign_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_blast_recipients_tenant
+  ON blast_recipients(tenant_id, campaign_id);
+
+CREATE TABLE IF NOT EXISTS blast_opt_ins (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  phone TEXT NOT NULL,
+  source TEXT NOT NULL,
+  opted_in_at INTEGER NOT NULL,
+  recorded_by INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, phone)
+);
+
+CREATE TABLE IF NOT EXISTS blast_opt_outs (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  phone TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('manual','inbound_keyword')),
+  keyword TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, phone)
+);
+
+-- One row per (tenant, device, usage date). reserved_count is
+-- incremented atomically BEFORE each send attempt and is never
+-- refunded: an attempt consumes the cap even when it fails, so a
+-- failing device cannot be retried past the daily ceiling.
+CREATE TABLE IF NOT EXISTS blast_daily_usage (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  usage_date TEXT NOT NULL,
+  reserved_count INTEGER NOT NULL DEFAULT 0 CHECK(reserved_count >= 0),
+  PRIMARY KEY (tenant_id, device_id, usage_date)
+);
+
+CREATE TABLE IF NOT EXISTS blast_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  actor_user_id INTEGER NOT NULL DEFAULT 0,
+  action TEXT NOT NULL,
+  campaign_id TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blast_audit_tenant
+  ON blast_audit(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_blast_audit_campaign
+  ON blast_audit(campaign_id, created_at);
+
+-- Blast permissions go to the system admin role ONLY (not manager,
+-- not agent): bulk sending is an admin-grade capability. A tenant
+-- admin may delegate them to a custom role explicitly.
+INSERT OR IGNORE INTO role_permissions (role_id, permission_key)
+SELECT r.id, p.column1 FROM roles r, (VALUES
+('blast:read'), ('blast:write'), ('blast:manage')) AS p
+WHERE r.slug = 'admin';
+`,
+	},
 }
 
 // MigrationBackupHook, when set, runs once before the first pending

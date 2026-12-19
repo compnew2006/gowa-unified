@@ -73,6 +73,8 @@ var tenantScopeAllowlist = map[string]string{
 	"GetDeviceTenant":               "background", // resolves tenant FROM the row
 	"UnmapDevice":                   "background", // device id is globally unique
 	"ListExpiryDisconnectedDevices": "background", // renewal sweep, rows carry tenant_id
+	"ListDueBlastCampaigns":         "background", // blast engine sweep, rows carry tenant_id
+	"ReclaimStaleBlastSending":      "background", // blast lease reclaim across tenants
 
 	// Struct scope: the tenant travels inside the parameter struct
 	// (GatewayConnection.TenantID, User.TenantID, ConnectionDevice.TenantID,
@@ -80,6 +82,11 @@ var tenantScopeAllowlist = map[string]string{
 	"CreateGatewayConnection": "struct", "UpdateGatewayConnection": "struct",
 	"UpsertConnectionDevice": "struct", "RecordIngestDrops": "struct",
 	"CreateUser": "struct", "CreateUserWithDeviceAccess": "struct",
+	// Blast: BlastCampaign/BlastRecipient/BlastOptOut/BlastAuditEntry
+	// all carry TenantID inside the parameter struct.
+	"CreateBlastCampaign": "struct", "CompleteBlastCampaignIfDone": "struct",
+	"FinishBlastRecipient": "struct", "AddBlastOptOut": "struct",
+	"InsertBlastAudit": "struct",
 }
 
 // tenantGuardViolations reports every breach of the guard for a set

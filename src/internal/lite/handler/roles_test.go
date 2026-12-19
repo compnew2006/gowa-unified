@@ -20,13 +20,13 @@ func TestRoleRoutesCRUD(t *testing.T) {
 
 	// GET /api/permissions: agent → 403 (none of roles:read /
 	// users:read / users:write); manager → 200 (roles:read) with the
-	// 10-group catalog.
+	// 11-group catalog (Lite's 10 + Blast).
 	status, _, _ := doReq(t, app, "GET", "/api/permissions", nil, agentToken)
 	require.Equal(t, http.StatusForbidden, status)
 	status, body, _ := doReq(t, app, "GET", "/api/permissions", nil, managerToken)
 	require.Equal(t, http.StatusOK, status, "body: %v", body)
 	groups, _ := body["results"].([]any)
-	require.Len(t, groups, 10)
+	require.Len(t, groups, 11)
 	first, _ := groups[0].(map[string]any)
 	require.Equal(t, "chats", first["resource"])
 
@@ -39,7 +39,7 @@ func TestRoleRoutesCRUD(t *testing.T) {
 	require.Equal(t, "admin", adminRow["slug"])
 	require.True(t, adminRow["is_system"].(bool))
 	perms, _ := adminRow["permissions"].([]any)
-	require.Len(t, perms, 31)
+	require.Len(t, perms, 34)
 
 	// POST /api/roles: manager → 403 (no roles:write); admin → 201.
 	status, body, _ = doReq(t, app, "POST", "/api/roles",
