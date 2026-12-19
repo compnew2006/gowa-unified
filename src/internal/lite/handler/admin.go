@@ -45,6 +45,15 @@ type planRequest struct {
 	VisibleOnLanding *bool   `json:"visible_on_landing"`
 	SortOrder        *int    `json:"sort_order"`
 	IsTrial          *bool   `json:"is_trial"`
+	// Restricted-Blast knobs (migration 021) are OPTIONAL pointers:
+	// absent means closed (create) / preserved (PUT), so older admin
+	// clients cannot silently open or close Blast. Explicit invalid
+	// values are rejected by plan validation. A blast cap of 0 means
+	// FORBIDDEN, never unlimited (opposite of the quota fields).
+	BlastEnabled                  *bool `json:"blast_enabled"`
+	BlastDailyCapPerDevice        *int  `json:"blast_daily_cap_per_device"`
+	BlastDailyCapTenant           *int  `json:"blast_daily_cap_tenant"`
+	BlastMaxRecipientsPerCampaign *int  `json:"blast_max_recipients_per_campaign"`
 }
 
 // toPlan builds the plan to store. existing (PUT only, nil on
@@ -84,6 +93,10 @@ func (req *planRequest) toPlan(existing *store.Plan) *store.Plan {
 		p.FeaturesAR, p.FeaturesEN = existing.FeaturesAR, existing.FeaturesEN
 		p.PriceAmount, p.PriceCurrency, p.PricePeriod = existing.PriceAmount, existing.PriceCurrency, existing.PricePeriod
 		p.VisibleOnLanding, p.SortOrder, p.IsTrial = existing.VisibleOnLanding, existing.SortOrder, existing.IsTrial
+		p.BlastEnabled = existing.BlastEnabled
+		p.BlastDailyCapPerDevice = existing.BlastDailyCapPerDevice
+		p.BlastDailyCapTenant = existing.BlastDailyCapTenant
+		p.BlastMaxRecipientsPerCampaign = existing.BlastMaxRecipientsPerCampaign
 	}
 	if req.NameAR != nil {
 		p.NameAR = *req.NameAR
@@ -114,6 +127,18 @@ func (req *planRequest) toPlan(existing *store.Plan) *store.Plan {
 	}
 	if req.IsTrial != nil {
 		p.IsTrial = *req.IsTrial
+	}
+	if req.BlastEnabled != nil {
+		p.BlastEnabled = *req.BlastEnabled
+	}
+	if req.BlastDailyCapPerDevice != nil {
+		p.BlastDailyCapPerDevice = *req.BlastDailyCapPerDevice
+	}
+	if req.BlastDailyCapTenant != nil {
+		p.BlastDailyCapTenant = *req.BlastDailyCapTenant
+	}
+	if req.BlastMaxRecipientsPerCampaign != nil {
+		p.BlastMaxRecipientsPerCampaign = *req.BlastMaxRecipientsPerCampaign
 	}
 	return p
 }

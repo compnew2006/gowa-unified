@@ -19,6 +19,10 @@ import (
 // service still applies to revoke_own callers — C2), history is
 // any-permission chats:read | groups:read.
 func RegisterSendRoutes(r fiber.Router, svc *service.SendService) {
+	// Restricted Blast (migration 021) mounts here — the Lite
+	// wiring seam — so cmd/rest.go (GOWA-owned, D30) is untouched.
+	// svc.Blast() also starts the engine worker exactly once.
+	RegisterBlastRoutes(r, svc.Blast())
 	r = gated(r) // F-14: every route must declare its gate
 	r.Post("/unified/chats/:deviceId/:jid/send", service.RequirePermission("chats", "write"), func(c fiber.Ctx) error {
 		userID := service.SessionUserFromLocals(c).User.ID

@@ -55,6 +55,16 @@ type Plan struct {
 	// outbound-sent-media meaning — the two are never merged.
 	DiskQuotaBytes int64
 	DurationDays   int
+	// Blast knobs (migration 021, restricted Blast): bulk sending is
+	// OFF unless BlastEnabled is set AND every cap is positive.
+	// WARNING, opposite convention: a blast cap of 0 means FORBIDDEN
+	// (no sends), never unlimited — unlike MaxDevices/quotas above
+	// where 0 = unlimited. Defaults keep every existing/trial plan
+	// closed.
+	BlastEnabled                  bool
+	BlastDailyCapPerDevice        int
+	BlastDailyCapTenant           int
+	BlastMaxRecipientsPerCampaign int
 	// Landing display fields (migration 016, spec D-L3). Name above
 	// stays the internal/admin name; the landing page shows NameAR or
 	// NameEN (whichever is filled) + FeaturesAR/FeaturesEN.
@@ -165,17 +175,20 @@ type rowScanner interface {
 const planColumns = `id, name, max_devices, max_users, storage_quota_bytes,
   disk_quota_bytes, duration_days, name_ar, name_en, features_ar, features_en,
   price_amount, price_currency, price_period, visible_on_landing, sort_order,
-  is_trial, created_at, updated_at`
+  is_trial, blast_enabled, blast_daily_cap_per_device, blast_daily_cap_tenant,
+  blast_max_recipients_per_campaign, created_at, updated_at`
 
 func scanPlan(row rowScanner) (*Plan, error) {
 	var p Plan
-	var visible, isTrial int
+	var visible, isTrial, blastEnabled int
 	var created, updated int64
 	if err := row.Scan(&p.ID, &p.Name, &p.MaxDevices, &p.MaxUsers,
 		&p.StorageQuotaBytes, &p.DiskQuotaBytes, &p.DurationDays,
 		&p.NameAR, &p.NameEN, &p.FeaturesAR, &p.FeaturesEN,
 		&p.PriceAmount, &p.PriceCurrency, &p.PricePeriod,
-		&visible, &p.SortOrder, &isTrial, &created, &updated); err != nil {
+		&visible, &p.SortOrder, &isTrial, &blastEnabled,
+		&p.BlastDailyCapPerDevice, &p.BlastDailyCapTenant,
+		&p.BlastMaxRecipientsPerCampaign, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -183,6 +196,7 @@ func scanPlan(row rowScanner) (*Plan, error) {
 	}
 	p.VisibleOnLanding = visible != 0
 	p.IsTrial = isTrial != 0
+	p.BlastEnabled = blastEnabled != 0
 	p.CreatedAt = fromUnix(created)
 	p.UpdatedAt = fromUnix(updated)
 	return &p, nil
@@ -261,11 +275,13 @@ func insertPlan(ctx context.Context, ex execer, p *Plan) error {
 	_, err := ex.ExecContext(ctx, `
 INSERT INTO plans (id, name, max_devices, max_users, storage_quota_bytes, disk_quota_bytes, duration_days,
   name_ar, name_en, features_ar, features_en, price_amount, price_currency, price_period,
-  visible_on_landing, sort_order, is_trial, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  visible_on_landing, sort_order, is_trial, blast_enabled, blast_daily_cap_per_device,
+  blast_daily_cap_tenant, blast_max_recipients_per_campaign, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
 		p.NameAR, p.NameEN, p.FeaturesAR, p.FeaturesEN, p.PriceAmount, p.PriceCurrency, p.PricePeriod,
-		boolInt(p.VisibleOnLanding), p.SortOrder, boolInt(p.IsTrial),
+		boolInt(p.VisibleOnLanding), p.SortOrder, boolInt(p.IsTrial), boolInt(p.BlastEnabled),
+		p.BlastDailyCapPerDevice, p.BlastDailyCapTenant, p.BlastMaxRecipientsPerCampaign,
 		unix(p.CreatedAt), unix(p.UpdatedAt))
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -336,10 +352,12 @@ UPDATE plans SET name = ?, max_devices = ?, max_users = ?, storage_quota_bytes =
   disk_quota_bytes = ?, duration_days = ?, name_ar = ?, name_en = ?,
   features_ar = ?, features_en = ?, price_amount = ?, price_currency = ?,
   price_period = ?, visible_on_landing = ?, sort_order = ?, is_trial = ?,
-  updated_at = ? WHERE id = ?`,
+  blast_enabled = ?, blast_daily_cap_per_device = ?, blast_daily_cap_tenant = ?,
+  blast_max_recipients_per_campaign = ?, updated_at = ? WHERE id = ?`,
 		p.Name, p.MaxDevices, p.MaxUsers, p.StorageQuotaBytes, p.DiskQuotaBytes, p.DurationDays,
 		p.NameAR, p.NameEN, p.FeaturesAR, p.FeaturesEN, p.PriceAmount, p.PriceCurrency, p.PricePeriod,
-		boolInt(p.VisibleOnLanding), p.SortOrder, boolInt(p.IsTrial),
+		boolInt(p.VisibleOnLanding), p.SortOrder, boolInt(p.IsTrial), boolInt(p.BlastEnabled),
+		p.BlastDailyCapPerDevice, p.BlastDailyCapTenant, p.BlastMaxRecipientsPerCampaign,
 		unix(p.UpdatedAt), p.ID)
 	if err != nil {
 		if isUniqueViolation(err) {

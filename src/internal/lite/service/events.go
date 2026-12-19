@@ -733,6 +733,13 @@ func (e *EventIngest) Ingest(ctx context.Context, evt IngestEvent) error {
 			stored = rows[0]
 		}
 		e.broadcast(tenantID, evt, messageResult(stored))
+		// Restricted Blast: an inbound 1:1 stop keyword records an
+		// opt-out for the sender (no automatic reply). Only a
+		// freshly persisted MESSAGE_RECEIVED reaches here, so a
+		// redelivery cannot double-record.
+		if evt.Code == "MESSAGE_RECEIVED" {
+			recordInboundBlastOptOut(ctx, e.st, tenantID, &stored)
+		}
 		// PR13: the business-hours away-reply hook runs after the
 		// message was persisted (Lite upstream-relay.ts:591 — WS and
 		// webhook alike flow through Ingest). The hook itself only

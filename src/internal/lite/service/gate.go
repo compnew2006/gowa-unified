@@ -95,6 +95,20 @@ var routeGateTable = []RouteGate{
 	{Method: "POST", Pattern: "/api/auth/change-password", Kind: GateSelf},
 	{Method: "PUT", Pattern: "/api/me/preferences", Kind: GateSelf},
 
+	// blast.go (restricted Blast, migration 021)
+	{Method: "GET", Pattern: "/api/blast/status", Kind: GatePermission, Keys: []string{"blast:read"}},
+	{Method: "POST", Pattern: "/api/blast/preview", Kind: GatePermission, Keys: []string{"blast:write"}},
+	{Method: "POST", Pattern: "/api/blast/campaigns", Kind: GatePermission, Keys: []string{"blast:write"}},
+	{Method: "GET", Pattern: "/api/blast/campaigns", Kind: GatePermission, Keys: []string{"blast:read"}},
+	{Method: "GET", Pattern: "/api/blast/campaigns/:id", Kind: GatePermission, Keys: []string{"blast:read"}},
+	{Method: "POST", Pattern: "/api/blast/campaigns/:id/pause", Kind: GatePermission, Keys: []string{"blast:manage"}},
+	{Method: "POST", Pattern: "/api/blast/campaigns/:id/resume", Kind: GatePermission, Keys: []string{"blast:manage"}},
+	{Method: "POST", Pattern: "/api/blast/campaigns/:id/cancel", Kind: GatePermission, Keys: []string{"blast:manage"}},
+	{Method: "GET", Pattern: "/api/blast/opt-outs", Kind: GatePermission, Keys: []string{"blast:read"}},
+	{Method: "POST", Pattern: "/api/blast/opt-outs", Kind: GatePermission, Keys: []string{"blast:manage"}},
+	{Method: "DELETE", Pattern: "/api/blast/opt-outs/:phone", Kind: GatePermission, Keys: []string{"blast:manage"}},
+	{Method: "GET", Pattern: "/api/blast/opt-ins", Kind: GatePermission, Keys: []string{"blast:read"}},
+
 	// businesshours.go
 	{Method: "GET", Pattern: "/api/accounts/:deviceId/business-hours", Kind: GatePermission, Keys: []string{"accounts:read"}},
 	{Method: "PUT", Pattern: "/api/accounts/:deviceId/business-hours", Kind: GatePermission, Keys: []string{"accounts:write"}},

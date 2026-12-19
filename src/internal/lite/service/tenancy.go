@@ -539,6 +539,9 @@ func validatePlan(p *store.Plan) error {
 	if p.MaxDevices < 0 || p.MaxUsers < 0 || p.StorageQuotaBytes < 0 || p.DiskQuotaBytes < 0 || p.DurationDays < 0 {
 		return &ValidationError{Msg: "plan limits must not be negative"}
 	}
+	if err := validateBlastPlan(p); err != nil {
+		return err
+	}
 	if p.PriceAmount < 0 {
 		return &ValidationError{Msg: "price_amount must not be negative"}
 	}
@@ -600,6 +603,10 @@ func (s *PlanService) UpdatePlan(ctx context.Context, id string, p *store.Plan) 
 	existing.VisibleOnLanding = p.VisibleOnLanding
 	existing.SortOrder = p.SortOrder
 	existing.IsTrial = p.IsTrial
+	existing.BlastEnabled = p.BlastEnabled
+	existing.BlastDailyCapPerDevice = p.BlastDailyCapPerDevice
+	existing.BlastDailyCapTenant = p.BlastDailyCapTenant
+	existing.BlastMaxRecipientsPerCampaign = p.BlastMaxRecipientsPerCampaign
 	if err := s.store.UpdatePlan(ctx, existing); err != nil {
 		return nil, err
 	}

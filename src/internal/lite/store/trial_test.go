@@ -65,6 +65,21 @@ VALUES ('', 'sch-legacy', 'dev-legacy', 1, 'Root', '628@s.whatsapp.net', 1700000
 CREATE TABLE tenant_devices (
   device_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
   alias TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE tenants (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, plan_id TEXT,
+  expires_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE roles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL,
+  name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  is_system INTEGER NOT NULL DEFAULT 0, is_default INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+INSERT INTO roles (slug, name, is_system, created_at, updated_at)
+VALUES ('admin', 'Admin', 1, 1700000000, 1700000000),
+       ('manager', 'Manager', 1, 1700000000, 1700000000),
+       ('agent', 'Agent', 1, 1700000000, 1700000000);
+CREATE TABLE role_permissions (
+  role_id INTEGER NOT NULL, permission_key TEXT NOT NULL,
+  PRIMARY KEY (role_id, permission_key));
 CREATE TABLE sent_message_idempotency (
   tenant_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
   user_id INTEGER NOT NULL, device_id TEXT NOT NULL,
@@ -88,7 +103,7 @@ CREATE TABLE sent_message_idempotency (
 
 	version, err := st.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 20, version)
+	require.Equal(t, 21, version)
 
 	plan, err := st.GetPlan(ctx, "plan_old")
 	require.NoError(t, err)
@@ -104,6 +119,11 @@ CREATE TABLE sent_message_idempotency (
 	require.False(t, plan.VisibleOnLanding)
 	require.Zero(t, plan.SortOrder)
 	require.False(t, plan.IsTrial)
+	// Migration 021: the legacy plan stays Blast-closed.
+	require.False(t, plan.BlastEnabled)
+	require.Zero(t, plan.BlastDailyCapPerDevice)
+	require.Zero(t, plan.BlastDailyCapTenant)
+	require.Zero(t, plan.BlastMaxRecipientsPerCampaign)
 
 	ts, err := st.GetTrialSettings(ctx)
 	require.NoError(t, err)

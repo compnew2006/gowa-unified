@@ -16,6 +16,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
@@ -223,6 +224,12 @@ type SendService struct {
 	// usecase, so no extra wiring seam is needed. Used only when
 	// a policy enforcer is wired (fail-closed preserved).
 	policyPair *LifecycleService
+
+	// blastSvc is the restricted-Blast service built lazily over
+	// this SendService (its system-send path is the engine's
+	// sender); see Blast() in blast_engine.go.
+	blastOnce sync.Once
+	blastSvc  *BlastService
 }
 
 // SetPolicyEnforcer wires the inbox-policy hook. Passing nil does

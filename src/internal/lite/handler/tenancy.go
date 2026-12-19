@@ -238,6 +238,22 @@ func writeError(c fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusNotImplemented).JSON(fiber.Map{
 			"code": "NOT_AVAILABLE", "message": "غير متاح في الإصدار ده",
 		})
+	case errors.Is(err, service.ErrNoTenant):
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"code": "UNAUTHORIZED", "message": "authentication required",
+		})
+	case errors.Is(err, service.ErrBlastNotEnabled):
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"code": "BLAST_NOT_ENABLED", "message": "blast is not enabled on this plan",
+		})
+	case errors.Is(err, service.ErrBlastIdempotencyConflict):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),
+		})
+	case errors.Is(err, service.ErrBlastInvalidTransition):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"code": "BLAST_INVALID_TRANSITION", "message": err.Error(),
+		})
 	case errors.Is(err, service.ErrIdempotencyConflict):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"code": "IDEMPOTENCY_KEY_CONFLICT", "message": err.Error(),
@@ -353,8 +369,13 @@ type planResponse struct {
 	VisibleOnLanding bool   `json:"visible_on_landing"`
 	SortOrder        int    `json:"sort_order"`
 	IsTrial          bool   `json:"is_trial"`
-	CreatedAt        string `json:"created_at"`
-	UpdatedAt        string `json:"updated_at"`
+	// Restricted-Blast knobs (migration 021). Cap 0 = forbidden.
+	BlastEnabled                  bool   `json:"blast_enabled"`
+	BlastDailyCapPerDevice        int    `json:"blast_daily_cap_per_device"`
+	BlastDailyCapTenant           int    `json:"blast_daily_cap_tenant"`
+	BlastMaxRecipientsPerCampaign int    `json:"blast_max_recipients_per_campaign"`
+	CreatedAt                     string `json:"created_at"`
+	UpdatedAt                     string `json:"updated_at"`
 }
 
 func toPlanResponse(p *store.Plan) planResponse {
@@ -364,7 +385,10 @@ func toPlanResponse(p *store.Plan) planResponse {
 		NameAR: p.NameAR, NameEN: p.NameEN, FeaturesAR: p.FeaturesAR, FeaturesEN: p.FeaturesEN,
 		PriceAmount: p.PriceAmount, PriceCurrency: p.PriceCurrency, PricePeriod: p.PricePeriod,
 		VisibleOnLanding: p.VisibleOnLanding, SortOrder: p.SortOrder, IsTrial: p.IsTrial,
-		CreatedAt: formatTime(p.CreatedAt), UpdatedAt: formatTime(p.UpdatedAt),
+		BlastEnabled: p.BlastEnabled, BlastDailyCapPerDevice: p.BlastDailyCapPerDevice,
+		BlastDailyCapTenant:           p.BlastDailyCapTenant,
+		BlastMaxRecipientsPerCampaign: p.BlastMaxRecipientsPerCampaign,
+		CreatedAt:                     formatTime(p.CreatedAt), UpdatedAt: formatTime(p.UpdatedAt),
 	}
 }
 
