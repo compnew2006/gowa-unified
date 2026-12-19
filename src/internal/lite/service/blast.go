@@ -1180,6 +1180,10 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 	// a remote gateway decrypts its stored password read-only
 	// (no chmod/create of the local settings key file), proven
 	// by TestBlastRound7RemoteAuthorizationRefusalZeroWrite.
+	// SCOPE (Instinct on #269): this zero-write claim covers
+	// only the Blast authorization-refusal path above — it is
+	// NOT a claim of zero side effects for every HTTP request
+	// or every gateway resolution outside Blast.
 	if err := checkBlastStopOutboxDrained(s.st); err != nil {
 		return nil, err
 	}

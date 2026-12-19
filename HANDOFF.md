@@ -1293,3 +1293,17 @@ LITE_BLAST_FEATURE_GATE, not accepted, not activated;
 needs-browser (preview/create UI walk with token + device pair)
 and needs-live-test (real embedded/remote send, real inbound
 STOP incl. LID) still owed. Instinct re-review requested.
+
+CI honesty + claim scope (2026-12-19, Instinct on #269): #269
+head CI all green, but merge CI run 50469062930 was 4/5 — the
+Go job failed Test (with coverage profile) on
+TestWsBroadcastSingleAndBatch (expected WS_BATCH, got
+MESSAGE_RECEIVED; Race/Frontend/govulncheck passed), so the
+#269 merge itself was NOT green. Diagnosis from the failed
+log: the test's 20ms flush window let a scheduler delay split
+the two burst broadcasts under CI load (first flushed alone);
+the same ws code passes 20/20 locally and the test now uses a
+deterministic 500ms window. The chmod fix is accepted only in
+the narrow scope: Blast authorization-refusal path read-only
+(no chmod/generation) — not "zero side effects in every HTTP
+request"; code/docs claims narrowed to that scope.

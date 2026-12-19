@@ -219,6 +219,14 @@ func TestWsConnectReceivesBridgeStatus(t *testing.T) {
 
 func TestWsBroadcastSingleAndBatch(t *testing.T) {
 	hub, _, _ := testHub(t)
+	// Deterministic batch window (merge-CI failure 50469062930 on
+	// 79c7ce4d): with the 20ms test flush interval, a scheduler
+	// delay between the two burst broadcasts let the first flush
+	// alone as MESSAGE_RECEIVED instead of coalescing into
+	// WS_BATCH. A 500ms window (set before any connection's pump
+	// starts) makes coalescing independent of CI load; the
+	// single-event read simply waits one window.
+	hub.FlushInterval = 500 * time.Millisecond
 	url, _ := testApp(t, hub)
 
 	connA := dialWS(t, url, "good-a")
