@@ -74,6 +74,7 @@ type fakeAccountUser struct {
 	avatarFilename string
 	avatarBytes    []byte
 	avatarReq      domainUser.AvatarRequest
+	removeCalls    int
 	infoReq        domainUser.InfoRequest
 	checkReq       domainUser.CheckRequest
 	businessReq    domainUser.BusinessProfileRequest
@@ -145,6 +146,14 @@ func (f *fakeAccountUser) ChangeAvatar(_ context.Context, req domainUser.ChangeA
 	defer func() { _ = file.Close() }()
 	f.avatarBytes, err = io.ReadAll(file)
 	return err
+}
+
+func (f *fakeAccountUser) RemoveAvatar(_ context.Context) error {
+	if err := f.gate(); err != nil {
+		return err
+	}
+	f.removeCalls++
+	return nil
 }
 
 func (f *fakeAccountUser) Avatar(_ context.Context, req domainUser.AvatarRequest) (domainUser.AvatarResponse, error) {
@@ -535,6 +544,21 @@ func TestAccountUserRoutesEmbedded(t *testing.T) {
 	}))
 	require.Equal(t, "upload.png", user.avatarFilename)
 
+	// Remove avatar: success, cached avatars cleared for this pair
+	// only, and a repeated removal (no picture left) still succeeds.
+	require.NoError(t, env.st.UpsertCachedAvatar(ctx, env.tenantA.ID, &store.CachedAvatar{
+		ConnectionID: "", DeviceID: inboxDevA,
+		JID: "3333333333@s.whatsapp.net", Status: "ok", UpdatedAt: now,
+	}))
+	require.NoError(t, svc.RemoveAccountAvatar(ctx, actor, inboxDevA, ""))
+	require.Equal(t, 1, user.removeCalls)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, "", inboxDevA, "3333333333@s.whatsapp.net")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, "", inboxDevB, "3333333333@s.whatsapp.net")
+	require.NoError(t, err)
+	require.NoError(t, svc.RemoveAccountAvatar(ctx, actor, inboxDevA, ""))
+	require.Equal(t, 2, user.removeCalls)
+
 	avatar, err := svc.LookupAccountAvatar(ctx, actor, inboxDevA, "", "+966 500-000-001", true, false)
 	require.NoError(t, err)
 	require.Equal(t, "https://cdn.example/avatar.jpg", avatar.URL)
@@ -567,6 +591,8 @@ func TestAccountUserRoutesEmbedded(t *testing.T) {
 	require.ErrorIs(t, svc.ChangeAccountAvatar(env.ctxB, actorB, inboxDevA, "", service.AccountAvatarUpload{
 		MimeType: "image/png", DataBase64: "aGk=",
 	}), store.ErrNotFound)
+	require.ErrorIs(t, svc.RemoveAccountAvatar(env.ctxB, actorB, inboxDevA, ""), store.ErrNotFound)
+	require.Equal(t, 2, user.removeCalls) // usecase untouched cross-tenant
 	_, err = svc.LookupAccountAvatar(env.ctxB, actorB, inboxDevA, "", "3333333333", false, false)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = svc.LookupAccountInfo(env.ctxB, actorB, inboxDevA, "", "3333333333")
@@ -585,6 +611,9 @@ func TestAccountUserRoutesEmbedded(t *testing.T) {
 		service.ErrDeviceForbidden)
 	require.ErrorIs(t, svc.ChangeAccountAbout(ctx, restricted, inboxDevA, "", "X"),
 		service.ErrDeviceForbidden)
+	require.ErrorIs(t, svc.RemoveAccountAvatar(ctx, restricted, inboxDevA, ""),
+		service.ErrDeviceForbidden)
+	require.Equal(t, 2, user.removeCalls) // usecase untouched outside grant
 	_, err = svc.LookupAccountCheck(ctx, restricted, inboxDevA, "", "3333333333")
 	require.ErrorIs(t, err, service.ErrDeviceForbidden)
 }
@@ -704,6 +733,7 @@ func TestAccountUserRoutesDeviceNotReady(t *testing.T) {
 					MimeType: "image/png", DataBase64: "aGk=",
 				})
 			},
+			func() error { return svc.RemoveAccountAvatar(env.ctxA, actor, inboxDevA, "") },
 			func() error {
 				_, err := svc.LookupAccountAvatar(env.ctxA, actor, inboxDevA, "", "3333333333", false, false)
 				return err
@@ -783,6 +813,7 @@ func TestAccountUserRoutesRemote(t *testing.T) {
 	businessMissing := false
 	var pushBody map[string]any
 	var avatarField, avatarFilename string
+	avatarDeletes := 0
 	var avatarBytes []byte
 	queries := map[string]string{}
 	mux := http.NewServeMux()
@@ -825,6 +856,11 @@ func TestAccountUserRoutesRemote(t *testing.T) {
 	})
 	mux.HandleFunc("/user/avatar", func(w http.ResponseWriter, r *http.Request) {
 		if !guard(w, r) {
+			return
+		}
+		if r.Method == http.MethodDelete {
+			avatarDeletes++
+			writeGowaEnvelope(w, map[string]any{"status": "ok"})
 			return
 		}
 		if r.Method == http.MethodPost {
@@ -908,6 +944,27 @@ func TestAccountUserRoutesRemote(t *testing.T) {
 	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, conn.ID, dev, "3333333333@s.whatsapp.net")
 	require.ErrorIs(t, err, store.ErrNotFound)
 
+	// Remove avatar remotely: DELETE /user/avatar with X-Device-Id,
+	// cached avatars cleared, repeated removal still succeeds.
+	require.NoError(t, env.st.UpsertCachedAvatar(ctx, env.tenantA.ID, &store.CachedAvatar{
+		ConnectionID: conn.ID, DeviceID: dev,
+		JID: "3333333333@s.whatsapp.net", Status: "ok", UpdatedAt: time.Now().UTC(),
+	}))
+	require.NoError(t, svc.RemoveAccountAvatar(ctx, actor, dev, conn.ID))
+	require.Equal(t, 1, avatarDeletes)
+	_, err = env.st.GetCachedAvatar(ctx, env.tenantA.ID, conn.ID, dev, "3333333333@s.whatsapp.net")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	require.NoError(t, svc.RemoveAccountAvatar(ctx, actor, dev, conn.ID))
+	require.Equal(t, 2, avatarDeletes)
+
+	// Grant parity: restricted actor without a grant on this device
+	// → 403 DEVICE_FORBIDDEN and the gateway is never called.
+	restricted := env.sessionA()
+	restricted.AllowedDevicePairs = []string{"9999999999@s.whatsapp.net"}
+	require.ErrorIs(t, svc.RemoveAccountAvatar(ctx, restricted, dev, conn.ID),
+		service.ErrDeviceForbidden)
+	require.Equal(t, 2, avatarDeletes)
+
 	avatar, err := svc.LookupAccountAvatar(ctx, actor, dev, conn.ID, "966500000002", true, true)
 	require.NoError(t, err)
 	require.Equal(t, "https://cdn.example/remote.jpg", avatar.URL)
@@ -945,6 +1002,8 @@ func TestAccountUserRoutesRemote(t *testing.T) {
 	require.ErrorIs(t, svc.ChangeAccountAvatar(ctx, actor, dev, conn.ID, service.AccountAvatarUpload{
 		MimeType: "image/png", DataBase64: "aGk=",
 	}), service.ErrDeviceNotReady)
+	require.ErrorIs(t, svc.RemoveAccountAvatar(ctx, actor, dev, conn.ID),
+		service.ErrDeviceNotReady)
 	_, err = svc.LookupAccountAvatar(ctx, actor, dev, conn.ID, "966500000002", false, false)
 	require.ErrorIs(t, err, service.ErrDeviceNotReady)
 	_, err = svc.LookupAccountInfo(ctx, actor, dev, conn.ID, "966500000002")
@@ -958,4 +1017,8 @@ func TestAccountUserRoutesRemote(t *testing.T) {
 	// Cross-tenant remote device → 404, gateway never answers for B.
 	_, err = svc.AccountContacts(env.ctxB, env.sessionB(), dev, conn.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
+	deletesBefore := avatarDeletes
+	require.ErrorIs(t, svc.RemoveAccountAvatar(env.ctxB, env.sessionB(), dev, conn.ID),
+		store.ErrNotFound)
+	require.Equal(t, deletesBefore, avatarDeletes)
 }

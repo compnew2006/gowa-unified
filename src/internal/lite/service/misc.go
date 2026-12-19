@@ -79,6 +79,7 @@ type LiteUserUsecase interface {
 	ChangePushName(ctx context.Context, req domainUser.ChangePushNameRequest) error
 	ChangeAbout(ctx context.Context, req domainUser.ChangeAboutRequest) error
 	ChangeAvatar(ctx context.Context, req domainUser.ChangeAvatarRequest) error
+	RemoveAvatar(ctx context.Context) error
 	Avatar(ctx context.Context, req domainUser.AvatarRequest) (domainUser.AvatarResponse, error)
 	Info(ctx context.Context, req domainUser.InfoRequest) (domainUser.InfoResponse, error)
 	IsOnWhatsApp(ctx context.Context, req domainUser.CheckRequest) (domainUser.CheckResponse, error)
@@ -499,9 +500,53 @@ func (s *MiscService) ChangeAccountAvatar(ctx context.Context, actor *store.Sess
 			return gatewayDeviceNotReadyOr(err)
 		}
 	}
+	s.clearCachedAvatars(ctx, target)
+	return nil
+}
+
+// clearCachedAvatars drops the device's cached avatars after a
+// profile-picture change/removal so the inbox refetches (Lite
+// deleteCachedAvatars, scoped to the resolved
+// tenant+connection+device pair the cache is keyed by).
+func (s *MiscService) clearCachedAvatars(ctx context.Context, target *ResolvedDevice) {
 	if tenantID, _, err := TenantFromSession(ctx); err == nil && s.st != nil {
 		_ = s.st.DeleteCachedAvatars(ctx, tenantID, target.ConnectionID, target.StorageID)
 	}
+}
+
+// RemoveAccountAvatar deletes one device's WhatsApp profile picture
+// (upstream DELETE /user/avatar). Idempotent: removing when no
+// picture is set succeeds — whatsmeow's SetGroupPhoto(nil) delete
+// answers success either way, so a repeated DELETE is a success,
+// never a not-found. On success the device's cached avatars are
+// cleared exactly like ChangeAccountAvatar. Tenancy first (404),
+// then the actor's device grant (403 DEVICE_FORBIDDEN), before any
+// embedded/gateway call.
+func (s *MiscService) RemoveAccountAvatar(ctx context.Context, actor *store.SessionUser, deviceID, connectionID string) error {
+	target, err := s.resolveAccountDevice(ctx, actor, deviceID, connectionID)
+	if err != nil {
+		return err
+	}
+	if target.Embedded {
+		if s.lister == nil {
+			return ErrUnavailable
+		}
+		devCtx, err := s.embeddedUserCtx(ctx, target)
+		if err != nil {
+			return err
+		}
+		if _, err := callEmbeddedUser(func() (struct{}, error) {
+			return struct{}{}, s.lister.RemoveAvatar(devCtx)
+		}); err != nil {
+			return err
+		}
+	} else {
+		var out map[string]any
+		if err := target.Client.FetchForDevice(ctx, http.MethodDelete, "/user/avatar", nil, nil, &out, target.GatewayID); err != nil {
+			return gatewayDeviceNotReadyOr(err)
+		}
+	}
+	s.clearCachedAvatars(ctx, target)
 	return nil
 }
 

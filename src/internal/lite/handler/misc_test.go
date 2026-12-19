@@ -121,6 +121,7 @@ type stubPrivacyUser struct {
 
 	pushName       string
 	avatarFilename string
+	removeCalls    int
 	avatarBytes    []byte
 }
 
@@ -182,6 +183,14 @@ func (s *stubPrivacyUser) ChangeAvatar(_ context.Context, req domainUser.ChangeA
 	defer func() { _ = file.Close() }()
 	s.avatarBytes, err = io.ReadAll(file)
 	return err
+}
+
+func (s *stubPrivacyUser) RemoveAvatar(_ context.Context) error {
+	if err := s.gate(); err != nil {
+		return err
+	}
+	s.removeCalls++
+	return nil
 }
 
 func (s *stubPrivacyUser) Avatar(_ context.Context, _ domainUser.AvatarRequest) (domainUser.AvatarResponse, error) {
@@ -463,6 +472,16 @@ func TestAccountUserRoutes(t *testing.T) {
 	require.Equal(t, "pic.png", stub.avatarFilename)
 	require.NotEmpty(t, stub.avatarBytes)
 
+	status, body, _ = doReq(t, app, "DELETE", base+"/avatar", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	require.Equal(t, "SUCCESS", body["code"])
+	require.Equal(t, "تم حذف الصورة الشخصية", body["message"])
+	require.Equal(t, 1, stub.removeCalls)
+	// Repeated removal (no picture left) is still a success.
+	status, body, _ = doReq(t, app, "DELETE", base+"/avatar", nil, token)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	require.Equal(t, 2, stub.removeCalls)
+
 	status, body, _ = doReq(t, app, "GET", base+"/avatar?phone=966500000001&is_preview=true", nil, token)
 	require.Equal(t, http.StatusOK, status, "%v", body)
 	results, _ := body["results"].(map[string]any)
@@ -567,6 +586,7 @@ func TestAccountUserRoutes(t *testing.T) {
 		{"POST", base + "/avatar", readOnly, map[string]any{
 			"mimeType": "image/png", "dataBase64": "aGk=",
 		}},
+		{"DELETE", base + "/avatar", readOnly, nil},
 	} {
 		status, body, _ := doReq(t, app, tc.method, tc.path, tc.body, tc.tok)
 		require.Equal(t, http.StatusForbidden, status, "%s %s %v", tc.method, tc.path, body)
@@ -586,6 +606,7 @@ func TestAccountUserRoutes(t *testing.T) {
 		{"GET", base + "/contacts", nil},
 		{"POST", base + "/pushname", map[string]any{"push_name": "X"}},
 		{"POST", base + "/avatar", map[string]any{"mimeType": "image/png", "dataBase64": "aGk="}},
+		{"DELETE", base + "/avatar", nil},
 		{"GET", base + "/avatar?phone=966500000001", nil},
 		{"GET", base + "/info?phone=966500000001", nil},
 		{"GET", base + "/check?phone=966500000001", nil},
@@ -680,6 +701,7 @@ func TestAccountUserRoutesDeviceGrant(t *testing.T) {
 		{"GET", base + "/contacts", nil},
 		{"POST", base + "/pushname", map[string]any{"push_name": "X"}},
 		{"POST", base + "/avatar", map[string]any{"mimeType": "image/png", "dataBase64": "aGk="}},
+		{"DELETE", base + "/avatar", nil},
 		{"GET", base + "/avatar?phone=966500000001", nil},
 		{"GET", base + "/info?phone=966500000001", nil},
 		{"GET", base + "/check?phone=966500000001", nil},
