@@ -1057,3 +1057,24 @@ Per-capability classification (code-verified vs Lite):
 No deploy/release/rename/real numbers. Live pairing, video,
 labels/mute app-state sync, registered-spelling error surfacing
 and channel effects remain needs-live-test (trial deferred).
+
+### Wave outcome (2026-12-19)
+
+Merged: #251 upstream (90edf40c), #252 /labels reserved prefix
+(528c767c), #253 Lite remove-avatar (03b08dbf), #254 /labels
+GET+HEAD status/content-type pin (23876fb2), #255 raw-webhook
+source block + receiver strip (dfa5f9af) — all CI green, 0 open
+PRs, branches cleaned to main-only for this wave. Instinct
+71588 accepted the merge with F-1 partial + raw privacy blocker;
+#252/#254/#255 address both, retest requested. Raw source block
+sits in the F-1 seam in `src/cmd/rest.go`: Lite on forces
+`WhatsappWebhookIncludeRaw=false` (warn if it was true, operator
+surface does not lift it); Lite off keeps upstream behavior.
+Shared remote gateways remain outside process control — never
+enable raw there; receiver strip is the second layer.
+gowa-ui v1.16→v1.20 analysed only (no licence file = all rights
+reserved; ideas only, D30): Blast exposure, browser calls,
+Chatwoot UI, channel management, labels sync and mute sync stay
+owner decisions; poll dashboard + send-link composer remain the
+known Lite UI gaps from §50. No deploy/release/real numbers;
+not production-ready — live trial still deferred.
