@@ -96,3 +96,50 @@ func beginBlastSuppressionWriteForCached(msgs ...CachedMessage) func() {
 	}
 	return func() {}
 }
+
+// cachedPairKeys is the canonical phone<->LID pair a cached row
+// evidences, or "" when the row carries no pair.
+func cachedPairKeys(chatJID, senderJID string) string {
+	if !cachedIdentityPair(chatJID, senderJID) {
+		return ""
+	}
+	chatKey, _ := CanonicalBlastIdentity(chatJID)
+	senderKey, _ := CanonicalBlastIdentity(senderJID)
+	if chatKey > senderKey {
+		chatKey, senderKey = senderKey, chatKey
+	}
+	return chatKey + "|" + senderKey
+}
+
+// blastSuppressionWriteReg is a lazily-started snapshot
+// registration for one store transaction: ensure() registers
+// (in-flight) the moment a write inside the transaction is
+// known to change suppression/identity state, and finish()
+// must run only AFTER the transaction commits (or rolls back),
+// so the generation bump never precedes the visible change.
+//
+// Round 11 (Instinct on #273): registration keyed on the
+// INCOMING row alone missed updates to an EXISTING row — an
+// upsert whose new sender_jid removes or replaces the stored
+// phone<->LID pair carries no pair itself, so the removal
+// committed outside the guard and a suppression decision could
+// accept a torn snapshot across it. The upsert funnel now
+// compares the stored pair with the merged pair inside the
+// transaction and registers on any addressing change (create,
+// remove, or replace) before the UPDATE.
+type blastSuppressionWriteReg struct {
+	done func()
+}
+
+func (r *blastSuppressionWriteReg) ensure() {
+	if r.done == nil {
+		r.done = BeginBlastSuppressionWrite()
+	}
+}
+
+func (r *blastSuppressionWriteReg) finish() {
+	if r.done != nil {
+		r.done()
+		r.done = nil
+	}
+}

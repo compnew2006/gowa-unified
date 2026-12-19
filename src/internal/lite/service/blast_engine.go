@@ -246,38 +246,74 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 		// tick) — never read as "no file STOP".
 		// Round 10: recipient file STOP + unresolved-LID from ONE
 		// outbox pass under one identity expansion.
-		fileStopAt, fileUnresolved, ferr := blastFileSuppressionState(ctx, s.st,
-			campaign.TenantID, recipient.Phone, recipient.JID, campaign.ConnectionID, campaign.DeviceID)
-		if ferr != nil {
-			log.Printf("lite blast: STOP outbox read for campaign %s failed; send decision refused (fail-closed): %v", campaign.ID, ferr)
-			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
-			return
-		}
-
-		// THE atomic final decision. Everything that can stop this
-		// send is re-decided inside it, from current DB state,
-		// before any gateway call.
-		decision, err := s.st.DecideBlastSend(ctx, store.BlastSendDecisionParams{
-			Recipient:      recipient,
-			Now:            now,
-			Lease:          blastSendingLease,
-			UsageDate:      s.blastUsageDate(ctx, campaign.TenantID, now),
-			DeviceCap:      deviceCap,
-			TenantCap:      tenantCap,
-			HardDeviceCap:  BlastHardCapDeviceDaily,
-			HardTenantCap:  BlastHardCapTenantDaily,
-			NextPacingAt:   now.Add(time.Duration(campaign.IntervalSeconds+s.jitter()) * time.Second),
-			NextUsageDayAt: s.blastNextUsageDayStart(ctx, campaign.TenantID, now).Add(time.Duration(s.jitter()) * time.Second),
-			GateOpen:       BlastFeatureGateOpen(),
-			// Merged file STOP (round 4): read at decision time,
-			// blocks even when DB replay is still failing.
-			FileStopAt:        fileStopAt,
-			FileUnresolvedLID: fileUnresolved,
-		})
-		if err != nil {
-			log.Printf("lite blast: send decision for campaign %s failed: %v", campaign.ID, err)
-			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
-			return
+		// Round 11: the INITIAL decision (skip/pause/send alike)
+		// is snapshot-guarded exactly like the pre-send recheck:
+		// the file read and DecideBlastSend bind to one snapshot
+		// generation, and a suppression/identity change landing
+		// between them (including an addressing-pair removal or
+		// replacement in the identity cache) rolls the decision
+		// back with no disposition and retries on the new state.
+		// Exhaustion unclaims and retries next tick — fail-closed,
+		// never a torn-snapshot skip/pause/send.
+		var decision *store.BlastSendDecision
+		for attempt := 0; ; attempt++ {
+			gen, inFlight := blastStopSnapshotState()
+			if inFlight > 0 {
+				if attempt >= 50 {
+					log.Printf("lite blast: suppression snapshot unstable for campaign %s; decision refused (fail-closed)", campaign.ID)
+					_ = s.st.UnclaimBlastRecipient(ctx, recipient)
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+				continue
+			}
+			fileStopAt, fileUnresolved, ferr := blastFileSuppressionState(ctx, s.st,
+				campaign.TenantID, recipient.Phone, recipient.JID, campaign.ConnectionID, campaign.DeviceID)
+			if ferr != nil {
+				log.Printf("lite blast: STOP outbox read for campaign %s failed; send decision refused (fail-closed): %v", campaign.ID, ferr)
+				_ = s.st.UnclaimBlastRecipient(ctx, recipient)
+				return
+			}
+			if s.initialDecisionHook != nil {
+				s.initialDecisionHook()
+			}
+			// THE atomic final decision. Everything that can stop
+			// this send is re-decided inside it, from current DB
+			// state, before any gateway call.
+			d, derr := s.st.DecideBlastSend(ctx, store.BlastSendDecisionParams{
+				Recipient:      recipient,
+				Now:            now,
+				Lease:          blastSendingLease,
+				UsageDate:      s.blastUsageDate(ctx, campaign.TenantID, now),
+				DeviceCap:      deviceCap,
+				TenantCap:      tenantCap,
+				HardDeviceCap:  BlastHardCapDeviceDaily,
+				HardTenantCap:  BlastHardCapTenantDaily,
+				NextPacingAt:   now.Add(time.Duration(campaign.IntervalSeconds+s.jitter()) * time.Second),
+				NextUsageDayAt: s.blastNextUsageDayStart(ctx, campaign.TenantID, now).Add(time.Duration(s.jitter()) * time.Second),
+				GateOpen:       BlastFeatureGateOpen(),
+				// Merged file STOP (round 4): read at decision
+				// time, blocks even when DB replay is failing.
+				FileStopAt:                 fileStopAt,
+				FileUnresolvedLID:          fileUnresolved,
+				ExpectedSnapshotGeneration: &gen,
+			})
+			if errors.Is(derr, store.ErrBlastSnapshotChanged) {
+				if attempt >= 50 {
+					log.Printf("lite blast: suppression snapshot unstable for campaign %s; decision refused (fail-closed)", campaign.ID)
+					_ = s.st.UnclaimBlastRecipient(ctx, recipient)
+					return
+				}
+				time.Sleep(time.Millisecond)
+				continue
+			}
+			if derr != nil {
+				log.Printf("lite blast: send decision for campaign %s failed: %v", campaign.ID, derr)
+				_ = s.st.UnclaimBlastRecipient(ctx, recipient)
+				return
+			}
+			decision = d
+			break
 		}
 
 		switch decision.Outcome {

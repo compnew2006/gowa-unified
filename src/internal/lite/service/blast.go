@@ -357,6 +357,14 @@ type BlastService struct {
 	// post-commit window cancels the send. Nil in production.
 	preSendHook func()
 
+	// initialDecisionHook, when set (tests only), runs after the
+	// engine's file-STOP read and before DecideBlastSend — the
+	// seam that proves an identity-cache addressing change
+	// landing there rolls the initial decision back and retries
+	// instead of applying a torn-snapshot skip/pause. Nil in
+	// production.
+	initialDecisionHook func()
+
 	// createConflictHook, when set (tests only), runs after a
 	// concurrent-create unique conflict is detected and before the
 	// unified replay re-authorization — the seam that proves the
@@ -418,6 +426,12 @@ func WithBlastJitter(jitter func() int) BlastOption {
 // WithBlastPreSendHook installs the post-decision test seam.
 func WithBlastPreSendHook(hook func()) BlastOption {
 	return func(s *BlastService) { s.preSendHook = hook }
+}
+
+// WithBlastInitialDecisionHook installs the initial-decision
+// test seam (round 11).
+func WithBlastInitialDecisionHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.initialDecisionHook = hook }
 }
 
 // WithBlastStopOutboxOpenForTest installs the STOP-outbox
