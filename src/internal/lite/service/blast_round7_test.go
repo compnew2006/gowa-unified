@@ -177,3 +177,78 @@ func TestBlastRound7RemoteAuthorizationRefusalZeroWrite(t *testing.T) {
 	require.False(t, created)
 	assertZeroWrite("create")
 }
+
+// Round 8: read failure AFTER a successful open (open returns a
+// directory handle; the read fails) DURING a gateway call —
+// distinct from open failure and corrupt content — cancels to
+// outcome_unknown with no resend. Cancellation cannot withdraw
+// a request already handed to the gateway (documented limit);
+// the outcome is unknown precisely because dispatch may have
+// happened.
+func TestBlastRound8OutboxReadFailureDuringGatewayCallCancels(t *testing.T) {
+	env := newBlastEnv(t)
+	env.enableBlast(t, 100, 300, 200)
+	ctx := context.Background()
+	campaign := env.create(t, "watcher-readfail-1",
+		blastCSV(blastRowFor("966500000001", "Ali")))
+	var failRead atomic.Bool
+	sender := &countingBlockingSender{entered: make(chan struct{})}
+	engine := service.NewBlastService(env.st, env.devices, sender,
+		service.WithBlastClock(func() time.Time { return env.now }),
+		service.WithBlastJitter(func() int { return 0 }),
+		service.WithBlastSendPollInterval(10*time.Millisecond),
+		service.WithBlastStopOutboxOpenForTest(func(path string) (*os.File, error) {
+			if failRead.Load() {
+				return os.Open(filepath.Dir(path)) // open ok, read fails (EISDIR)
+			}
+			return os.Open(path)
+		}))
+	t.Cleanup(service.RestoreBlastStopOutboxOpenForTest)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.RunBlastTick(ctx, env.now)
+	}()
+	<-sender.entered
+	writeStopOutboxRaw(t, env.st, stopEntryJSON(t, env.tenantA.ID,
+		"966500000009", inboxDevA, "", env.now.Add(-time.Hour)))
+	failRead.Store(true)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("watcher did not cancel on outbox read failure during gateway call")
+	}
+	_, recipients, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
+	require.NoError(t, err)
+	require.Equal(t, "failed", recipients[0].Status)
+	require.Contains(t, recipients[0].Error, "outcome_unknown")
+	require.Equal(t, 1, sender.calls())
+	failRead.Store(false)
+	engine.RunBlastTick(ctx, env.now.Add(time.Hour))
+	require.Equal(t, 1, sender.calls(), "no resend after read-failure outcome_unknown")
+}
+
+// Daily cap across midnight (test clock + fake sender): device
+// cap 1/day sends once before midnight, defers at the cap, and
+// sends again after the usage day rolls over.
+func TestBlastRound7DailyCapAcrossMidnight(t *testing.T) {
+	env := newBlastEnv(t)
+	env.enableBlast(t, 1, 10, 10)
+	ctx := context.Background()
+	campaign := env.create(t, "midnight-1", blastCSV(
+		blastRowFor("966500000001", "Ali"),
+		blastRowFor("966500000002", "Sara"),
+		blastRowFor("966500000003", "Omar"),
+	))
+	beforeMidnight := time.Date(2026, 12, 19, 23, 59, 0, 0, time.UTC)
+	env.svc.RunBlastTick(ctx, beforeMidnight)
+	require.Equal(t, 1, env.sender.uniqueSends(), "one send before midnight (cap 1)")
+	env.svc.RunBlastTick(ctx, beforeMidnight.Add(30*time.Second))
+	require.Equal(t, 1, env.sender.uniqueSends(), "cap reached same usage day")
+	afterMidnight := time.Date(2026, 12, 20, 0, 1, 0, 0, time.UTC)
+	env.svc.RunBlastTick(ctx, afterMidnight)
+	require.Equal(t, 2, env.sender.uniqueSends(), "usage day rolled over: next send allowed")
+	got, _, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
+	require.NoError(t, err)
+	require.Equal(t, 1, got.Counts["pending"], "third recipient still capped on the new day")
+}

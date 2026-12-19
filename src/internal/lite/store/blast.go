@@ -2085,6 +2085,21 @@ func (s *Store) RecordBlastOptOutPending(ctx context.Context, tenantID, phoneKey
 // The tombstone is fingerprint-deduplicated: a redelivery of the
 // same STOP message never moves the STOP time.
 func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string, stoppedAt time.Time) error {
+	return s.RecordBlastOptOutPendingAtWithKeys(ctx, tenantID, phoneKey, keyword,
+		fingerprint, deviceID, connectionID, stoppedAt, nil)
+}
+
+// RecordBlastOptOutPendingAtWithKeys is RecordBlastOptOutPendingAt
+// with the caller's known identity-key set (round 7): when the
+// redelivery itself reveals the phone<->LID link for the first
+// time, the caller passes BOTH keys so same-event matching binds
+// identity BEFORE comparing the event — the first instant is
+// found under the other key form even though no link row existed
+// when the first copy landed. Same-event matching is additionally
+// scoped to the explicit (connection_id, device_id) pair: the
+// same message id arriving on a different device/connection is a
+// different event and never merges instants.
+func (s *Store) RecordBlastOptOutPendingAtWithKeys(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string, stoppedAt time.Time, identityKeys []string) error {
 	now := time.Now().UTC()
 	if stoppedAt.IsZero() {
 		stoppedAt = now
@@ -2138,6 +2153,19 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 			if kerr != nil {
 				return kerr
 			}
+			// Round 7: caller-known identity keys (the link this
+			// very redelivery revealed) join the match set before
+			// any event comparison.
+			seenKey := map[string]bool{}
+			for _, k := range keys {
+				seenKey[k] = true
+			}
+			for _, raw := range identityKeys {
+				if k, ok := CanonicalBlastIdentity(raw); ok && !seenKey[k] {
+					seenKey[k] = true
+					keys = append(keys, k)
+				}
+			}
 			if len(keys) == 0 {
 				keys = []string{phoneKey}
 			}
@@ -2155,6 +2183,29 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 			// sameEvent matches history/pending rows of this event
 			// under either fingerprint form. phoneCol differs per
 			// table (phone_key in both history and pending).
+			// Round 7 device/connection scope: same-event rows must
+			// carry this explicit (connection_id, device_id) pair —
+			// device in any of its naming forms (raw, canonical
+			// identity, phone JID) — so identical message ids on
+			// different devices/connections never merge. The
+			// canonical fingerprint already embeds the pair; this
+			// scopes the comparison itself, legacy rows included.
+			deviceForms := []string{deviceID}
+			if k, ok := CanonicalBlastIdentity(deviceID); ok {
+				deviceForms = append(deviceForms, k)
+				if !strings.HasPrefix(k, "lid:") {
+					deviceForms = append(deviceForms, k+"@s.whatsapp.net")
+				}
+			}
+			devPlaceholders := make([]string, len(deviceForms))
+			devArgs := make([]any, len(deviceForms))
+			for i, d := range deviceForms {
+				devPlaceholders[i] = "?"
+				devArgs[i] = d
+			}
+			scope := " AND connection_id = ? AND device_id IN (" +
+				strings.Join(devPlaceholders, ",") + ")"
+			scopeArgs := append([]any{connectionID}, devArgs...)
 			sameEvent := "fingerprint = ?"
 			sameArgs := []any{fingerprint}
 			if msgSuffix != "" {
@@ -2163,6 +2214,8 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 				sameArgs = append([]any{fingerprint}, keyArgs...)
 				sameArgs = append(sameArgs, msgSuffix, msgSuffix)
 			}
+			sameEvent = "(" + sameEvent + scope + ")"
+			sameArgs = append(sameArgs, scopeArgs...)
 			var recorded sql.NullInt64
 			qargs := append([]any{tenantID}, sameArgs...)
 			err := tx.QueryRowContext(ctx, `

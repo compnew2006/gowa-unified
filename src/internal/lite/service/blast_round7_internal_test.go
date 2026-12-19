@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -121,4 +123,178 @@ func TestBlastRound7OutboxOpenReadFailureFailClosed(t *testing.T) {
 	entries, err := blastStopOutboxEntries(st)
 	require.NoError(t, err)
 	require.Len(t, entries, 1, "file readable again after seam restore")
+}
+
+// Round 7/8: a STOP appended to the file, replayed into the DB
+// and removed from the file ENTIRELY inside one suppression
+// check (between the DB read and the second file read — the
+// interleaving the round-6 sandwich alone loses) is still seen:
+// the generation guard forces a retry on the new snapshot.
+func TestBlastRound7StopTransferInsideCheckNeverLost(t *testing.T) {
+	ctx := context.Background()
+	st, tenantID, _ := round6Store(t)
+	phone := "966500000001"
+	jid := phone + "@s.whatsapp.net"
+	entry := blastStopOutboxEntry{
+		TenantID: tenantID, Key: phone, Keyword: "stop",
+		Fingerprint:   "blast-stop::::1111111111::" + phone + "::msg-transfer-1",
+		DeviceID:      "1111111111@s.whatsapp.net",
+		StoppedAtUnix: time.Now().UTC().Add(-time.Hour).Unix(),
+	}
+	blastConsistentReadHook = func() {
+		blastConsistentReadHook = nil
+		require.NoError(t, appendBlastStopOutbox(st, entry))
+		applied, unresolved, err := replayBlastStopOutboxFileStatus(ctx, st)
+		require.NoError(t, err)
+		require.Equal(t, 1, applied, "STOP transferred file -> DB inside the check")
+		require.Zero(t, unresolved)
+	}
+	t.Cleanup(func() { blastConsistentReadHook = nil })
+	optedOut, err := blastOptedOutConsistent(ctx, st, tenantID, phone, jid)
+	require.NoError(t, err)
+	require.True(t, optedOut, "STOP transferred inside the same check is not lost")
+	// Watcher variant of the same interleaving.
+	phone2 := "966500000002"
+	entry2 := entry
+	entry2.Key = phone2
+	entry2.Fingerprint = "blast-stop::::1111111111::" + phone2 + "::msg-transfer-2"
+	blastConsistentReadHook = nil // watcher sandwich has no hook; transfer via goroutine-free pre-state below
+	require.NoError(t, appendBlastStopOutbox(st, entry2))
+	suppressed, err := blastWatcherSuppressedConsistent(ctx, st, tenantID, phone2,
+		phone2+"@s.whatsapp.net", "", "1111111111@s.whatsapp.net")
+	require.NoError(t, err)
+	require.True(t, suppressed, "file STOP suppresses watcher before transfer")
+	replayBlastStopOutboxFile(ctx, st)
+	suppressed, err = blastWatcherSuppressedConsistent(ctx, st, tenantID, phone2,
+		phone2+"@s.whatsapp.net", "", "1111111111@s.whatsapp.net")
+	require.NoError(t, err)
+	require.True(t, suppressed, "DB STOP suppresses watcher after transfer")
+}
+
+// Round 7/8: the redelivery ITSELF reveals the phone<->LID link
+// for the first time (no link row, no cached pair before it).
+// Identity is bound before event comparison, so the first
+// instant t1 wins and consent documented after t1 stands.
+func TestBlastRound7RedeliveryRevealsLinkFirstTimeKeepsFirstInstant(t *testing.T) {
+	ctx := context.Background()
+	st, tenantID, _ := round6Store(t)
+	phone, lid := "966500000001", "123456789"
+	deviceID := "1111111111@s.whatsapp.net"
+	t1 := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	consentAt := t1.Add(time.Hour)
+
+	lidMsg := &store.CachedMessage{
+		DeviceID: deviceID, ChatJID: lid + "@lid", ID: "stop-reveal-1",
+		SenderJID: lid + "@lid", Content: "stop", TimestampMs: t1.UnixMilli(),
+	}
+	intent, err := recordBlastStopPending(ctx, st, tenantID,
+		"::"+deviceID+"::"+lid+"@lid::stop-reveal-1", lidMsg, "", deviceID, "", nil)
+	require.NoError(t, err)
+	finalizeBlastStop(ctx, st, tenantID, intent)
+	// No link exists yet — this is the point of the test.
+	linked, err := st.BlastPhoneForLID(ctx, tenantID, lid)
+	require.NoError(t, err)
+	require.Empty(t, linked, "link unknown before the redelivery")
+	_, err = st.ExecForTest(ctx, `
+INSERT INTO blast_opt_ins (tenant_id, phone, source, opted_in_at, recorded_by, created_at, updated_at)
+VALUES (?, ?, 'signup-form', ?, 0, ?, ?)`,
+		tenantID, phone, consentAt.Unix(), consentAt.Unix(), consentAt.Unix())
+	require.NoError(t, err)
+
+	// Redelivery: phone chat + sender-alt LID reveals the pair
+	// for the first time; no message timestamp (receipt stamp).
+	phoneMsg := &store.CachedMessage{
+		DeviceID: deviceID, ChatJID: phone + "@s.whatsapp.net", ID: "stop-reveal-1",
+		SenderJID: phone + "@s.whatsapp.net", Content: "stop",
+	}
+	intent2, err := recordBlastStopPending(ctx, st, tenantID,
+		"::"+deviceID+"::"+phone+"@s.whatsapp.net::stop-reveal-1",
+		phoneMsg, lid+"@lid", deviceID, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, t1.Unix(), intent2.StoppedAt.Unix(),
+		"first instant wins when the redelivery itself reveals the link")
+	finalizeBlastStop(ctx, st, tenantID, intent2)
+	optedOut, err := st.IsBlastOptedOutForRecipient(ctx, tenantID, phone, phone+"@s.whatsapp.net")
+	require.NoError(t, err)
+	require.False(t, optedOut, "consent after the first instant stands")
+}
+
+// Round 7/8: identical message id on a DIFFERENT device is a
+// different STOP event — instants never merge across devices.
+func TestBlastRound7SameMessageIDifferentDevicesNeverMerge(t *testing.T) {
+	ctx := context.Background()
+	st, tenantID, _ := round6Store(t)
+	phone := "966500000001"
+	devA, devB := "1111111111@s.whatsapp.net", "2222222222@s.whatsapp.net"
+	t1 := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	consentAt := t1.Add(time.Hour)
+
+	msgA := &store.CachedMessage{
+		DeviceID: devA, ChatJID: phone + "@s.whatsapp.net", ID: "stop-dev-1",
+		SenderJID: phone + "@s.whatsapp.net", Content: "stop", TimestampMs: t1.UnixMilli(),
+	}
+	intent, err := recordBlastStopPending(ctx, st, tenantID,
+		"::"+devA+"::"+phone+"@s.whatsapp.net::stop-dev-1", msgA, "", devA, "", nil)
+	require.NoError(t, err)
+	finalizeBlastStop(ctx, st, tenantID, intent)
+	_, err = st.ExecForTest(ctx, `
+INSERT INTO blast_opt_ins (tenant_id, phone, source, opted_in_at, recorded_by, created_at, updated_at)
+VALUES (?, ?, 'signup-form', ?, 0, ?, ?)`,
+		tenantID, phone, consentAt.Unix(), consentAt.Unix(), consentAt.Unix())
+	require.NoError(t, err)
+
+	// Same message id, other device, receipt stamp now: a NEW
+	// event on devB — it must NOT adopt devA's t1.
+	msgB := &store.CachedMessage{
+		DeviceID: devB, ChatJID: phone + "@s.whatsapp.net", ID: "stop-dev-1",
+		SenderJID: phone + "@s.whatsapp.net", Content: "stop",
+	}
+	intent2, err := recordBlastStopPending(ctx, st, tenantID,
+		"::"+devB+"::"+phone+"@s.whatsapp.net::stop-dev-1", msgB, "", devB, "", nil)
+	require.NoError(t, err)
+	require.True(t, intent2.StoppedAt.After(consentAt),
+		"different-device event keeps its own instant, never merges with devA")
+	finalizeBlastStop(ctx, st, tenantID, intent2)
+	optedOut, err := st.IsBlastOptedOutForRecipient(ctx, tenantID, phone, phone+"@s.whatsapp.net")
+	require.NoError(t, err)
+	require.True(t, optedOut, "new STOP on the other device blocks past the consent")
+}
+
+// Round 8: complete-JSON invalid-meaning record WITHOUT trailing
+// newline stays in the outbox and keeps blocking (never
+// quarantined away); an unevidenced phone+LID pair is corrupt
+// and replay never links on assertion alone.
+func TestBlastRound8UnterminatedInvalidRecordKeepsBlocking(t *testing.T) {
+	ctx := context.Background()
+	st, tenantID, dir := round6Store(t)
+	path := filepath.Join(dir, blastStopOutboxFileName)
+	phone := "966500000001"
+
+	invalid := `{"tenant_id":"` + tenantID + `","key":"not-a-phone!!","keyword":"stop","fingerprint":"fp-unterm","device_id":"1111111111@s.whatsapp.net","stopped_at_unix":1700000000}`
+	require.NoError(t, os.WriteFile(path, []byte(invalid), 0o600)) // no trailing newline
+	applied, unresolved, err := replayBlastStopOutboxFileStatus(ctx, st)
+	require.Zero(t, applied)
+	require.Positive(t, unresolved)
+	require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable)
+	raw, rerr := os.ReadFile(path)
+	require.NoError(t, rerr)
+	require.Contains(t, string(raw), "not-a-phone", "invalid record stays in outbox, block preserved")
+	_, serr := os.Stat(path + ".corrupt")
+	require.True(t, os.IsNotExist(serr), "complete-JSON invalid record is not quarantined")
+	_, err = blastOptedOutConsistent(ctx, st, tenantID, phone, phone+"@s.whatsapp.net")
+	require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable, "decision still refused")
+
+	// Unevidenced pair: phone and LID each valid, no link
+	// evidence — corrupt, and replay creates no link.
+	pair := `{"tenant_id":"` + tenantID + `","key":"` + phone + `","keyword":"stop","fingerprint":"fp-pair","phone":"` + phone + `","lid":"123456789","device_id":"1111111111@s.whatsapp.net","stopped_at_unix":1700000000}` + "\n"
+	require.NoError(t, os.WriteFile(path, []byte(pair), 0o600))
+	_, err = blastStopOutboxEntries(st)
+	require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable, "unevidenced pair is corrupt")
+	applied, unresolved, err = replayBlastStopOutboxFileStatus(ctx, st)
+	require.Zero(t, applied)
+	require.Positive(t, unresolved)
+	require.ErrorIs(t, err, ErrBlastStopOutboxUnreadable)
+	linked, err := st.BlastPhoneForLID(ctx, tenantID, "123456789")
+	require.NoError(t, err)
+	require.Empty(t, linked, "replay never links identity on assertion alone")
 }
