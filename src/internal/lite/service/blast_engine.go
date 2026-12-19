@@ -104,7 +104,9 @@ func (s *BlastService) StartEngine() {
 		// Startup replay of the durable STOP file outbox (round
 		// 3): STOPs recorded while the DB was down apply before
 		// the first tick can send anything.
-		s.replayBlastStopOutbox(context.Background())
+		if unresolved, err := s.replayBlastStopOutbox(context.Background()); err != nil || unresolved > 0 {
+			log.Printf("lite blast: STOP outbox unresolved at engine start (unresolved=%d err=%v); send decisions paused until it lands", unresolved, err)
+		}
 		go func() {
 			defer close(s.doneCh)
 			ticker := time.NewTicker(blastEngineTick)
@@ -154,12 +156,13 @@ func (s *BlastService) runBlastTick(ctx context.Context, now time.Time) bool {
 	// Durable STOP file outbox replay first (round 3): a STOP
 	// recorded to file while the DB was down must land before any
 	// send decision this tick.
-	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
-		// Fail-closed (Instinct on #264): an unapplied durable
-		// STOP record pauses ALL send decisions this tick — no
-		// campaign sends while suppression state is incomplete.
-		// Campaigns stay running; the next tick retries replay.
-		log.Printf("lite blast: %d STOP outbox record(s) unresolved; send decisions paused (fail-closed)", unresolved)
+	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil || unresolved > 0 {
+		// Fail-closed (Instinct on #264, round 5): an unapplied
+		// OR unreadable durable STOP record pauses ALL send
+		// decisions this tick — no campaign sends while
+		// suppression state is incomplete. Campaigns stay
+		// running; the next tick retries replay.
+		log.Printf("lite blast: STOP outbox unresolved (unresolved=%d err=%v); send decisions paused (fail-closed)", unresolved, err)
 		return false
 	}
 	// STOP outbox retry: finalize any pending opt-out whose first
@@ -237,6 +240,23 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			return
 		}
 
+		// Merged file STOP read at decision time (round 4/5): an
+		// unreadable/corrupt outbox or a failed identity expansion
+		// refuses this decision outright (unclaim, retry next
+		// tick) — never read as "no file STOP".
+		fileStopAt, ferr := s.blastFileStopAt(ctx, campaign.TenantID, recipient)
+		if ferr != nil {
+			log.Printf("lite blast: STOP outbox read for campaign %s failed; send decision refused (fail-closed): %v", campaign.ID, ferr)
+			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
+			return
+		}
+		fileUnresolved, ferr := blastFileUnresolvedLID(ctx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+		if ferr != nil {
+			log.Printf("lite blast: STOP outbox unresolved-LID read for campaign %s failed; send decision refused (fail-closed): %v", campaign.ID, ferr)
+			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
+			return
+		}
+
 		// THE atomic final decision. Everything that can stop this
 		// send is re-decided inside it, from current DB state,
 		// before any gateway call.
@@ -254,8 +274,8 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			GateOpen:       BlastFeatureGateOpen(),
 			// Merged file STOP (round 4): read at decision time,
 			// blocks even when DB replay is still failing.
-			FileStopAt:        s.blastFileStopAt(ctx, campaign.TenantID, recipient),
-			FileUnresolvedLID: blastFileUnresolvedLID(s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID),
+			FileStopAt:        fileStopAt,
+			FileUnresolvedLID: fileUnresolved,
 		})
 		if err != nil {
 			log.Printf("lite blast: send decision for campaign %s failed: %v", campaign.ID, err)
@@ -272,11 +292,21 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			if s.preSendHook != nil {
 				s.preSendHook()
 			}
+			recheckStopAt, ferr := s.blastFileStopAt(ctx, campaign.TenantID, recipient)
+			recheckUnresolved, ferr2 := blastFileUnresolvedLID(ctx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+			if ferr != nil || ferr2 != nil {
+				// The file became unreadable between decision and
+				// dispatch: force the recheck blocker so the
+				// recipient terminalizes skipped + campaign pauses
+				// audited, and the gateway is never called.
+				log.Printf("lite blast: STOP outbox read at pre-send recheck for campaign %s failed; cancelling send (fail-closed): %v / %v", campaign.ID, ferr, ferr2)
+				recheckUnresolved = true
+			}
 			reason, err := s.st.RecheckBlastSend(ctx, store.BlastRecheckParams{
 				Recipient: recipient, Now: s.now(), Lease: blastSendingLease,
 				GateOpen:          BlastFeatureGateOpen(),
-				FileStopAt:        s.blastFileStopAt(ctx, campaign.TenantID, recipient),
-				FileUnresolvedLID: blastFileUnresolvedLID(s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID),
+				FileStopAt:        recheckStopAt,
+				FileUnresolvedLID: recheckUnresolved,
 			})
 			if err != nil {
 				log.Printf("lite blast: pre-send recheck for campaign %s failed: %v", campaign.ID, err)
@@ -319,8 +349,11 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 // blastFileStopAt is the merged file-STOP instant for a recipient
 // under its full canonical identity expansion (phone + linked
 // LIDs), read at decision/recheck time (round 4).
-func (s *BlastService) blastFileStopAt(ctx context.Context, tenantID string, recipient *store.BlastRecipient) time.Time {
-	keys, _ := s.st.BlastIdentityKeys(ctx, tenantID, recipient.Phone, recipient.JID)
+func (s *BlastService) blastFileStopAt(ctx context.Context, tenantID string, recipient *store.BlastRecipient) (time.Time, error) {
+	keys, err := s.st.BlastIdentityKeys(ctx, tenantID, recipient.Phone, recipient.JID)
+	if err != nil {
+		return time.Time{}, err
+	}
 	return blastFileStopForRecipient(s.st, tenantID, recipient.Phone, recipient.JID, keys)
 }
 
@@ -405,17 +438,44 @@ func (s *BlastService) watchBlastSend(sendCtx context.Context, cancel context.Ca
 			return
 		case <-ticker.C:
 			current, err := s.st.GetBlastCampaign(sendCtx, campaign.TenantID, campaign.ID)
-			if err == nil && current.Status != "running" {
+			if err != nil {
+				if sendCtx.Err() == nil {
+					log.Printf("lite blast: campaign read during gateway call failed; cancelling send (fail-closed): %v", err)
+					cancel()
+				}
+				return
+			}
+			if current.Status != "running" {
 				log.Printf("lite blast: campaign %s left running (%s) during gateway call; cancelling send", campaign.ID, current.Status)
 				cancel()
 				return
 			}
+			// Every suppression check fails CLOSED mid-call
+			// (round 5): a DB error, an unreadable/corrupt STOP
+			// outbox file, or a failed identity expansion cancels
+			// the send context exactly like a confirmed STOP —
+			// an unprovable suppression state never lets a
+			// gateway call continue. Identity expansion is the
+			// shared one, so a file-only STOP under a linked LID
+			// cancels the phone recipient's send.
 			optedOut, err := s.st.IsBlastOptedOutForRecipient(sendCtx, campaign.TenantID, recipient.Phone, recipient.JID)
 			if err == nil && !optedOut {
-				// Merged file STOP (round 4) mid-call too.
-				optedOut = blastFileOptedOut(sendCtx, s.st, campaign.TenantID, recipient.Phone, recipient.JID)
+				optedOut, err = blastFileOptedOut(sendCtx, s.st, campaign.TenantID, recipient.Phone, recipient.JID)
 			}
-			if err == nil && optedOut {
+			if err == nil && !optedOut {
+				optedOut, err = s.st.BlastUnresolvedLIDOptOut(sendCtx, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+			}
+			if err == nil && !optedOut {
+				optedOut, err = blastFileUnresolvedLID(sendCtx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
+			}
+			if err != nil {
+				if sendCtx.Err() == nil {
+					log.Printf("lite blast: suppression check during gateway call failed; cancelling send (fail-closed): %v", err)
+					cancel()
+				}
+				return
+			}
+			if optedOut {
 				log.Printf("lite blast: recipient %s opted out during gateway call; cancelling send", recipient.ID)
 				cancel()
 				return

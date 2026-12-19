@@ -476,10 +476,16 @@ func BlastPreviewTokenHash(token string) string {
 }
 
 // CreateBlastPreview stores one preview proof record, opportunistically
-// dropping the tenant's expired records in the same write.
+// dropping the tenant's expired records in the same write. The
+// actor's platform super-admin role is re-verified INSIDE the
+// same BEGIN IMMEDIATE transaction (round 5): a demotion landing
+// during preview refuses the proof write, nothing stored.
 func (s *Store) CreateBlastPreview(ctx context.Context, tenantID, token string, rec BlastPreviewRecord) error {
 	rec.TenantID = tenantID
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := requireBlastSuperAdminTx(ctx, tx, rec.ActorUserID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx,
 			"DELETE FROM blast_previews WHERE tenant_id = ? AND expires_at <= ?",
 			rec.TenantID, unix(rec.CreatedAt)); err != nil {

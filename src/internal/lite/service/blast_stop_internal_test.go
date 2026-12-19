@@ -128,7 +128,8 @@ func TestBlastStopAppendAfterPartialTail(t *testing.T) {
 		Fingerprint: "fp-after-partial", DeviceID: "1111111111@s.whatsapp.net",
 		StoppedAtUnix: time.Now().UTC().Add(-time.Hour).Unix(),
 	}))
-	applied, unresolved := replayBlastStopOutboxFileStatus(ctx, st)
+	applied, unresolved, rerr := replayBlastStopOutboxFileStatus(ctx, st)
+	require.NoError(t, rerr)
 	require.Equal(t, 1, applied, "appended entry applies despite the partial tail")
 	require.Zero(t, unresolved)
 	ok, err := st.IsBlastOptedOut(ctx, tenant.ID, "966500000001")

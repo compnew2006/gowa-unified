@@ -30,7 +30,30 @@ var (
 	// an opt-in NEWER than the opt-out (409): an old CSV attestation
 	// can never silently override a later STOP.
 	ErrBlastOptOutRemovalRefused = errors.New("lite store: blast opt-out removal requires a newer opt-in")
+	// ErrBlastActorNotSuperAdmin marks a Blast write whose actor is
+	// not an ACTIVE platform super-admin at the instant of the
+	// write transaction (round 5): the role check runs INSIDE the
+	// same BEGIN IMMEDIATE transaction as the write, so a demotion
+	// landing during the request either commits first (and this
+	// write refuses, nothing written) or waits for this write to
+	// commit (the write legitimately preceded the revocation).
+	ErrBlastActorNotSuperAdmin = errors.New("lite store: blast actor is not an active platform super-admin")
 )
+
+// requireBlastSuperAdminTx is the in-transaction authority check
+// every actor-driven Blast write runs first (round 5). The caller
+// must hold the write lock (withImmediateTx) so the check and the
+// write are atomic against a concurrent demotion/deactivation.
+func requireBlastSuperAdminTx(ctx context.Context, ex blastQuerier, actorUserID int64) error {
+	super, err := isSuperAdminUserTx(ctx, ex, actorUserID)
+	if err != nil {
+		return err
+	}
+	if !super {
+		return ErrBlastActorNotSuperAdmin
+	}
+	return nil
+}
 
 // BlastCampaign is one blast_campaigns row. Counts is derived from
 // blast_recipients at read time (never stored, so it cannot drift);
@@ -261,16 +284,29 @@ func (s *Store) InsertBlastAudit(ctx context.Context, e BlastAuditEntry) error {
 
 // CreateBlastCampaign inserts the campaign, its recipients, the
 // opt-in evidence upserts, and the creation audit rows in ONE
-// transaction: a campaign never exists half-populated. IDs and
-// timestamps are generated when empty.
-func (s *Store) CreateBlastCampaign(ctx context.Context, c *BlastCampaign,
+// BEGIN IMMEDIATE transaction: a campaign never exists
+// half-populated. The actor's platform super-admin role is
+// re-verified INSIDE that same transaction (round 5), before any
+// insert: a demotion/deactivation landing during the request
+// either committed first (this refuses with
+// ErrBlastActorNotSuperAdmin and writes nothing — no campaign, no
+// recipients, no opt-in evidence, no audit) or waits on the write
+// lock until this creation commits. IDs and timestamps are
+// generated when empty.
+func (s *Store) CreateBlastCampaign(ctx context.Context, actorUserID int64, c *BlastCampaign,
 	recipients []*BlastRecipient, optIns []BlastOptIn, audit []BlastAuditEntry) error {
 	now := time.Now().UTC()
 	if c.ID == "" {
 		c.ID = newID("blast")
 	}
 	c.CreatedAt, c.UpdatedAt = now, now
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if actorUserID != c.CreatedBy {
+			return ErrBlastActorNotSuperAdmin
+		}
+		if err := requireBlastSuperAdminTx(ctx, tx, actorUserID); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `
 INSERT INTO blast_campaigns (id, tenant_id, device_id, connection_id, name, template,
   status, interval_seconds, scheduled_at, next_send_at, created_by,
@@ -427,7 +463,13 @@ func (s *Store) TransitionBlastCampaign(ctx context.Context, tenantID, id string
 	audit BlastAuditEntry) (bool, error) {
 	now := time.Now().UTC()
 	moved := false
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	// Round 5: the actor role check runs inside the same BEGIN
+	// IMMEDIATE transaction as the transition write, so a demotion
+	// landing during the request cannot be outrun by the write.
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := requireBlastSuperAdminTx(ctx, tx, audit.ActorUserID); err != nil {
+			return err
+		}
 		placeholders := make([]string, len(from))
 		args := []any{to, unix(now)}
 		if setNextSend {
@@ -1255,6 +1297,52 @@ func (s *Store) BlastDeviceOwnedByTenant(ctx context.Context, tenantID, connecti
 	return blastDeviceOwnedTx(ctx, s.db, tenantID, connectionID, deviceID)
 }
 
+// ReauthorizeBlastCampaignReturn is the atomic return-path
+// re-authorization (round 5) for idempotent replay AND the
+// concurrent-create conflict path: in ONE BEGIN IMMEDIATE
+// transaction it re-verifies the actor is still an active
+// platform super-admin, loads the campaign tenant-scoped, and
+// re-verifies the campaign's exact device pair is still owned by
+// the tenant. Holding the write lock across the checks makes the
+// return decision atomic against a concurrent demotion or device
+// withdrawal: either they committed first (this refuses —
+// ErrBlastActorNotSuperAdmin / ErrNotFound) or they wait until
+// this decision commits. The transaction writes nothing; the
+// caller must likewise write nothing after it (device resolution
+// on the return path is read-only), so no write can land after a
+// revocation on either return path.
+func (s *Store) ReauthorizeBlastCampaignReturn(ctx context.Context, tenantID, campaignID string,
+	actorUserID int64) (*BlastCampaign, error) {
+	var campaign *BlastCampaign
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		if err := requireBlastSuperAdminTx(ctx, tx, actorUserID); err != nil {
+			return err
+		}
+		c, err := scanBlastCampaign(tx.QueryRowContext(ctx,
+			"SELECT "+blastCampaignColumns+" FROM blast_campaigns WHERE tenant_id = ? AND id = ?",
+			tenantID, campaignID))
+		if err != nil {
+			return err
+		}
+		owned, err := blastDeviceOwnedTx(ctx, tx, tenantID, c.ConnectionID, c.DeviceID)
+		if err != nil {
+			return err
+		}
+		if !owned {
+			return ErrNotFound
+		}
+		campaign = c
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.blastCounts(ctx, []*BlastCampaign{campaign}); err != nil {
+		return nil, err
+	}
+	return campaign, nil
+}
+
 // blastUnresolvedLIDOptOutTx reports whether an unresolved LID STOP
 // blocks Blast sends from this device: an opt-out (or pending STOP)
 // keyed 'lid:<digits>' with NO known phone link (blast_lid_links
@@ -1995,23 +2083,77 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 		phoneKey = key
 	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		// STOP timing policy (round 4): a missing/invalid/future
-		// message timestamp is treated as the RECEIPT time (the
-		// caller passes it as stoppedAt) — a fresh STOP therefore
-		// blocks. But the SAME STOP event (same fingerprint)
-		// redelivered/replayed later carries no newer time
-		// evidence: its first recorded stop instant is canonical
-		// and a later receipt-time re-record must not move it past
-		// a documented newer opt-in/lift. Only a genuinely new STOP
-		// (new fingerprint, or a valid newer message time on a new
-		// event) can outrank that lift.
+		// STOP timing policy (round 4, completed round 5): a
+		// missing/invalid/future message timestamp is treated as
+		// the RECEIPT time (the caller passes it as stoppedAt) — a
+		// fresh STOP therefore blocks. But the SAME STOP event
+		// (same fingerprint) carries no newer time evidence on
+		// redelivery/replay: its FIRST stop instant is canonical
+		// across the file outbox and the DB combined, whichever
+		// copy lands second. Two orders must both end at the
+		// earliest instant:
+		//   - DB first at t1, file replay/redelivery at t2>t1:
+		//     the recorded t1 wins (round 4).
+		//   - File first at t1 (DB down), second copy reaching the
+		//     DB at t2>t1 before the file replay runs, then replay
+		//     of the t1 entry: the replay must LOWER the tombstone,
+		//     the pending row (same fingerprint), and any opt-out
+		//     row the t2 copy already finalized back to t1 — the
+		//     t2 receipt stamp must not outrank consent documented
+		//     between t1 and t2 (round 5).
+		// Only a genuinely new STOP (new fingerprint) can outrank
+		// a documented newer opt-in/lift. Lowering the opt-out
+		// row's created_at here cannot lose a different newer
+		// STOP: that STOP's own tombstone retains its instant and
+		// every latest-stop decision reads tombstones too.
 		if fingerprint != "" {
 			var recorded int64
 			err := tx.QueryRowContext(ctx, `
 SELECT stopped_at FROM blast_stop_history
 WHERE tenant_id = ? AND fingerprint = ?`, tenantID, fingerprint).Scan(&recorded)
-			if err == nil && recorded > 0 && fromUnix(recorded).Before(stoppedAt) {
-				stoppedAt = fromUnix(recorded)
+			if err == nil && recorded > 0 {
+				if fromUnix(recorded).Before(stoppedAt) {
+					stoppedAt = fromUnix(recorded)
+				} else if stoppedAt.Before(fromUnix(recorded)) {
+					// This copy is EARLIER than the DB record: it
+					// is the first instant, recorded late (file
+					// replay after a DB copy). Lower every DB
+					// record of this same event to it.
+					if _, err := tx.ExecContext(ctx, `
+UPDATE blast_stop_history SET stopped_at = ?
+WHERE tenant_id = ? AND fingerprint = ? AND stopped_at > ?`,
+						unix(stoppedAt), tenantID, fingerprint, unix(stoppedAt)); err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, `
+UPDATE blast_opt_out_pending SET stopped_at = ?
+WHERE tenant_id = ? AND fingerprint = ? AND stopped_at > ?`,
+						unix(stoppedAt), tenantID, fingerprint, unix(stoppedAt)); err != nil {
+						return err
+					}
+					// The two copies may have resolved identity
+					// differently (first copy LID-keyed in the
+					// file, second phone-keyed in the DB): lower
+					// the opt-out row under EVERY identity key of
+					// this recipient, not just this copy's key.
+					keys, kerr := blastIdentityKeysTx(ctx, tx, tenantID, phoneKey, "")
+					if kerr != nil {
+						return kerr
+					}
+					placeholders := make([]string, len(keys))
+					args := []any{unix(stoppedAt), tenantID}
+					for i, k := range keys {
+						placeholders[i] = "?"
+						args = append(args, k)
+					}
+					args = append(args, unix(stoppedAt))
+					if _, err := tx.ExecContext(ctx, `
+UPDATE blast_opt_outs SET created_at = ?
+WHERE tenant_id = ? AND phone IN (`+strings.Join(placeholders, ",")+`)
+  AND source = 'inbound_keyword' AND created_at > ?`, args...); err != nil {
+						return err
+					}
+				}
 			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}

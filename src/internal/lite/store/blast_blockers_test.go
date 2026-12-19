@@ -141,7 +141,7 @@ func blastStoreCampaign(t *testing.T, st *store.Store) (*store.Tenant, *store.Bl
 		VariablesJSON: "{}", OptInSource: "signup-form",
 		OptInAt: now.Add(-24 * time.Hour), Status: "pending",
 	}
-	require.NoError(t, st.CreateBlastCampaign(ctx, campaign,
+	require.NoError(t, st.CreateBlastCampaign(ctx, admin.ID, campaign,
 		[]*store.BlastRecipient{recipient}, nil, nil))
 	return tenant, campaign, recipient
 }

@@ -629,8 +629,18 @@ func (s *BusinessHoursService) MaybeScheduleAwayReply(ctx context.Context, tenan
 	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
 		blastPhoneFromChatJID(chatJID), chatJID); err != nil {
 		return nil, err
-	} else if optedOut ||
-		blastFileOptedOut(ctx, s.st, tenantID, blastPhoneFromChatJID(chatJID), chatJID) {
+	} else if optedOut {
+		return nil, nil
+	}
+	// File-only STOP under the shared identity expansion (round
+	// 5): a STOP durable only in the outbox under a linked LID
+	// blocks the phone chat (and vice versa); an unreadable/
+	// corrupt outbox propagates as an error — never read as
+	// "no STOP" and never schedules the reply.
+	if fileOptedOut, err := blastFileOptedOut(ctx, s.st, tenantID,
+		blastPhoneFromChatJID(chatJID), chatJID); err != nil {
+		return nil, err
+	} else if fileOptedOut {
 		return nil, nil
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, deviceID)
@@ -730,8 +740,18 @@ func (s *BusinessHoursService) FirePendingAwayReply(ctx context.Context, pending
 	if optedOut, err := s.st.IsBlastOptedOutForRecipient(ctx, tenantID,
 		blastPhoneFromChatJID(pending.JID), pending.JID); err != nil {
 		return AwayReplyFailed, err
-	} else if optedOut ||
-		blastFileOptedOut(ctx, s.st, tenantID, blastPhoneFromChatJID(pending.JID), pending.JID) {
+	} else if optedOut {
+		return s.cancelPending(ctx, tenantID, pendingID)
+	}
+	// File-only STOP (shared LID identity expansion, round 5) at
+	// fire time: cancel the reply. An unreadable/corrupt outbox
+	// also cancels (fail-closed, no send) AND propagates the
+	// error so the failure is visible, never a silent send.
+	if fileOptedOut, err := blastFileOptedOut(ctx, s.st, tenantID,
+		blastPhoneFromChatJID(pending.JID), pending.JID); err != nil {
+		_, _ = s.st.DeletePendingAwayReply(ctx, tenantID, pendingID)
+		return AwayReplyFailed, err
+	} else if fileOptedOut {
 		return s.cancelPending(ctx, tenantID, pendingID)
 	}
 	settings, err := s.st.GetBusinessHoursSettings(ctx, tenantID, connID, pending.DeviceID)

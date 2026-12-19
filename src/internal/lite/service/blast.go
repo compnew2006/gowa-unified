@@ -128,6 +128,29 @@ import (
 //     (same fingerprint) keeps its first recorded instant and
 //     cannot flip a documented newer opt-in/lift — only a new STOP
 //     event with a newer time can.
+//   - STOP OUTBOX READ ERRORS (round 5): a missing outbox file is
+//     "no file STOPs" (normal); a file that exists but cannot be
+//     read completely (permission/directory/I/O/partial read) or
+//     holds a corrupt/unquarantined-partial line is an explicit
+//     ErrBlastStopOutboxUnreadable on EVERY decision path
+//     (preview/create, engine decision/recheck/watcher, away
+//     schedule/fire, opt-out removal) — never read as empty.
+//   - ATOMIC RE-AUTHORIZATION (round 5): the super-admin role is
+//     re-verified INSIDE the write transaction for campaign
+//     creation, preview proof and campaign transitions, and the
+//     idempotent replay / concurrent-conflict return re-authorizes
+//     in one BEGIN IMMEDIATE transaction with a read-only device
+//     resolution — a demotion landing during the request writes
+//     nothing and refuses the return.
+//   - FIRST STOP INSTANT WINS (round 5): the same STOP event
+//     (fingerprint) keeps its earliest instant across the file
+//     outbox and the DB combined, whichever copy lands second and
+//     whichever identity key (phone/LID) each copy resolved to; a
+//     later receipt stamp never outranks consent documented after
+//     the first instant. File-STOP checks resolve identity through
+//     the same BlastIdentityKeys expansion as DB checks on every
+//     path, so a file-only STOP under a linked LID blocks
+//     preview/create/send/watcher/away/removal identically.
 //   - CANCEL/RECOVERY LIMITS (round 4): pause/cancel/STOP before
 //     dispatch prevents the call; after dispatch nothing can
 //     recall the message (outcome_unknown, never resent). Crash
@@ -335,6 +358,13 @@ type BlastService struct {
 	// insert. Nil in production.
 	createBeforeInsertHook func()
 
+	// replayHook, when set (tests only), runs inside
+	// blastReplayCampaign after the read-only device resolution
+	// and before the atomic return re-authorization — the seam
+	// that proves a demotion landing DURING a replay/conflict
+	// return refuses it with no write. Nil in production.
+	replayHook func()
+
 	// sendPollInterval is how often the engine watcher re-checks
 	// campaign/opt-out state during a gateway call so a pause/STOP
 	// landing mid-call cancels the send context.
@@ -376,6 +406,11 @@ func WithBlastCreateConflictHook(hook func()) BlastOption {
 // WithBlastCreateBeforeInsertHook installs the pre-insert test seam.
 func WithBlastCreateBeforeInsertHook(hook func()) BlastOption {
 	return func(s *BlastService) { s.createBeforeInsertHook = hook }
+}
+
+// WithBlastReplayHook installs the replay-return test seam.
+func WithBlastReplayHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.replayHook = hook }
 }
 
 // WithBlastSendPollInterval overrides the mid-call watcher interval (tests).
@@ -885,20 +920,32 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	if err != nil {
 		return nil, err
 	}
-	// Merged file STOPs (round 4): entries whose DB replay has not
-	// landed block preview/create exactly like DB STOPs, including
-	// LID-keyed entries linked to a candidate phone.
-	blastFileStopTimes(s.st, tenantID, lastStops)
-	for _, phone := range candidatePhones {
-		if len(blastStopOutboxEntries(s.st)) == 0 {
-			break // no file STOPs: skip per-row identity expansion
-		}
-		keys, kerr := s.st.BlastIdentityKeys(ctx, tenantID, phone, phone+"@s.whatsapp.net")
-		if kerr != nil {
-			return nil, kerr
-		}
-		if at := blastFileStopForRecipient(s.st, tenantID, phone, phone+"@s.whatsapp.net", keys); at.After(lastStops[phone]) {
-			lastStops[phone] = at
+	// Merged file STOPs (round 4, error contract round 5): entries
+	// whose DB replay has not landed block preview/create exactly
+	// like DB STOPs, including LID-keyed entries linked to a
+	// candidate phone (shared identity expansion). An unreadable/
+	// corrupt outbox file refuses the analysis outright — it is
+	// never read as "no file STOPs".
+	if err := blastFileStopTimes(s.st, tenantID, lastStops); err != nil {
+		return nil, err
+	}
+	fileEntries, err := blastStopOutboxEntries(s.st)
+	if err != nil {
+		return nil, err
+	}
+	if len(fileEntries) > 0 {
+		for _, phone := range candidatePhones {
+			keys, kerr := s.st.BlastIdentityKeys(ctx, tenantID, phone, phone+"@s.whatsapp.net")
+			if kerr != nil {
+				return nil, kerr
+			}
+			at, ferr := blastFileStopForRecipient(s.st, tenantID, phone, phone+"@s.whatsapp.net", keys)
+			if ferr != nil {
+				return nil, ferr
+			}
+			if at.After(lastStops[phone]) {
+				lastStops[phone] = at
+			}
 		}
 	}
 	// An unresolved LID STOP on this device excludes every
@@ -908,7 +955,11 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	if err != nil {
 		return nil, err
 	}
-	if blastFileUnresolvedLID(s.st, tenantID, target.ConnectionID, target.StorageID) {
+	fileUnresolved, err := blastFileUnresolvedLID(ctx, s.st, tenantID, target.ConnectionID, target.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	if fileUnresolved {
 		unresolvedLID = true
 	}
 	blocked, err := s.st.BlastBlockedJIDs(ctx, tenantID, target.ConnectionID, target.StorageID, candidateJIDs)
@@ -1031,7 +1082,9 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 	if in.ScheduledAt != nil && !in.ScheduledAt.After(s.now()) {
 		return nil, &ValidationError{Msg: "scheduled_at must be in the future"}
 	}
-	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil {
+		return nil, err
+	} else if unresolved > 0 {
 		return nil, ErrBlastStopOutboxUnresolved
 	}
 	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, deviceID, connectionID)
@@ -1084,6 +1137,9 @@ func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUse
 		ScheduledAt: in.ScheduledAt, IntervalSeconds: interval,
 		CreatedAt: now, ExpiresAt: out.ExpiresAt,
 	}); err != nil {
+		if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
+			return nil, ErrBlastForbidden
+		}
 		return nil, err
 	}
 	out.PreviewToken = token
@@ -1161,45 +1217,50 @@ func blastContentHash(in BlastCampaignInput, interval int, target *ResolvedDevic
 // blastReplayCampaign is the ONE return path for an existing
 // campaign under an idempotency key — normal replay AND the
 // concurrent-create unique-conflict path both funnel here (round
-// 3), so both re-authorize identically against CURRENT state:
-// content hash must match, the campaign device pair must still be
-// owned by this tenant, and the request device must still resolve
-// as that same pair. A device withdrawn/moved/deleted after the
-// original create refuses the return (404) on either path. (The
-// actor was re-verified as an active super-admin at entry, and the
-// preview proof was validated before either path is reached.)
+// 3), so both re-authorize identically against CURRENT state.
+// Round 5 makes the return decision atomic and write-free:
+//   - the request device is resolved READ-ONLY (no connection
+//     cache upsert — the return path writes nothing at all);
+//   - then store.ReauthorizeBlastCampaignReturn re-verifies, in
+//     ONE BEGIN IMMEDIATE transaction, that the actor is still an
+//     active platform super-admin, the campaign belongs to the
+//     explicit tenant, and its exact device pair is still owned
+//     by that tenant. A demotion or device withdrawal landing
+//     during the request either committed before that transaction
+//     (return refused) or waits for it — and since nothing is
+//     written on this path, no write can land after a revocation.
+//   - the content hash must still match (checked on the freshly
+//     re-authorized row, after authority, so a demoted caller
+//     learns nothing about the stored content).
 func (s *BlastService) blastReplayCampaign(ctx context.Context, actor *store.SessionUser,
 	tenantID string, existing *store.BlastCampaign, in BlastCampaignInput, hash string) (*store.BlastCampaign, bool, error) {
-	// Re-authorize at RETURN time on every path that hands an
-	// existing campaign back (round 4): the actor must still be an
-	// active platform super-admin in the DB right now (a demotion/
-	// deactivation landing after entry refuses the return), the
-	// campaign must belong to the explicit tenant, and below the
-	// exact device pair must still be owned and resolvable.
-	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
-		return nil, false, err
+	if actor == nil || actor.User == nil || !actor.IsSuperAdmin {
+		return nil, false, ErrBlastForbidden
 	}
-	if existing.TenantID != tenantID {
-		return nil, false, store.ErrNotFound
-	}
-	if existing.ContentHash != hash {
-		return nil, false, ErrBlastIdempotencyConflict
-	}
-	owned, err := s.st.BlastDeviceOwnedByTenant(ctx, tenantID, existing.ConnectionID, existing.DeviceID)
-	if err != nil {
-		return nil, false, err
-	}
-	if !owned {
-		return nil, false, store.ErrNotFound
-	}
-	target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
+	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, in.DeviceID, in.ConnectionID)
 	if err != nil {
 		return nil, false, err
 	}
 	if target.StorageID != existing.DeviceID || target.ConnectionID != existing.ConnectionID {
 		return nil, false, store.ErrNotFound
 	}
-	return existing, false, nil
+	if s.replayHook != nil {
+		s.replayHook()
+	}
+	fresh, err := s.st.ReauthorizeBlastCampaignReturn(ctx, tenantID, existing.ID, actor.User.ID)
+	if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
+		return nil, false, ErrBlastForbidden
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if fresh.ContentHash != hash {
+		return nil, false, ErrBlastIdempotencyConflict
+	}
+	if fresh.DeviceID != target.StorageID || fresh.ConnectionID != target.ConnectionID {
+		return nil, false, store.ErrNotFound
+	}
+	return fresh, false, nil
 }
 
 // CreateCampaign validates the preview proof, analyzes, and stores
@@ -1225,7 +1286,9 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 		return nil, false, err
 	}
 	now := s.now()
-	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil {
+		return nil, false, err
+	} else if unresolved > 0 {
 		return nil, false, ErrBlastStopOutboxUnresolved
 	}
 
@@ -1358,7 +1421,12 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	if s.createBeforeInsertHook != nil {
 		s.createBeforeInsertHook()
 	}
-	if err := s.st.CreateBlastCampaign(ctx, campaign, recipients, optIns, audit); err != nil {
+	if err := s.st.CreateBlastCampaign(ctx, actor.User.ID, campaign, recipients, optIns, audit); err != nil {
+		if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
+			// Demoted/deactivated during the request: the write
+			// transaction refused, nothing was written.
+			return nil, false, ErrBlastForbidden
+		}
 		if errors.Is(err, store.ErrBlastIdempotencyExists) {
 			// Lost a concurrent create race. Round 3: this path
 			// re-authorizes through the SAME unified replay as a
@@ -1507,6 +1575,9 @@ func (s *BlastService) transition(ctx context.Context, actor *store.SessionUser,
 	moved, err := s.st.TransitionBlastCampaign(ctx, tenantID, id, from, to, nextSend, setNext,
 		store.BlastAuditEntry{ActorUserID: actor.User.ID, Action: action,
 			DeviceID: existing.DeviceID, CreatedAt: s.now()})
+	if errors.Is(err, store.ErrBlastActorNotSuperAdmin) {
+		return nil, ErrBlastForbidden
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1576,8 +1647,41 @@ func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUse
 	// the full stop history (round 4 merged read); if replay
 	// still fails the file entry keeps blocking suppression
 	// until a strictly newer consent supersedes it at replay.
-	if unresolved := s.replayBlastStopOutbox(ctx); unresolved > 0 {
+	if unresolved, err := s.replayBlastStopOutbox(ctx); err != nil {
+		return err
+	} else if unresolved > 0 {
 		return ErrBlastStopOutboxUnresolved
+	}
+	// Defense in depth (round 5): a file STOP naming this identity
+	// under any linked form (phone or LID) that landed after the
+	// replay above still gates the lift under the same timing
+	// rule — removal only with consent strictly newer than the
+	// file STOP. An unreadable file refuses outright.
+	keys, err := s.st.BlastIdentityKeys(ctx, tenantID, key, "")
+	if err != nil {
+		return err
+	}
+	fileStopAt, err := blastFileStopForRecipient(s.st, tenantID, key, "", keys)
+	if err != nil {
+		return err
+	}
+	if !fileStopAt.IsZero() {
+		liftable := false
+		for _, k := range keys {
+			if strings.HasPrefix(k, "lid:") {
+				continue
+			}
+			optedInAt, err := s.st.LatestBlastOptInAt(ctx, tenantID, k)
+			if err != nil {
+				return err
+			}
+			if optedInAt.After(fileStopAt) {
+				liftable = true
+			}
+		}
+		if !liftable {
+			return ErrBlastOptOutRemovalRefused
+		}
 	}
 	return s.st.DeleteBlastOptOut(ctx, tenantID, key, actor.User.ID)
 }
@@ -1762,6 +1866,33 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 	if !ok {
 		return nil, nil
 	}
+	// First-instant-wins across file + DB (round 5): if this same
+	// STOP event (same fingerprint) is already durable in the file
+	// outbox with an earlier instant — first copy arrived while
+	// the DB was down, this copy reaches the DB before replay —
+	// the file instant is canonical and this copy must not stamp
+	// its later receipt time into the DB. (The store re-asserts
+	// the same minimum at replay, covering every other order.)
+	// An unreadable file does not block recording the STOP in the
+	// DB: decisions fail closed on the unreadable file meanwhile.
+	if fingerprint != "" {
+		if entries, err := blastStopOutboxEntries(st); err == nil {
+			for _, entry := range entries {
+				if entry.TenantID != tenantID || entry.Fingerprint != fingerprint {
+					continue
+				}
+				if at := entry.stoppedAt(); at.Before(intent.StoppedAt) {
+					intent.StoppedAt = at
+				}
+				if intent.Phone == "" {
+					intent.Phone = entry.Phone
+				}
+				if intent.LID == "" {
+					intent.LID = entry.LID
+				}
+			}
+		}
+	}
 	var dbErr error
 	if blastStopRecordHook != nil {
 		dbErr = blastStopRecordHook()
@@ -1789,8 +1920,11 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 		return intent, nil
 	}
 	if intent.Phone != "" && intent.LID != "" {
-		// Best-effort link learning; the pending row already blocks.
-		_ = st.LinkBlastLID(ctx, tenantID, intent.Phone, intent.LID)
+		// Best-effort link learning; the pending row already blocks
+		// (and an unlinked LID key pauses the device fail-closed).
+		if err := st.LinkBlastLID(ctx, tenantID, intent.Phone, intent.LID); err != nil {
+			log.Printf("lite blast: learn LID link on STOP failed (pending STOP still blocks): %v", err)
+		}
 	}
 	// Withdraw a queued away reply for this chat (both addressing
 	// forms): a reply scheduled before the STOP must not fire
