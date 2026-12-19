@@ -360,9 +360,11 @@ func TestBlastAdminPlanFields(t *testing.T) {
 }
 
 // TestBlastListAndPlanGateContract pins the exact wire shapes the
-// Lite UI (Gowa-Lite #54) consumes: Blast lists are
+// Lite UI (Gowa-Lite #55) consumes: Blast lists are
 // {code,message,results:{data,total,limit,offset}} (pagination
-// inside results, never siblings of it), and admin plans carry
+// inside results, never siblings of it), the preview proof is
+// {results:{preview_token,draft_hash,connection_id,...}} for the
+// sender pair the UI sends, and admin plans carry
 // gate_locked — at the list response level and on every single-plan
 // response — reflecting LITE_BLAST_FEATURE_GATE.
 func TestBlastListAndPlanGateContract(t *testing.T) {
@@ -405,7 +407,7 @@ func TestBlastListAndPlanGateContract(t *testing.T) {
 	}
 
 	// UI side of the same contract: the vendored Lite UI (pin
-	// df6f0da) must read the lists exactly as the server sends
+	// 7873354) must read the lists exactly as the server sends
 	// them — results() unwraps {results:{data,total,...}}, then
 	// the Blast panels read page.data / page.total off the query
 	// (minified: .data?.data / .data?.total in the chunk that
@@ -414,7 +416,7 @@ func TestBlastListAndPlanGateContract(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join("..", "ui", "dist", "assets", "*.js"))
 	require.NoError(t, err)
 	require.NotEmpty(t, files, "vendored UI dist not found")
-	var blastPanel, blastCalls string
+	var blastPanel, blastCalls, blastPreview string
 	for _, file := range files {
 		raw, err := os.ReadFile(file)
 		require.NoError(t, err)
@@ -424,6 +426,9 @@ func TestBlastListAndPlanGateContract(t *testing.T) {
 		if strings.Contains(string(raw), "/admin/blast/campaigns") &&
 			strings.Contains(string(raw), "/admin/blast/opt-outs") {
 			blastCalls = string(raw)
+		}
+		if strings.Contains(string(raw), "/admin/blast/preview") {
+			blastPreview = string(raw)
 		}
 	}
 	require.NotEmpty(t, blastCalls,
@@ -435,6 +440,48 @@ func TestBlastListAndPlanGateContract(t *testing.T) {
 		"vendored UI no longer reads results.data for Blast lists — server/UI list contract drift")
 	require.Contains(t, blastPanel, ".data?.total",
 		"vendored UI no longer reads results.total for Blast lists — server/UI list contract drift")
+
+	// Preview proof, both sides (round 3): the vendored UI calls
+	// /admin/blast/preview (request-helper chunk posts the payload
+	// generically) and the Blast panel chunk builds that payload
+	// with preview_token + connection_id (sender pair) and reads
+	// draft_hash off the preview response.
+	require.NotEmpty(t, blastPreview,
+		"vendored UI no longer calls /admin/blast/preview — preview-proof contract drift")
+	require.Contains(t, blastPreview, "connection_id",
+		"vendored UI request chunk no longer carries connection_id — preview-proof contract drift")
+	require.Contains(t, blastPanel, "preview_token",
+		"vendored UI no longer sends preview_token on create — preview-proof contract drift")
+	require.Contains(t, blastPanel, "draft_hash",
+		"vendored UI Blast panel no longer reads draft_hash — preview-proof contract drift")
+	require.Contains(t, blastPanel, "connection_id",
+		"vendored UI Blast panel no longer carries connection_id (sender pair) — preview-proof contract drift")
+
+	// Server side of the preview proof: POST /admin/blast/preview
+	// with the sender pair answers preview_token + draft_hash for
+	// exactly that pair (gate locked is fine — preview is how the
+	// proof is minted; creation is what the gate refuses).
+	previewStatus, previewBody, _ := doReq(t, app, "POST",
+		"/api/admin/blast/preview?tenant_id="+tenantA,
+		map[string]any{
+			"device_id": hInboxDevA, "connection_id": "",
+			"message_template": "Hi {{name}}", "csv_text": blastTestCSV,
+			"scheduled_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		}, superToken)
+	require.Equal(t, http.StatusOK, previewStatus, "preview body: %v", previewBody)
+	requireExactKeys(previewBody, "code", "message", "results")
+	preview, ok := previewBody["results"].(map[string]any)
+	require.True(t, ok, "preview results must be an object, body: %v", previewBody)
+	requireExactKeys(preview, "blast_enabled", "total_rows", "valid_count",
+		"excluded_count", "excluded", "sample", "preview_token",
+		"draft_hash", "preview_expires_at", "device_id", "connection_id",
+		"scheduled_at", "interval_seconds")
+	require.NotEmpty(t, preview["preview_token"],
+		"server preview no longer returns preview_token — preview-proof contract drift")
+	require.NotEmpty(t, preview["draft_hash"],
+		"server preview no longer returns draft_hash — preview-proof contract drift")
+	require.Equal(t, hInboxDevA, preview["device_id"])
+	require.Equal(t, "", preview["connection_id"], "embedded sender pair echoes back")
 
 	// Plans, gate locked: list level + POST/GET/PUT single plan.
 	st := openTestStore(t)
