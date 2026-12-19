@@ -174,7 +174,11 @@ func RegisterAdminRoutes(r fiber.Router, tenants *service.TenantService, plans *
 		for _, p := range list {
 			out = append(out, toPlanResponse(p))
 		}
-		return c.JSON(fiber.Map{"plans": out})
+		// gate_locked at the response level (the
+		// LITE_BLAST_FEATURE_GATE activation lock) so the admin UI
+		// can fail closed without inspecting a plan row; each plan
+		// also carries it.
+		return c.JSON(fiber.Map{"plans": out, "gate_locked": !service.BlastFeatureGateOpen()})
 	})
 	admin.Get("/plans/:id", func(c fiber.Ctx) error {
 		p, err := plans.GetPlan(c.Context(), c.Params("id"))

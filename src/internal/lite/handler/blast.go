@@ -58,6 +58,16 @@ func blastPageParams(c fiber.Ctx) (limit, offset int) {
 	return limit, offset
 }
 
+// blastListResponse is the ONE paged-list contract shared with the
+// Lite UI (campaigns / opt-outs / opt-ins): the page and its
+// pagination live inside results — {code, message,
+// results:{data,total,limit,offset}} — never as siblings of results.
+func blastListResponse(c fiber.Ctx, data []fiber.Map, total, limit, offset int) error {
+	return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
+		"data": data, "total": total, "limit": limit, "offset": offset,
+	}})
+}
+
 // RegisterBlastRoutes mounts /api/blast/* on the authed group.
 func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 	r = gated(r) // F-14: every route must declare its gate
@@ -171,8 +181,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		for _, campaign := range campaigns {
 			out = append(out, blastCampaignResponse(campaign))
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
-			"results": out, "total": total, "limit": limit, "offset": offset})
+		return blastListResponse(c, out, total, limit, offset)
 	})
 
 	blast.Get("/campaigns/:id", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
@@ -226,8 +235,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 				"reason": row.Reason, "created_at": formatTime(row.CreatedAt),
 			})
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
-			"results": out, "total": total, "limit": limit, "offset": offset})
+		return blastListResponse(c, out, total, limit, offset)
 	})
 
 	blast.Post("/opt-outs", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
@@ -272,7 +280,6 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 				"opted_in_at": formatTime(row.OptedInAt), "recorded_by": row.RecordedBy,
 			})
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
-			"results": out, "total": total, "limit": limit, "offset": offset})
+		return blastListResponse(c, out, total, limit, offset)
 	})
 }
