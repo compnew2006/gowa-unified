@@ -939,6 +939,7 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
 // and the number of cached messages deleted. GOWA chat storage is
 // untouched — Lite's clear only ever touched its own cache.
 func (s *Store) ClearChatData(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, nowMs int64) (clearedBeforeMs int64, deletedMessages int, err error) {
+	defer BeginBlastSuppressionWrite()() // round 10: cached-row deletion can drop an identity pair
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO chat_device_states (tenant_id, connection_id, device_id, chat_jid, cleared_before_ms, updated_at)
@@ -1046,6 +1047,7 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?`,
 // keeps them; managing such a schedule 404s CHAT_DELETED instead).
 // GOWA chat storage is untouched.
 func (s *Store) DeleteChatData(ctx context.Context, tenantID, connectionID, deviceID, chatJID string, deletedByID *int64, deletedByName string, nowMs int64) (int64, error) {
+	defer BeginBlastSuppressionWrite()() // round 10: cached-row deletion can drop an identity pair
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO chat_device_states (

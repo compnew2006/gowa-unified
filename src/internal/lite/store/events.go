@@ -67,6 +67,10 @@ type UpsertCachedOptions struct {
 // revoked ("disappeared content"). Returns the stored rows in input
 // order, with their seqs.
 func (s *Store) UpsertCachedMessages(ctx context.Context, tenantID string, msgs []CachedMessage, opts UpsertCachedOptions) ([]CachedMessage, error) {
+	// Round 10: a row carrying a phone<->LID addressing pair is
+	// identity-link cache — register under the suppression
+	// snapshot guard so decisions never read across its change.
+	defer beginBlastSuppressionWriteForCached(msgs...)()
 	now := time.Now().UTC()
 	stored := make([]CachedMessage, 0, len(msgs))
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
@@ -273,6 +277,7 @@ ORDER BY connection_id, device_id, chat_jid`, args...)
 // a cached row can only exist while that mapping exists. Returns the
 // pruned row count. Single statement, tenant-scoped by construction.
 func (s *Store) PruneCachedMessagesForRemovedDevices(ctx context.Context, tenantID string) (int64, error) {
+	defer BeginBlastSuppressionWrite()() // round 10: row removal can drop an identity pair
 	res, err := s.db.ExecContext(ctx, `
 DELETE FROM cached_messages
 WHERE tenant_id = ?
@@ -411,6 +416,8 @@ WHERE tenant_id = ? AND connection_id = ? AND device_id = ? AND chat_jid = ?
 // no-op. Returns true when a row was newly flagged or created;
 // an already-revoked row keeps its first revoked_at/by.
 func (s *Store) MarkCachedMessageRevoked(ctx context.Context, tenantID, connectionID, deviceID, chatJID, id, by string, at time.Time, placeholder bool) (bool, error) {
+	// Round 10: the placeholder stub can create an addressing pair.
+	defer beginBlastSuppressionWriteForCached(CachedMessage{ChatJID: chatJID, SenderJID: by})()
 	if id == "" || chatJID == "" {
 		return false, nil
 	}
@@ -748,6 +755,7 @@ ORDER BY timestamp_ms DESC, seq DESC LIMIT 1`,
 // rolls the whole transaction back — losing the cached message while
 // the send itself already succeeded (S4 cache blocker).
 func (s *Store) RecordSentMessage(ctx context.Context, tenantID string, userID int64, msg CachedMessage) (int64, error) {
+	defer beginBlastSuppressionWriteForCached(msg)() // round 10 identity-pair cache
 	var seq int64
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		row, err := s.upsertCachedMessageTx(ctx, tx, tenantID, msg, UpsertCachedOptions{}, time.Now().UTC())

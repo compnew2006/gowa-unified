@@ -244,15 +244,12 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 		// unreadable/corrupt outbox or a failed identity expansion
 		// refuses this decision outright (unclaim, retry next
 		// tick) — never read as "no file STOP".
-		fileStopAt, ferr := s.blastFileStopAt(ctx, campaign.TenantID, recipient)
+		// Round 10: recipient file STOP + unresolved-LID from ONE
+		// outbox pass under one identity expansion.
+		fileStopAt, fileUnresolved, ferr := blastFileSuppressionState(ctx, s.st,
+			campaign.TenantID, recipient.Phone, recipient.JID, campaign.ConnectionID, campaign.DeviceID)
 		if ferr != nil {
 			log.Printf("lite blast: STOP outbox read for campaign %s failed; send decision refused (fail-closed): %v", campaign.ID, ferr)
-			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
-			return
-		}
-		fileUnresolved, ferr := blastFileUnresolvedLID(ctx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
-		if ferr != nil {
-			log.Printf("lite blast: STOP outbox unresolved-LID read for campaign %s failed; send decision refused (fail-closed): %v", campaign.ID, ferr)
 			_ = s.st.UnclaimBlastRecipient(ctx, recipient)
 			return
 		}
@@ -303,10 +300,12 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			var err error
 			for attempt := 0; ; attempt++ {
 				gen, inFlight := blastStopSnapshotState()
-				recheckStopAt, ferr := s.blastFileStopAt(ctx, campaign.TenantID, recipient)
-				recheckUnresolved, ferr2 := blastFileUnresolvedLID(ctx, s.st, campaign.TenantID, campaign.ConnectionID, campaign.DeviceID)
-				if ferr != nil || ferr2 != nil {
-					log.Printf("lite blast: STOP outbox read at pre-send recheck for campaign %s failed; cancelling send (fail-closed): %v / %v", campaign.ID, ferr, ferr2)
+				// Round 10: one file pass for both halves, inside
+				// the generation-checked snapshot loop.
+				recheckStopAt, recheckUnresolved, ferr := blastFileSuppressionState(ctx, s.st,
+					campaign.TenantID, recipient.Phone, recipient.JID, campaign.ConnectionID, campaign.DeviceID)
+				if ferr != nil {
+					log.Printf("lite blast: STOP outbox read at pre-send recheck for campaign %s failed; cancelling send (fail-closed): %v", campaign.ID, ferr)
 					recheckUnresolved = true
 				}
 				if inFlight > 0 && attempt < 20 {
@@ -376,17 +375,6 @@ func (s *BlastService) runBlastCampaign(ctx context.Context, campaign *store.Bla
 			return
 		}
 	}
-}
-
-// blastFileStopAt is the merged file-STOP instant for a recipient
-// under its full canonical identity expansion (phone + linked
-// LIDs), read at decision/recheck time (round 4).
-func (s *BlastService) blastFileStopAt(ctx context.Context, tenantID string, recipient *store.BlastRecipient) (time.Time, error) {
-	keys, err := s.st.BlastIdentityKeys(ctx, tenantID, recipient.Phone, recipient.JID)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return blastFileStopForRecipient(s.st, tenantID, recipient.Phone, recipient.JID, keys)
 }
 
 // sendBlastRecipient performs the single gateway attempt for a

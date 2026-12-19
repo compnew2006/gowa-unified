@@ -295,6 +295,7 @@ func (s *Store) InsertBlastAudit(ctx context.Context, e BlastAuditEntry) error {
 // generated when empty.
 func (s *Store) CreateBlastCampaign(ctx context.Context, actorUserID int64, c *BlastCampaign,
 	recipients []*BlastRecipient, optIns []BlastOptIn, audit []BlastAuditEntry) error {
+	defer BeginBlastSuppressionWrite()() // round 10: opt-in attestations change suppression
 	now := time.Now().UTC()
 	if c.ID == "" {
 		c.ID = newID("blast")
@@ -976,6 +977,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 // tombstone is appended even when the opt-out row already exists: a
 // fresh manual STOP is a fresh STOP for opt-in comparison.
 func (s *Store) AddBlastOptOut(ctx context.Context, o BlastOptOut, actorUserID int64) (bool, error) {
+	defer BeginBlastSuppressionWrite()() // round 10 snapshot guard
 	now := time.Now().UTC()
 	if o.CreatedAt.IsZero() {
 		o.CreatedAt = now
@@ -1045,6 +1047,7 @@ WHERE excluded.created_at >= blast_opt_outs.created_at`,
 // fresh consent postdates every STOP, and a later redelivery of an
 // old STOP (original time at/before that consent) cannot re-block.
 func (s *Store) DeleteBlastOptOut(ctx context.Context, tenantID, phone string, actorUserID int64) error {
+	defer BeginBlastSuppressionWrite()() // round 10 snapshot guard
 	now := time.Now().UTC()
 	key, ok := CanonicalBlastIdentity(phone)
 	if !ok {
@@ -2100,6 +2103,7 @@ func (s *Store) RecordBlastOptOutPendingAt(ctx context.Context, tenantID, phoneK
 // same message id arriving on a different device/connection is a
 // different event and never merges instants.
 func (s *Store) RecordBlastOptOutPendingAtWithKeys(ctx context.Context, tenantID, phoneKey, keyword, fingerprint, deviceID, connectionID string, stoppedAt time.Time, identityKeys []string) error {
+	defer BeginBlastSuppressionWrite()() // round 10 snapshot guard
 	now := time.Now().UTC()
 	if stoppedAt.IsZero() {
 		stoppedAt = now
@@ -2304,6 +2308,7 @@ WHERE tenant_id = ? AND phone_key = ?`, tenantID, phoneKey).Scan(&stopped)
 // tombstone stays as history, and the supersede is audited. Returns
 // false when no pending row exists (already finalized).
 func (s *Store) FinalizeBlastOptOutPending(ctx context.Context, tenantID, phoneKey string) (bool, error) {
+	defer BeginBlastSuppressionWrite()() // round 10 snapshot guard
 	now := time.Now().UTC()
 	if key, ok := CanonicalBlastIdentity(phoneKey); ok {
 		phoneKey = key
@@ -2432,6 +2437,7 @@ ORDER BY created_at LIMIT ?`, limit)
 
 // LinkBlastLID records a learned phone<->LID pair for a tenant.
 func (s *Store) LinkBlastLID(ctx context.Context, tenantID, phone, lid string) error {
+	defer BeginBlastSuppressionWrite()() // round 10: identity-link cache under the snapshot guard
 	if phone == "" || lid == "" {
 		return nil
 	}

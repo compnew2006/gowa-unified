@@ -2160,12 +2160,15 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 				if at := entry.stoppedAt(); at.Before(intent.StoppedAt) {
 					intent.StoppedAt = at
 				}
-				if entry.LinkEvidence {
+				// Round 10: adopt from the validated identity set
+				// (primary key included) — an entry naming one form
+				// only in its key still carries the evidenced pair.
+				if pairPhone, pairLID, paired := entry.identityPair(); paired {
 					if intent.Phone == "" {
-						intent.Phone = entry.Phone
+						intent.Phone = pairPhone
 					}
 					if intent.LID == "" {
-						intent.LID = entry.LID
+						intent.LID = pairLID
 					}
 					intent.LinkEvidence = intent.Phone != "" && intent.LID != ""
 				}

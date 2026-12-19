@@ -1321,3 +1321,27 @@ landing at final verification or during the gateway call
 forces retry/cancel — a stale decision is never accepted after
 the state changed. Blast still LOCKED behind
 LITE_BLAST_FEATURE_GATE; needs-browser + needs-live-test owed.
+
+Round 10 (2026-12-19, Instinct on #272): (1) an evidenced
+identity pair naming one form only in the primary key
+(key=lid:X + phone field, or key=phone + lid field — one
+optional field) restores its link from the validated identity
+set (entry.identityPair) at STOP outbox replay and same-event
+adoption, never from the two optional fields alone; after the
+file drains with no prior link/cached pair, suppression binds
+both forms in preview/create/send decision/watcher (isolated
+tests, fake sender/gate only). (2) The snapshot
+generation/in-flight state moved to the store
+(store/blast_snapshot.go) and every identity-link cache
+mutation registers at the store funnel: blast_lid_links
+writes, cached_messages pair upsert/claim/sent/revoked-stub,
+prune/clear/delete, plus STOP/opt-in/opt-out writes — ordinary
+ingest can no longer change identity expansion outside the
+guard. The watcher and engine decision/recheck read recipient
+suppression + unresolved-LID as one consistent decision
+(single outbox pass per side inside the snapshot guard;
+a link learned mid-decision forces retry, exhaustion refuses
+fail-closed — proven by mid-decision hook test + race run).
+Blast still LOCKED behind LITE_BLAST_FEATURE_GATE;
+needs-browser (preview/create UI walk) + needs-live-test
+(real send/STOP/LID) owed; no activation claim.
