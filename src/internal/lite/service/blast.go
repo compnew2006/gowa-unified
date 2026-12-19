@@ -152,11 +152,22 @@ import (
 //     the same BlastIdentityKeys expansion as DB checks on every
 //     path, so a file-only STOP under a linked LID blocks
 //     preview/create/send/watcher/away/removal identically.
-//   - CANCEL/RECOVERY LIMITS (round 4): pause/cancel/STOP before
-//     dispatch prevents the call; after dispatch nothing can
-//     recall the message (outcome_unknown, never resent). Crash
-//     recovery is lease-bound and outcome-terminal; intent with
-//     no outcome record fails closed. See blast_engine.go.
+//   - CANCEL/RECOVERY LIMITS (round 4, restated round 7):
+//     pause/cancel/STOP before dispatch prevents the call; a
+//     request already handed to the gateway CANNOT be withdrawn
+//     or recalled — mid-call cancellation only helps if the
+//     sender honors its context before dispatch, and the
+//     outcome is then unknown (outcome_unknown, never resent),
+//     including when the mid-call failure is a STOP-outbox
+//     open/read filesystem error rather than corrupt content.
+//     Crash recovery is lease-bound and outcome-terminal; intent
+//     with no outcome record fails closed. See blast_engine.go.
+//   - NON-CANONICAL STOP IDENTITY (round 7): a STOP record that
+//     is well-formed JSON but whose identity key cannot be
+//     canonicalized is corrupt and fail-closed on every read/
+//     check path (explicit ErrBlastStopOutboxUnreadable, replay
+//     keeps it unresolved) — never read past while blocking no
+//     recipient; the store likewise refuses to record one.
 
 const (
 	// Hard ceilings: no plan may exceed these, whatever the admin UI
@@ -408,6 +419,24 @@ func WithBlastJitter(jitter func() int) BlastOption {
 func WithBlastPreSendHook(hook func()) BlastOption {
 	return func(s *BlastService) { s.preSendHook = hook }
 }
+
+// WithBlastStopOutboxOpenForTest installs the STOP-outbox
+// file-open seam (tests only, round 7): injects an open/read
+// failure of blast-stop-outbox.jsonl DURING a gateway call to
+// prove the watcher cancels to outcome_unknown with no resend —
+// distinct from corrupt content. The seam is package-global;
+// tests must call RestoreBlastStopOutboxOpenForTest. Nil in
+// production (os.Open).
+func WithBlastStopOutboxOpenForTest(open func(string) (*os.File, error)) BlastOption {
+	return func(s *BlastService) {
+		if open != nil {
+			blastStopOutboxOpen = open
+		}
+	}
+}
+
+// RestoreBlastStopOutboxOpenForTest resets the seam above.
+func RestoreBlastStopOutboxOpenForTest() { blastStopOutboxOpen = os.Open }
 
 // WithBlastCreateConflictHook installs the concurrent-conflict test seam.
 func WithBlastCreateConflictHook(hook func()) BlastOption {
