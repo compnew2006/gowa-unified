@@ -1265,3 +1265,31 @@ error). Remote-pair preview+create authorization refusals proven
 zero-write for the whole request including key-file mode/content
 (TestBlastRound7RemoteAuthorizationRefusalZeroWrite). Blast still
 LOCKED behind LITE_BLAST_FEATURE_GATE.
+
+Round 7/8 part 3 (2026-12-19, Instinct on #267 blocker 3 and on
+#268; PR #270 merged 40d8023c, head CI all green): combined
+file+DB suppression decisions run under a generation snapshot
+guard — every STOP-writing path registers in-flight and bumps
+the generation, decisions retry on a torn snapshot (bounded,
+then explicit fail-closed) — so a STOP appended, replayed and
+removed entirely inside one check is never lost; unresolved-LID
+preview/create reads unified file->DB->file; engine pre-send
+recheck redoes on snapshot change. Identity binds before event
+comparison (evidenced pair learned first, both keys passed to
+the store): a redelivery revealing the phone<->LID link for the
+first time keeps the first instant. Same-event matching is
+scoped to the explicit (connection, device) pair; identical
+message ids on different devices never merge. A complete-JSON
+invalid-meaning record without trailing newline is never
+quarantined to .corrupt (only crash-truncated non-JSON tails
+are): it stays in the outbox keeping the fail-closed block. An
+unevidenced phone+LID pair is corrupt and replay never links
+identity on assertion alone (link_evidence required). Read
+failure after successful open during a gateway call cancels to
+outcome_unknown with no resend; a request already handed to the
+gateway cannot be withdrawn/recalled. Daily cap across midnight
+tested (test clock, fake sender). Blast still LOCKED behind
+LITE_BLAST_FEATURE_GATE, not accepted, not activated;
+needs-browser (preview/create UI walk with token + device pair)
+and needs-live-test (real embedded/remote send, real inbound
+STOP incl. LID) still owed. Instinct re-review requested.
