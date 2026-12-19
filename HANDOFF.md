@@ -1307,3 +1307,17 @@ deterministic 500ms window. The chmod fix is accepted only in
 the narrow scope: Blast authorization-refusal path read-only
 (no chmod/generation) — not "zero side effects in every HTTP
 request"; code/docs claims narrowed to that scope.
+
+Round 9 (2026-12-19, Instinct on #270/#271): (1) link-evidence
+validation covers every identity field including the primary
+key — key=lid:X with a Phone field, or key=phone with a LID
+field, without link_evidence is corrupt and decision-refusing,
+and entryKeys never emits both forms unevidenced, so matching
+cannot treat phone and LID as one person on assertion alone.
+(2) STOP snapshot generation + in-flight count are one
+mutex-guarded composite state, read and updated atomically
+(engine final recheck uses the same state); a STOP write
+landing at final verification or during the gateway call
+forces retry/cancel — a stale decision is never accepted after
+the state changed. Blast still LOCKED behind
+LITE_BLAST_FEATURE_GATE; needs-browser + needs-live-test owed.

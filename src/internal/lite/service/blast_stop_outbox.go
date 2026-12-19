@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/internal/lite/store"
@@ -182,30 +181,49 @@ type blastStopOutboxEntry struct {
 // single Lite process owns the storage directory).
 var blastStopOutboxMu sync.Mutex
 
-// blastStopGeneration / blastStopWritesInFlight implement the
-// round-7 consistent-snapshot guard (see header). Process-wide:
-// the single Lite process owns STOP recording and decisions.
-var (
-	blastStopGeneration     atomic.Uint64
-	blastStopWritesInFlight atomic.Int64
-)
+// blastStopSnapshot implements the round-7 consistent-snapshot
+// guard (see header). Process-wide: the single Lite process
+// owns STOP recording and decisions. Round 9 (Instinct on
+// #270): generation and in-flight count are ONE mutex-guarded
+// composite state, read and updated atomically — two separate
+// atomic reads could represent two different instants and let
+// a stale decision be accepted after the state changed (the
+// engine's final recheck uses this same state).
+var blastStopSnapshot = struct {
+	mu         sync.Mutex
+	generation uint64
+	inFlight   int64
+}{}
 
 // beginBlastStopWrite registers a STOP-writing path; the
-// returned done func bumps the generation and unregisters.
-// Every path that creates/moves/lifts suppression state or
-// learns an identity link must hold this for its whole write.
+// returned done func bumps the generation and unregisters,
+// both under the snapshot lock. Every path that creates/moves/
+// lifts suppression state or learns an identity link must hold
+// this for its whole write.
 func beginBlastStopWrite() func() {
-	blastStopWritesInFlight.Add(1)
+	blastStopSnapshot.mu.Lock()
+	blastStopSnapshot.inFlight++
+	blastStopSnapshot.mu.Unlock()
 	return func() {
-		blastStopGeneration.Add(1)
-		blastStopWritesInFlight.Add(-1)
+		blastStopSnapshot.mu.Lock()
+		blastStopSnapshot.generation++
+		blastStopSnapshot.inFlight--
+		blastStopSnapshot.mu.Unlock()
 	}
 }
 
-// blastStopSnapshotState is one guard reading.
+// blastStopSnapshotState reads (generation, inFlight) as one
+// atomic composite state.
 func blastStopSnapshotState() (uint64, int64) {
-	return blastStopGeneration.Load(), blastStopWritesInFlight.Load()
+	blastStopSnapshot.mu.Lock()
+	defer blastStopSnapshot.mu.Unlock()
+	return blastStopSnapshot.generation, blastStopSnapshot.inFlight
 }
+
+// blastStopSnapshotAfterFnHook is a test seam (white-box tests
+// land a STOP write between the decision read and the final
+// snapshot verification); nil in production.
+var blastStopSnapshotAfterFnHook func()
 
 // withBlastStopSnapshot runs fn (a combined file+DB suppression
 // decision read) until it completes on a stable snapshot: no
@@ -225,6 +243,9 @@ func withBlastStopSnapshot[T any](fn func() (T, error)) (T, error) {
 		out, err := fn()
 		if err != nil {
 			return zero, err
+		}
+		if blastStopSnapshotAfterFnHook != nil {
+			blastStopSnapshotAfterFnHook()
 		}
 		gen2, inFlight2 := blastStopSnapshotState()
 		if gen2 == gen && inFlight2 == 0 {
@@ -416,7 +437,25 @@ func parseBlastStopOutboxLine(text string) (blastStopOutboxEntry, bool) {
 			return blastStopOutboxEntry{}, false
 		}
 	}
-	if entry.Phone != "" && entry.LID != "" && !entry.LinkEvidence {
+	// Round 9 (Instinct on #270): the identity SET includes the
+	// primary key itself. Key=lid:X with a Phone field, or
+	// Key=phone with a LID field, asserts the same unevidenced
+	// pair as Phone+LID fields together — corrupt without
+	// link_evidence, so matching can never treat phone and LID
+	// as linked on assertion alone, stored link or not.
+	identityForms := map[string]bool{}
+	if strings.HasPrefix(key, "lid:") {
+		identityForms["lid"] = true
+	} else {
+		identityForms["phone"] = true
+	}
+	if entry.Phone != "" {
+		identityForms["phone"] = true
+	}
+	if entry.LID != "" {
+		identityForms["lid"] = true
+	}
+	if identityForms["phone"] && identityForms["lid"] && !entry.LinkEvidence {
 		return blastStopOutboxEntry{}, false
 	}
 	if entry.LID != "" {
@@ -580,13 +619,24 @@ func (e blastStopOutboxEntry) entryKeys() []string {
 		}
 	}
 	add(e.Key)
-	if e.LinkEvidence || e.LID == "" {
+	if e.LinkEvidence {
 		add(e.Phone)
-	}
-	if e.LinkEvidence || e.Phone == "" {
 		if e.LID != "" {
 			add("lid:" + e.LID)
 		}
+		return keys
+	}
+	// Round 9 defense in depth (parse already rejects): without
+	// link evidence, emit only the primary key's own form — a
+	// Phone field beside a LID key (or vice versa) must not make
+	// matching treat the two identities as one person.
+	key, _ := store.CanonicalBlastIdentity(e.Key)
+	if strings.HasPrefix(key, "lid:") {
+		if e.LID != "" {
+			add("lid:" + e.LID)
+		}
+	} else {
+		add(e.Phone)
 	}
 	return keys
 }
