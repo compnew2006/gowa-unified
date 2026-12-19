@@ -105,18 +105,22 @@ func TestBlastClaimAndReclaimStale(t *testing.T) {
 	ctx := context.Background()
 	tenant, err := st.CreateTenant(ctx, &store.Tenant{Name: "Claim Co"})
 	require.NoError(t, err)
+	admin, err := st.CreateSuperAdmin(ctx, &store.User{
+		Username: "claim-super", PasswordHash: "x", IsActive: true,
+	})
+	require.NoError(t, err)
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	next := now
 	campaign := &store.BlastCampaign{
 		TenantID: tenant.ID, DeviceID: "dev-1", Name: "C", Template: "Hi",
 		Status: "running", IntervalSeconds: 60, NextSendAt: &next,
-		IdempotencyKey: "k1", TotalCount: 1,
+		CreatedBy: admin.ID, IdempotencyKey: "k1", TotalCount: 1,
 	}
 	recipient := &store.BlastRecipient{
 		Phone: "966500000001", JID: "966500000001@s.whatsapp.net",
 		VariablesJSON: "{}", OptInSource: "form", OptInAt: now, Status: "pending",
 	}
-	require.NoError(t, st.CreateBlastCampaign(ctx, campaign,
+	require.NoError(t, st.CreateBlastCampaign(ctx, admin.ID, campaign,
 		[]*store.BlastRecipient{recipient}, nil, nil))
 
 	claimed, err := st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, "test-worker", now)

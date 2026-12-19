@@ -1159,3 +1159,37 @@ preview_token/draft_hash for the pair) on top of the list contract.
 Blast remains LOCKED behind LITE_BLAST_FEATURE_GATE pending Instinct
 re-review of the round-3 fixes — no activation before Instinct
 accepts, no deploy/release, needs-live-test items above still owed.
+Round 4 (2026-12-19, merged #264 pin + #265 server): exact
+device-pair execution (gone pair pauses, never a same-storage
+substitute), STOP file merged-read with fail-closed unresolved
+apply, partial-line quarantine, STOP timing policy (missing/
+invalid timestamp = receipt; same fingerprint keeps first
+instant), LID identity parity via cached pairs, re-authorization
+on every campaign return path, cancel/STOP mid-call watcher.
+Instinct refused activation on #265 with three remaining
+blockers, addressed in round 5 (this change): (1) STOP outbox
+open/read errors could read as "no records" and some send/away
+checks swallowed the error — now missing file = no records
+(normal), existing-but-unreadable/corrupt/partial file =
+explicit ErrBlastStopOutboxUnreadable failing closed on
+preview/create, engine decision/recheck/watcher, away
+schedule/fire and opt-out removal, with replay distinguishing
+the same cases and rewrite/remove failures pausing decisions;
+(2) super-admin re-authorization was not atomic with the write —
+now the role is checked inside the BEGIN IMMEDIATE write
+transaction for campaign creation, preview proof and campaign
+transitions, and replay + concurrent-conflict returns
+re-authorize in one immediate transaction after a read-only
+device resolution (demotion during the request writes nothing
+and refuses the return); (3) first STOP instant now wins across
+file + DB combined (file-first copy replayed after a DB copy
+lowers tombstone/pending/opt-out rows to the first instant,
+including across phone/LID key forms), and every file-STOP check
+resolves identity through the shared BlastIdentityKeys expansion
+so a file-only STOP under a linked LID blocks
+preview/create/send/watcher/away/removal identically. Blast
+remains LOCKED behind LITE_BLAST_FEATURE_GATE pending Instinct
+re-review of the round-5 fixes — no activation, no
+deploy/release/rename, no real numbers/sends; fake-gateway tests
+only; needs-live-test and needs-browser (preview/create UI walk)
+items still owed.
