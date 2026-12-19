@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
@@ -44,17 +45,44 @@ import (
 //     caps. A blast cap of 0 means FORBIDDEN, never unlimited — the
 //     opposite of the quota columns. Hard ceilings below bound even
 //     a misconfigured plan.
-//   - Every recipient needs recorded opt-in evidence in the CSV
-//     (source + timestamp, not in the future); opt-outs (manual or
-//     inbound keyword) and the lifecycle block list are re-checked
-//     at preview, at creation, and again inside the atomic final
-//     send decision. HONEST LIMIT: the CSV opt-in is an UPLOADER
-//     ATTESTATION recorded with source, timestamp, uploader and
-//     device — it is NOT independent proof of consent, and nothing
-//     here can make it one. What the code does enforce: non-empty
-//     non-generic source, non-future timestamp, tenant+device
-//     binding, audit rows, opt-out always wins, and an opt-out can
-//     only be lifted by a strictly newer attestation.
+//   - OPT-IN POLICY (explicit, round 3): every recipient needs
+//     recorded opt-in evidence in the CSV (source + timestamp, not
+//     in the future); opt-outs (manual or inbound keyword) and the
+//     lifecycle block list are re-checked at preview, at creation,
+//     and again inside the atomic final send decision. HONEST
+//     LIMIT: the CSV opt-in is an UPLOADER ATTESTATION — it is NOT
+//     independent proof of consent, and nothing here can make it
+//     one. What the code does enforce, as auditable evidence per
+//     attestation: non-empty non-generic source, the attested
+//     instant, the uploader (recorded_by), the upload instant, the
+//     tenant, the device PAIR it was uploaded for, and the SHA-256
+//     of the exact CSV row (blast_opt_ins, migration 024).
+//     Timestamp rules: RFC3339 keeps its offset; a date with no
+//     hour (YYYY-MM-DD) is 00:00 in the TENANT timezone. The last
+//     STOP always wins EXCEPT against a consent attestation
+//     STRICTLY newer than the stop instant — so a STOP later the
+//     same day beats a date-only attestation that day, and only a
+//     timestamped consent after the STOP re-opens the recipient.
+//     STOP instants are the original message times, so a
+//     redelivered old STOP never re-blocks past a newer
+//     attestation/lift, while a STOP newer than the lift blocks.
+//   - PREVIEW PROOF (round 3): creation requires a server-issued
+//     preview_token. POST /preview accepts the full draft
+//     (scheduled_at + interval_seconds included) and computes the
+//     draft hash server-side from (tenant_id, device pair,
+//     template, csv_text, scheduled_at, interval_seconds), stores
+//     the proof record (token hashed, tenant, actor, schedule,
+//     interval, 30-minute expiry), and creation refuses with 409
+//     PREVIEW_STALE when the token is missing, expired, another
+//     tenant's/actor's, or ANY bound field changed since preview
+//     — scheduling and pacing included.
+//   - DEVICE PAIR (round 3): a sender is the pair (connection_id,
+//     device_id=storage id); GET /devices returns the pair, and
+//     preview/create verify ownership of exactly that pair (the
+//     same storage id on two connections is two senders). Absent
+//     or empty connection_id is the documented backward-compatible
+//     form meaning EMBEDDED ONLY — it never guesses a remote
+//     connection; a remote sender must send its pair.
 //   - FEATURE GATE (separate activation lock, Instinct 2026-12-19
 //     on #258): Blast is not merely default-off. The environment
 //     gate LITE_BLAST_FEATURE_GATE is LOCKED unless set to exactly
@@ -117,6 +145,15 @@ var (
 	// lock is closed (403 BLAST_GATE_LOCKED). Saving an enabled
 	// plan, creating a campaign, and engine sends all refuse.
 	ErrBlastGateLocked = errors.New("lite blast: blast feature gate is locked (LITE_BLAST_FEATURE_GATE)")
+	// ErrBlastPreviewStale: creation without a live server preview
+	// proof for exactly this draft (409 PREVIEW_STALE) — missing,
+	// expired, another tenant's/actor's, or draft changed.
+	ErrBlastPreviewStale = errors.New("lite blast: preview is stale or missing; preview the draft again")
+)
+
+const (
+	// BlastPreviewTTL bounds a preview proof's life.
+	BlastPreviewTTL = 30 * time.Minute
 )
 
 // BlastFeatureGateEnv is the activation-lock environment variable.
@@ -255,6 +292,24 @@ type BlastService struct {
 	// post-commit window cancels the send. Nil in production.
 	preSendHook func()
 
+	// createConflictHook, when set (tests only), runs after a
+	// concurrent-create unique conflict is detected and before the
+	// unified replay re-authorization — the seam that proves the
+	// conflict path re-checks device ownership like a normal
+	// replay. Nil in production.
+	createConflictHook func()
+
+	// createBeforeInsertHook, when set (tests only), runs just
+	// before the campaign insert — the seam that simulates a
+	// concurrent winner landing between the replay check and the
+	// insert. Nil in production.
+	createBeforeInsertHook func()
+
+	// sendPollInterval is how often the engine watcher re-checks
+	// campaign/opt-out state during a gateway call so a pause/STOP
+	// landing mid-call cancels the send context.
+	sendPollInterval time.Duration
+
 	// workerID identifies this engine instance in recipient claims
 	// (fencing); each BlastService is a distinct worker.
 	workerID string
@@ -283,6 +338,21 @@ func WithBlastPreSendHook(hook func()) BlastOption {
 	return func(s *BlastService) { s.preSendHook = hook }
 }
 
+// WithBlastCreateConflictHook installs the concurrent-conflict test seam.
+func WithBlastCreateConflictHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.createConflictHook = hook }
+}
+
+// WithBlastCreateBeforeInsertHook installs the pre-insert test seam.
+func WithBlastCreateBeforeInsertHook(hook func()) BlastOption {
+	return func(s *BlastService) { s.createBeforeInsertHook = hook }
+}
+
+// WithBlastSendPollInterval overrides the mid-call watcher interval (tests).
+func WithBlastSendPollInterval(d time.Duration) BlastOption {
+	return func(s *BlastService) { s.sendPollInterval = d }
+}
+
 // NewBlastService builds the service. The engine does not run until
 // StartEngine (wired lazily from RegisterSendRoutes) or a test calls
 // RunBlastTick directly.
@@ -290,9 +360,10 @@ func NewBlastService(st *store.Store, devices *DeviceService, sender BlastSender
 	svc := &BlastService{
 		st: st, devices: devices, sender: sender,
 		now: time.Now, jitter: blastRandomJitter,
-		workerID: newBlastWorkerID(),
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		sendPollInterval: 200 * time.Millisecond,
+		workerID:         newBlastWorkerID(),
+		stopCh:           make(chan struct{}),
+		doneCh:           make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(svc)
@@ -317,22 +388,66 @@ func (s *BlastService) tenantPlan(ctx context.Context, tenantID string) (*store.
 	return tenant, plan, nil
 }
 
-// resolveBlastDevice resolves a device inside the explicit target
-// tenant (ctx): a device belonging to another tenant, moved, or
-// deleted is a 404 from ResolveDevice. No device-grant scoping
-// applies — the caller is the platform super-admin, verified by
+// resolveBlastDevice resolves the sender PAIR (connection_id,
+// device_id) inside the explicit target tenant (ctx) and verifies
+// ownership of exactly that pair (round 3): the same storage id on
+// two connections is two different senders, and a pair the tenant
+// does not own is a 404. Absent/empty connection_id is the
+// documented backward-compatible form meaning EMBEDDED ONLY — it
+// never guesses a remote connection (a remote sender must send the
+// pair GET /devices returned). No device-grant scoping applies —
+// the caller is the platform super-admin, verified by
 // assertBlastSuperAdmin before this runs.
 func (s *BlastService) resolveBlastDevice(ctx context.Context, actor *store.SessionUser,
 	deviceID, connectionID string) (*ResolvedDevice, error) {
+	tenantID, _, err := TenantFromSession(ctx)
+	if err != nil || tenantID == "" {
+		return nil, ErrNoTenant
+	}
 	deviceID = strings.TrimSpace(deviceID)
+	connectionID = strings.TrimSpace(connectionID)
 	if deviceID == "" {
 		return nil, &ValidationError{Msg: "device_id is required"}
 	}
-	return s.devices.ResolveDevice(ctx, deviceID, strings.TrimSpace(connectionID))
+	target, err := s.devices.ResolveDevice(ctx, deviceID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if connectionID == "" && !target.Embedded {
+		// Embedded-only form must not silently land on a remote
+		// gateway that happens to hold the same id.
+		return nil, store.ErrNotFound
+	}
+	if target.ConnectionID != connectionID {
+		return nil, store.ErrNotFound
+	}
+	owned, err := s.st.BlastDeviceOwnedByTenant(ctx, tenantID, target.ConnectionID, target.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	if !owned && target.ConnectionID != "" {
+		// Read-only preview does not upsert the connection-device
+		// cache row the pair check keys on; the live resolve above
+		// already verified this storage id sits on exactly this
+		// connection, so tenant mapping + that live verification is
+		// the pair ownership proof here. (Create resolves
+		// non-read-only and upserts the cache row the engine and
+		// replay pair checks rely on.)
+		owner, err := s.st.GetDeviceTenant(ctx, target.StorageID)
+		if err != nil {
+			return nil, err
+		}
+		owned = owner == tenantID
+	}
+	if !owned {
+		return nil, store.ErrNotFound
+	}
+	return target, nil
 }
 
 // resolveBlastDeviceReadOnly is resolveBlastDevice with cache
-// writes suppressed (preview must not write at all).
+// writes suppressed (preview must not write device cache; its only
+// write is the preview proof record).
 func (s *BlastService) resolveBlastDeviceReadOnly(ctx context.Context, actor *store.SessionUser,
 	deviceID, connectionID string) (*ResolvedDevice, error) {
 	return s.resolveBlastDevice(WithReadOnlyDeviceResolve(ctx), actor, deviceID, connectionID)
@@ -414,28 +529,16 @@ func (s *BlastService) blastNextUsageDayStart(ctx context.Context, tenantID stri
 
 // --- Phone / template / CSV ---
 
-// NormalizeBlastPhone normalizes an international phone number to
-// bare digits: spaces/dashes/parentheses/dots dropped, a leading
-// "+" or "00" international prefix removed. The result must be
-// 7–15 digits and must not start with 0 (a local-format number is
-// ambiguous without a country, so it is rejected, never guessed).
+// NormalizeBlastPhone is the CSV/manual phone form of the ONE
+// canonical recipient identity (store.CanonicalBlastIdentity):
+// "+966 500…", "00966500…", "966500…" and the JID forms all name
+// the same recipient everywhere (preview, creation, opt-out
+// add/remove, engine).
 func NormalizeBlastPhone(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "", "\t", "").Replace(s)
-	if strings.HasPrefix(s, "+") {
-		s = s[1:]
-	} else if strings.HasPrefix(s, "00") {
-		s = s[2:]
+	if key, ok := store.CanonicalBlastIdentity(raw); ok && !strings.HasPrefix(key, "lid:") {
+		return key, true
 	}
-	if len(s) < 7 || len(s) > 15 || strings.HasPrefix(s, "0") {
-		return "", false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return "", false
-		}
-	}
-	return s, true
+	return "", false
 }
 
 var blastTemplateVar = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
@@ -483,12 +586,14 @@ type blastRow struct {
 	Variables   map[string]string
 	OptInSource string
 	OptInAt     time.Time
+	RowHash     string // SHA-256 of the canonical CSV row (attestation evidence)
 	Reason      string // "" = valid
 	Rendered    string
 }
 
-// BlastPreview is POST /blast/preview's result. Preview writes
-// nothing; it only reads opt-out/blocked state.
+// BlastPreview is POST /blast/preview's result. Preview writes no
+// campaign/opt-in state; its only write is the server preview
+// proof record behind PreviewToken (round 3).
 type BlastPreview struct {
 	Enabled       bool
 	TotalRows     int
@@ -496,6 +601,27 @@ type BlastPreview struct {
 	ExcludedCount int
 	Excluded      []BlastExcludedRow
 	Sample        []BlastSampleRow
+	// PreviewToken + DraftHash + ExpiresAt are the server preview
+	// proof creation requires: the hash is computed server-side
+	// from (tenant_id, device pair, template, csv_text).
+	PreviewToken    string
+	DraftHash       string
+	ExpiresAt       time.Time
+	DeviceID        string
+	ConnectionID    string
+	ScheduledAt     *time.Time
+	IntervalSeconds int
+}
+
+// BlastPreviewInput is the full preview draft: content AND
+// scheduling/pacing, all bound into the proof.
+type BlastPreviewInput struct {
+	DeviceID        string
+	ConnectionID    string
+	Template        string
+	CSVText         string
+	ScheduledAt     *time.Time
+	IntervalSeconds *int
 }
 
 type BlastExcludedRow struct {
@@ -578,19 +704,82 @@ func blastGenericOptInSource(source string) bool {
 	return blastGenericOptInSources[strings.ToLower(strings.TrimSpace(source))]
 }
 
-// parseBlastOptInAt accepts RFC3339 or YYYY-MM-DD (UTC midnight).
-func parseBlastOptInAt(raw string) (time.Time, bool) {
+// parseBlastOptInAt parses the attested consent instant under the
+// documented policy: RFC3339 keeps its own offset; a date with no
+// hour (YYYY-MM-DD) is 00:00 in the TENANT timezone (so a STOP
+// later that same day beats it — only a timestamped consent
+// strictly after the STOP re-opens the recipient); a naive
+// date-time is read in the tenant timezone.
+func parseBlastOptInAt(raw string, loc *time.Location) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
 	}
+	if loc == nil {
+		loc = time.UTC
+	}
 	if t, err := time.Parse(time.RFC3339, raw); err == nil {
 		return t.UTC(), true
 	}
-	if t, err := time.Parse("2006-01-02", raw); err == nil {
+	if t, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.ParseInLocation("2006-01-02 15:04:05", raw, loc); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.ParseInLocation("2006-01-02T15:04:05", raw, loc); err == nil {
 		return t.UTC(), true
 	}
 	return time.Time{}, false
+}
+
+// blastCSVRowHash hashes the canonical CSV row (canonical phone,
+// source, attested instant, variables in header order) — the
+// attestation evidence fingerprint stored with the opt-in.
+func blastCSVRowHash(header []string, rec []string, col map[string]int, phone string, optInAt time.Time) string {
+	parts := []string{phone, strings.TrimSpace(rec[col["opt_in_source"]]),
+		strconv.FormatInt(optInAt.UTC().Unix(), 10)}
+	for _, h := range header {
+		if h == "phone" || h == "opt_in_source" || h == "opt_in_at" {
+			continue
+		}
+		parts = append(parts, h+"="+strings.TrimSpace(rec[col[h]]))
+	}
+	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
+// blastDraftHash is the server-computed preview draft hash over
+// exactly (tenant_id, device pair, template, csv_text,
+// scheduled_at, interval_seconds) — scheduling and pacing are
+// bound to the preview like the content. interval is the
+// NORMALIZED interval (absent = BlastDefaultIntervalSeconds on
+// both sides); scheduled_at is unix seconds, "" when immediate.
+func blastDraftHash(tenantID, connectionID, deviceID, template, csvText string,
+	scheduledAt *time.Time, interval int) string {
+	scheduled := ""
+	if scheduledAt != nil {
+		scheduled = strconv.FormatInt(scheduledAt.UTC().Unix(), 10)
+	}
+	h := sha256.Sum256([]byte(strings.Join([]string{
+		tenantID, connectionID, deviceID, template, csvText,
+		scheduled, strconv.Itoa(interval),
+	}, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
+// normalizeBlastInterval applies the default and range check
+// shared by preview and creation.
+func normalizeBlastInterval(in *int) (int, error) {
+	interval := BlastDefaultIntervalSeconds
+	if in != nil {
+		interval = *in
+	}
+	if interval < BlastMinIntervalSeconds || interval > BlastMaxIntervalSeconds {
+		return 0, &ValidationError{Msg: fmt.Sprintf(
+			"interval_seconds must be between %d and %d", BlastMinIntervalSeconds, BlastMaxIntervalSeconds)}
+	}
+	return interval, nil
 }
 
 // analyzeBlastRows classifies every CSV row. Reason precedence:
@@ -617,6 +806,7 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 		col[h] = i
 	}
 	now := s.now()
+	loc := s.blastLocation(ctx, tenantID)
 	rows := make([]blastRow, 0, len(records))
 	seenPhones := map[string]bool{}
 	var candidatePhones, candidateJIDs []string
@@ -640,7 +830,7 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 		default:
 			row.Phone = phone
 			seenPhones[phone] = true
-			optInAt, parsed := parseBlastOptInAt(rec[col["opt_in_at"]])
+			optInAt, parsed := parseBlastOptInAt(rec[col["opt_in_at"]], loc)
 			switch {
 			case row.OptInSource == "" || len(row.OptInSource) > 200 ||
 				blastGenericOptInSource(row.OptInSource) || !parsed || optInAt.After(now):
@@ -650,19 +840,18 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 				row.Reason = "missing_opt_in"
 			default:
 				row.OptInAt = optInAt
+				row.RowHash = blastCSVRowHash(header, rec, col, phone, optInAt)
 				candidatePhones = append(candidatePhones, phone)
 				candidateJIDs = append(candidateJIDs, phone+"@s.whatsapp.net")
 			}
 		}
 		rows = append(rows, row)
 	}
-	optedOut, err := s.st.BlastOptOutPhones(ctx, tenantID, candidatePhones)
-	if err != nil {
-		return nil, err
-	}
-	// STOP tombstones: the last STOP wins over any attestation not
-	// strictly newer, even if the opt-out row was lifted.
-	lastStops, err := s.st.BlastLastStopTimes(ctx, tenantID, candidatePhones)
+	// Latest STOP instant per phone (row + pending original time +
+	// tombstone, linked LIDs included): the last STOP wins unless
+	// the attestation is strictly newer; a redelivered old STOP
+	// never re-blocks past a newer attestation.
+	lastStops, err := s.st.BlastLatestStopTimes(ctx, tenantID, candidatePhones)
 	if err != nil {
 		return nil, err
 	}
@@ -684,10 +873,9 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 			continue
 		}
 		switch {
-		case optedOut[row.Phone] || (!lastStops[row.Phone].IsZero() && !lastStops[row.Phone].Before(row.OptInAt)):
-			// Current opt-out, or last STOP at/after the opt-in
-			// attestation (tombstone wins; only a strictly newer
-			// attestation re-opens).
+		case !lastStops[row.Phone].IsZero() && !row.OptInAt.After(lastStops[row.Phone]):
+			// Last STOP at/after the opt-in attestation wins; only a
+			// strictly newer attestation re-opens.
 			row.Reason = "opted_out"
 		case blocked[row.Phone+"@s.whatsapp.net"]:
 			row.Reason = "blocked"
@@ -716,18 +904,25 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 }
 
 // BlastDeviceOption is one sender-picker row for the selected
-// tenant (UI contract: {id, display_name?, phone_number?, state?}).
+// tenant. The sender identity is the PAIR (connection_id,
+// device_id): device_id is the storage id, connection_id is ”
+// for embedded; id repeats device_id for older clients. The same
+// storage id on two connections appears as two rows distinguished
+// by connection_id, and preview/create take the pair back.
 type BlastDeviceOption struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name,omitempty"`
-	PhoneNumber string `json:"phone_number,omitempty"`
-	State       string `json:"state,omitempty"`
+	ID           string `json:"id"`
+	DeviceID     string `json:"device_id"`
+	ConnectionID string `json:"connection_id"`
+	DisplayName  string `json:"display_name,omitempty"`
+	PhoneNumber  string `json:"phone_number,omitempty"`
+	State        string `json:"state,omitempty"`
 }
 
 // ListDevices lists the explicit tenant's devices for the
-// super-admin sender picker. The tenant scope comes from ctx
-// (tenant_id), never from the actor: device listing filters by
-// the ctx tenant, so another tenant's devices cannot appear.
+// super-admin sender picker, each with its (connection_id,
+// device_id) pair. The tenant scope comes from ctx (tenant_id),
+// never from the actor: device listing filters by the ctx tenant,
+// so another tenant's devices cannot appear.
 func (s *BlastService) ListDevices(ctx context.Context, actor *store.SessionUser) ([]BlastDeviceOption, error) {
 	if _, err := s.assertBlastSuperAdmin(ctx, actor); err != nil {
 		return nil, err
@@ -746,23 +941,48 @@ func (s *BlastService) ListDevices(ctx context.Context, actor *store.SessionUser
 			name = d.Alias
 		}
 		out = append(out, BlastDeviceOption{
-			ID: d.ID, DisplayName: name,
-			PhoneNumber: d.PhoneNumber, State: d.State,
+			ID: d.ID, DeviceID: d.ID, ConnectionID: d.ConnectionID,
+			DisplayName: name, PhoneNumber: d.PhoneNumber, State: d.State,
 		})
 	}
 	return out, nil
 }
 
-// Preview validates a would-be campaign without writing ANYTHING:
-// device resolution runs read-only (no connection-device cache
-// upserts), analysis only reads opt-out/blocked state, and every
-// excluded row is returned with its reason (no first-N cap).
+// Preview validates a would-be campaign and issues the server
+// preview proof creation requires (round 3): the draft hash is
+// computed server-side from (tenant_id, device pair, template,
+// csv_text), a proof record (token hashed, tenant, actor, expiry
+// BlastPreviewTTL) is stored, and the raw token is returned once.
+// Device resolution runs read-only (no connection-device cache
+// upserts) and analysis only reads opt-out/blocked state; every
+// excluded row is returned with its reason (no first-N cap). A
+// pending file-outbox STOP is replayed first (best effort) so the
+// preview sees it.
 func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 	deviceID, connectionID, template, csvText string) (*BlastPreview, error) {
+	return s.PreviewDraft(ctx, actor, BlastPreviewInput{
+		DeviceID: deviceID, ConnectionID: connectionID,
+		Template: template, CSVText: csvText,
+	})
+}
+
+// PreviewDraft is Preview over the full draft including
+// scheduled_at + interval_seconds.
+func (s *BlastService) PreviewDraft(ctx context.Context, actor *store.SessionUser,
+	in BlastPreviewInput) (*BlastPreview, error) {
+	deviceID, connectionID, template, csvText := in.DeviceID, in.ConnectionID, in.Template, in.CSVText
 	tenantID, err := s.assertBlastSuperAdmin(ctx, actor)
 	if err != nil {
 		return nil, err
 	}
+	interval, err := normalizeBlastInterval(in.IntervalSeconds)
+	if err != nil {
+		return nil, err
+	}
+	if in.ScheduledAt != nil && !in.ScheduledAt.After(s.now()) {
+		return nil, &ValidationError{Msg: "scheduled_at must be in the future"}
+	}
+	s.replayBlastStopOutbox(ctx)
 	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
@@ -781,7 +1001,9 @@ func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 		return nil, err
 	}
 	out := &BlastPreview{Enabled: enabled, TotalRows: len(rows),
-		Excluded: []BlastExcludedRow{}, Sample: []BlastSampleRow{}}
+		Excluded: []BlastExcludedRow{}, Sample: []BlastSampleRow{},
+		DeviceID: target.StorageID, ConnectionID: target.ConnectionID,
+		ScheduledAt: in.ScheduledAt, IntervalSeconds: interval}
 	for _, row := range rows {
 		if row.Reason == "" {
 			out.ValidCount++
@@ -797,12 +1019,65 @@ func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 		}
 		out.Excluded = append(out.Excluded, BlastExcludedRow{Row: row.RowNum, Phone: phone, Reason: row.Reason})
 	}
+	token, err := newBlastPreviewToken()
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	out.DraftHash = blastDraftHash(tenantID, target.ConnectionID, target.StorageID, template, csvText,
+		in.ScheduledAt, interval)
+	out.ExpiresAt = now.Add(BlastPreviewTTL)
+	if err := s.st.CreateBlastPreview(ctx, tenantID, token, store.BlastPreviewRecord{
+		TenantID: tenantID, ActorUserID: actor.User.ID, DraftHash: out.DraftHash,
+		DeviceID: target.StorageID, ConnectionID: target.ConnectionID,
+		ScheduledAt: in.ScheduledAt, IntervalSeconds: interval,
+		CreatedAt: now, ExpiresAt: out.ExpiresAt,
+	}); err != nil {
+		return nil, err
+	}
+	out.PreviewToken = token
 	return out, nil
+}
+
+func newBlastPreviewToken() (string, error) {
+	var b [32]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// validateBlastPreviewProof enforces the creation preview proof:
+// a live token, issued to this tenant+actor, whose server draft
+// hash matches the create draft exactly. Every failure is the
+// same ErrBlastPreviewStale (409 PREVIEW_STALE) — which part
+// mismatched is never leaked.
+func (s *BlastService) validateBlastPreviewProof(ctx context.Context, tenantID string,
+	actor *store.SessionUser, token, draftHash string) error {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ErrBlastPreviewStale
+	}
+	rec, err := s.st.GetBlastPreview(ctx, tenantID, token)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrBlastPreviewStale
+		}
+		return err
+	}
+	if rec.TenantID != tenantID || rec.ActorUserID != actor.User.ID ||
+		rec.DraftHash != draftHash || !s.now().Before(rec.ExpiresAt) {
+		return ErrBlastPreviewStale
+	}
+	return nil
 }
 
 // --- Campaign creation ---
 
-// BlastCampaignInput is POST /blast/campaigns.
+// BlastCampaignInput is POST /blast/campaigns. PreviewToken is
+// the server preview proof for exactly this draft (round 3);
+// ConnectionID+DeviceID are the sender pair (empty connection =
+// embedded only, documented backward compatibility).
 type BlastCampaignInput struct {
 	Name            string
 	DeviceID        string
@@ -812,25 +1087,62 @@ type BlastCampaignInput struct {
 	ScheduledAt     *time.Time
 	IntervalSeconds *int
 	IdempotencyKey  string
+	PreviewToken    string
 }
 
-func blastContentHash(in BlastCampaignInput, interval int) string {
+// blastContentHash binds an idempotency key to the campaign
+// content, with the device as the RESOLVED pair (connection,
+// storage id) so alias/gateway-id spellings of the same sender
+// hash identically.
+func blastContentHash(in BlastCampaignInput, interval int, target *ResolvedDevice) string {
 	scheduled := ""
 	if in.ScheduledAt != nil {
 		scheduled = strconv.FormatInt(in.ScheduledAt.UTC().Unix(), 10)
 	}
 	h := sha256.Sum256([]byte(strings.Join([]string{
-		strings.TrimSpace(in.Name), strings.TrimSpace(in.DeviceID),
-		strings.TrimSpace(in.ConnectionID), in.Template, in.CSVText,
+		strings.TrimSpace(in.Name), target.StorageID,
+		target.ConnectionID, in.Template, in.CSVText,
 		strconv.Itoa(interval), scheduled,
 	}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
 
-// CreateCampaign validates, analyzes, and stores a campaign in
-// 'running' (next_send_at = scheduled_at or now). Idempotency: the
-// same key with the same content replays the existing campaign;
-// the same key with different content is a 409.
+// blastReplayCampaign is the ONE return path for an existing
+// campaign under an idempotency key — normal replay AND the
+// concurrent-create unique-conflict path both funnel here (round
+// 3), so both re-authorize identically against CURRENT state:
+// content hash must match, the campaign device pair must still be
+// owned by this tenant, and the request device must still resolve
+// as that same pair. A device withdrawn/moved/deleted after the
+// original create refuses the return (404) on either path. (The
+// actor was re-verified as an active super-admin at entry, and the
+// preview proof was validated before either path is reached.)
+func (s *BlastService) blastReplayCampaign(ctx context.Context, actor *store.SessionUser,
+	tenantID string, existing *store.BlastCampaign, in BlastCampaignInput, hash string) (*store.BlastCampaign, bool, error) {
+	if existing.ContentHash != hash {
+		return nil, false, ErrBlastIdempotencyConflict
+	}
+	owned, err := s.st.BlastDeviceOwnedByTenant(ctx, tenantID, existing.ConnectionID, existing.DeviceID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !owned {
+		return nil, false, store.ErrNotFound
+	}
+	target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
+	if err != nil {
+		return nil, false, err
+	}
+	if target.StorageID != existing.DeviceID || target.ConnectionID != existing.ConnectionID {
+		return nil, false, store.ErrNotFound
+	}
+	return existing, false, nil
+}
+
+// CreateCampaign validates the preview proof, analyzes, and stores
+// a campaign in 'running' (next_send_at = scheduled_at or now).
+// Idempotency: the same key with the same content replays the
+// existing campaign; the same key with different content is a 409.
 func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionUser,
 	in BlastCampaignInput) (*store.BlastCampaign, bool, error) {
 	tenantID, err := s.assertBlastSuperAdmin(ctx, actor)
@@ -845,57 +1157,51 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	if key == "" || len(key) > 128 {
 		return nil, false, &ValidationError{Msg: "idempotency_key is required (max 128 characters)"}
 	}
-	interval := BlastDefaultIntervalSeconds
-	if in.IntervalSeconds != nil {
-		interval = *in.IntervalSeconds
-	}
-	if interval < BlastMinIntervalSeconds || interval > BlastMaxIntervalSeconds {
-		return nil, false, &ValidationError{Msg: fmt.Sprintf(
-			"interval_seconds must be between %d and %d", BlastMinIntervalSeconds, BlastMaxIntervalSeconds)}
+	interval, err := normalizeBlastInterval(in.IntervalSeconds)
+	if err != nil {
+		return nil, false, err
 	}
 	now := s.now()
-	hash := blastContentHash(in, interval)
+	s.replayBlastStopOutbox(ctx)
 
-	// Idempotent replay BEFORE the scheduled_at-future check: a
-	// retry of an accepted campaign returns the original even
-	// after its scheduled time has passed — it must never 400 on
-	// its own schedule. BUT replay re-authorizes against CURRENT
-	// state first (round 2): the actor was already re-verified as
-	// an active super-admin above, and the campaign device must
-	// still belong to this tenant and still resolve as the same
-	// (connection, device). A device moved to another tenant,
-	// deleted, or a tenant mismatch refuses the replay (404)
-	// instead of returning the stored campaign.
+	// Resolve the sender pair first: the preview draft hash and
+	// the content hash both bind the RESOLVED pair.
+	target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
+	if err != nil {
+		return nil, false, err
+	}
+	draftHash := blastDraftHash(tenantID, target.ConnectionID, target.StorageID, in.Template, in.CSVText,
+		in.ScheduledAt, interval)
+	hash := blastContentHash(in, interval, target)
+
+	// Idempotent replay BEFORE the scheduled_at-future and
+	// preview-expiry checks: a retry of an accepted campaign
+	// returns the original even after its scheduled time (and the
+	// 30-minute preview proof) has passed — replay creates
+	// nothing, so no fresh proof is required; it re-authorizes
+	// via the unified blastReplayCampaign (same as the
+	// concurrent-conflict path). A DIFFERENT draft under the same
+	// key still needs a live proof for that draft first (a draft
+	// modified after preview is PREVIEW_STALE), then conflicts.
 	if existing, err := s.st.GetBlastCampaignByIdempotencyKey(ctx, tenantID, key); err == nil {
 		if existing.ContentHash != hash {
-			return nil, false, ErrBlastIdempotencyConflict
+			if err := s.validateBlastPreviewProof(ctx, tenantID, actor, in.PreviewToken, draftHash); err != nil {
+				return nil, false, err
+			}
 		}
-		owned, err := s.st.BlastDeviceOwnedByTenant(ctx, tenantID, existing.ConnectionID, existing.DeviceID)
-		if err != nil {
-			return nil, false, err
-		}
-		if !owned {
-			return nil, false, store.ErrNotFound
-		}
-		target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
-		if err != nil {
-			return nil, false, err
-		}
-		if target.StorageID != existing.DeviceID || target.ConnectionID != existing.ConnectionID {
-			return nil, false, store.ErrNotFound
-		}
-		return existing, false, nil
+		return s.blastReplayCampaign(ctx, actor, tenantID, existing, in, hash)
 	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, false, err
+	}
+	// New creation requires the live server preview proof for
+	// exactly this draft.
+	if err := s.validateBlastPreviewProof(ctx, tenantID, actor, in.PreviewToken, draftHash); err != nil {
 		return nil, false, err
 	}
 	if in.ScheduledAt != nil && !in.ScheduledAt.After(now) {
 		return nil, false, &ValidationError{Msg: "scheduled_at must be in the future"}
 	}
 
-	target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
-	if err != nil {
-		return nil, false, err
-	}
 	_, plan, err := s.tenantPlan(ctx, tenantID)
 	if err != nil {
 		return nil, false, err
@@ -937,7 +1243,8 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	audit := []store.BlastAuditEntry{
 		{ActorUserID: actor.User.ID, Action: "campaign_created", CreatedAt: now,
 			Detail: map[string]any{"name": name, "total": len(rows), "valid": valid,
-				"excluded": len(rows) - valid, "interval_seconds": interval}},
+				"excluded": len(rows) - valid, "interval_seconds": interval,
+				"preview_draft_hash": draftHash}},
 		{ActorUserID: actor.User.ID, Action: "campaign_launched", CreatedAt: now,
 			Detail: map[string]any{"scheduled": in.ScheduledAt != nil}},
 	}
@@ -949,6 +1256,7 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 				Phone: row.Phone, Source: row.OptInSource,
 				OptedInAt: row.OptInAt, RecordedBy: actor.User.ID,
 				DeviceID: target.StorageID, ConnectionID: target.ConnectionID,
+				CSVRowHash: row.RowHash, UploadedAt: now,
 			})
 		}
 		status := ""
@@ -982,19 +1290,26 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 			})
 		}
 	}
+	if s.createBeforeInsertHook != nil {
+		s.createBeforeInsertHook()
+	}
 	if err := s.st.CreateBlastCampaign(ctx, campaign, recipients, optIns, audit); err != nil {
 		if errors.Is(err, store.ErrBlastIdempotencyExists) {
-			// Lost a concurrent create race: replay or conflict.
-			// Authority/device were verified for this very request
-			// above, so no stale-state replay is possible here.
+			// Lost a concurrent create race. Round 3: this path
+			// re-authorizes through the SAME unified replay as a
+			// normal retry — content hash, current device-pair
+			// ownership, and pair resolution are all re-checked
+			// NOW, so a device withdrawn between the winner's
+			// insert and this return refuses (404) instead of
+			// handing back the campaign.
+			if s.createConflictHook != nil {
+				s.createConflictHook()
+			}
 			existing, gerr := s.st.GetBlastCampaignByIdempotencyKey(ctx, tenantID, key)
 			if gerr != nil {
 				return nil, false, gerr
 			}
-			if existing.ContentHash != hash {
-				return nil, false, ErrBlastIdempotencyConflict
-			}
-			return existing, false, nil
+			return s.blastReplayCampaign(ctx, actor, tenantID, existing, in, hash)
 		}
 		return nil, false, err
 	}
@@ -1115,6 +1430,8 @@ func (s *BlastService) AddOptOut(ctx context.Context, actor *store.SessionUser, 
 	if !ok {
 		return nil, false, &ValidationError{Msg: "phone must be an international number (7-15 digits)"}
 	}
+	// Canonical identity: "+966 500…", "00966500…", JID forms all
+	// record the same opt-out key preview/engine check.
 	reason = strings.TrimSpace(reason)
 	if utf8.RuneCountInString(reason) > 200 {
 		return nil, false, &ValidationError{Msg: "reason must not exceed 200 characters"}
@@ -1137,26 +1454,23 @@ func (s *BlastService) AddOptOut(ctx context.Context, actor *store.SessionUser, 
 }
 
 // RemoveOptOut deletes an opt-out ONLY when a strictly newer
-// opt-in attestation exists (opted_in_at > opt-out time); absent
+// opt-in attestation exists (opted_in_at > latest STOP); absent
 // (or cross-tenant) = 404, present but not liftable = 409
-// ErrBlastOptOutRemovalRefused. The removal is audited with both
-// timestamps. Opt-outs are tenant-wide (no device), so the
-// system-admin check is the gate here.
+// ErrBlastOptOutRemovalRefused. The address may be any canonical
+// identity form ("+966 500…", "00966500…", phone JID, "lid:<id>",
+// LID JID) — the store expands linked phone/LID keys, so
+// unblocking by phone lifts a LID-keyed STOP once linked. The
+// removal is audited with both timestamps.
 func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUser, rawPhone string) error {
 	tenantID, err := s.assertBlastSuperAdmin(ctx, actor)
 	if err != nil {
 		return err
 	}
-	phone, ok := NormalizeBlastPhone(rawPhone)
+	key, ok := store.CanonicalBlastIdentity(rawPhone)
 	if !ok {
-		// A 'lid:<digits>' opt-out can be addressed verbatim.
-		if strings.HasPrefix(rawPhone, "lid:") && len(rawPhone) > 4 {
-			phone = rawPhone
-		} else {
-			return store.ErrNotFound
-		}
+		return store.ErrNotFound
 	}
-	return s.st.DeleteBlastOptOut(ctx, tenantID, phone, actor.User.ID)
+	return s.st.DeleteBlastOptOut(ctx, tenantID, key, actor.User.ID)
 }
 
 // ListOptOuts / ListOptIns are the audit read surfaces
@@ -1215,6 +1529,13 @@ type blastStopIntent struct {
 	Keyword string
 	Phone   string // resolved phone, "" when LID-only
 	LID     string // lid digits, "" when phone-addressed
+	// StoppedAt is the ORIGINAL message time (round 3): stop
+	// ordering against opt-in/lift compares this, never ingest
+	// time, so a redelivered old STOP cannot re-block.
+	StoppedAt time.Time
+	// FileOutboxed marks a STOP durably recorded in the file
+	// outbox because every DB write failed; replay applies it.
+	FileOutboxed bool
 }
 
 // blastLIDResolver resolves a LID to a phone JID via the device
@@ -1254,15 +1575,15 @@ func blastStopFromMessage(ctx context.Context, st *store.Store, tenantID string,
 		if !strings.HasSuffix(jid, "@s.whatsapp.net") {
 			return "", false
 		}
-		return NormalizeBlastPhone(strings.TrimSuffix(jid, "@s.whatsapp.net"))
+		return NormalizeBlastPhone(jid)
 	}
 	lidFromJID := func(jid string) string {
-		if strings.HasSuffix(jid, "@lid") {
-			return strings.TrimSuffix(jid, "@lid")
+		if key, ok := store.CanonicalBlastIdentity(jid); ok && strings.HasPrefix(key, "lid:") {
+			return strings.TrimPrefix(key, "lid:")
 		}
 		return ""
 	}
-	intent := &blastStopIntent{Keyword: keyword}
+	intent := &blastStopIntent{Keyword: keyword, StoppedAt: blastMessageTime(msg)}
 	// Learn any pair the addressing carries.
 	for _, jid := range []string{chatJID, msg.SenderJID, senderAltJID} {
 		if phone, ok := phoneFromJID(jid); ok && intent.Phone == "" {
@@ -1304,24 +1625,27 @@ func blastStopFromMessage(ctx context.Context, st *store.Store, tenantID string,
 	return intent, true
 }
 
-// errBlastStopRecord marks a STOP outbox write failure: ingestion
-// must retry/redeliver, never dedup-swallow the STOP. The embedded
-// ingest worker retries the whole event on this error (no whatsmeow
-// redelivery exists); the webhook path answers 503 for redelivery;
-// a duplicate redelivery still finalizes a recorded pending row,
-// and the engine tick finalizes pending rows as the last resort.
+// errBlastStopRecord marks a STOP that could be recorded NOWHERE
+// durable — DB write failed AND the file outbox append failed:
+// ingestion must retry/redeliver, never dedup-swallow the STOP.
+// When the DB fails but the file outbox (append+fsync in the Lite
+// storage directory, blast_stop_outbox.go) succeeds, the STOP is
+// durable and retryable: ingestion proceeds, and replay at engine
+// start/tick (and before preview/create) applies it to the DB and
+// clears the file entry. A duplicate redelivery still finalizes a
+// recorded pending row.
 var errBlastStopRecord = errors.New("lite blast: record STOP pending failed")
 
 // blastStopRecordHook is a test seam (white-box tests inject a
-// first-write failure); nil in production.
+// DB-write failure); nil in production.
 var blastStopRecordHook func() error
 
 // recordBlastStopPending durably records the STOP intent in the
 // outbox BEFORE the message dedup claim, learns the LID link, and
 // withdraws any away reply queued for this chat before the STOP.
-// An error here must fail ingestion (retry/redelivery): the message
-// is not yet persisted or deduplicated, so a retry can succeed —
-// the opt-out is never lost behind a stored message.
+// DB first; on DB failure the durable file outbox; only when both
+// fail does ingestion fail (retry/redelivery — the message is not
+// yet persisted or deduplicated, so a retry can succeed).
 func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fingerprint string,
 	msg *store.CachedMessage, senderAltJID, deviceID, connectionID string,
 	resolveLID blastLIDResolver) (*blastStopIntent, error) {
@@ -1329,14 +1653,31 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 	if !ok {
 		return nil, nil
 	}
+	var dbErr error
 	if blastStopRecordHook != nil {
-		if err := blastStopRecordHook(); err != nil {
-			return nil, fmt.Errorf("%w: %v", errBlastStopRecord, err)
-		}
+		dbErr = blastStopRecordHook()
 	}
-	if err := st.RecordBlastOptOutPending(ctx, tenantID, intent.Key, intent.Keyword,
-		fingerprint, deviceID, connectionID); err != nil {
-		return nil, fmt.Errorf("%w: %v", errBlastStopRecord, err)
+	if dbErr == nil {
+		dbErr = st.RecordBlastOptOutPendingAt(ctx, tenantID, intent.Key, intent.Keyword,
+			fingerprint, deviceID, connectionID, intent.StoppedAt)
+	}
+	if dbErr != nil {
+		// Every DB write failed: the file outbox is the durable,
+		// retryable record (append + fsync). Replay applies it
+		// when the DB recovers; its original stop time travels
+		// with it, so a late replay cannot outrank newer consent.
+		entry := blastStopOutboxEntry{
+			TenantID: tenantID, Key: intent.Key, Keyword: intent.Keyword,
+			Fingerprint: fingerprint, DeviceID: deviceID, ConnectionID: connectionID,
+			Phone: intent.Phone, LID: intent.LID,
+			StoppedAtUnix: intent.StoppedAt.Unix(),
+		}
+		if ferr := appendBlastStopOutbox(st, entry); ferr != nil {
+			return nil, fmt.Errorf("%w: db: %v; file outbox: %v", errBlastStopRecord, dbErr, ferr)
+		}
+		intent.FileOutboxed = true
+		log.Printf("lite blast: STOP for tenant %s recorded in file outbox (DB write failed: %v); replay will apply it", tenantID, dbErr)
+		return intent, nil
 	}
 	if intent.Phone != "" && intent.LID != "" {
 		// Best-effort link learning; the pending row already blocks.
@@ -1360,9 +1701,15 @@ func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fing
 
 // finalizeBlastStop moves a pending STOP into blast_opt_outs.
 // Failure leaves the pending row (which already blocks sends) for
-// the engine tick / a redelivery to retry — never silent loss.
+// the engine tick / a redelivery to retry — never silent loss. A
+// file-outboxed STOP is applied by outbox replay instead.
 func finalizeBlastStop(ctx context.Context, st *store.Store, tenantID string, intent *blastStopIntent) {
 	if intent == nil {
+		return
+	}
+	if intent.FileOutboxed {
+		// Applied by outbox replay (engine start/tick, preview,
+		// create) once the DB recovers.
 		return
 	}
 	if _, err := st.FinalizeBlastOptOutPending(ctx, tenantID, intent.Key); err != nil {
@@ -1370,17 +1717,36 @@ func finalizeBlastStop(ctx context.Context, st *store.Store, tenantID string, in
 	}
 }
 
-// blastPhoneFromChatJID extracts the opt-out key naming a 1:1 chat:
-// phone digits for @s.whatsapp.net, 'lid:<digits>' for @lid, "" else.
+// blastMessageTime is the STOP event's original message time:
+// TimestampMs when present, else the RFC3339 Timestamp, else now.
+// A future-skewed timestamp is clamped to now (a STOP cannot
+// outrank consent given after it was actually received).
+func blastMessageTime(msg *store.CachedMessage) time.Time {
+	now := time.Now().UTC()
+	var t time.Time
+	switch {
+	case msg.TimestampMs > 0:
+		t = time.UnixMilli(msg.TimestampMs).UTC()
+	case msg.Timestamp != "":
+		if parsed, err := time.Parse(time.RFC3339, msg.Timestamp); err == nil {
+			t = parsed.UTC()
+		}
+	}
+	if t.IsZero() || t.After(now) {
+		return now
+	}
+	return t
+}
+
+// blastPhoneFromChatJID extracts the canonical opt-out key naming
+// a 1:1 chat: phone digits for @s.whatsapp.net, 'lid:<digits>'
+// for @lid, "" else.
 func blastPhoneFromChatJID(chatJID string) string {
-	if strings.HasSuffix(chatJID, "@s.whatsapp.net") {
-		phone, _ := NormalizeBlastPhone(strings.TrimSuffix(chatJID, "@s.whatsapp.net"))
-		return phone
+	key, ok := store.CanonicalBlastIdentity(chatJID)
+	if !ok {
+		return ""
 	}
-	if strings.HasSuffix(chatJID, "@lid") {
-		return "lid:" + strings.TrimSuffix(chatJID, "@lid")
-	}
-	return ""
+	return key
 }
 
 // isBlastStopMessage reports whether an inbound message is a STOP

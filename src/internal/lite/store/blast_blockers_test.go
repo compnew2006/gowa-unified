@@ -15,14 +15,14 @@ import (
 // exclusion, STOP outbox + LID links, guarded opt-out removal.
 // Fake data only; nothing sends.
 
-// TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys
+// TestBlastUpgradeV20ToV24PreservesDataAndStripsBlastKeys
 // simulates a v20 database with live plans/tenants/users/roles
 // (including a custom role wrongly holding blast keys, as 021
 // allowed delegating), upgrades by reopening, and asserts: data
 // preserved, Blast closed by default, blast keys stripped from
 // EVERY tenant role including the system admin (023: super-admin
 // only). Reopening again (restart) is a no-op.
-func TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys(t *testing.T) {
+func TestBlastUpgradeV20ToV24PreservesDataAndStripsBlastKeys(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "gowa-lite.db")
 	st, err := store.OpenLiteDB(path)
@@ -47,6 +47,7 @@ func TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys(t *testing.T) {
 	// and the 021/022 migration records, keep the custom role's
 	// (delegated) blast keys as 021-era data would have them.
 	for _, q := range []string{
+		"DROP TABLE blast_previews",
 		"DROP TABLE blast_stop_history",
 		"DROP TABLE blast_opt_out_pending",
 		"DROP TABLE blast_lid_links",
@@ -60,7 +61,7 @@ func TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys(t *testing.T) {
 		"ALTER TABLE plans DROP COLUMN blast_daily_cap_per_device",
 		"ALTER TABLE plans DROP COLUMN blast_daily_cap_tenant",
 		"ALTER TABLE plans DROP COLUMN blast_max_recipients_per_campaign",
-		"DELETE FROM schema_migrations WHERE version IN (21, 22, 23)",
+		"DELETE FROM schema_migrations WHERE version IN (21, 22, 23, 24)",
 	} {
 		_, err := st.ExecForTest(ctx, q)
 		require.NoError(t, err, q)
@@ -76,7 +77,7 @@ func TestBlastUpgradeV20ToV23PreservesDataAndStripsBlastKeys(t *testing.T) {
 		require.NoError(t, err)
 		version, err = st.SchemaVersion(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 23, version)
+		require.Equal(t, 24, version)
 		gotPlan, err := st.GetPlan(ctx, plan.ID)
 		require.NoError(t, err)
 		require.False(t, gotPlan.BlastEnabled, "blast must stay closed after upgrade")
@@ -275,11 +276,11 @@ func TestBlastStopOutboxAndLIDLink(t *testing.T) {
 	phone, err := st.BlastPhoneForLID(ctx, tenant.ID, "123456")
 	require.NoError(t, err)
 	require.Equal(t, "966500000001", phone)
-	// Preview path sees it too.
-	phones, err := st.BlastOptOutPhones(ctx, tenant.ID, []string{"966500000001", "966500000002"})
+	// Preview path sees it too (latest STOP instant per phone).
+	stopTimes, err := st.BlastLatestStopTimes(ctx, tenant.ID, []string{"966500000001", "966500000002"})
 	require.NoError(t, err)
-	require.True(t, phones["966500000001"])
-	require.False(t, phones["966500000002"])
+	require.False(t, stopTimes["966500000001"].IsZero())
+	require.True(t, stopTimes["966500000002"].IsZero())
 
 	// Finalize moves it into blast_opt_outs under the lid key.
 	done, err := st.FinalizeBlastOptOutPending(ctx, tenant.ID, "lid:123456")

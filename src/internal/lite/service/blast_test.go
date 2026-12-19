@@ -109,12 +109,26 @@ func blastRowFor(phone, name string) string {
 	return fmt.Sprintf("%s,signup-form,2026-01-01,%s", phone, name)
 }
 
+// withPreview previews the input's draft (tenant A, actorA) and
+// stamps the server preview token creation requires (round 3).
+func (e *blastEnv) withPreview(t *testing.T, in service.BlastCampaignInput) service.BlastCampaignInput {
+	t.Helper()
+	preview, err := e.svc.PreviewDraft(e.ctxA, e.actorA, service.BlastPreviewInput{
+		DeviceID: in.DeviceID, ConnectionID: in.ConnectionID,
+		Template: in.Template, CSVText: in.CSVText,
+		ScheduledAt: in.ScheduledAt, IntervalSeconds: in.IntervalSeconds,
+	})
+	require.NoError(t, err)
+	in.PreviewToken = preview.PreviewToken
+	return in
+}
+
 func (e *blastEnv) create(t *testing.T, key, csvText string) *store.BlastCampaign {
 	t.Helper()
-	campaign, created, err := e.svc.CreateCampaign(e.ctxA, e.actorA, service.BlastCampaignInput{
+	campaign, created, err := e.svc.CreateCampaign(e.ctxA, e.actorA, e.withPreview(t, service.BlastCampaignInput{
 		Name: "Promo", DeviceID: inboxDevA, Template: "Hi {{name}}",
 		CSVText: csvText, IdempotencyKey: key,
-	})
+	}))
 	require.NoError(t, err)
 	require.True(t, created)
 	return campaign
@@ -227,10 +241,10 @@ func TestBlastCreateDisabledAndIdempotency(t *testing.T) {
 	csvText := blastCSV(blastRowFor("966500000001", "Ali"))
 
 	// Plan closed by default: 403-equivalent.
-	_, _, err := env.svc.CreateCampaign(env.ctxA, env.actorA, service.BlastCampaignInput{
+	_, _, err := env.svc.CreateCampaign(env.ctxA, env.actorA, env.withPreview(t, service.BlastCampaignInput{
 		Name: "Promo", DeviceID: inboxDevA, Template: "Hi {{name}}",
 		CSVText: csvText, IdempotencyKey: "k1",
-	})
+	}))
 	require.ErrorIs(t, err, service.ErrBlastNotEnabled)
 
 	env.enableBlast(t, 100, 300, 200)
@@ -246,10 +260,10 @@ func TestBlastCreateDisabledAndIdempotency(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Equal(t, campaign.ID, replay.ID)
-	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, service.BlastCampaignInput{
+	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, env.withPreview(t, service.BlastCampaignInput{
 		Name: "Other", DeviceID: inboxDevA, Template: "Hi {{name}}",
 		CSVText: csvText, IdempotencyKey: "k1",
-	})
+	}))
 	require.ErrorIs(t, err, service.ErrBlastIdempotencyConflict)
 
 	// Interval below the floor and past scheduling are 400s.
@@ -259,12 +273,24 @@ func TestBlastCreateDisabledAndIdempotency(t *testing.T) {
 		IdempotencyKey: "k2", IntervalSeconds: &interval,
 	})
 	require.Error(t, err)
+	// Past scheduling is a 400 at preview (round 3 binds schedule
+	// into the proof), and at create if the schedule lapses
+	// between preview and create inside the proof TTL.
 	past := env.now.Add(-time.Hour)
-	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, service.BlastCampaignInput{
-		Name: "Promo", DeviceID: inboxDevA, Template: "Hi {{name}}", CSVText: csvText,
-		IdempotencyKey: "k3", ScheduledAt: &past,
+	_, err = env.svc.PreviewDraft(env.ctxA, env.actorA, service.BlastPreviewInput{
+		DeviceID: inboxDevA, Template: "Hi {{name}}", CSVText: csvText,
+		ScheduledAt: &past,
 	})
 	require.Error(t, err)
+	soon := env.now.Add(10 * time.Minute)
+	lapsed := env.withPreview(t, service.BlastCampaignInput{
+		Name: "Promo", DeviceID: inboxDevA, Template: "Hi {{name}}", CSVText: csvText,
+		IdempotencyKey: "k3", ScheduledAt: &soon,
+	})
+	env.now = env.now.Add(11 * time.Minute)
+	_, _, err = env.svc.CreateCampaign(env.ctxA, env.actorA, lapsed)
+	require.Error(t, err)
+	env.now = env.now.Add(-11 * time.Minute)
 
 	// Opt-in evidence was recorded for audit.
 	optIns, total, err := env.svc.ListOptIns(env.ctxA, env.actorA, 10, 0)
