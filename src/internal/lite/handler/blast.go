@@ -16,14 +16,20 @@ import (
 // comes from the session, cross-tenant ids answer 404, and device
 // use carries the same grant parity as the send routes.
 
+// blastCampaignResponse is the ONE public campaign contract
+// (shared with the Lite UI): counts = {total, pending, sent,
+// failed, skipped} — sending folds into pending, every skipped_*
+// folds into skipped, total is the CSV row total. No
+// total_count/excluded_count duplicates in the public surface.
 func blastCampaignResponse(c *store.BlastCampaign) fiber.Map {
+	skipped := c.Counts["skipped_optout"] + c.Counts["skipped_blocked"] +
+		c.Counts["skipped_cap"] + c.Counts["skipped_cancelled"]
 	counts := fiber.Map{
-		"pending": 0, "sending": 0, "sent": 0, "failed": 0,
-		"skipped_optout": 0, "skipped_blocked": 0, "skipped_cap": 0,
-		"skipped_cancelled": 0,
-	}
-	for status, n := range c.Counts {
-		counts[status] = n
+		"total":   c.TotalCount,
+		"pending": c.Counts["pending"] + c.Counts["sending"],
+		"sent":    c.Counts["sent"],
+		"failed":  c.Counts["failed"],
+		"skipped": skipped,
 	}
 	return fiber.Map{
 		"id": c.ID, "name": c.Name, "device_id": c.DeviceID,
@@ -32,9 +38,8 @@ func blastCampaignResponse(c *store.BlastCampaign) fiber.Map {
 		"scheduled_at": formatTimePtr(c.ScheduledAt),
 		"next_send_at": formatTimePtr(c.NextSendAt),
 		"created_by":   c.CreatedBy,
-		"total_count":  c.TotalCount, "excluded_count": c.ExcludedCount,
-		"counts":     counts,
-		"created_at": formatTime(c.CreatedAt), "updated_at": formatTime(c.UpdatedAt),
+		"counts":       counts,
+		"created_at":   formatTime(c.CreatedAt), "updated_at": formatTime(c.UpdatedAt),
 	}
 }
 
@@ -59,21 +64,26 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 	blast := r.Group("/blast")
 
 	blast.Get("/status", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
-		status, err := svc.Status(c.Context())
+		status, err := svc.Status(c.Context(), service.SessionUserFromLocals(c))
 		if err != nil {
 			return writeError(c, err)
 		}
 		perDevice := make([]fiber.Map, 0, len(status.UsagePerDevice))
 		for _, row := range status.UsagePerDevice {
 			perDevice = append(perDevice, fiber.Map{
-				"device_id": row.DeviceID, "reserved_count": row.ReservedCount,
+				"device_id": row.DeviceID, "used": row.ReservedCount,
 			})
 		}
+		// ONE public status contract (shared with the Lite UI):
+		// caps = {daily_per_device, daily_tenant,
+		// max_recipients_per_campaign}, usage_today.tenant +
+		// usage_today.per_device[].used, enabled + gate_locked.
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": fiber.Map{
-			"enabled": status.Enabled,
+			"enabled":     status.Enabled,
+			"gate_locked": status.GateLocked,
 			"caps": fiber.Map{
-				"daily_cap_per_device":        status.DailyCapPerDevice,
-				"daily_cap_tenant":            status.DailyCapTenant,
+				"daily_per_device":            status.DailyCapPerDevice,
+				"daily_tenant":                status.DailyCapTenant,
 				"max_recipients_per_campaign": status.MaxRecipients,
 			},
 			"usage_today": fiber.Map{
@@ -153,7 +163,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 
 	blast.Get("/campaigns", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
 		limit, offset := blastPageParams(c)
-		campaigns, err := svc.ListCampaigns(c.Context(), limit, offset)
+		campaigns, total, err := svc.ListCampaigns(c.Context(), service.SessionUserFromLocals(c), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -161,12 +171,13 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 		for _, campaign := range campaigns {
 			out = append(out, blastCampaignResponse(campaign))
 		}
-		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok", "results": out})
+		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
+			"results": out, "total": total, "limit": limit, "offset": offset})
 	})
 
 	blast.Get("/campaigns/:id", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
 		limit, offset := blastPageParams(c)
-		campaign, recipients, total, err := svc.GetCampaign(c.Context(), c.Params("id"), limit, offset)
+		campaign, recipients, total, err := svc.GetCampaign(c.Context(), service.SessionUserFromLocals(c), c.Params("id"), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -204,7 +215,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 
 	blast.Get("/opt-outs", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
 		limit, offset := blastPageParams(c)
-		rows, total, err := svc.ListOptOuts(c.Context(), limit, offset)
+		rows, total, err := svc.ListOptOuts(c.Context(), service.SessionUserFromLocals(c), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -216,7 +227,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			})
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
-			"results": out, "total": total})
+			"results": out, "total": total, "limit": limit, "offset": offset})
 	})
 
 	blast.Post("/opt-outs", service.RequirePermission("blast", "manage"), func(c fiber.Ctx) error {
@@ -250,7 +261,7 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 
 	blast.Get("/opt-ins", service.RequirePermission("blast", "read"), func(c fiber.Ctx) error {
 		limit, offset := blastPageParams(c)
-		rows, total, err := svc.ListOptIns(c.Context(), limit, offset)
+		rows, total, err := svc.ListOptIns(c.Context(), service.SessionUserFromLocals(c), limit, offset)
 		if err != nil {
 			return writeError(c, err)
 		}
@@ -262,6 +273,6 @@ func RegisterBlastRoutes(r fiber.Router, svc *service.BlastService) {
 			})
 		}
 		return c.JSON(fiber.Map{"code": "SUCCESS", "message": "ok",
-			"results": out, "total": total})
+			"results": out, "total": total, "limit": limit, "offset": offset})
 	})
 }

@@ -61,6 +61,9 @@ type blastEnv struct {
 
 func newBlastEnv(t *testing.T) *blastEnv {
 	t.Helper()
+	// Tests open the activation gate explicitly; production
+	// default is locked (LITE_BLAST_FEATURE_GATE unset).
+	t.Setenv(service.BlastFeatureGateEnv, "open")
 	ienv := newInboxEnv(t)
 	env := &blastEnv{inboxEnv: ienv, sender: newFakeBlastSender(),
 		now: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}
@@ -107,6 +110,7 @@ func (e *blastEnv) create(t *testing.T, key, csvText string) *store.BlastCampaig
 }
 
 func TestBlastPlanValidation(t *testing.T) {
+	t.Setenv(service.BlastFeatureGateEnv, "open")
 	st := openTestStore(t)
 	ctx := context.Background()
 	plans := service.NewPlanService(st)
@@ -252,7 +256,7 @@ func TestBlastCreateDisabledAndIdempotency(t *testing.T) {
 	require.Error(t, err)
 
 	// Opt-in evidence was recorded for audit.
-	optIns, total, err := env.svc.ListOptIns(env.ctxA, 10, 0)
+	optIns, total, err := env.svc.ListOptIns(env.ctxA, env.actorA, 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, 1, total)
 	require.Equal(t, "966500000001", optIns[0].Phone)
@@ -273,16 +277,16 @@ func TestBlastCrossTenantAndGrant(t *testing.T) {
 	require.NoError(t, err)
 
 	// Tenant B sees neither the campaign nor the opt-out (404).
-	_, _, _, err = env.svc.GetCampaign(env.ctxB, campaign.ID, 10, 0)
+	_, _, _, err = env.svc.GetCampaign(env.ctxB, env.actorB, campaign.ID, 10, 0)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	_, err = env.svc.PauseCampaign(env.ctxB, env.actorB, campaign.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	err = env.svc.RemoveOptOut(env.ctxB, env.actorB, "966500000009")
 	require.ErrorIs(t, err, store.ErrNotFound)
-	listB, err := env.svc.ListCampaigns(env.ctxB, 10, 0)
+	listB, _, err := env.svc.ListCampaigns(env.ctxB, env.actorB, 10, 0)
 	require.NoError(t, err)
 	require.Empty(t, listB)
-	statusB, err := env.svc.Status(env.ctxB)
+	statusB, err := env.svc.Status(env.ctxB, env.actorB)
 	require.NoError(t, err)
 	require.False(t, statusB.Enabled) // B's own plan is closed
 
@@ -307,7 +311,7 @@ func TestBlastEngineSendsPacesAndCompletes(t *testing.T) {
 	// Tick 1 sends exactly one (interval pacing).
 	env.svc.RunBlastTick(ctx, env.now)
 	require.Equal(t, 1, env.sender.uniqueSends())
-	got, recipients, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+	got, recipients, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, "running", got.Status)
 	require.Equal(t, 1, got.Counts["sent"])
@@ -320,13 +324,13 @@ func TestBlastEngineSendsPacesAndCompletes(t *testing.T) {
 	// Due after the default 60s interval: second send + completion.
 	env.svc.RunBlastTick(ctx, env.now.Add(61*time.Second))
 	require.Equal(t, 2, env.sender.uniqueSends())
-	got, _, _, err = env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+	got, _, _, err = env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, "completed", got.Status)
 	require.Equal(t, 2, got.Counts["sent"])
 
 	// Usage reserved both attempts.
-	status, err := env.svc.Status(env.ctxA)
+	status, err := env.svc.Status(env.ctxA, env.actorA)
 	require.NoError(t, err)
 	require.Equal(t, 2, status.UsageTenant)
 	require.Len(t, status.UsagePerDevice, 1)
@@ -344,7 +348,7 @@ func TestBlastEngineRechecksOptOutBlockedExpiryPlan(t *testing.T) {
 		require.NoError(t, err)
 		env.svc.RunBlastTick(ctx, env.now)
 		require.Equal(t, 0, env.sender.uniqueSends())
-		got, _, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+		got, _, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 		require.NoError(t, err)
 		require.Equal(t, 1, got.Counts["skipped_optout"])
 		require.Equal(t, "completed", got.Status)
@@ -359,7 +363,7 @@ func TestBlastEngineRechecksOptOutBlockedExpiryPlan(t *testing.T) {
 		require.NoError(t, err)
 		env.svc.RunBlastTick(ctx, env.now)
 		require.Equal(t, 0, env.sender.uniqueSends())
-		got, _, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+		got, _, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 		require.NoError(t, err)
 		require.Equal(t, 1, got.Counts["skipped_blocked"])
 	})
@@ -374,7 +378,7 @@ func TestBlastEngineRechecksOptOutBlockedExpiryPlan(t *testing.T) {
 		require.NoError(t, tenants.ExtendExpiry(ctx, env.tenantA.ID, &past))
 		env.svc.RunBlastTick(ctx, env.now)
 		require.Equal(t, 0, env.sender.uniqueSends())
-		got, _, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+		got, _, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 		require.NoError(t, err)
 		require.Equal(t, "paused", got.Status)
 		require.Equal(t, 1, got.Counts["pending"])
@@ -392,7 +396,7 @@ func TestBlastEngineRechecksOptOutBlockedExpiryPlan(t *testing.T) {
 		require.NoError(t, err)
 		env.svc.RunBlastTick(ctx, env.now)
 		require.Equal(t, 0, env.sender.uniqueSends())
-		got, _, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+		got, _, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 		require.NoError(t, err)
 		require.Equal(t, "paused", got.Status)
 	})
@@ -412,7 +416,7 @@ func TestBlastEngineDailyCapDefers(t *testing.T) {
 	// deferred to the next usage day (still running).
 	env.svc.RunBlastTick(ctx, env.now.Add(61*time.Second))
 	require.Equal(t, 1, env.sender.uniqueSends())
-	got, _, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+	got, _, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, "running", got.Status)
 	require.Equal(t, 1, got.Counts["pending"])
@@ -431,7 +435,7 @@ func TestBlastEngineCrashReclaimNoDoubleSend(t *testing.T) {
 	// message, then crashed before finishing the row: stale
 	// 'sending' claim + the send already recorded under the
 	// recipient's idempotency key.
-	claimed, err := env.st.ClaimNextBlastRecipient(ctx, env.tenantA.ID, campaign.ID, env.now.Add(-time.Hour))
+	claimed, err := env.st.ClaimNextBlastRecipient(ctx, env.tenantA.ID, campaign.ID, "test-worker", env.now.Add(-time.Hour))
 	require.NoError(t, err)
 	env.sender.unique["blast:"+claimed.ID] = "mid-original"
 
@@ -440,7 +444,7 @@ func TestBlastEngineCrashReclaimNoDoubleSend(t *testing.T) {
 	// unique send, recipient finished with the original message id.
 	require.Equal(t, 1, env.sender.uniqueSends())
 	require.Equal(t, []string{"blast:" + claimed.ID}, env.sender.calls)
-	_, recipients, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+	_, recipients, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, "sent", recipients[0].Status)
 	require.Equal(t, "mid-original", recipients[0].MessageID)
@@ -487,11 +491,11 @@ func TestBlastEngineSendFailureConsumesCap(t *testing.T) {
 	env.sender.err = errors.New("device not ready")
 	campaign := env.create(t, "k1", blastCSV(blastRowFor("966500000001", "Ali")))
 	env.svc.RunBlastTick(context.Background(), env.now)
-	got, recipients, _, err := env.svc.GetCampaign(env.ctxA, campaign.ID, 10, 0)
+	got, recipients, _, err := env.svc.GetCampaign(env.ctxA, env.actorA, campaign.ID, 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, 1, got.Counts["failed"])
 	require.Contains(t, recipients[0].Error, "device not ready")
-	status, err := env.svc.Status(env.ctxA)
+	status, err := env.svc.Status(env.ctxA, env.actorA)
 	require.NoError(t, err)
 	require.Equal(t, 1, status.UsageTenant) // attempt consumed the cap
 }

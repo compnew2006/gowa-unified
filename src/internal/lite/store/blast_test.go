@@ -119,12 +119,12 @@ func TestBlastClaimAndReclaimStale(t *testing.T) {
 	require.NoError(t, st.CreateBlastCampaign(ctx, campaign,
 		[]*store.BlastRecipient{recipient}, nil, nil))
 
-	claimed, err := st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, now)
+	claimed, err := st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, "test-worker", now)
 	require.NoError(t, err)
 	require.Equal(t, "sending", claimed.Status)
 	require.Equal(t, 1, claimed.Attempts)
 	// No second claim while sending.
-	_, err = st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, now)
+	_, err = st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, "test-worker", now)
 	require.ErrorIs(t, err, store.ErrNotFound)
 	// Fresh claims are not reclaimed; stale ones are.
 	n, err := st.ReclaimStaleBlastSending(ctx, now.Add(-time.Minute))
@@ -133,7 +133,7 @@ func TestBlastClaimAndReclaimStale(t *testing.T) {
 	n, err = st.ReclaimStaleBlastSending(ctx, now.Add(time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), n)
-	reclaimed, err := st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, now)
+	reclaimed, err := st.ClaimNextBlastRecipient(ctx, tenant.ID, campaign.ID, "test-worker", now)
 	require.NoError(t, err)
 	require.Equal(t, claimed.ID, reclaimed.ID) // same recipient, same idempotency key
 	require.Equal(t, 2, reclaimed.Attempts)

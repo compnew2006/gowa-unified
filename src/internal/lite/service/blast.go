@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,8 +47,32 @@ import (
 //   - Every recipient needs recorded opt-in evidence in the CSV
 //     (source + timestamp, not in the future); opt-outs (manual or
 //     inbound keyword) and the lifecycle block list are re-checked
-//     at preview, at creation, and again immediately before each
-//     send.
+//     at preview, at creation, and again inside the atomic final
+//     send decision. HONEST LIMIT: the CSV opt-in is an UPLOADER
+//     ATTESTATION recorded with source, timestamp, uploader and
+//     device — it is NOT independent proof of consent, and nothing
+//     here can make it one. What the code does enforce: non-empty
+//     non-generic source, non-future timestamp, tenant+device
+//     binding, audit rows, opt-out always wins, and an opt-out can
+//     only be lifted by a strictly newer attestation.
+//   - FEATURE GATE (separate activation lock, Instinct 2026-12-19
+//     on #258): Blast is not merely default-off. The environment
+//     gate LITE_BLAST_FEATURE_GATE is LOCKED unless set to exactly
+//     "open". While locked: the platform plan API refuses to save
+//     blast_enabled=true for any plan (BLAST_GATE_LOCKED), campaign
+//     creation refuses, status reports enabled=false +
+//     gate_locked=true, and the engine pauses/refuses even if a
+//     stored plan row is somehow enabled. Opening the gate is an
+//     OPERATIONS decision taken only after external review
+//     acceptance (Instinct re-review) — never a plan toggle, never
+//     a tenant action. Tests open it explicitly via t.Setenv.
+//   - Blast authority is NON-DELEGABLE (migration 022): only the
+//     tenant system admin (system role slug 'admin', is_system=1)
+//     may use Blast — custom roles cannot carry blast:* keys, the
+//     middleware and this service refuse everyone else even with a
+//     stale key in session, and the engine re-verifies the
+//     campaign creator before every send. The platform super-admin
+//     is not the tenant system admin and stays blocked (R20).
 //   - A send ATTEMPT consumes the daily cap even when it fails; the
 //     reservation is never refunded.
 
@@ -68,7 +93,8 @@ const (
 	blastEngineTick                = 2 * time.Second
 	blastMaxSkipsPerTick           = 100
 	blastPreviewSampleSize         = 5
-	blastPreviewExcludedCap        = 1000
+	// No excluded-rows cap: preview returns EVERY excluded row's
+	// reason (bounded by BlastMaxCSVRows), never a silent first-N.
 )
 
 // Blast errors mapped by the handler to stable codes.
@@ -82,7 +108,22 @@ var (
 	// ErrBlastInvalidTransition: pause/resume/cancel from a status
 	// that does not allow it (409 BLAST_INVALID_TRANSITION).
 	ErrBlastInvalidTransition = errors.New("lite blast: campaign status does not allow this transition")
+	// ErrBlastGateLocked: the LITE_BLAST_FEATURE_GATE activation
+	// lock is closed (403 BLAST_GATE_LOCKED). Saving an enabled
+	// plan, creating a campaign, and engine sends all refuse.
+	ErrBlastGateLocked = errors.New("lite blast: blast feature gate is locked (LITE_BLAST_FEATURE_GATE)")
 )
+
+// BlastFeatureGateEnv is the activation-lock environment variable.
+const BlastFeatureGateEnv = "LITE_BLAST_FEATURE_GATE"
+
+// BlastFeatureGateOpen reports whether the activation lock is
+// open. Only the exact value "open" opens it; unset/anything else
+// is locked. Read on every call so operations can lock instantly
+// by restarting with the variable removed (and tests can toggle).
+func BlastFeatureGateOpen() bool {
+	return strings.TrimSpace(os.Getenv(BlastFeatureGateEnv)) == "open"
+}
 
 // validateBlastPlan enforces the restricted-Blast plan rules. Caps
 // may be stored while disabled (pre-configuration), but they must
@@ -104,6 +145,11 @@ func validateBlastPlan(p *store.Plan) error {
 	if p.BlastMaxRecipientsPerCampaign > BlastHardCapCampaignRecipients {
 		return &ValidationError{Msg: fmt.Sprintf(
 			"blast_max_recipients_per_campaign must not exceed %d", BlastHardCapCampaignRecipients)}
+	}
+	if p.BlastEnabled && !BlastFeatureGateOpen() {
+		// Activation lock: no plan may be saved enabled while the
+		// feature gate is locked, whoever asks.
+		return ErrBlastGateLocked
 	}
 	if p.BlastEnabled {
 		// Cap 0 = forbidden (see file header): an enabled plan with
@@ -127,9 +173,59 @@ func validateBlastPlan(p *store.Plan) error {
 // flag on AND every cap positive (defense in depth against a plan
 // row written before validation existed).
 func blastPlanEnabled(p *store.Plan) bool {
-	return p != nil && p.BlastEnabled &&
+	return BlastFeatureGateOpen() && p != nil && p.BlastEnabled &&
 		p.BlastDailyCapPerDevice > 0 && p.BlastDailyCapTenant > 0 &&
 		p.BlastMaxRecipientsPerCampaign > 0
+}
+
+// blastEffectiveCaps clamps stored plan caps to the hard ceilings.
+// The engine enforces these itself (and the store re-clamps), so a
+// plan row written above the ceilings — however it got there — can
+// never widen a send bound.
+func blastEffectiveCaps(p *store.Plan) (device, tenant, campaign int) {
+	if p == nil {
+		return 0, 0, 0
+	}
+	return min(p.BlastDailyCapPerDevice, BlastHardCapDeviceDaily),
+		min(p.BlastDailyCapTenant, BlastHardCapTenantDaily),
+		min(p.BlastMaxRecipientsPerCampaign, BlastHardCapCampaignRecipients)
+}
+
+// ErrBlastForbidden: caller is not the tenant system admin (403).
+var ErrBlastForbidden = errors.New("lite blast: blast is restricted to the tenant system admin")
+
+// ErrBlastOptOutRemovalRefused aliases the store guard (409).
+var ErrBlastOptOutRemovalRefused = store.ErrBlastOptOutRemovalRefused
+
+// assertBlastSystemAdmin is the service-layer defense in depth,
+// run on EVERY Blast operation: the actor must be an active tenant
+// system admin in the DB right now — a blast key in a stale
+// session, a custom role, manager/agent, or the platform
+// super-admin all fail here regardless of middleware.
+func (s *BlastService) assertBlastSystemAdmin(ctx context.Context, tenantID string, actor *store.SessionUser) error {
+	if actor == nil || actor.User == nil || actor.IsSuperAdmin {
+		return ErrBlastForbidden
+	}
+	admin, err := s.st.IsSystemAdminUser(ctx, tenantID, actor.User.ID)
+	if err != nil {
+		return err
+	}
+	if !admin {
+		return ErrBlastForbidden
+	}
+	return nil
+}
+
+// assertCampaignDeviceGrant enforces the device grant on a stored
+// campaign's (connection, device) for get/pause/resume/cancel —
+// the same parity preview/create apply at resolve time. Any known
+// id form of the device may carry the grant.
+func (s *BlastService) assertCampaignDeviceGrant(ctx context.Context, tenantID string, actor *store.SessionUser, campaign *store.BlastCampaign) error {
+	forms, err := s.st.DeviceIDForms(ctx, tenantID, campaign.ConnectionID, campaign.DeviceID)
+	if err != nil {
+		return err
+	}
+	return assertDeviceGrantAny(actor, campaign.ConnectionID, forms...)
 }
 
 // BlastSender is the send surface the engine needs: SendService's
@@ -150,7 +246,14 @@ type BlastService struct {
 	now    func() time.Time
 	jitter func() int // seconds, 0..blastMaxJitterSeconds
 
+	// workerID identifies this engine instance in recipient claims
+	// (fencing); each BlastService is a distinct worker.
+	workerID string
+
 	startOnce sync.Once
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 }
 
 // BlastOption tunes a BlastService (tests inject clock/jitter).
@@ -173,6 +276,9 @@ func NewBlastService(st *store.Store, devices *DeviceService, sender BlastSender
 	svc := &BlastService{
 		st: st, devices: devices, sender: sender,
 		now: time.Now, jitter: blastRandomJitter,
+		workerID: newBlastWorkerID(),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(svc)
@@ -217,11 +323,19 @@ func (s *BlastService) resolveBlastDevice(ctx context.Context, actor *store.Sess
 	return target, nil
 }
 
+// resolveBlastDeviceReadOnly is resolveBlastDevice with cache
+// writes suppressed (preview must not write at all).
+func (s *BlastService) resolveBlastDeviceReadOnly(ctx context.Context, actor *store.SessionUser,
+	deviceID, connectionID string) (*ResolvedDevice, error) {
+	return s.resolveBlastDevice(WithReadOnlyDeviceResolve(ctx), actor, deviceID, connectionID)
+}
+
 // --- Status ---
 
 // BlastStatus is GET /blast/status.
 type BlastStatus struct {
 	Enabled            bool
+	GateLocked         bool
 	DailyCapPerDevice  int
 	DailyCapTenant     int
 	MaxRecipients      int
@@ -232,26 +346,29 @@ type BlastStatus struct {
 	MaxIntervalSeconds int
 }
 
-// Status reports plan enablement, caps, and today's reserved usage.
-func (s *BlastService) Status(ctx context.Context) (*BlastStatus, error) {
+// Status reports plan enablement, effective (clamped) caps, and
+// today's reserved usage.
+func (s *BlastService) Status(ctx context.Context, actor *store.SessionUser) (*BlastStatus, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return nil, ErrNoTenant
+	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, err
 	}
 	_, plan, err := s.tenantPlan(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
 	out := &BlastStatus{
+		GateLocked:         !BlastFeatureGateOpen(),
 		MinIntervalSeconds: BlastMinIntervalSeconds,
 		MaxIntervalSeconds: BlastMaxIntervalSeconds,
 		UsagePerDevice:     []store.BlastUsageRow{},
 	}
 	if plan != nil {
 		out.Enabled = blastPlanEnabled(plan)
-		out.DailyCapPerDevice = plan.BlastDailyCapPerDevice
-		out.DailyCapTenant = plan.BlastDailyCapTenant
-		out.MaxRecipients = plan.BlastMaxRecipientsPerCampaign
+		out.DailyCapPerDevice, out.DailyCapTenant, out.MaxRecipients = blastEffectiveCaps(plan)
 	}
 	out.UsageDate = s.blastUsageDate(ctx, tenantID, s.now())
 	rows, total, err := s.st.BlastUsageForDate(ctx, tenantID, out.UsageDate)
@@ -439,6 +556,23 @@ func parseBlastCSV(csvText string) (header []string, records [][]string, err err
 	return header, records, nil
 }
 
+// blastGenericOptInSources are placeholder sources that attest
+// nothing: the uploader must name where consent was captured
+// (e.g. "signup-form", "checkout-2026", "in-store-register").
+// This does not turn the attestation into proof — it only refuses
+// content-free claims.
+var blastGenericOptInSources = map[string]bool{
+	"csv": true, "list": true, "import": true, "manual": true,
+	"unknown": true, "n/a": true, "na": true, "-": true,
+	"opt-in": true, "optin": true, "opt_in": true, "consent": true,
+	"database": true, "contacts": true, "crm": true, "excel": true,
+	"sheet": true, "file": true, "upload": true, "other": true,
+}
+
+func blastGenericOptInSource(source string) bool {
+	return blastGenericOptInSources[strings.ToLower(strings.TrimSpace(source))]
+}
+
 // parseBlastOptInAt accepts RFC3339 or YYYY-MM-DD (UTC midnight).
 func parseBlastOptInAt(raw string) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
@@ -501,9 +635,11 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 			seenPhones[phone] = true
 			optInAt, parsed := parseBlastOptInAt(rec[col["opt_in_at"]])
 			switch {
-			case row.OptInSource == "" || len(row.OptInSource) > 200 || !parsed || optInAt.After(now):
-				// No source, unparseable, or future-dated consent is
-				// not evidence of opt-in.
+			case row.OptInSource == "" || len(row.OptInSource) > 200 ||
+				blastGenericOptInSource(row.OptInSource) || !parsed || optInAt.After(now):
+				// No source, a generic placeholder source ("csv",
+				// "list", ...), unparseable, or future-dated consent
+				// is not even an attestation of opt-in.
 				row.Reason = "missing_opt_in"
 			default:
 				row.OptInAt = optInAt
@@ -554,14 +690,20 @@ func (s *BlastService) analyzeBlastRows(ctx context.Context, tenantID string,
 	return rows, nil
 }
 
-// Preview validates a would-be campaign without writing anything.
+// Preview validates a would-be campaign without writing ANYTHING:
+// device resolution runs read-only (no connection-device cache
+// upserts), analysis only reads opt-out/blocked state, and every
+// excluded row is returned with its reason (no first-N cap).
 func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 	deviceID, connectionID, template, csvText string) (*BlastPreview, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return nil, ErrNoTenant
 	}
-	target, err := s.resolveBlastDevice(ctx, actor, deviceID, connectionID)
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, err
+	}
+	target, err := s.resolveBlastDeviceReadOnly(ctx, actor, deviceID, connectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -572,7 +714,7 @@ func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 	enabled := blastPlanEnabled(plan)
 	campaignCap := 0
 	if enabled {
-		campaignCap = plan.BlastMaxRecipientsPerCampaign
+		_, _, campaignCap = blastEffectiveCaps(plan)
 	}
 	rows, err := s.analyzeBlastRows(ctx, tenantID, target, template, csvText, campaignCap)
 	if err != nil {
@@ -589,13 +731,11 @@ func (s *BlastService) Preview(ctx context.Context, actor *store.SessionUser,
 			continue
 		}
 		out.ExcludedCount++
-		if len(out.Excluded) < blastPreviewExcludedCap {
-			phone := row.Phone
-			if phone == "" {
-				phone = row.PhoneRaw
-			}
-			out.Excluded = append(out.Excluded, BlastExcludedRow{Row: row.RowNum, Phone: phone, Reason: row.Reason})
+		phone := row.Phone
+		if phone == "" {
+			phone = row.PhoneRaw
 		}
+		out.Excluded = append(out.Excluded, BlastExcludedRow{Row: row.RowNum, Phone: phone, Reason: row.Reason})
 	}
 	return out, nil
 }
@@ -637,6 +777,9 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	if err != nil || isSuper {
 		return nil, false, ErrNoTenant
 	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, false, err
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" || utf8.RuneCountInString(name) > 120 {
 		return nil, false, &ValidationError{Msg: "name must be 1-120 characters"}
@@ -654,13 +797,12 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 			"interval_seconds must be between %d and %d", BlastMinIntervalSeconds, BlastMaxIntervalSeconds)}
 	}
 	now := s.now()
-	if in.ScheduledAt != nil && !in.ScheduledAt.After(now) {
-		return nil, false, &ValidationError{Msg: "scheduled_at must be in the future"}
-	}
 	hash := blastContentHash(in, interval)
 
-	// Idempotent replay before any other gate: a retry of an
-	// accepted campaign returns it even if the plan changed since.
+	// Idempotent replay BEFORE the scheduled_at-future check (and
+	// every other gate): a retry of an accepted campaign returns
+	// the original even after its scheduled time has passed or the
+	// plan changed since — it must never 400 on its own schedule.
 	if existing, err := s.st.GetBlastCampaignByIdempotencyKey(ctx, tenantID, key); err == nil {
 		if existing.ContentHash != hash {
 			return nil, false, ErrBlastIdempotencyConflict
@@ -668,6 +810,9 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 		return existing, false, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, false, err
+	}
+	if in.ScheduledAt != nil && !in.ScheduledAt.After(now) {
+		return nil, false, &ValidationError{Msg: "scheduled_at must be in the future"}
 	}
 
 	target, err := s.resolveBlastDevice(ctx, actor, in.DeviceID, in.ConnectionID)
@@ -678,11 +823,14 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	if err != nil {
 		return nil, false, err
 	}
+	if !BlastFeatureGateOpen() {
+		return nil, false, ErrBlastGateLocked
+	}
 	if !blastPlanEnabled(plan) {
 		return nil, false, ErrBlastNotEnabled
 	}
-	rows, err := s.analyzeBlastRows(ctx, tenantID, target, in.Template, in.CSVText,
-		plan.BlastMaxRecipientsPerCampaign)
+	_, _, campaignCap := blastEffectiveCaps(plan)
+	rows, err := s.analyzeBlastRows(ctx, tenantID, target, in.Template, in.CSVText, campaignCap)
 	if err != nil {
 		return nil, false, err
 	}
@@ -723,6 +871,7 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 			optIns = append(optIns, store.BlastOptIn{
 				Phone: row.Phone, Source: row.OptInSource,
 				OptedInAt: row.OptInAt, RecordedBy: actor.User.ID,
+				DeviceID: target.StorageID, ConnectionID: target.ConnectionID,
 			})
 		}
 		status := ""
@@ -777,24 +926,61 @@ func (s *BlastService) CreateCampaign(ctx context.Context, actor *store.SessionU
 	return created, true, nil
 }
 
-// ListCampaigns returns the tenant's campaigns with counts.
-func (s *BlastService) ListCampaigns(ctx context.Context, limit, offset int) ([]*store.BlastCampaign, error) {
+// ListCampaigns returns one page of the tenant's campaigns with
+// counts plus the FULL total (explicit limit/offset pagination —
+// never a silent cap). Restricted-grant actors are filtered
+// before pagination so page and total are both grant-scoped.
+func (s *BlastService) ListCampaigns(ctx context.Context, actor *store.SessionUser, limit, offset int) ([]*store.BlastCampaign, int, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
-		return nil, ErrNoTenant
+		return nil, 0, ErrNoTenant
 	}
-	return s.st.ListBlastCampaigns(ctx, tenantID, clampBlastLimit(limit), max(offset, 0))
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, 0, err
+	}
+	limit, offset = clampBlastLimit(limit), max(offset, 0)
+	if !grantRestricted(actor) {
+		total, err := s.st.CountBlastCampaigns(ctx, tenantID)
+		if err != nil {
+			return nil, 0, err
+		}
+		campaigns, err := s.st.ListBlastCampaigns(ctx, tenantID, limit, offset)
+		return campaigns, total, err
+	}
+	all, err := s.st.ListBlastCampaigns(ctx, tenantID, -1, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	filtered := all[:0]
+	for _, campaign := range all {
+		if err := s.assertCampaignDeviceGrant(ctx, tenantID, actor, campaign); err == nil {
+			filtered = append(filtered, campaign)
+		}
+	}
+	total := len(filtered)
+	if offset >= total {
+		return []*store.BlastCampaign{}, total, nil
+	}
+	return filtered[offset:min(offset+limit, total)], total, nil
 }
 
-// GetCampaign returns one campaign plus a page of recipients.
-func (s *BlastService) GetCampaign(ctx context.Context, id string, limit, offset int) (
+// GetCampaign returns one campaign plus a page of recipients. The
+// device grant is enforced on the campaign's device, not only at
+// preview/create.
+func (s *BlastService) GetCampaign(ctx context.Context, actor *store.SessionUser, id string, limit, offset int) (
 	*store.BlastCampaign, []*store.BlastRecipient, int, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return nil, nil, 0, ErrNoTenant
 	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, nil, 0, err
+	}
 	campaign, err := s.st.GetBlastCampaign(ctx, tenantID, id)
 	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := s.assertCampaignDeviceGrant(ctx, tenantID, actor, campaign); err != nil {
 		return nil, nil, 0, err
 	}
 	recipients, total, err := s.st.ListBlastRecipients(ctx, tenantID, id, clampBlastLimit(limit), max(offset, 0))
@@ -830,9 +1016,15 @@ func (s *BlastService) transition(ctx context.Context, actor *store.SessionUser,
 	if err != nil || isSuper {
 		return nil, ErrNoTenant
 	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, err
+	}
 	existing, err := s.st.GetBlastCampaign(ctx, tenantID, id)
 	if err != nil {
 		return nil, err // cross-tenant = 404
+	}
+	if err := s.assertCampaignDeviceGrant(ctx, tenantID, actor, existing); err != nil {
+		return nil, err
 	}
 	moved, err := s.st.TransitionBlastCampaign(ctx, tenantID, id, from, to, nextSend, setNext,
 		store.BlastAuditEntry{ActorUserID: actor.User.ID, Action: action,
@@ -854,6 +1046,9 @@ func (s *BlastService) AddOptOut(ctx context.Context, actor *store.SessionUser, 
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return nil, false, ErrNoTenant
+	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, false, err
 	}
 	phone, ok := NormalizeBlastPhone(rawPhone)
 	if !ok {
@@ -880,39 +1075,52 @@ func (s *BlastService) AddOptOut(ctx context.Context, actor *store.SessionUser, 
 	return &o, true, nil
 }
 
-// RemoveOptOut deletes an opt-out; absent (or cross-tenant) = 404.
+// RemoveOptOut deletes an opt-out ONLY when a strictly newer
+// opt-in attestation exists (opted_in_at > opt-out time); absent
+// (or cross-tenant) = 404, present but not liftable = 409
+// ErrBlastOptOutRemovalRefused. The removal is audited with both
+// timestamps. Opt-outs are tenant-wide (no device), so the
+// system-admin check is the gate here.
 func (s *BlastService) RemoveOptOut(ctx context.Context, actor *store.SessionUser, rawPhone string) error {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return ErrNoTenant
 	}
-	phone, ok := NormalizeBlastPhone(rawPhone)
-	if !ok {
-		return store.ErrNotFound
-	}
-	deleted, err := s.st.DeleteBlastOptOut(ctx, tenantID, phone, actor.User.ID)
-	if err != nil {
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
 		return err
 	}
-	if !deleted {
-		return store.ErrNotFound
+	phone, ok := NormalizeBlastPhone(rawPhone)
+	if !ok {
+		// A 'lid:<digits>' opt-out can be addressed verbatim.
+		if strings.HasPrefix(rawPhone, "lid:") && len(rawPhone) > 4 {
+			phone = rawPhone
+		} else {
+			return store.ErrNotFound
+		}
 	}
-	return nil
+	return s.st.DeleteBlastOptOut(ctx, tenantID, phone, actor.User.ID)
 }
 
-// ListOptOuts / ListOptIns are the audit read surfaces.
-func (s *BlastService) ListOptOuts(ctx context.Context, limit, offset int) ([]store.BlastOptOut, int, error) {
+// ListOptOuts / ListOptIns are the audit read surfaces
+// (tenant-wide, system-admin only).
+func (s *BlastService) ListOptOuts(ctx context.Context, actor *store.SessionUser, limit, offset int) ([]store.BlastOptOut, int, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return nil, 0, ErrNoTenant
+	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, 0, err
 	}
 	return s.st.ListBlastOptOuts(ctx, tenantID, clampBlastLimit(limit), max(offset, 0))
 }
 
-func (s *BlastService) ListOptIns(ctx context.Context, limit, offset int) ([]store.BlastOptIn, int, error) {
+func (s *BlastService) ListOptIns(ctx context.Context, actor *store.SessionUser, limit, offset int) ([]store.BlastOptIn, int, error) {
 	tenantID, isSuper, err := TenantFromSession(ctx)
 	if err != nil || isSuper {
 		return nil, 0, ErrNoTenant
+	}
+	if err := s.assertBlastSystemAdmin(ctx, tenantID, actor); err != nil {
+		return nil, 0, err
 	}
 	return s.st.ListBlastOptIns(ctx, tenantID, clampBlastLimit(limit), max(offset, 0))
 }
@@ -944,30 +1152,133 @@ func blastOptOutKeyword(text string) (string, bool) {
 	return "", false
 }
 
-// recordInboundBlastOptOut is called from EventIngest.Ingest for
-// every persisted inbound 1:1 message. It records the opt-out
-// (tenant from the device, phone from the chat JID) with an audit
-// row and sends NO automatic reply. Fail-silent by contract: an
-// opt-out write failure is logged, never blocks ingestion.
-func recordInboundBlastOptOut(ctx context.Context, st *store.Store, tenantID string, msg *store.CachedMessage) {
+// blastStopIntent is a recognized inbound STOP: the opt-out key
+// (phone digits, or 'lid:<digits>' when only LID addressing is
+// known), the keyword, and any phone/LID pair learned from the
+// addressing (for blast_lid_links).
+type blastStopIntent struct {
+	Key     string
+	Keyword string
+	Phone   string // resolved phone, "" when LID-only
+	LID     string // lid digits, "" when phone-addressed
+}
+
+// blastStopFromMessage recognizes a 1:1 inbound STOP and resolves
+// its identity:
+//   - phone chat (@s.whatsapp.net): key = phone; a LID sender/alt
+//     is captured as the link pair.
+//   - LID chat (@lid): the phone is resolved from the sender/alt
+//     addressing when present (whatsmeow SenderAlt, captured into
+//     IngestEvent.SenderAltJID; webhook sender fields), else from
+//     locally known links/cached pairs (BlastPhoneForLID). When no
+//     phone is resolvable locally, the opt-out is keyed
+//     'lid:<digits>' and the engine matches it to recipients via
+//     blast_lid_links / cached addressing pairs — documented
+//     limitation: a LID STOP with no known link and no alt
+//     addressing cannot be tied to a phone number that was never
+//     seen; it still blocks any recipient later linked to that LID.
+//   - groups/newsletters/status: never an opt-out.
+func blastStopFromMessage(ctx context.Context, st *store.Store, tenantID string,
+	msg *store.CachedMessage, senderAltJID string) (*blastStopIntent, bool) {
 	if msg == nil || msg.IsFromMe {
-		return
-	}
-	chatJID := msg.ChatJID
-	if !strings.HasSuffix(chatJID, "@s.whatsapp.net") {
-		return // groups/newsletters/status/LID: no trustworthy phone
+		return nil, false
 	}
 	keyword, ok := blastOptOutKeyword(msg.Content)
 	if !ok {
-		return
+		return nil, false
 	}
-	phone, ok := NormalizeBlastPhone(strings.TrimSuffix(chatJID, "@s.whatsapp.net"))
+	chatJID := msg.ChatJID
+	phoneFromJID := func(jid string) (string, bool) {
+		if !strings.HasSuffix(jid, "@s.whatsapp.net") {
+			return "", false
+		}
+		return NormalizeBlastPhone(strings.TrimSuffix(jid, "@s.whatsapp.net"))
+	}
+	lidFromJID := func(jid string) string {
+		if strings.HasSuffix(jid, "@lid") {
+			return strings.TrimSuffix(jid, "@lid")
+		}
+		return ""
+	}
+	intent := &blastStopIntent{Keyword: keyword}
+	// Learn any pair the addressing carries.
+	for _, jid := range []string{chatJID, msg.SenderJID, senderAltJID} {
+		if phone, ok := phoneFromJID(jid); ok && intent.Phone == "" {
+			intent.Phone = phone
+		}
+		if lid := lidFromJID(jid); lid != "" && intent.LID == "" {
+			intent.LID = lid
+		}
+	}
+	switch {
+	case strings.HasSuffix(chatJID, "@s.whatsapp.net"):
+		phone, ok := phoneFromJID(chatJID)
+		if !ok {
+			return nil, false
+		}
+		intent.Phone, intent.Key = phone, phone
+	case strings.HasSuffix(chatJID, "@lid"):
+		intent.LID = lidFromJID(chatJID)
+		if intent.Phone == "" && st != nil {
+			if resolved, err := st.BlastPhoneForLID(ctx, tenantID, intent.LID); err == nil {
+				intent.Phone = resolved
+			}
+		}
+		if intent.Phone != "" {
+			intent.Key = intent.Phone
+		} else {
+			intent.Key = "lid:" + intent.LID
+		}
+	default:
+		return nil, false // groups/newsletters/status: no 1:1 identity
+	}
+	return intent, true
+}
+
+// recordBlastStopPending durably records the STOP intent in the
+// outbox BEFORE the message dedup claim and learns the LID link.
+// An error here must fail ingestion (503/redelivery): the message
+// is not yet persisted or deduplicated, so a retry can succeed —
+// the opt-out is never lost behind a stored message.
+func recordBlastStopPending(ctx context.Context, st *store.Store, tenantID, fingerprint string,
+	msg *store.CachedMessage, senderAltJID string) (*blastStopIntent, error) {
+	intent, ok := blastStopFromMessage(ctx, st, tenantID, msg, senderAltJID)
 	if !ok {
+		return nil, nil
+	}
+	if err := st.RecordBlastOptOutPending(ctx, tenantID, intent.Key, intent.Keyword, fingerprint); err != nil {
+		return nil, err
+	}
+	if intent.Phone != "" && intent.LID != "" {
+		// Best-effort link learning; the pending row already blocks.
+		_ = st.LinkBlastLID(ctx, tenantID, intent.Phone, intent.LID)
+	}
+	return intent, nil
+}
+
+// finalizeBlastStop moves a pending STOP into blast_opt_outs.
+// Failure leaves the pending row (which already blocks sends) for
+// the engine tick / a redelivery to retry — never silent loss.
+func finalizeBlastStop(ctx context.Context, st *store.Store, tenantID string, intent *blastStopIntent) {
+	if intent == nil {
 		return
 	}
-	if _, err := st.AddBlastOptOut(ctx, store.BlastOptOut{
-		TenantID: tenantID, Phone: phone, Source: "inbound_keyword", Keyword: keyword,
-	}, 0); err != nil {
-		log.Printf("lite blast: inbound opt-out record failed: %v", err)
+	if _, err := st.FinalizeBlastOptOutPending(ctx, tenantID, intent.Key); err != nil {
+		log.Printf("lite blast: inbound opt-out finalize failed (pending row retained, sends blocked): %v", err)
 	}
+}
+
+// isBlastStopMessage reports whether an inbound message is a STOP
+// (used to suppress the away reply: a STOP never gets an automatic
+// business-hours response).
+func isBlastStopMessage(msg *store.CachedMessage) bool {
+	if msg == nil || msg.IsFromMe {
+		return false
+	}
+	if !strings.HasSuffix(msg.ChatJID, "@s.whatsapp.net") &&
+		!strings.HasSuffix(msg.ChatJID, "@lid") {
+		return false
+	}
+	_, ok := blastOptOutKeyword(msg.Content)
+	return ok
 }

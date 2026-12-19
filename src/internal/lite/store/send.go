@@ -283,9 +283,24 @@ WHERE tenant_id = ? AND idempotency_key = ? AND status = 'unknown'`,
 // still running 24h later lost its claim long before the purge.
 // Keeping expired pending rows instead would leak one row per
 // crashed send forever. Returns the number of rows removed.
+//
+// Blast exception (Instinct blocker): a 'blast:<recipient_id>' key
+// whose recipient is still NON-TERMINAL (pending/sending) is never
+// purged, however old — a recovery after >24h must replay the
+// original send, not re-arm it. Once the recipient is terminal the
+// durable outcome on blast_recipients is the record and the key
+// purges normally.
 func (s *Store) DeleteExpiredIdempotencyKeys(ctx context.Context, tenantID string, now time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
-DELETE FROM sent_message_idempotency WHERE tenant_id = ? AND expires_at <= ? AND status != 'unknown'`,
+DELETE FROM sent_message_idempotency
+WHERE tenant_id = ? AND expires_at <= ? AND status != 'unknown'
+  AND NOT (
+    idempotency_key LIKE 'blast:%'
+    AND EXISTS (SELECT 1 FROM blast_recipients r
+                WHERE r.tenant_id = sent_message_idempotency.tenant_id
+                  AND r.send_idempotency_key = sent_message_idempotency.idempotency_key
+                  AND r.status IN ('pending', 'sending'))
+  )`,
 		tenantID, now.UnixMilli())
 	if err != nil {
 		return 0, err

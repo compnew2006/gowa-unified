@@ -75,6 +75,7 @@ var tenantScopeAllowlist = map[string]string{
 	"ListExpiryDisconnectedDevices": "background", // renewal sweep, rows carry tenant_id
 	"ListDueBlastCampaigns":         "background", // blast engine sweep, rows carry tenant_id
 	"ReclaimStaleBlastSending":      "background", // blast lease reclaim across tenants
+	"ProcessBlastOptOutPending":     "background", // STOP outbox sweep, rows carry tenant_id
 
 	// Struct scope: the tenant travels inside the parameter struct
 	// (GatewayConnection.TenantID, User.TenantID, ConnectionDevice.TenantID,
@@ -86,6 +87,7 @@ var tenantScopeAllowlist = map[string]string{
 	// all carry TenantID inside the parameter struct.
 	"CreateBlastCampaign": "struct", "CompleteBlastCampaignIfDone": "struct",
 	"FinishBlastRecipient": "struct", "AddBlastOptOut": "struct",
+	"DecideBlastSend": "struct", "UnclaimBlastRecipient": "struct",
 	"InsertBlastAudit": "struct",
 }
 
